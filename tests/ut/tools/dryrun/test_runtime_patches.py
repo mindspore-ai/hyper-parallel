@@ -52,6 +52,8 @@ class TestDryRunPatchHelpers(unittest.TestCase):
             runtime_patches._dry_run_all_gather_object(marker, 8, True),  # pylint: disable=protected-access
             [marker],
         )
+        self.assertIsNone(
+            runtime_patches._dry_run_auto_deduce_replica_count(object()))  # pylint: disable=protected-access
 
 
 class TestPatcher(unittest.TestCase):

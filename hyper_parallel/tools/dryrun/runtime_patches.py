@@ -16,9 +16,11 @@
 
 A dry run keeps the real training path and replaces only steps whose input
 value cannot be produced without peers: collectives the fake backend leaves
-unwritten, rank-0 filesystem duties no other process will perform, and expert
-IDs whose rows never left this rank. Everything else (control flow, barriers,
-dataset cache build ordering) runs unchanged against the fake backend.
+unwritten, rank-0 filesystem duties no other process will perform, expert
+IDs whose rows never left this rank, and replica topology deduction that would
+read the visible accelerator count of the host instead of the simulated
+single-process world. Everything else (control flow, barriers, dataset cache
+build ordering) runs unchanged against the fake backend.
 :func:`dry_run_patches` installs those replacements around trainer
 construction and training and restores them on exit, so production modules
 carry no dry-run branches and keep looking up their normal helpers.
@@ -169,6 +171,16 @@ def _dry_run_local_expert_indices(
     return indices % local_expert_count
 
 
+def _dry_run_auto_deduce_replica_count(self) -> None:
+    """Keep single-process fake PG runs on full dedup without node splitting.
+
+    All simulated ranks live in one process, so there is no node boundary to
+    split replicate groups at. Reading the visible accelerator count would
+    falsely mark the simulated single-node world as inter-node.
+    """
+    del self
+
+
 class _Patcher:
     """Record and restore attribute replacements, including imported aliases."""
 
@@ -236,21 +248,29 @@ class _Patcher:
 
 
 def _install(patcher: _Patcher) -> None:
-    """Queue every level-1 value-dependency patch on ``patcher``.
+    """Queue every level-1 simulation-only patch on ``patcher``.
 
-    Only helpers whose value cannot be derived without peers are patched;
-    ordinary local computation stays untouched.
+    Only helpers whose value cannot be derived without peers, or whose local
+    device/topology query describes the host instead of the simulated
+    single-process world, are patched; ordinary local computation stays
+    untouched.
 
     Args:
         patcher: Patch stack collecting replacements for the ``with`` scope.
     """
     # Imported lazily so importing this module stays torch-free.
     from hyper_parallel.core.distributed_checkpoint import utils as dcp_utils  # pylint: disable=C0415
+    from hyper_parallel.core.optimizer import optimizer  # pylint: disable=C0415
     from hyper_parallel.data.offline import build_dataset  # pylint: disable=C0415
     from hyper_parallel.data.parallel import dataloader_parallel  # pylint: disable=C0415
     from hyper_parallel.data.tools import io  # pylint: disable=C0415
     from hyper_parallel.distributed.expert_parallel import collectives, ep_context, experts  # pylint: disable=C0415
 
+    patcher.patch(
+        optimizer.BaseDistributedOptimizer,
+        "_auto_deduce_replica_count",
+        _dry_run_auto_deduce_replica_count,
+    )
     patcher.patch(
         build_dataset, "_discover_indexed_paths", _dry_run_discover_indexed_paths, aliases=True)
     patcher.patch(
