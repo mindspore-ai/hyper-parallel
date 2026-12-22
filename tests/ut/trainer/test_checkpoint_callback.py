@@ -495,6 +495,22 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
         self.assertTrue(any(str(call.args[0]).startswith("Checkpoint configuration:")
                             for call in log.info.call_args_list))
 
+    def test_global_row_cursor_reads_one_producing_rank(self) -> None:
+        """A topology change only needs one canonical packing state."""
+        trainer = self._build_trainer("checkpoint", True)
+        trainer.mesh = SimpleNamespace(dp_size=4, cp_size=1, tp_size=2, pp_size=1, ep_size=1)
+        trainer.dataloader_context = SimpleNamespace(tp_source_rank=1)
+        trainer.train_dataloader = MagicMock(global_row_cursor=True)
+        checkpointer = MagicMock()
+        checkpointer.load_rank_dataloader_states.return_value = [{"consumed_rows": 8}]
+        with patch(f"{_CALLBACK_MODULE}.build_checkpointer", return_value=checkpointer):
+            callback = CheckpointerCallback(trainer)
+            saved = dict(callback._online_reader_layout(), dp=2)
+            extra = {"global_step": 1, "online_reader_layout": saved}
+            callback._restore_rank_data_state("checkpoint", {"extra_state": extra})
+        checkpointer.load_rank_dataloader_states.assert_called_once_with("checkpoint", 1, range(1, 3, 2))
+        self.assertEqual(extra["train_dataloader"], {"rank_states": [{"consumed_rows": 8}]})
+
     @staticmethod
     def _build_trainer(restore_from: str, restore_train_state: bool) -> SimpleNamespace:
         """Build the callback's minimal Trainer dependency surface."""

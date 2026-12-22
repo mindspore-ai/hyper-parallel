@@ -934,6 +934,8 @@ class CheckpointerCallback(Callback):
                 # In [PP, DP, CP, TP] order, use one producing TP coordinate on stage/CP zero.
                 stride = saved["cp"] * saved["tp"]
                 readers = range(saved["tp_source"] or 0, saved["dp"] * stride, stride)
+                if getattr(self.trainer.train_dataloader, "global_row_cursor", False) is True:
+                    readers = readers[:1]
                 states = load_states(restore_path, extra["global_step"], readers)
             extra["train_dataloader"] = {"rank_states": states}
 

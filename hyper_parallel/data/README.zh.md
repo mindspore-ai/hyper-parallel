@@ -887,3 +887,15 @@ enable_dataset_logging("debug", ranks=None)
 ```
 
 日志覆盖 source、split/blend、Dataset、Sampler、DataLoader 和 parallel batch 形状，不记录样本文本内容。
+
+### Online Mapping 全局打包行游标
+
+从训练开始为 `TokenBatchLoader` 设置 `dataloader.global_row_cursor: true`，配合
+`sampler_type: single` 和 `drop_last: true` 使用。
+要求文本数据可索引且转换确定，数据顺序、转换、行长度上限、候选阈值、重复策略和 GBS 保持不变。
+在完整优化步后可以变更 DP 和 MBS，GBS 必须是 DP × MBS 的整数倍。
+默认关闭。旧版分 rank 打包的断点需沿用原模式。
+
+每个读取进程按相同顺序逐行选取候选，再对本地行进行拼接和整理。每轮提交 DP × MBS 行，
+有限数据尾部不足一轮时丢弃。恢复只需一个读取进程保存的已交付行数、源游标及待用候选。
+训练器仍按 rank 写入额外状态。各 rank 会重复读取、转换和筛选全局数据，初始分组可能与本地打包不同。
