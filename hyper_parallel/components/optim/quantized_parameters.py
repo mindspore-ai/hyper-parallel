@@ -70,10 +70,8 @@ def build_quantized_shard_placement(
     return lambda parameter: placements.get(id(parameter))
 
 
-def _validate_layout(full_name: str, state: Any, owner: Any) -> None:
+def _validate_layout(full_name: str, owner: Any) -> None:
     """Reject layouts whose local requantization cannot preserve global scale blocks."""
-    if state.comm_fusion_policy.enable_comm_fusion:
-        raise ValueError("Quantized parameter gathering currently requires fsdp_config.comm_fusion=false")
     if owner.offload_to_cpu:
         raise ValueError("Quantized parameter gathering does not yet support parameter CPU offload")
     if owner.hsdp_placement.dim != 0:
@@ -87,7 +85,7 @@ def _collect_parameters(model: nn.Module) -> dict:
         state = get_hsdp_state(module)
         if state is not None:
             for parameter in state.hsdp_params:
-                owners[parameter.sharded_param] = (state, parameter)
+                owners[parameter.sharded_param] = parameter
     selected = {}
     for fqn, module in model.named_modules():
         provider = getattr(module, "quantized_parameter_specs", None)
@@ -105,8 +103,8 @@ def _collect_parameters(model: nn.Module) -> dict:
                     f"{full_name}: quantized weights require BF16/FP16 model parameters "
                     "and independent FP32 main parameters (fp32_main_params=true)"
                 )
-            state, owner = owners[parameter]
-            _validate_layout(full_name, state, owner)
+            owner = owners[parameter]
+            _validate_layout(full_name, owner)
             context = WeightQuantizationContext(
                 tuple(owner._orig_size), tuple(owner.padded_sharded_param_size),  # pylint: disable=protected-access
                 owner.shard_world_size,

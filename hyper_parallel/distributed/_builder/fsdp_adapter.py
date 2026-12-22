@@ -48,6 +48,7 @@ from hyper_parallel.distributed._builder.source_shard import (
 )
 from hyper_parallel.models.build_options import FSDP2Config
 from hyper_parallel.models.registry import get_model_adapter
+from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.mesh import (
@@ -77,6 +78,31 @@ def _get_checkpoint_wrapped_module(module: ModuleClass) -> ModuleClass | None:
         if isinstance(wrapped_module, ModuleClass):
             return wrapped_module
     return None
+
+
+def _resolve_comm_fusion_units(selectors: list[str], units: list[_WrapModuleInfo]) -> set[str]:
+    """Resolve selectors against the final wrapping plan before classes change."""
+    if not selectors:
+        return set()
+    available = {"root": {""}}
+    for unit in units:
+        inner = _get_checkpoint_wrapped_module(unit.module)
+        class_name = type(inner if inner is not None else unit.module).__name__
+        if class_name != "root":
+            available.setdefault(class_name, set()).add(unit.fqn)
+        available[f"fqn:{unit.fqn}"] = {unit.fqn}
+    unknown = set(selectors).difference(available)
+    if unknown:
+        raise ValueError(
+            f"comm_fusion_modules matched no FSDP unit for {sorted(unknown)}. "
+            f"Available selectors: {sorted(available)}"
+        )
+    return set().union(*(available[selector] for selector in selectors))
+
+
+def _resolve_unit_comm_kwargs(base: dict[str, Any], *, selected: bool) -> dict[str, Any]:
+    """Enable fusion for a unit while preserving its zero-copy setting."""
+    return dict(base, comm_fusion=base["comm_fusion"] or selected)
 
 
 def _wrap_repeated_blocks(
@@ -783,6 +809,7 @@ class FSDP2Manager:
         dense_fsdp_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
         placement_factory: Callable | None = None,
+        fusion_units: set[str] | None = None,
     ) -> int:
         """Apply FSDP to child units and return the gradient-scaled count."""
         gradient_scaled_units = 0
@@ -804,6 +831,10 @@ class FSDP2Manager:
                 fsdp_sublayer_kwargs = dict(fsdp_sublayer_kwargs, shard_placement_fn=placement_factory(
                     wrap_module.module, fsdp_sublayer_kwargs["mesh"].size(-1),
                 ))
+            if fusion_units:
+                fsdp_sublayer_kwargs = _resolve_unit_comm_kwargs(
+                    fsdp_sublayer_kwargs, selected=wrap_module.fqn in fusion_units,
+                )
             fully_shard(  # pylint: disable=unexpected-keyword-arg
                 wrap_module.module,
                 source_shard_infos=_source_infos_for_fully_shard(managed_source_info),
@@ -826,6 +857,7 @@ class FSDP2Manager:
         dense_root_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
         placement_factory: Callable | None = None,
+        fusion_selected: bool = False,
     ) -> int:
         """Apply root FSDP and report whether gradient scaling was configured."""
         root_source_info = _build_managed_source_shard_info(
@@ -839,6 +871,8 @@ class FSDP2Manager:
             dense_root_kwargs = dict(dense_root_kwargs, shard_placement_fn=placement_factory(
                 model, dense_root_kwargs["mesh"].size(-1),
             ))
+        if fusion_selected:
+            dense_root_kwargs = _resolve_unit_comm_kwargs(dense_root_kwargs, selected=True)
         fully_shard(  # pylint: disable=unexpected-keyword-arg
             model,
             source_shard_infos=_source_infos_for_fully_shard(root_source_info),
@@ -904,6 +938,10 @@ class FSDP2Manager:
         self._resolve_model_precision_policy(model)
 
         wrap_modules = self._find_wrap_modules(model, metadata_by_parameter)
+        fusion_units = _resolve_comm_fusion_units(self.config.comm_fusion_modules, wrap_modules)
+        reduce_comm_interval = self.config.reduce_comm_interval
+        if (fusion_units or reduce_comm_interval is not None) and is_device_runtime_simulated():
+            raise ValueError("FSDP comm_fusion_modules and reduce_comm_interval require eager device execution")
         owner_by_parameter = self._resolve_parameter_owners(model, wrap_modules)
         dense_fsdp_kwargs, dense_root_kwargs = self._build_fully_shard_kwargs(
             self._build_fsdp_actual_mesh()
@@ -917,6 +955,7 @@ class FSDP2Manager:
             dense_fsdp_kwargs,
             ignored_params,
             placement_factory,
+            fusion_units,
         )
         gradient_scaled_units += self._parallelize_root(
             model,
@@ -926,7 +965,10 @@ class FSDP2Manager:
             dense_root_kwargs,
             ignored_params,
             placement_factory,
+            fusion_selected="" in fusion_units,
         )
+        if reduce_comm_interval is not None:
+            model.set_reduce_comm_interval(reduce_comm_interval)
         self._log_gradient_scaling(gradient_scaled_units)
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
         self._configure_prefetch(

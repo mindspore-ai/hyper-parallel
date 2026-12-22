@@ -145,6 +145,26 @@ class TestBuildOptionsFields(unittest.TestCase):
             ],
         )
 
+    def test_fsdp2_config_validates_selectors_and_reduce_comm_interval(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Construct FSDP2Config with duplicate selectors and invalid reduction intervals.
+        Expectation: Selectors are normalized and an explicit zero keeps its immediate-wait meaning.
+        """
+        config = FSDP2Config(comm_fusion_modules=[" root ", "Linear", " Linear ", "fqn:layers.1", "root"],
+                             reduce_comm_interval=0)
+        self.assertEqual(config.comm_fusion_modules, ["root", "Linear", "fqn:layers.1"])
+        self.assertEqual(config.reduce_comm_interval, 0)
+        self.assertIsNone(FSDP2Config().reduce_comm_interval)
+        for selectors in (
+            "root", ("root",), ["layers.1"], ["9"], ["class:Linear"], ["fqn:a..b"], [" "], [False]
+        ):
+            with self.subTest(selectors=selectors), self.assertRaisesRegex(ValueError, "comm_fusion_modules"):
+                FSDP2Config(comm_fusion_modules=selectors)
+        for interval in (True, -1, 2.0, "2"):
+            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "reduce_comm_interval"):
+                FSDP2Config(reduce_comm_interval=interval)
+
     def test_fsdp2_config_fields(self):
         """Check the FSDP2Config fields and their topology defaults."""
         self.assertEqual(
@@ -155,7 +175,7 @@ class TestBuildOptionsFields(unittest.TestCase):
                 "reshard_after_backward", "requires_grad_sync",
                 "backward_prefetch_depth", "forward_prefetch_depth",
                 "comm_fusion", "comm_fusion_zero_copy",
-                "wrapper_class", "vdp_shard_size",
+                "wrapper_class", "vdp_shard_size", "comm_fusion_modules", "reduce_comm_interval",
             ],
         )
         config = FSDP2Config()

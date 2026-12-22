@@ -27,6 +27,8 @@ from hyper_parallel.core.fully_shard.extension import (
 )
 from hyper_parallel.core.fully_shard.hsdp_param import AllGatherCommCtx, HSDPParamV2
 from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState
+from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup
+from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo
 
 
 def extension_tensor(value: torch.Tensor) -> torch.Tensor:
@@ -70,20 +72,27 @@ class TestFSDPExtension(unittest.TestCase):
 
     def test_gather_wait_and_rebuild(self) -> None:
         """Use one collective, retain the input until completion and skip redundant prefetch."""
-        for world_size, async_op, shard_dim in ((1, False, 0), (2, False, 0), (2, True, 0)):
-            with self.subTest(world_size=world_size, async_op=async_op, shard_dim=shard_dim):
+        cases = [(1, False, 0, False), (2, False, 0, False), (2, True, 0, False),
+                 (2, True, 1, False), (2, True, 1, True)]
+        for world_size, async_op, shard_dim, fused in cases:
+            with self.subTest(world_size=world_size, async_op=async_op, shard_dim=shard_dim, fused=fused):
                 param = object.__new__(HSDPParamV2)
                 source = Mock()
                 local, metadata = torch.tensor([1., 2.]), object()
                 source.fsdp_pre_all_gather.return_value = (local, metadata)
                 param.uses_fsdp_extension = True
                 param.sharded_state = ShardedState.SHARDED
-                param._extension_gather_context = FSDPGatherContext((2 * world_size,), (2,))
-                param._orig_size = (2 * world_size,)
-                param.padded_sharded_param_size = (2,)
+                full_shape = (2, world_size) if shard_dim else (2 * world_size,)
+                shard_shape = (2, 1) if shard_dim else (2,)
+                param._extension_gather_context = FSDPGatherContext(full_shape, shard_shape)
+                param._orig_size = full_shape
+                param.padded_sharded_param_size = shard_shape
                 param.shard_world_size = world_size
                 param.device = torch.device("cpu")
-                param.mesh_info = SimpleNamespace(shard_process_group=object())
+                param.mesh_info = object.__new__(FSDPMeshInfo)
+                param.mesh_info.shard_process_group = Mock()
+                param.mesh_info.shard_process_group.size.return_value = world_size
+                param.mesh_info.shard_process_group.rank.return_value = 0
                 param.hsdp_placement = Shard(shard_dim)
                 param.unsharded_param_buffers = []
                 param.allgather_comm_ctx = AllGatherCommCtx()
@@ -95,26 +104,33 @@ class TestFSDPExtension(unittest.TestCase):
                 work.wait.side_effect = lambda record=events.append: record("wait")
 
                 def gather(output, value, *, world_size=world_size, work=work, **kwargs):
-                    output.copy_(value.repeat(world_size))
+                    for rank, row in enumerate(output.view(world_size, -1)):
+                        row.copy_(value + 10 * rank)
                     return work if kwargs["async_op"] else None
 
-                def rebuild(output, returned_metadata, *, out, record=events.append, metadata=metadata):
+                def rebuild(output, returned_metadata, *, out, record=events.append, metadata=metadata,
+                            dim=shard_dim, size=world_size):
                     record("post")
                     self.assertIs(returned_metadata, metadata)
                     self.assertIsNone(out)
-                    return extension_tensor(output.view_as(output))
+                    # Only the extension can turn rank-major hook outputs into logical columns.
+                    restored = output.view(size, 2).t() if dim else output
+                    return extension_tensor(restored)
 
                 source.fsdp_post_all_gather.side_effect = rebuild
+                target = HSDPParamGroup([param], device=param.device) if fused else param
                 with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.all_gather_into_tensor",
                            side_effect=gather) as collective:
-                    param.unshard(async_op=async_op)
+                    target.unshard(async_op=async_op)
                     if async_op:
-                        param.unshard(async_op=async_op)
+                        target.unshard(async_op=async_op)
                     self.assertIs(param._extension_gather_input_ref, local)
                     self.assertEqual(collective.call_count, int(world_size > 1))
-                    param.wait_for_unshard()
+                    target.wait_for_unshard()
                 self.assertEqual(events, ["wait", "post"] if async_op else ["post"])
-                torch.testing.assert_close(param.unsharded_param, local.repeat(world_size))
+                source.fsdp_pre_all_gather.assert_called_once_with(param._extension_gather_context)
+                expected = torch.stack([local + 10 * rank for rank in range(world_size)])
+                torch.testing.assert_close(param.unsharded_param, expected.t() if shard_dim else expected.flatten())
                 self.assertIsNone(param._extension_gather_input_ref)
                 self.assertIsNone(param._extension_gather_metadata)
                 param.to_unsharded.assert_called_once()
