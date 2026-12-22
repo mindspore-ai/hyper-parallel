@@ -28,14 +28,13 @@ from typing import Any, Dict, List
 import torch
 import torch.distributed as dist
 
-from tests.torch.compile._graph_pp_st_helpers import (
+from _graph_pp_st_helpers import (
     _assert_consistent_within_group,
     _assert_distinct_inputs,
     _assert_states_close,
     _build_trainer_config,
     _gather_full,
     _local_state,
-    _require_pipeline_example,
 )
 from hyper_parallel.trainer.callbacks import Callback, TrainerState
 from hyper_parallel.trainer.text_trainer import TextTrainer
@@ -136,7 +135,6 @@ class _ParityProbe(Callback):
 
 def test_capture_and_compare() -> None:
     """Run one parity mode selected by ``HP_PARITY_MODE`` / ``HP_PARITY_DIR``."""
-    _require_pipeline_example()
     mode = os.environ["HP_PARITY_MODE"]
     parity_dir = os.environ["HP_PARITY_DIR"]
     if mode not in _MODE_SHARD:

@@ -18,7 +18,7 @@ The model follows the ``TextTrainer`` contract: ``config.to_dict()`` is
 available for logging and ``forward(**model_inputs, use_cache=False)`` returns
 an output object with a ``loss``. Its top-level ``layers`` container is the
 decoder partition point advertised through a minimal model adapter, so the
-eager-style ``pipeline.split_points`` in ``config.yaml`` addresses the same
+eager-style ``pipeline.split_points`` in ``pipeline.yaml`` addresses the same
 container that eager ``partition_model`` would split.
 """
 
@@ -107,7 +107,7 @@ class PPDemoModel(nn.Module):
 
         Args:
             input_ids: Token IDs of shape ``(batch, seq_len)``.
-            labels: Optional next-token targets of shape ``(batch, seq_len)``.
+            labels: Optional unshifted token IDs of shape ``(batch, seq_len)``.
             use_cache: Accepted for the Trainer forward contract; unused.
             **kwargs: Ignored extra model inputs.
 

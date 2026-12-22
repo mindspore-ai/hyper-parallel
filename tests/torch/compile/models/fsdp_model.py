@@ -106,7 +106,11 @@ class SimpleBlock(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Run norm -> MLP -> residual, then norm -> proj -> residual."""
+        """Run norm -> MLP -> residual, then norm -> proj -> residual.
+
+        Args:
+            hidden: Input hidden states for the block.
+        """
         hidden = hidden + self.fc2(self.act(self.fc1(self.norm1(hidden))))
         return hidden + self.proj(self.norm2(hidden))
 
@@ -144,7 +148,7 @@ class SimpleCausalLM(nn.Module):
 
         Args:
             input_ids: Token IDs of shape ``(batch, seq_len)``.
-            labels: Optional next-token targets of shape ``(batch, seq_len)``.
+            labels: Optional unshifted token IDs of shape ``(batch, seq_len)``.
             use_cache: Accepted for the Trainer forward contract; unused.
             **kwargs: Ignored extra model inputs.
 

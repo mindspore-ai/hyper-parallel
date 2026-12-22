@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import math
 import sys
 from typing import Any, Dict, List, Sequence
@@ -44,21 +43,8 @@ _SEED = 42
 _LR = 1.0e-3
 _ATOL = 1.0e-5
 _RTOL = 1.0e-5
-_MODEL_MODULE = "hyper_parallel.compile.examples.pipeline_parallel.model"
-_DATA_MODULE = "hyper_parallel.compile.examples.pipeline_parallel.data"
-
-
-def _require_pipeline_example() -> None:
-    """Skip cleanly when the source-only toy pipeline example is not installed."""
-    for module_name in (_MODEL_MODULE, _DATA_MODULE):
-        try:
-            spec = importlib.util.find_spec(module_name)
-        except (ImportError, ModuleNotFoundError):
-            spec = None
-        if spec is None or spec.origin is None:
-            import pytest  # pylint: disable=import-outside-toplevel
-
-            pytest.skip(f"{module_name} is not installed in this environment")
+_MODEL_MODULE = "models.pipeline_model"
+_DATA_MODULE = "models.data"
 
 
 def _build_trainer_config(
