@@ -150,6 +150,11 @@ def _get_index_cache_path(idx_path: str, object_storage_config: ObjectStorageCon
     return os.path.join(object_storage_config.path_to_idx_cache, stripped)
 
 
+def _is_index_cache_owner(rank: int) -> bool:
+    """Return whether this rank downloads a missing shared index cache."""
+    return rank == 0
+
+
 def _cache_index_file(remote_path: str, local_path: str) -> None:
     """Download ``.idx`` from object storage to ``local_path``.
 
@@ -178,7 +183,7 @@ def _cache_index_file(remote_path: str, local_path: str) -> None:
     reboot = is_recovery_reboot()
     torch_dist_enabled = torch.distributed.is_initialized() and not reboot
     rank = torch.distributed.get_rank() if torch_dist_enabled else 0
-    if not os.path.exists(local_path) and rank == 0:
+    if not os.path.exists(local_path) and _is_index_cache_owner(rank):
         directory = os.path.dirname(local_path) or "."
         os.makedirs(directory, exist_ok=True)
         if reboot:

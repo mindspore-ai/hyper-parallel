@@ -14,18 +14,26 @@
 # ============================================================================
 """Language-model training entry point for the AutoModel workflow."""
 
-import sys
-
 from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar
 from hyper_parallel.trainer.config import TrainerConfig
-from hyper_parallel.trainer.config.parser import parse_training_args
-from hyper_parallel.trainer.text_trainer import TextTrainer
+from hyper_parallel.trainer.config.parser import parse_training_args_with_overrides
 
 
 def main() -> None:
     """Resolve configured components and execute language-model training."""
-    config: TrainerConfig = parse_training_args()
-    start_codegen_sidecar(config._yaml_path, sys.argv[2:])  # pylint: disable=protected-access
+    config: TrainerConfig
+    config, overrides = parse_training_args_with_overrides()
+    if getattr(config, "dry_run", None) is not None:
+        # Same recipe, same command as a real run; a dry_run block turns it into
+        # a simulation. Dispatching here keeps one python entry point for both.
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
+
+        run_dry_run(config, overrides)
+        return
+    # Imported after the dry-run branch so the real trainer loads only for real runs.
+    from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
+
+    start_codegen_sidecar(config._yaml_path, overrides)
     trainer = TextTrainer(config)
     trainer.train()
 

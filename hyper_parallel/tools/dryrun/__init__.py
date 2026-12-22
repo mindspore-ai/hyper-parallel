@@ -37,6 +37,7 @@ __all__ = [
     "register_builtin_fake_ops",
     "register_fake_op",
     "register_model_patch",
+    "run_dry_run",
     "write_memory_snapshot",
 ]
 
@@ -55,6 +56,7 @@ _EXPORTS = {
     "register_builtin_fake_ops": ("ops.fake_kernels", "register_builtin_fake_ops"),
     "register_fake_op": ("ops.registry", "register_fake_op"),
     "register_model_patch": ("patches.registry", "register_model_patch"),
+    "run_dry_run": ("entry", "run_dry_run"),
     "write_memory_snapshot": ("memory_tracker", "write_memory_snapshot"),
 }
 

@@ -17,7 +17,6 @@
 
 import importlib.util
 import logging
-import os
 import sys
 import tempfile
 import unittest
@@ -52,6 +51,7 @@ from hyper_parallel.tools.dryrun.runner import HyperModelsDryRunRunner
 from hyper_parallel.tools.dryrun.runtime import (
     DryRunRuntime,
     init_fake_process_group,
+    resolve_level_zero_target_device,
     resolve_target_device,
     select_simulation_device,
 )
@@ -254,73 +254,49 @@ class TestDryRunConfiguration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "WORLD_SIZE"):
             DryRunConfig().validate(world_size=0)
 
-    def test_validate_target_and_requires_the_launcher(self):
-        """The default target is npu and the CLI needs the launcher environment."""
+    def test_validate_target_defaults_to_npu(self):
+        """The level-0 configuration targets npu unless configured otherwise."""
         default_cfg = DryRunConfig()
         self.assertEqual(default_cfg.target_device, "npu")
 
+    def test_cli_entry_dispatches_the_unified_dry_run_block(self):
+        """``python -m hyper_parallel.tools.dryrun`` hands the config to run_dry_run."""
+        from hyper_parallel.trainer.config.dry_run import DryRunConfig as TrainerDryRunConfig
+
+        cfg = _config(TrainerDryRunConfig(level=0, rank_id=3, world_size=8))
+        calls = []
         with patch(
-            "hyper_parallel.trainer.config.parser.parse_training_args", return_value=_config()
-        ), patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "torchrun"):
+            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
+            return_value=(cfg, ["--dry_run.level=0"]),
+        ), patch(
+            "hyper_parallel.tools.dryrun.run_dry_run",
+            side_effect=lambda config, overrides: calls.append((config, list(overrides))),
+        ), patch.object(sys, "argv", ["dryrun", "recipe.yaml", "--dry_run.level=0"]):
+            dryrun_main.main()
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], cfg)
+        self.assertEqual(calls[0][1], ["--dry_run.level=0"])
+
+    def test_cli_entry_rejects_a_recipe_without_a_dry_run_block(self):
+        """The CLI needs a dry_run block; a plain training recipe is not simulated."""
+        cfg = _config()
+        cfg.dry_run = None
+        with patch(
+            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
+            return_value=(cfg, []),
+        ), patch.object(sys, "argv", ["dryrun", "recipe.yaml"]):
+            with self.assertRaisesRegex(ValueError, "no dry_run block"):
                 dryrun_main.main()
-
-    def test_cli_runs_only_the_configured_rank(self):
-        """Under a per-rank launcher, only the configured rank invokes the runner."""
-        cfg = _config(DryRunConfig(rank_id=3))
-        runs = []
-
-        class _FakeRunner:
-            def __init__(self, config, runtime=None):
-                self.config = config
-                self.runtime = runtime
-
-            def run(self):
-                runs.append((self.runtime.rank, self.runtime.world_size, self.runtime.local_rank))
-
-        with patch("hyper_parallel.trainer.config.parser.parse_training_args", return_value=cfg), \
-                patch("hyper_parallel.tools.dryrun.HyperModelsDryRunRunner", _FakeRunner), \
-                patch.object(sys, "argv", ["dryrun"]):
-            with patch.dict(os.environ, {"RANK": "1", "WORLD_SIZE": "8", "LOCAL_RANK": "1"}, clear=True):
-                dryrun_main.main()
-            self.assertEqual(runs, [])
-            with patch.dict(os.environ, {"RANK": "3", "WORLD_SIZE": "8", "LOCAL_RANK": "3"}, clear=True):
-                dryrun_main.main()
-        self.assertEqual(runs, [(3, 8, 3)])
-
-    def test_cli_skips_an_unselected_rank_before_the_full_parser(self):
-        """A rank read from the recipe exits without the parser or the training stack."""
-        with tempfile.TemporaryDirectory() as tmp:
-            recipe = Path(tmp) / "recipe.yaml"
-            recipe.write_text("dry_run:\n  rank_id: 3\n", encoding="utf-8")
-            with patch(
-                "hyper_parallel.trainer.config.parser.parse_training_args",
-                side_effect=AssertionError("the full parser must not run for a skipped rank"),
-            ), patch.object(sys, "argv", ["dryrun", str(recipe)]), patch.dict(
-                os.environ, {"RANK": "1", "WORLD_SIZE": "8", "LOCAL_RANK": "1"}, clear=True
-            ):
-                dryrun_main.main()
-
-    def test_cli_rejects_a_rank_outside_the_launched_world_size(self):
-        """The pre-import bound check fails instead of exiting 0 on every worker."""
-        with tempfile.TemporaryDirectory() as tmp:
-            recipe = Path(tmp) / "recipe.yaml"
-            recipe.write_text("dry_run:\n  rank_id: 2\n", encoding="utf-8")
-            with patch(
-                "hyper_parallel.trainer.config.parser.parse_training_args",
-                side_effect=AssertionError("the bound check must decide before the parser runs"),
-            ), patch.object(sys, "argv", ["dryrun", str(recipe)]), patch.dict(
-                os.environ, {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}, clear=True
-            ):
-                with self.assertRaisesRegex(ValueError, "smaller than launcher world size"):
-                    dryrun_main.main()
 
     def test_builtin_deepseek_v41_and_st_recipes_parse_cleanly(self):
         """Ensure shipped dry-run YAML recipes stay aligned with TrainerConfig schema."""
         example_yaml = Path(dryrun_examples.__file__).resolve().parent / "deepseek_v41.yaml"
         example_cfg = load_training_config(str(example_yaml))
-        self.assertNotIn("steps", example_cfg.dry_run)
-        self.assertNotIn("snapshot", example_cfg.dry_run)
+        self.assertEqual(
+            (example_cfg.dry_run.level, example_cfg.dry_run.rank_id,
+             example_cfg.dry_run.world_size),
+            (0, 0, 128),
+        )
         self.assertTrue(example_cfg.memory.enable)
         self.assertEqual(example_cfg.memory.save_path, "outputs/dryrun/deepseek_v41")
         self.assertEqual(example_cfg.training.epochs, 1)
@@ -342,8 +318,10 @@ class TestDryRunConfiguration(unittest.TestCase):
             recipe_path = Path(tmp) / "st_recipe.yaml"
             recipe_path.write_text(rendered, encoding="utf-8")
             st_cfg = load_training_config(str(recipe_path))
-        self.assertNotIn("steps", st_cfg.dry_run)
-        self.assertNotIn("snapshot", st_cfg.dry_run)
+        self.assertEqual(
+            (st_cfg.dry_run.level, st_cfg.dry_run.rank_id, st_cfg.dry_run.world_size),
+            (0, 0, 8),
+        )
         self.assertTrue(st_cfg.memory.enable)
         self.assertEqual(st_cfg.training.epochs, 1)
         self.assertEqual(st_cfg.training.max_steps, 3)
@@ -839,6 +817,11 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
         with patch("hyper_parallel.tools.dryrun.runtime.get_device_type", return_value="cpu"):
             with self.assertRaisesRegex(RuntimeError, "requires dry_run.target_device"):
                 resolve_target_device("invalid")
+            # Level 0 keeps "npu" when no accelerator is detected so the
+            # simulation device selector can take its CPU FakeTensor path.
+            self.assertEqual(resolve_level_zero_target_device(), "npu")
+        with patch("hyper_parallel.tools.dryrun.runtime.get_device_type", return_value="cuda"):
+            self.assertEqual(resolve_level_zero_target_device(), "cuda")
 
         with patch.object(torch.version, "cuda", None):
             self.assertEqual(select_simulation_device("cuda"), "cpu")
@@ -949,26 +932,14 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
         simulate.assert_called_once()
         mock_release.assert_called_once()
 
-    def test_cli_helpers_and_main_entry(self):
-        """Exercise config resolution and main() under the launcher environment."""
+    def test_cli_helpers(self):
+        """Exercise legacy level-0 config resolution helpers."""
         self.assertIsInstance(resolve_dryrun_config({}), DryRunConfig)
         self.assertIsInstance(resolve_dryrun_config(None), DryRunConfig)
         with self.assertRaisesRegex(TypeError, "mapping, or null"):
             resolve_dryrun_config("bad")
         with self.assertRaisesRegex(ValueError, "WORLD_SIZE"):
             DryRunConfig().validate(world_size=0)
-
-        cfg = _config(DryRunConfig(rank_id=1))
-        with (
-            patch.dict(os.environ, {"RANK": "1", "WORLD_SIZE": "2", "LOCAL_RANK": "1"}, clear=True),
-            patch("hyper_parallel.trainer.config.parser.parse_training_args", return_value=cfg),
-            patch("hyper_parallel.tools.dryrun.HyperModelsDryRunRunner") as mock_runner_cls,
-        ):
-            mock_runner_cls.return_value.run.return_value = {"summary": {"peak_bytes": 1024}}
-            dryrun_main.main()
-            mock_runner_cls.return_value.run.assert_called_once()
-            runtime = mock_runner_cls.call_args.args[1]
-            self.assertEqual((runtime.rank, runtime.world_size, runtime.local_rank), (1, 2, 1))
 
     def test_runner_logger_enables_info(self):
         """The runner logger must accept INFO so the memory summary is visible."""

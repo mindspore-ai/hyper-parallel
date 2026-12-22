@@ -380,6 +380,18 @@ def _prepare_ep_dispatch(
     )
 
 
+def _local_expert_indices(
+    indices: torch.Tensor, expert_offset: int, _local_expert_count: int
+) -> torch.Tensor:
+    """Map received expert IDs onto this rank's local expert indices.
+
+    Real rows are already owned by this rank. A dry run has no peers to
+    receive from and patches this helper to fold global IDs onto the local
+    range.
+    """
+    return indices - expert_offset
+
+
 def _run_ep_local_experts(
     module: Any,
     dispatched_states: torch.Tensor,
@@ -394,7 +406,9 @@ def _run_ep_local_experts(
     received_indices = ep_all_to_all(
         dispatched_indices, send_counts, receive_counts, ep_group
     ).squeeze(-1)
-    local_outputs = module.experts(received_states, received_indices - expert_offset)
+    local_indices = _local_expert_indices(
+        received_indices, expert_offset, module.experts.local_expert_count)
+    local_outputs = module.experts(received_states, local_indices)
     return ep_all_to_all(local_outputs.contiguous(), receive_counts, send_counts, ep_group)
 
 
@@ -619,7 +633,8 @@ def ep_routed_experts_and_combine(
     expert_offset = dist.get_rank(group=ep_group) * module.experts.local_expert_count
     local_outputs = module.experts(
         state.received_states,
-        state.received_indices - expert_offset)
+        _local_expert_indices(
+            state.received_indices, expert_offset, module.experts.local_expert_count))
     combined_expert_outputs = ep_all_to_all_async(
         local_outputs.contiguous(), state.receive_counts, state.send_counts, ep_group,
     )

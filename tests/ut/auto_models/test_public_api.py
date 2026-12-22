@@ -251,6 +251,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "DataLoaderConfig",
                 "DatasetConfig",
                 "DebugConfig",
+                "DryRunConfig",
                 "FSDP2Config",
                 "MemoryConfig",
                 "MonitorConfig",
