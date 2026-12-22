@@ -19,11 +19,15 @@ from hyper_parallel.data.omni.omni_transform import (
     OmniDataTransform,
     build_auto_processor,
 )
-from hyper_parallel.data.omni.build_dataset import build_online_omni_mapping_dataset
+from hyper_parallel.data.omni.build_dataset import (
+    build_online_omni_iterable_dataset,
+    build_online_omni_mapping_dataset,
+)
 
 __all__ = [
     "AutoProcessorTransform",
     "OmniDataTransform",
     "build_auto_processor",
+    "build_online_omni_iterable_dataset",
     "build_online_omni_mapping_dataset",
 ]

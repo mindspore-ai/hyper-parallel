@@ -62,7 +62,7 @@ DeepSeek-V4.1 Online VLM 的样本契约、图片展开、label mask 和 batch �
 | Online Mapping Text | 已支持 | `build_online_text_mapping_dataset` |
 | Online Iterable Text | 已支持 | `build_online_iterable_dataset` |
 | Online Mapping Omni | 已支持 | `build_online_omni_mapping_dataset` |
-| Online Iterable Omni | 尚未提供顶层 Dataset 入口 | 可复用 `online` Iterable source seam |
+| Online Iterable Omni | 已支持 | `build_online_omni_iterable_dataset` |
 | Offline Omni metadata | transform 生命周期已预留 | Dataset/provider 尚未落地 |
 | Omni TP/CP get-batch | 已实现，待多卡训练验证 | `OmniParallelBatch` 仅支持 PP=1 |
 
@@ -237,17 +237,17 @@ processor = AutoProcessor.from_pretrained(
 `AutoProcessorTransform` 只负责 `apply_chat_template`；模型特有的 label、media metadata 和 batch
 contract 由模型 adapter 实现。
 
-本地 JSONL、JSON、Parquet、Arrow Mapping 记录保留来源文件的绝对路径，transform 用该文件所在目录
+本地 JSONL、JSON、Parquet、Arrow 的 Mapping 和 Iterable 记录保留来源文件的绝对路径，transform 用该文件所在目录
 解析可识别的相对媒体路径。多文件组合、过滤和 split 后仍各自使用原文件目录；远端 URL、data URL 和
 绝对媒体路径保持不变。直接调用 transform 或使用没有来源路径元数据的数据时，应自行提供绝对路径。
 
 ## 6. Omni packing
 
-当前 Online Mapping Omni 流程：
+Online Omni 的 Mapping 和 Iterable 数据源共用以下组批流程。
 
 ```text
-build_online_mapping_source
-  -> _OmniMappingDataset
+build_online_mapping_source  -> _OmniMappingDataset   ─┐
+build_online_iterable_source -> _OmniIterableDataset  ─┘
   -> transform strategy prepares candidate
   -> OmniPackingLoader
        -> PackingCandidateBuffer
@@ -407,7 +407,8 @@ Online 动态 loader 拒绝改变 DP world size 的恢复。逐批对齐验证�
 
 当前 HF Iterable 开启 buffer shuffle 时，checkpoint 未完整保存 HF shuffle buffer，恢复可能丢失尚未输出的
 记录；保存候选池不能消除这一问题。`shuffle: false` 可用于无 shuffle 的恢复场景，不能代表 shuffle 恢复
-问题已经修复。`datasets 4.0.0` 的 cyclic/repeat 跨源轮次恢复还存在 epoch 游标兼容问题。
+问题已经修复。如果数据源保存了 epoch，Iterable 适配器会先恢复该轮次，再加载游标。
+当 `sampler_type: cyclic` 时，数据源在读完一轮后递增 epoch。使用 `single` 时，即使加载器重复读取，数据源的 epoch 也保持为 0。
 
 ## 10. 配置示例
 
@@ -421,7 +422,7 @@ Online 动态 loader 拒绝改变 DP world size 的恢复。逐批对齐验证�
 
 | YAML 配置 | Online 原始数据 | Offline Indexed 数据 |
 | --- | --- | --- |
-| `dataset._target_` | Text Mapping/Iterable 或 Omni Mapping builder | `build_indexed_text_dataset` |
+| `dataset._target_` | Text 或 Omni 的 Mapping/Iterable builder | `build_indexed_text_dataset` |
 | `dataset.data_path` | 文件、目录、glob、路径列表或 Hub ID；与 `data_config.sources` 二选一 | `.bin/.idx` 的共同 prefix，不带扩展名 |
 | 长度上限 | 必须配置 `dataset.data_config.max_seq_len` | `dataset.data_config.max_seq_len` |
 | 训练终止条件 | 必须一起设置 `training.epochs`、`training.max_steps` | `training.train_iters`、`training.train_samples` 二选一 |

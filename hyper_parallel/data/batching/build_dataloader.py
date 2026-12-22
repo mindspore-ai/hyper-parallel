@@ -1110,6 +1110,10 @@ class _DynamicBatchLoader(ABC):
             raise ValueError("buffer_token_count does not match the restored dynamic buffer")
 
         self.source_dataloader.load_state_dict(checkpoint_state["source_dataloader"])
+        # The source loader restores worker cursors lazily. Publish the pass in the parent first,
+        # since concurrent set_epoch calls can advance the same shared counter more than once.
+        if "source_epoch" in state_dict and _is_iterable_dataset(self.source_dataloader.dataset):
+            self.source_dataloader.set_epoch(self.source_repeat_num)
         self.candidate_buffer.buffer = restored_buffer
         self.candidate_buffer.buffer_output_indices = restored_indices
         self.candidate_buffer.buffer_token_count = restored_token_count
