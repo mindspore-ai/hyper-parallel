@@ -72,6 +72,7 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 | Qwen3-MoE | [recipes](hyper_parallel/models/qwen3_moe/recipes) |
 | Qwen3-VL-MoE | [模型适配](hyper_parallel/models/qwen3_vl_moe) |
 | Qwen3-Omni | [模型适配](hyper_parallel/models/qwen3_omni) |
+| MiniCPM-o 4.5 | [模型适配](hyper_parallel/models/minicpm_o_4_5/README.zh.md) |
 | Qwen3.5 Dense | [模型入口](hyper_parallel/models/qwen3_5) |
 | DeepSeek-V3 | [recipes](hyper_parallel/models/deepseek_v3/recipes) |
 | DeepSeek-V3.2 | [recipes](hyper_parallel/models/deepseek_v32/recipes) |

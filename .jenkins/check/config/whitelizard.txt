@@ -33,3 +33,6 @@ hyper-parallel/hyper_parallel/models/_transformers/model_builder.py:_init_model
 hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:get_rope_index
 hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:forward
 hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:generate
+hyper-parallel/hyper_parallel/models/minicpm_o_4_5/modeling/modeling_minicpmo.py:streaming_generate
+hyper-parallel/hyper_parallel/models/minicpm_o_4_5/modeling/modeling_minicpmo.py:from_existing_model
+hyper-parallel/hyper_parallel/models/minicpm_o_4_5/modeling/modeling_minicpmo.py:streaming_prefill

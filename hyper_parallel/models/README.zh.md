@@ -46,4 +46,6 @@ hyper_parallel/
 `models/kimi_k26/recipes/train.yaml`（Kimi-K2.6 多模态，4 超节点 / 512 卡主线配方，
 家族说明见 [`models/kimi_k26/README.md`](kimi_k26/README.zh.md)）与
 `models/qwen3_omni/recipes/train.yaml`（Qwen3-Omni 多模态 MoE，单机 8 卡 ScienceQA SFT 配方，
-家族说明见 [`models/qwen3_omni/README.md`](qwen3_omni/README.zh.md)）。
+家族说明见 [`models/qwen3_omni/README.md`](qwen3_omni/README.zh.md)），以及
+`models/minicpm_o_4_5/recipes/train.yaml`（MiniCPM-o 4.5 多模态，单机 8 卡 FSDP 图像/音频/视频
+SFT 配方，家族说明见 [`models/minicpm_o_4_5/README.zh.md`](minicpm_o_4_5/README.zh.md)）。

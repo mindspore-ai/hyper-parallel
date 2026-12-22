@@ -71,6 +71,7 @@ See the [model roadmap](https://github.com/mindspore-ai/hyper-parallel/issues/13
 | Qwen3-MoE | [Recipes](hyper_parallel/models/qwen3_moe/recipes) |
 | Qwen3-VL-MoE | [Model adapter](hyper_parallel/models/qwen3_vl_moe) |
 | Qwen3-Omni | [Model adapter](hyper_parallel/models/qwen3_omni) |
+| MiniCPM-o 4.5 | [Model adapter](hyper_parallel/models/minicpm_o_4_5/README.md) |
 | Qwen3.5 Dense | [Model entry](hyper_parallel/models/qwen3_5) |
 | DeepSeek-V3 | [Recipes](hyper_parallel/models/deepseek_v3/recipes) |
 | DeepSeek-V3.2 | [Recipes](hyper_parallel/models/deepseek_v32/recipes) |

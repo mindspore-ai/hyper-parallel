@@ -141,6 +141,9 @@ _FAMILY_DIR_ALIASES = {
     # the MoE suffix the family directory ``models/qwen3_omni/`` does not —
     # the family also covers Qwen2.5-Omni's thinker forward.
     "qwen3omnimoe": "qwen3_omni",
+    # MiniCPM-o 4.5: the checkpoint keeps the upstream ``minicpmo`` model_type
+    # while the family lives under ``models/minicpm_o_4_5/``.
+    "minicpmo": "minicpm_o_4_5",
 }
 
 # A provider directory normally does not rename the copied upstream modeling

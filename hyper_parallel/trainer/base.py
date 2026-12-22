@@ -1045,6 +1045,14 @@ class BaseTrainer(Stateful, ABC):
             if isinstance(v, dict):
                 return {k: _to_device(vv) for k, vv in v.items()}
 
+            # Per-sample multimodal payloads (for example MiniCPM-o's
+            # variable-length image-slice lists) are nested in Python lists.
+            if isinstance(v, list):
+                return [_to_device(item) for item in v]
+
+            if isinstance(v, tuple):
+                return tuple(_to_device(item) for item in v)
+
             return v
 
         # chunk_mbs_config = getattr(self.config.training, "chunk_mbs_config", None)
