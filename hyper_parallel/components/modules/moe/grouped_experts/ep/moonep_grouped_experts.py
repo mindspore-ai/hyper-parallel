@@ -110,6 +110,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             "defer_replica_gradients",
         }
         if execution_backend == "collective_managed":
+            if self.execution_options.get("replica_planner", "host") != "host":
+                raise ValueError("NF uses the HyperParallel planner. Remove replica_planner or select megamoe_managed.")
             placement = self.execution_options.get("placement_policy", "balanced")
             if placement not in ("balanced", "bounded"):
                 raise ValueError("NF supports balanced or bounded placement")
@@ -372,6 +374,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         home: tuple[torch.Tensor, torch.Tensor] | None,
         replicas: tuple[torch.Tensor, torch.Tensor],
         plan: ExecutionPlan,
+        *,
+        home_dtype: torch.dtype | None = None,
     ) -> None:
         """Publish private expert gradients for the next FSDP reduction boundary."""
         if self._moonep_gradient_pending is not None:
@@ -384,7 +388,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             backend = torch.get_device_module(device)
             ready = backend.Event()
             ready.record(backend.current_stream(device))
-        self._moonep_gradient_pending = _GradientDelivery(home, replicas, plan, ready)
+        self._moonep_gradient_pending = _GradientDelivery(home, replicas, plan, ready, home_dtype)
 
     def _install_home(self, layouts: tuple, home: tuple) -> None:
         """Preserve ordinary parameter dtype and BF16 accumulation boundaries."""
@@ -412,8 +416,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self, layouts: tuple, delivery: _GradientDelivery, received: Tensor, packed: _ExpertGradientBucket | None,
     ) -> None:
         """Merge returned rows into the owning experts in their parameter layouts."""
-        bounded = getattr(self.execution_binding, "placement_policy", None) == "bounded"
-        if bounded and not delivery.plan.send_slots:
+        binding = self.execution_binding
+        sparse = (getattr(binding, "placement_policy", None) == "bounded"
+                  or getattr(binding, "cache_backward_weights", False))
+        if sparse and not delivery.plan.send_slots:
             # Ranks without exported experts still joined the collective.
             return
         contributions = unpack_replica_gradient_rows(received, delivery.replicas)
@@ -432,7 +438,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     target[local_row].add_(contribution[remote_row])
             else:
                 target = self._local(parameter.unsharded_param.grad)
-                if bounded:
+                if sparse:
                     # Repeated BF16 index_add_ on A5 may accumulate peers in
                     # different orders. Sum each exported row in wire order
                     # and round once, without promoting the entire home table.
@@ -469,7 +475,14 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 delivery.replicas, plan, self.execution_binding.weight_group,
             )
         if delivery.home is not None:
-            self._install_home(layouts, delivery.home)
+            home = delivery.home
+            if delivery.home_dtype is not None:
+                # Preserve the original rounding boundary before any replica sums.
+                if delivery.ready is not None:
+                    for source in home:
+                        source.record_stream(stream)
+                home = tuple(value.to(delivery.home_dtype).contiguous() for value in home)
+            self._install_home(layouts, home)
         if plan.any_migration:
             if pack_parameters:
                 prepared = pack_expert_gradients(pack_parameters)

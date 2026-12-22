@@ -36,6 +36,7 @@ class _GradientDelivery:
     replicas: tuple[torch.Tensor, torch.Tensor]
     plan: ExecutionPlan
     ready: Any
+    home_dtype: torch.dtype | None = None
 
 
 @dataclass(frozen=True)

@@ -29,7 +29,7 @@ from .moonep_collective import MoonEPCollectiveExecution
 from .checkpoint_replay import bind_execution, is_recording
 from .lifecycle import ExecutionKey, ExpertExecutionPolicy, MoonEPExecutionLifecycle
 from .routing.bounded import (
-    allocate, bind_current, bind_k64, current_counts, current_k64, device_ids, device_k64,
+    allocate, bind_current, current_counts, current_k64, device_ids, device_k64,
     device_slot_priority, manifest_plan, replica_plan,
 )
 from .routing.device_routing_tables import HostControl, gather_route_counts, route_histogram
@@ -148,6 +148,8 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         use_megamoe: bool = False,
     ) -> None:
         """Bind common owners and construct optional physical resources lazily."""
+        if not use_megamoe and any(getattr(item, "replica_planner", "host") != "host" for item in executors):
+            raise ValueError("NF uses the HyperParallel planner. Remove replica_planner or select megamoe_managed.")
         super().__init__(executors)
         self.gradient_merge_stream = None
         self._gradient_exchanges: dict[tuple, ExpertGradientExchange | None] = {}
@@ -347,8 +349,6 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                                for item in self.executors for p in item.owner.hsdp_scheduler.hsdp_state.hsdp_params)):
                     raise ValueError("Host lookahead requires FSDP EFS1, world EP8")
             if bounded and executor.replica_planner != "host":
-                if executor.replica_planner == "k64_peer" and not self.use_megamoe:
-                    raise ValueError("K64 peer weights require managed MegaMoE")
                 if dist.get_world_size(executor.group) != executor.ranks:
                     raise ValueError("Inconsistent EP topology")
             if self.use_megamoe:
@@ -400,22 +400,19 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             self.replica_group = dist.new_group(members, backend="hccl", use_local_synchronization=True, **order)
             if dist.get_process_group_ranks(self.replica_group) != members:
                 raise RuntimeError("Replica and EP group order differ")
-            if bounded and executor.replica_planner != "host":
+            if self.use_megamoe and bounded and executor.replica_planner != "host":
                 from .peer_weights import ep_topology
                 self.topology = ep_topology(self.replica_group, device)
                 nodes = tuple(self.topology.index(peer) for peer in self.topology)
-                if executor.replica_planner == "k64_peer" and len(set(nodes)) > 1:
-                    from .routing.replica_links import ReplicaLinks
-                    links = ReplicaLinks(nodes, device)
-                    for item in self.executors:
-                        item.replica_links = links
-                from hyper_multicore.experimental import HotReplicaPlanner
-                planner = HotReplicaPlanner(replica_slots_per_rank=executor.replica_capacity)
-                self.k64 = planner.bind_device(
-                    ep_size=executor.ranks, num_experts=executor.experts, top_k=executor.top_k,
-                    hidden_size=executor.owner.config.hidden_size, token_bound=executor.device_route_token_bound,
-                    receive_factor=executor.device_route_receive_factor, device=device, rank_nodes=nodes,
-                )
+                from .routing.replica_links import ReplicaLinks
+                links = ReplicaLinks(nodes, device)
+                for item in self.executors:
+                    item.replica_links = links if links.has_candidates else None
+                self.k64 = megamoe.bind_replica_planner(executor, device, nodes)
+                self.home_ids = torch.arange(executor.experts, dtype=torch.int32, device=device).view(
+                    executor.ranks, executor.home_count)
+                self.priority = device_slot_priority(device, executor.ranks, executor.home_count,
+                                                     executor.replica_capacity)
             for item in self.executors:
                 item.weight_group = self.replica_group
         self.megamoe = megamoe
@@ -485,27 +482,37 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         """Record a validated independent expert FSDP unit."""
         self.fsdp_layers.add(layer)
 
+    def _forward_home(self, binding, key):
+        """Share one local dual-axis quantization between FSDP lookahead and demand."""
+        lease = self.forward_prefetch.get(binding.layer)
+        if lease is None:
+            lease = self.resources.quantize_home(binding, key)
+            self.forward_prefetch[binding.layer] = lease
+        return lease
+
     def notify_fsdp_prefetch(self, binding: Any, owner: Any, state: Any, direction: str) -> None:
         """Admit a candidate only for a schedule with a shared compute-stream order."""
-        if (direction == "forward" and getattr(binding, "placement_policy", None) == "bounded"
+        # NF admission installs the dedicated weight group before its stream is created.
+        if (direction == "forward"
+                and (getattr(binding, "placement_policy", None) == "bounded" if self.use_megamoe
+                     else self._routing_admitted and getattr(binding, "cache_backward_weights", False))
                 and not state.scheduler_ctx.root_bp_state and not self.policy.closed and not self.policy.poisoned
                 and binding.layer not in self.forward_prefetch and not any(k.layer == binding.layer for k in self.trace)):
             key = ExecutionKey(binding.layer, -1, self.version)
-            stream = self.resources.stream if getattr(binding, "replica_planner", None) == "k64_peer" else None
+            stream = self.resources.stream if not self.use_megamoe or self.k64 is not None else None
             if stream is None:
                 state.wait_for_unshard()
-                lease = self.resources.quantize_home(binding, key)
+                self._forward_home(binding, key)
             else:
-                # Join the FSDP producer on the weight stream. The EP vote at
-                # demand joins this stream before FSDP can release the views.
+                # Copy restored weights on the weight stream. The expert consumer
+                # joins the lease before FSDP can release its source views.
                 stream.wait_stream(torch.npu.current_stream(state.device))
                 with torch.npu.stream(stream):
                     state.wait_for_unshard()
-                    lease = self.resources.quantize_home(binding, key)
+                    lease = self._forward_home(binding, key)
                     if self.peer_weights is not None and self.staged_publication is None:
                         staged = self.peer_weights.stage(lease.quantized_home[0][:4])
                         self.staged_publication = (binding.layer, staged)
-            self.forward_prefetch[binding.layer] = lease
             return
         if (direction != "backward" or not self.fsdp_backward_prefetch_enabled
                 or self.policy.closed or self.policy.poisoned or state.scheduler_ctx.defer_grad_finalize):
@@ -561,20 +568,13 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     def _bind_peer(self, executor, key, ids):
         """Use device IDs for both mapped and sparse HCCL weights. Defer reverse splits."""
         from .peer_weights import PeerWeights
-        lease = self.forward_prefetch.get(executor.layer)
-        if lease is None:
-            lease = self.resources.quantize_home(executor, key)
-            self.forward_prefetch[executor.layer] = lease
+        lease = self._forward_home(executor, key)
         homes, _, quantizer, dtypes = lease.quantized_home
         if not self.peer_initialized:
             width = sum(t[0].numel() * t.element_size() for t in homes[:4])
             self.peer_weights = PeerWeights.try_open(
                 self.replica_group, ids.device, width, executor.home_count, self.topology,
             )
-            self.home_ids = torch.arange(executor.experts, dtype=torch.int32, device=ids.device).view(
-                executor.ranks, executor.home_count)
-            self.priority = device_slot_priority(ids.device, executor.ranks, executor.home_count,
-                                                 executor.replica_capacity)
             self.empty_replica = replica_plan((), executor.rank, ids.device, executor.ranks, executor.home_count)
             self.peer_initialized = True
         stream = self.resources.stream
@@ -690,17 +690,17 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if getattr(executor, "replica_planner", None) == "k64_peer":
             return self._bind_peer(executor, key, ids)
         if self.k64 is not None:
-            guests, table, order = current_k64(executor, ids, self.k64)
+            guests, physical = current_k64(executor, ids, self.k64, self.home_ids, self.priority)
         else:
             counts, order = current_counts(executor, ids)
             allocation, guests = allocate(counts, executor.device_route_receive_factor, executor.balance_target)
         replica = replica_plan(guests, executor.rank, ids.device, executor.ranks, executor.home_count)
-        # W needs only the guest list. Submit it before rendering the token permutation.
+        # Submit W as soon as the validated guest list is available.
         lease = self.forward_prefetch.get(executor.layer)
         if lease is not None:
             self.resources.prefetch_mxfp8_axis(executor, replica, lease, backward=False)
         if self.k64 is not None:
-            return bind_k64(replica, executor.rank, ids, order, table, self.megamoe)
+            return self.megamoe.bind_physical_ids(replica, physical)
         return bind_current(replica, executor.rank, ids, order, counts, allocation, self.megamoe)
 
     def _collective_forward_execution(
@@ -722,6 +722,11 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if key in self.executions:
             return
         try:
+            # First layer or missed lookahead. Start only local work before the
+            # current route is known. Replay returned above with the retained plan.
+            if (not self.use_megamoe and key.layer in self.fsdp_layers
+                    and getattr(executor, "cache_backward_weights", False)):
+                self._forward_home(executor, key)
             if getattr(executor, "placement_policy", None) == "bounded":
                 plan = self._bind_bounded(executor, hidden, ids, scores, key)
             elif self.megamoe is not None:

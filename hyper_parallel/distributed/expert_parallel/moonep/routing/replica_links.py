@@ -31,6 +31,7 @@ class ReplicaLinks:
                     break
             if len(rows) >= budget:
                 break
+        self.has_candidates = len(rows) > 1
         self.perms = torch.tensor(rows, dtype=torch.long, device=device)
         self.dest = self.perms[0]
         self.nodes = torch.tensor(nodes, dtype=torch.long, device=device)

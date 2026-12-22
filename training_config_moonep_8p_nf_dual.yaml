@@ -83,6 +83,10 @@ activation_checkpoint:
 compile:
   enabled: false
 
+ops:
+  sinkhorn: native
+  mhc_post: native
+
 plan_overrides:
   - match: model.layers.*.mlp.experts
     replace:
@@ -95,6 +99,7 @@ plan_overrides:
         execution_backend: collective_managed
         execution_options:
           precision: mxfp8
+          placement_policy: balanced
           cache_backward_weights: true
           defer_replica_gradients: true
   - match: model.layers.*.mlp.gate
@@ -126,7 +131,7 @@ plan_overrides:
       implementation:
         _target_: hyper_parallel.components.modules.PipelinedMhc
         shifted: true
-        megakernel: true
+        megakernel: false
   - match: model.vision.blocks.*.attn
     replace:
       kind: module

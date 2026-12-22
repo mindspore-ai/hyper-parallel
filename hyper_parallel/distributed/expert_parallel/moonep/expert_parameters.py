@@ -39,11 +39,12 @@ def _exchange_mxfp8_rows(executor, plan, packed, remote):
     resources = None
     if packed.device.type == "npu" and executor.weight_group is not executor.group:
         resources = executor.runtime.resources
-    if resources is not None and resources.first_weight_exchange_complete and getattr(
-            executor, "placement_policy", None) == "bounded":
+    # All dedicated groups can overlap the receive with local table assembly.
+    # exchange_mxfp8_axis joins the work before installing any guest rows.
+    if resources is not None and resources.first_weight_exchange_complete:
         return dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send,
                                       group=executor.weight_group, async_op=True)
-    if resources is None or resources.first_weight_exchange_complete:
+    if resources is None:
         dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send, group=executor.weight_group)
         return
     # On A5 a cold variable-size exchange can expose stale guest data even

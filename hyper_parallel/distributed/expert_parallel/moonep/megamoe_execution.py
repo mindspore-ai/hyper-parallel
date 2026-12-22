@@ -218,6 +218,18 @@ def _compile_ep8_route(packet, ids, order, local_counts=None):
 class MegaMoeExecution:
     """Own one upstream executor for a compatible MoonEP runtime group."""
 
+    @staticmethod
+    def bind_replica_planner(executor, device, nodes):
+        """Load the optional device planner only for MegaMoE K64 placement."""
+        from hyper_multicore.experimental import MoonEPDevicePlanner
+
+        planner = MoonEPDevicePlanner(replica_slots_per_rank=executor.replica_capacity)
+        return planner.bind_device(
+            ep_size=executor.ranks, num_experts=executor.experts, top_k=executor.top_k,
+            hidden_size=executor.owner.config.hidden_size, token_bound=executor.device_route_token_bound,
+            receive_factor=executor.device_route_receive_factor, device=device, rank_nodes=nodes,
+        )
+
     def __init__(self, executor):
         self.guest_capacity = min(executor.replica_capacity, executor.experts - executor.home_count)
         config = executor.owner.config
@@ -438,6 +450,11 @@ class _ManagedWeights:
             ):
                 target.add_(contribution.mT if transposed else contribution)
             home = None
+        elif (getattr(executor, "defer_replica_gradients", False) and plan.any_migration
+              and getattr(executor, "replica_planner", None) == "k64_peer"):
+            # Let MoonEP launch the reverse exchange before converting local rows.
+            owner.publish_expert_gradients(home, guest, plan, home_dtype=dtype)
+            return None, None
         else:
             home = tuple(value.to(dtype).contiguous() for value in home)
         owner.publish_expert_gradients(home, guest, plan)

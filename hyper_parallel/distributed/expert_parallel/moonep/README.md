@@ -50,8 +50,7 @@ schedule, and local failures terminate the distributed job.
 
 ## Bounded placement on A5
 
-Use `training_config_moonep_8p_bounded.yaml` for MegaMoE or
-`training_config_moonep_8p_nf_bounded.yaml` for NF. Both use managed FSDP
+The MegaMoE example `training_config_moonep_8p_bounded.yaml` uses managed FSDP
 with EFS1, EP8, 16 experts, Top-6 and `moonep_replica_capacity: 2`.
 Configure the same values on every participating layer and rank.
 
@@ -78,8 +77,8 @@ use the same FSDP weight and gradient path. Choose at most one.
   and keeps the shortest sequence achieving its best peak. Cuts use 64-row
   boundaries. This soft target can spend more copies to reduce compute tails.
   If the result exceeds the hard cap, the original bounded planner takes over.
-* `replica_planner: k64` uses HyperMulticore's standalone
-  `HotReplicaPlanner.bind_device` for both NF and MegaMoE. It accepts
+* `replica_planner: k64` uses `MoonEPDevicePlanner.bind_device` from HyperMulticore
+  for managed MegaMoE. It accepts
   different EP sizes and Top-K values. Expert ownership must divide evenly.
   Each rank may host between one and num_experts / ep_size guest slots.
   The native planner still checks UB space, INT32 offsets and receive capacity.
@@ -94,7 +93,7 @@ use the same FSDP weight and gradient path. Choose at most one.
   ordering and reduction groups may differ from fused HotReplica.
 
 * `replica_planner: k64_peer` selects automatic peer access for managed
-  MegaMoE. NF continues to use `k64` with exact HCCL token splits.
+  MegaMoE. Both K64 options require `megamoe_managed`.
 
 ### FSDP peer weights on Ascend 950
 
@@ -201,10 +200,8 @@ data path and disable checkpoint writes.
 | --- | --- |
 | `training_config_moonep_8p_peer.yaml` | FSDP peer column reads and backward row prefetch for MegaMoE |
 | `training_config_moonep_8p_k64.yaml` | Standalone K64 quotas, FSDP-managed replicas, MegaMoE token execution |
-| `training_config_moonep_8p_nf_k64.yaml` | Standalone K64 quotas, FSDP-managed replicas, NF token execution |
 | `training_config_moonep_8p_bounded.yaml` | Bounded MegaMoE with device token metadata |
 | `training_config_moonep_8p_nf_dual.yaml` | Balanced NF with dual exchange and deferred gradients |
-| `training_config_moonep_8p_nf_bounded.yaml` | Bounded NF with exact token splits |
 
 Both managed paths use `ReplicaPlan` for W/G ownership and use separate token
 plans for physical IDs or NF permutations. The two MXFP8 layouts differ.
@@ -217,20 +214,32 @@ stream. Both transfers use identical sparse peer order, including zero-byte
 participants. Other dual exchanges pack both axes in one message. A cached lease belongs to
 one execution key and one parameter version. It expires after true backward.
 
-For the eight-rank EFS1 configuration, enable dual exchange
-using these NF options with two replica slots per rank.
+### NF baseline without HyperMulticore
+
+Use `training_config_moonep_8p_nf_dual.yaml` for eight ranks with EFS1.
+It uses HyperParallel balanced routing, HCCL token exchange and the ordinary
+shifted mHC implementation with native Sinkhorn and mHC Post. The NF benchmark
+uses only the outer NPU profiler.
+Omit `replica_planner` to use the built-in planner. The baseline has no
+MegaMoE receive reservation or device planner dependency.
 
 ```yaml
 execution_backend: collective_managed
 moonep_replica_capacity: 2
 execution_options:
   precision: mxfp8
+  placement_policy: balanced
   cache_backward_weights: true
   defer_replica_gradients: true
 ```
 
-This keeps the strict current-count NF planner. Each original forward can
-submit both axes on the dedicated W/G group after restoring home weights.
+The NF planner uses current counts and strict balance. After group setup,
+FSDP lookahead quantizes both local weight axes on the weight stream. On a
+miss, original forward starts that work before planning. Replay reuses the
+saved plan and cached weights. Only the current plan determines which rows
+to send. NF packs both axes together and overlaps the asynchronous receive
+with local table assembly. Returned replicas for each exported expert are
+summed in wire order in FP32 before rounding back to the home gradient dtype.
 The token dX stream remains on the original EP group. On A5 each dedicated
 replica group drains its W stream immediately before and after its first real
 MXFP8 weight exchange, including peers with no rows. The cold path prevents

@@ -26,7 +26,6 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
-from hyper_multicore.diagnostics import profiler as internal
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
 from hyper_parallel.components.modules.runtime import close_module_runtimes
@@ -91,9 +90,16 @@ class BenchmarkTrainer(VLMTrainer):
         adapter = prof.profile(activities=activity,
                                experimental_config=prof._ExperimentalConfig(profiler_level=prof.ProfilerLevel.Level1),
                                on_trace_ready=prof.tensorboard_trace_handler(str(directory)))
-        joint = os.environ.get("MOONEP_INTERNAL", "1") == "1"
-        diagnostic = internal.profile(detailed_task_names=True, max_pending_calls=64,
-                                      capture_mode="task_unfenced") if joint else nullcontext()
+        joint = os.environ.get("MOONEP_INTERNAL", "1") == "1" and any(
+            isinstance(module, EPMegaGroupedExperts) or module.execution_backend == "megamoe_managed"
+            for module in self.experts
+        )
+        diagnostic = nullcontext()
+        if joint:
+            from hyper_multicore.diagnostics import profiler as internal
+
+            diagnostic = internal.profile(detailed_task_names=True, max_pending_calls=64,
+                                          capture_mode="task_unfenced")
         with adapter as outer:
             with diagnostic as capture:
                 result = super().forward_backward_step(data_iterator)

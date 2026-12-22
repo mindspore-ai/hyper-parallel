@@ -236,6 +236,8 @@ def bind_tokens(replica: ReplicaPlan, rank, physical, counts, host, dispatch_ord
 def compact_k64(counts, copies, quotas, factor):
     """Compact guest holes into HCCL source order without changing source quotas."""
     ranks, experts = counts.shape
+    if copies[0, 0] == -2:
+        raise RuntimeError("MoonEP found no K64 placement within the receive and replica slot limits")
     home = experts // ranks
     width = home + copies.shape[1]
     table = np.zeros((ranks, ranks * width), dtype=np.int64)
@@ -267,54 +269,52 @@ def compact_k64(counts, copies, quotas, factor):
     return tuple(guests), table
 
 
-def current_k64(executor, ids, planner):
-    """One compact host read for variable HCCL splits. Keep token IDs on device."""
-    packet = gather_packet(executor, ids)
+def _plan_k64(executor, ids, planner, published=None):
+    """Overlap the local stable sort with the same EP vote on both backends."""
+    packet, work = _submit_packet(executor, ids, published)
+    # Source order depends only on local choices, so sort while HCCL gathers.
+    order = prepare_entry_order(ids.flatten(), executor.experts)
+    if work is not None:
+        work.wait()
     counts, extent = packet[:, :-1], packet[:, -1]
     valid = ((extent >= 0) & (counts.sum(1) == extent)).all()
-    # Never send a malformed count packet to the native planner. All ranks
-    # reject the original packet before publishing a weight transfer.
+    # Invalid inputs must never reach the native planner. Each backend
+    # rejects the original vote before it can publish an invalid result.
     result = planner.plan(counts.masked_fill(~valid, 0), executor.rank)
-    control = torch.cat((packet, result.copies_by_rank, result.dispatch_counts), dim=1)
-    pending = HostControl(control)
-    order = prepare_entry_order(ids.flatten(), executor.experts)
+    return packet, result, valid, order
+
+
+def current_k64(executor, ids, planner, home, priority):
+    """Render MegaMoE physical IDs while the host receives the HCCL weight splits."""
+    packet, result, valid, order = _plan_k64(executor, ids, planner)
+    copies, quotas = result.copies_by_rank, result.dispatch_counts
+    links = getattr(executor, "replica_links", None)
+    # A link reassignment changes the host splits. Otherwise the CPU can
+    # compact the original quotas concurrently with the device permutation.
+    if links is not None:
+        copies, quotas = device_slots(copies, quotas, links=links)
+    pending = HostControl(torch.cat((packet, copies, quotas), dim=1))
+    if links is None:
+        copies, quotas = device_slots(copies, quotas)
+    # Never index past the last slot while a rejected vote is in flight.
+    # The unmodified packet is checked below before any collective is issued.
+    row = quotas[executor.rank]
+    usable = valid & (row.sum() == ids.numel()) & (row >= 0).all()
+    row = row.masked_fill(~usable, 0)
+    row[0].add_((~usable).int() * ids.numel())
+    physical = device_ids(ids, copies, row, home, priority, order)
     host = pending.wait().numpy()
     n = executor.experts
     end = n + 1 + executor.replica_capacity
     counts = host[:, :n]
     if (host[:, n] < 0).any() or not np.array_equal(counts.sum(1), host[:, n]):
         raise RuntimeError("Invalid bounded MoonEP Top-K IDs or source token bound")
-    guests, table = compact_k64(counts, host[:, n+1:end], host[:, end:], executor.device_route_receive_factor)
-    return guests, table, order
+    guests, _ = compact_k64(counts, host[:, n+1:end], host[:, end:], executor.device_route_receive_factor)
+    return guests, physical
 
 
-def bind_k64(replica, rank, ids, order, table, mega):
-    """Render each source's actual quotas, including multi-destination experts."""
-    ranks, size = table.shape
-    h = replica.home_count
-    width = size // ranks
-    logical = np.full(size, ranks * h, dtype=np.int64)
-    home = np.arange(ranks * h)
-    logical[width * (home // h) + home % h] = home
-    next_slot = [h] * ranks
-    for dst, expert in replica.guest_sources:
-        logical[width * dst + next_slot[dst]] = expert
-        next_slot[dst] += 1
-    # Stable source order within a logical expert, home prefix then guests.
-    slots = np.arange(size)
-    sequence = np.lexsort((slots % width >= h, logical))
-    packed = upload(np.stack((table[rank, sequence], sequence)), ids.device)
-    labels = torch.repeat_interleave(packed[1], packed[0], output_size=ids.numel())
-    virtual = torch.empty_like(order, dtype=torch.int32)
-    virtual.scatter_(0, order, labels.int())
-    if mega is not None:
-        return mega.bind_physical_ids(replica, virtual.view_as(ids))
-    dispatch = prepare_entry_order(virtual, size)
-    return bind_tokens(replica, rank, virtual, upload(table, ids.device), table, dispatch)
-
-
-def device_slots(copies, quotas, rank, links=None):
-    """Compact and sort guests by sender on device, preserving all source quotas."""
+def device_slots(copies, quotas, rank=None, links=None):
+    """Select the same guest permutation for a full HCCL table or a single peer row."""
     ranks, guests = copies.shape
     width = quotas.shape[1] // ranks
     home = width - guests
@@ -324,13 +324,20 @@ def device_slots(copies, quotas, rank, links=None):
     keys = torch.where(active, copies, experts)
     sorted_keys, permutation = keys.sort(dim=1)
     slots = torch.where(sorted_keys == experts, -1, sorted_keys)
-    row = loads[rank]
-    guest = row[:, home:].gather(1, permutation)
+    if rank is None:
+        row = loads
+        permutation = permutation.expand(ranks, -1, -1)
+    else:
+        row = loads[rank]
+    guest = row[..., home:].gather(-1, permutation)
     if links is not None:
         receivers = links.select(slots, quotas)
         slots = slots.index_select(0, receivers)
-        guest = guest.index_select(0, receivers)
-    return slots, torch.cat((row[:, :home], guest), dim=1).flatten()
+        guest = guest.index_select(-2, receivers)
+    if rank is None:
+        # Preserve the unsuccessful-search marker through guest compaction.
+        slots = slots.masked_fill(copies[0, 0] == -2, -2)
+    return slots, torch.cat((row[..., :home], guest), dim=-1).flatten(-2)
 
 
 def device_slot_priority(device, ranks=8, home=2, guests=2):
@@ -352,8 +359,15 @@ def device_ids(ids, slots, counts, home, priority, order=None):
         sequence = (logical.long() * span + priority).argsort()
     # The upper bound skips all empty slots, including adjacent zero quotas.
     ends = counts.index_select(0, sequence).cumsum(0, dtype=torch.int32)
-    positions = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
-    segment = torch.searchsorted(ends, positions, right=True, out_int32=True)
+    if ids.numel() >= 16384:
+        # Count every upper bound at its endpoint, including repeated ends
+        # from empty slots. The sentinel absorbs all trailing empty quotas.
+        jumps = ends.new_zeros(ids.numel() + 1)
+        jumps.scatter_add_(0, ends.long(), torch.ones_like(ends))
+        segment = jumps[:-1].cumsum(0, dtype=torch.int32)
+    else:
+        positions = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
+        segment = torch.searchsorted(ends, positions, right=True, out_int32=True)
     labels = sequence.int().index_select(0, segment)
     if order is None:
         order = prepare_entry_order(ids.flatten(), home.numel())
@@ -362,16 +376,11 @@ def device_ids(ids, slots, counts, home, priority, order=None):
 
 def device_k64(executor, ids, planner, published=None):
     """All ranks submit the same current-step histogram, without a host fence."""
-    packet, work = _submit_packet(executor, ids, published)
-    # Source order depends only on local choices, so sort while HCCL gathers.
-    order = prepare_entry_order(ids.flatten(), executor.experts)
-    if work is not None:
-        work.wait()
-    counts, extent = packet[:, :-1], packet[:, -1]
-    valid = ((extent >= 0) & (counts.sum(1) == extent)).all()
-    # Supply a safe, full-length route even on a failed collective vote. The
-    # manifest carries the failure to the host before gradient submission.
-    result = planner.plan(counts.masked_fill(~valid, 0), executor.rank)
+    _, result, valid, order = _plan_k64(executor, ids, planner, published)
+    # Full-slot placement has a provable rounding envelope. Only tighter
+    # configurations need an early status read before remote weight access.
+    if planner.requires_status_check(ids.numel()) and result.status.item():
+        raise RuntimeError("MoonEP found no K64 placement within the receive and replica slot limits")
     slots, row = device_slots(result.copies_by_rank, result.dispatch_counts, executor.rank,
                               getattr(executor, "replica_links", None))
     row[0].add_((~valid).int() * ids.numel())

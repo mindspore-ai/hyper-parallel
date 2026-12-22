@@ -113,6 +113,21 @@ class TestReplicaPrefetch(unittest.TestCase):
                             for c in quantizer.quantize.call_args_list))
         resources.exchange_mxfp8_axis.assert_called_once()
 
+    def test_cached_nf_only_fences_the_first_dedicated_exchange(self):
+        resources = SimpleNamespace(first_weight_exchange_complete=False)
+        binding = SimpleNamespace(group=object(), weight_group=object(), placement_policy="balanced",
+                                  runtime=SimpleNamespace(resources=resources))
+        plan = SimpleNamespace(weight_send=[0, 1], weight_recv=[0, 0])
+        payload = SimpleNamespace(device=torch.device("npu"))
+        remote = object()
+        with patch.object(torch.npu, "current_stream") as stream, patch.object(ep.dist, "all_to_all_single") as send:
+            self.assertIsNone(ep._exchange_mxfp8_rows(binding, plan, payload, remote))
+            self.assertEqual(stream.return_value.synchronize.call_count, 2)
+            work = ep._exchange_mxfp8_rows(binding, plan, payload, remote)
+            self.assertIs(work, send.return_value)
+            self.assertTrue(send.call_args.kwargs["async_op"])
+            self.assertEqual(stream.return_value.synchronize.call_count, 2)
+
     def test_dual_packing_preserves_wire_order(self):
         executor = SimpleNamespace(cache_backward_weights=True, weight_group=None)
         payloads = tuple(torch.arange(i * 2, dtype=torch.uint8).reshape(2, i) for i in range(1, 9))
@@ -257,6 +272,36 @@ class TestHomePrefetch(unittest.TestCase):
             submit.assert_not_called()
             service.notify_fsdp_prefetch(binding, None, state, "backward")
             submit.assert_called_once_with(key)
+
+    def test_balanced_nf_quantizes_once_before_planning_and_reuses_on_replay(self):
+        for lookahead in (False, True):
+            with self.subTest(lookahead=lookahead):
+                binding = SimpleNamespace(owner=SimpleNamespace(), home_count=2, replica_capacity=2, group=None,
+                                          placement_policy="balanced", precision="mxfp8", cache_backward_weights=True)
+                service = MoonEPExecutionService([binding])
+                service.register_fsdp_layer(0)
+                service.resources = Mock(stream=None)
+                state = Mock()
+                state.scheduler_ctx.root_bp_state = False
+                service.notify_fsdp_prefetch(binding, None, state, "forward")
+                service.resources.quantize_home.assert_not_called()
+                service._routing_admitted = True
+                if lookahead:
+                    service.notify_fsdp_prefetch(binding, None, state, "forward")
+                    service.resources.quantize_home.assert_called_once()
+                key = ExecutionKey(0, 1, 0)
+                stage = Mock()
+                service.stages = (stage,)
+                stage.build_token_plan.side_effect = lambda *args, **kw: service.forward_prefetch[0]
+                for _ in range(2):
+                    service._collective_forward_execution(binding, key, None, None, None)
+                stage.build_token_plan.assert_called_once()
+                service.resources.quantize_home.assert_called_once()
+                service.resources.exchange_mxfp8_axis.assert_not_called()
+                lease = service.prepare_expert_weights(key)
+                self.assertIs(lease, service.resources.quantize_home.return_value)
+                self.assertEqual(lease.slot.key, key)
+                self.assertFalse(service.forward_prefetch)
 
     def test_prefetch_only_quantizes_local_weights_once(self):
         binding = SimpleNamespace(owner=SimpleNamespace(), home_count=2, replica_capacity=2, placement_policy="bounded",

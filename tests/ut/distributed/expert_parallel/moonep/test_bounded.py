@@ -13,6 +13,28 @@ from hyper_parallel.distributed.expert_parallel.moonep.routing import bounded
 from hyper_parallel.distributed.expert_parallel.moonep.runtime import CollectiveExpertBinding
 
 
+def _reference_k64(replica, rank, ids, order, table, mega):
+    """Render each source's actual quotas, including multi-destination experts."""
+    ranks, size = table.shape
+    h = replica.home_count
+    width = size // ranks
+    logical = np.full(size, ranks * h, dtype=np.int64)
+    home = np.arange(ranks * h)
+    logical[width * (home // h) + home % h] = home
+    next_slot = [h] * ranks
+    for dst, expert in replica.guest_sources:
+        logical[width * dst + next_slot[dst]] = expert
+        next_slot[dst] += 1
+    # Stable source order within a logical expert, home prefix then guests.
+    slots = np.arange(size)
+    sequence = np.lexsort((slots % width >= h, logical))
+    packed = bounded.upload(np.stack((table[rank, sequence], sequence)), ids.device)
+    labels = torch.repeat_interleave(packed[1], packed[0], output_size=ids.numel())
+    virtual = torch.empty_like(order, dtype=torch.int32)
+    virtual.scatter_(0, order, labels.int())
+    return mega.bind_physical_ids(replica, virtual.view_as(ids))
+
+
 class TestBounded(unittest.TestCase):
     def test_publication_and_sort_order(self):
         ids = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
@@ -30,7 +52,7 @@ class TestBounded(unittest.TestCase):
             events.append("sort")
             return values.argsort(stable=True)
 
-        planner = SimpleNamespace(plan=lambda *args: result)
+        planner = SimpleNamespace(plan=lambda *args: result, requires_status_check=lambda _: False)
         with patch("torch.npu.current_stream", return_value=stream), patch.object(
                 bounded, "gather_route_counts", submit), patch.object(bounded, "prepare_entry_order", sort):
             slots, row, valid, order = bounded.device_k64(binding, ids, planner, "published")
@@ -39,6 +61,38 @@ class TestBounded(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual(events, ["published", "gather", "sort", "join"])
         self.assertTrue(torch.equal(actual, ids * 2))
+
+    def test_nf_rejects_megamoe_planners_before_runtime_setup(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutionService
+
+        for planner in ("k64", "k64_peer"):
+            with self.subTest(planner=planner), self.assertRaisesRegex(ValueError, "HyperParallel planner"):
+                MoonEPExecutionService([SimpleNamespace(replica_planner=planner)], use_megamoe=False)
+
+    def test_no_placement_stops_before_weight_access(self):
+        ids = torch.tensor([[0, 1]], dtype=torch.int32)
+        packet = torch.tensor([[1, 1, 2], [1, 1, 2]], dtype=torch.int32)
+        planner = SimpleNamespace(plan=lambda *_: SimpleNamespace(status=torch.tensor(1)),
+                                  requires_status_check=lambda _: True)
+        with patch.object(bounded, "_submit_packet", return_value=(packet, None)), self.assertRaisesRegex(
+                RuntimeError, "no K64 placement"):
+            bounded.device_k64(SimpleNamespace(rank=0, experts=2), ids, planner)
+        with self.assertRaisesRegex(RuntimeError, "no K64 placement"):
+            bounded.compact_k64(packet[:, :2].numpy(), np.array([[-2], [-1]]), np.zeros((2, 4)), 1.)
+
+    def test_large_device_ids_skip_duplicate_ends_and_preserve_order(self):
+        home = torch.arange(4, dtype=torch.int32).view(2, 2)
+        slots = torch.tensor([[3, -1], [1, -1]], dtype=torch.int32)
+        priority = bounded.device_slot_priority(home.device, 2, 2, 2)
+        # Logical order [1, 3] has leading, interior and trailing zero quotas.
+        for size in (8191, 8192, 12288):
+            ids = torch.tensor([[3, 1]], dtype=torch.int32).expand(size, 2).contiguous()
+            row = torch.tensor([0, size - 1, size - 2, 0, 0, 2, 1, 0], dtype=torch.int32)
+            result = bounded.device_ids(ids, slots, row, home, priority)
+            expected = torch.tensor([[2, 1]], dtype=torch.int32).expand(size, 2).clone()
+            expected[:2, 0] = 5
+            expected[-1, 1] = 6
+            self.assertTrue(torch.equal(expected, result))
 
     def test_cap_and_minimal_moves(self):
         counts = np.full((8, 16), 3, dtype=np.int64)
@@ -144,7 +198,13 @@ class TestBounded(unittest.TestCase):
 
     def test_sparse_gradient_merge_matches_ordered_fp32_sum(self):
         from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
-        owner = SimpleNamespace(_local=lambda x: x, execution_binding=SimpleNamespace(placement_policy="bounded"))
+        for policy in ("bounded", "balanced"):
+            with self.subTest(policy=policy):
+                binding = SimpleNamespace(placement_policy=policy, cache_backward_weights=policy == "balanced")
+                owner = SimpleNamespace(_local=lambda x: x, execution_binding=binding)
+                self._check_sparse_merge(owner, MoonEPGroupedExperts._merge_replica_gradients)
+
+    def _check_sparse_merge(self, owner, merge):
         for slots in ((), (1,), (0, 0), (1, 0)):
             plan = SimpleNamespace(send_ids=torch.tensor(slots, dtype=torch.long), send_slots=slots)
             delivery = SimpleNamespace(plan=plan, home=True)
@@ -158,7 +218,7 @@ class TestBounded(unittest.TestCase):
                 layouts = ((SimpleNamespace(unsharded_param=value), True),)
                 delivery.replicas = (updates, updates)
                 received = torch.cat((updates.flatten(1), updates.flatten(1)), dim=1)
-                MoonEPGroupedExperts._merge_replica_gradients(owner, layouts, delivery, received, None)
+                merge(owner, layouts, delivery, received, None)
                 self.assertTrue(torch.equal(value.grad, expected.to(value.dtype)))
 
     def test_soft_target_and_k64_cuts(self):
@@ -175,7 +235,7 @@ class TestBounded(unittest.TestCase):
 
     def test_k64_holes_and_source_order(self):
         # Last guest slots, different source ranks and a destination with two
-        # guests in reverse owner order. NF and MegaMoE must agree on the IDs.
+        # guests in reverse owner order. Verify the wire order after compaction.
         copies = np.full((8, 2), -1)
         copies[1] = [6, 0]
         copies[2, 1] = 0
@@ -193,10 +253,9 @@ class TestBounded(unittest.TestCase):
         for rank in range(8):
             plan = bounded.replica_plan(guests, rank, ids.device)
             args = (plan, rank, ids, ids.flatten().argsort(stable=True), compact)
-            physical = bounded.bind_k64(*args, mega)
+            physical = _reference_k64(*args, mega)
             self.assertEqual(physical.flatten().tolist(), [0, 7, 0, 0, 0, 7, 6, 10])
-            nf = bounded.bind_k64(*args, None)
-            self.assertEqual(nf.token_send, [4, 3, 1, 0, 0, 0, 0, 0])
+            self.assertEqual(compact[rank].reshape(8, 4).sum(1).tolist(), [4, 3, 1, 0, 0, 0, 0, 0])
         with self.assertRaises(RuntimeError):
             bounded.compact_k64(counts, copies, table, 1.3)
         copies[2, 1] = -1
@@ -228,7 +287,7 @@ class TestBounded(unittest.TestCase):
                 self.assertEqual([(r, e) for r, pair in enumerate(slots.tolist()) for e in pair if e >= 0],
                                  list(guests))
                 plan = bounded.replica_plan(guests, rank, ids.device)
-                expected = bounded.bind_k64(plan, rank, ids, ids.flatten().argsort(stable=True), compact, mega)
+                expected = _reference_k64(plan, rank, ids, ids.flatten().argsort(stable=True), compact, mega)
                 actual = bounded.device_ids(ids, slots, row, home, positions)
                 self.assertTrue(torch.equal(actual, expected))
 
@@ -257,10 +316,43 @@ class TestDeviceTopology(unittest.TestCase):
                     actual = bounded.device_ids(ids, slots, row, home, priority)
                     plan = bounded.manifest_plan(slots.tolist(), rank, h)
                     self.assertEqual(plan.guest_sources, guests)
-                    ref = bounded.bind_k64(plan, rank, ids, ids.flatten().argsort(stable=True), table,
+                    ref = _reference_k64(plan, rank, ids, ids.flatten().argsort(stable=True), table,
                                            SimpleNamespace(bind_physical_ids=lambda _, x: x))
                     self.assertTrue(torch.equal(actual, ref))
                     self.assertTrue(torch.equal(torch.cat((home, slots), 1).flatten()[actual.long()], ids))
+
+    def test_megamoe_hccl_device_plan_matches_host_ids(self):
+        for ranks, h, g in ((2, 1, 1), (3, 3, 2), (8, 2, 2), (16, 4, 3)):
+            home = torch.arange(ranks*h, dtype=torch.int32).reshape(ranks, h)
+            ids = home.flatten().flip(0).repeat(2).view(2, -1)
+            priority = bounded.device_slot_priority(ids.device, ranks, h, g)
+            packet = torch.full((ranks, ranks*h+1), 2, dtype=torch.int32)
+            packet[:, -1] = ids.numel()
+            copies = torch.full((ranks, g), -1, dtype=torch.int32)
+            copies[:, -1] = home.roll(-1, 0)[:, -1]
+            quotas = torch.zeros(ranks, ranks, h+g, dtype=torch.int32)
+            quotas[:, :, :h] = 2
+            quotas[:, :, h-1] = quotas[:, :, -1] = 1
+            result = SimpleNamespace(copies_by_rank=copies, dispatch_counts=quotas.flatten(1))
+            planner = SimpleNamespace(plan=lambda *_: result)
+            binding = SimpleNamespace(experts=ranks*h, rank=0, replica_capacity=g, device_route_receive_factor=1.)
+            with patch.object(bounded, "_submit_packet", return_value=(packet, None)):
+                guests, physical = bounded.current_k64(binding, ids, planner, home, priority)
+                expected, table = bounded.compact_k64(packet[:, :-1].numpy(), copies.numpy(),
+                                                       result.dispatch_counts.numpy(), 1.)
+                self.assertEqual(guests, expected)
+                plan = bounded.replica_plan(guests, 0, ids.device, ranks, h)
+                ref = _reference_k64(plan, 0, ids, ids.flatten().argsort(stable=True), table,
+                                     SimpleNamespace(bind_physical_ids=lambda _, x: x))
+                self.assertTrue(torch.equal(physical, ref))
+                packet[0, -1] = -1
+                with self.assertRaisesRegex(RuntimeError, "Invalid bounded"):
+                    bounded.current_k64(binding, ids, planner, home, priority)
+                packet[0, -1] = ids.numel()
+                copies[0, 0] = -2
+                quotas.zero_()
+                with self.assertRaisesRegex(RuntimeError, "no K64 placement"):
+                    bounded.current_k64(binding, ids, planner, home, priority)
 
     def test_one_failed_import_rolls_back_group(self):
         from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
@@ -289,10 +381,23 @@ class TestReplicaLinks(unittest.TestCase):
                                [1, 0, 1, 1, 2, 0, 0, 3],
                                [2, 0, 1, 0, 1, 0, 2, 0],
                                [2, 0, 1, 0, 3, 0, 0, 0]], dtype=torch.int32)
+        all_slots, table = bounded.device_slots(guests, quotas, links=links)
         for rank in range(4):
             slots, row = bounded.device_slots(guests, quotas, rank, links)
+            self.assertTrue(torch.equal(all_slots, slots))
+            self.assertTrue(torch.equal(table[rank], row))
             self.assertEqual(slots.flatten().tolist(), [-1, 0, -1, 2])
             self.assertTrue(torch.equal(row, quotas[rank, [0, 1, 2, 7, 4, 5, 6, 3]]))
+
+    def test_link_selection_preserves_failed_plan(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.routing.replica_links import ReplicaLinks
+
+        links = ReplicaLinks((0, 0, 1, 1), torch.device("cpu"))
+        slots = torch.tensor([[-2], [-1], [-1], [-1]], dtype=torch.int32)
+        quotas = torch.zeros(4, 8, dtype=torch.int32)
+        compact, table = bounded.device_slots(slots, quotas, links=links)
+        self.assertEqual(compact[0, 0].item(), -2)
+        self.assertTrue(torch.equal(table, quotas))
 
     def test_remote_guest_retained_if_local_would_raise_peak(self):
         from hyper_parallel.distributed.expert_parallel.moonep.routing.replica_links import ReplicaLinks

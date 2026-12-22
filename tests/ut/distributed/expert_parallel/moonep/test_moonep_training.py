@@ -240,6 +240,43 @@ class TestPreReduceDelivery(unittest.TestCase):
         """Restore the device default for unrelated unit tests."""
         DefaultDeviceType.set_device_type(self.previous_device)
 
+    def test_home_rounding_overlaps_return_before_merge(self):
+        """Keep BF16 rounding before ordered FP32 replica contributions."""
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import _ManagedWeights
+
+        _, _, _, _, owner, _, _, _ = make_delivery()
+        binding = owner.execution_binding
+        binding.replica_planner = "k64_peer"
+        binding.defer_replica_gradients = True
+        plan = SimpleNamespace(any_migration=True, active_experts=2)
+        runtime = Mock(executions={0: (binding, plan)})
+        runtime.require_weight_lease.return_value.home_dtype = torch.bfloat16
+        home = tuple(torch.tensor([[[1.003, 2.017]]]) for _ in range(2))
+        gradients = tuple(torch.cat((t, -t)) for t in home)
+        _ManagedWeights(runtime, 0, 1).gradients(gradients, None)
+        delivery = owner._moonep_gradient_pending
+        for source, local, remote in zip(home, delivery.home, delivery.replicas):
+            torch.testing.assert_close(local, source, rtol=0, atol=0)
+            torch.testing.assert_close(remote, -source, rtol=0, atol=0)
+        events = []
+        work = SimpleNamespace(wait=lambda: events.append("wait"))
+
+        def launch(*args):
+            events.append("launch")
+            return None, None, work
+
+        def install(layouts, values):
+            events.append("install")
+            for actual, original in zip(values, home):
+                self.assertEqual(actual.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(actual, original.bfloat16()))
+
+        with patch.object(moonep_grouped_experts, "launch_replica_gradient_return", side_effect=launch), \
+                patch.object(owner, "_install_home", side_effect=install), \
+                patch.object(owner, "_merge_replica_gradients", side_effect=lambda *args: events.append("merge")):
+            owner._consume_gradient_delivery((), owner._moonep_gradient_pending, ())
+        self.assertEqual(events, ["launch", "install", "wait", "merge"])
+
     def test_deferred_fp32_return_fences(self):
         """Exercise real row merging and EFS1 accumulation with mocked stream events."""
         _, params, state, _, owner, _, _, _ = make_delivery()
@@ -642,6 +679,25 @@ class TestOrderedCheckpoint(unittest.TestCase):
 
 class TestRoutingAdmission(unittest.TestCase):
     """A local preparation error still participates in collective admission."""
+
+    def test_nf_admission_without_hyper_multicore(self):
+        """The NF baseline can bind and admit MXFP8 without the optional backend."""
+        binding = SimpleNamespace(owner=SimpleNamespace(), top_k=6, experts=16, home_count=2, replica_capacity=2,
+                                  ranks=8, group=object(), precision="mxfp8", replica_planner="host",
+                                  cache_backward_weights=True, placement_policy="balanced")
+        with patch.dict("sys.modules", {"hyper_multicore": None, "hyper_multicore.experimental": None,
+                                        runtime.__package__ + ".megamoe_execution": None}), \
+                patch.object(runtime, "gather_route_counts", side_effect=lambda x, n, *a, **kw: (x.repeat(n, 1), None)), \
+                patch.object(torch.distributed, "get_world_size", return_value=8), \
+                patch.object(torch.distributed, "get_process_group_ranks", return_value=list(range(8))), \
+                patch.object(torch.distributed, "new_group"):
+            service = MoonEPExecutionService([binding])
+            binding.owner.hsdp_scheduler = SimpleNamespace(hsdp_state=SimpleNamespace(hsdp_params=[]))
+            service.register_fsdp_layer(0)
+            service._admit_routing_configuration(binding, torch.device("cpu"))
+        self.assertIsInstance(service.stages[0], MoonEPCollectiveExecution)
+        self.assertIsNone(service.megamoe)
+        self.assertIsNone(service.k64)
 
     def test_execution_preparation_failure_uses_startup_admission(self):
         """Report a failed local stage to peers before sending payloads."""
