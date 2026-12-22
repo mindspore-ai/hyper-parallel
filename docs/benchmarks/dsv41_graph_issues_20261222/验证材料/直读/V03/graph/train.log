@@ -1,0 +1,83 @@
+L01306  configured dims {}
+L01307  step=1 bounds=[0, 120, 208, 214, 282, 422, 436, 492, 508, 512] rank=6
+L01308  configured dims {}
+L01309  step=1 bounds=[0, 120, 208, 214, 282, 422, 436, 492, 508, 512] rank=7
+L01349  MARKS 7 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01359  MARKS 6 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01370  configured dims {}
+L01374  configured dims {}
+L01381  step=1 bounds=[0, 132, 152, 166, 258, 368, 488, 494, 504, 510, 512] rank=2
+L01382  configured dims {}
+L01383  step=1 bounds=[0, 132, 152, 166, 258, 368, 488, 494, 504, 510, 512] rank=3
+L01390  configured dims {}
+L01393  MARKS 3 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01403  MARKS 2 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01411  step=1 bounds=[0, 230, 258, 270, 454, 506, 512] rank=4
+L01412  configured dims {}
+L01413  step=1 bounds=[0, 230, 258, 270, 454, 506, 512] rank=5
+L01420  MARKS 5 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01430  MARKS 4 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01431  step=1 bounds=[0, 216, 428, 438, 448, 502, 510, 512] rank=02026-12-21 12:32:25,606 [INFO] hyper_parallel.distributed.activation_checkpoint: Activation checkpoint layer index=0 fqn=model.layers.0
+L01439  configured dims {}
+L01442  step=1 bounds=[0, 216, 428, 438, 448, 502, 510, 512] rank=1
+L01449  MARKS 1 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01459  MARKS 0 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01539  CAPTURE_DONE
+L01542  CAPTURE_DONE
+L01561  CAPTURE_DONE
+L01596  CAPTURE_DONE
+L01599  CAPTURE_DONE
+L01634  CAPTURE_DONE
+L01637  CAPTURE_DONE
+L01656  CAPTURE_DONE
+L01724  2026-12-21 12:34:39,715 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 04:29] | step=1 epoch=0 data/consumed_samples=4 data/consumed_tokens=2028 data/step_samples=4 data/step_tokens=2028 memory/device_max_allocated_gb=0.915631 memory/device_max_reserved_gb=1.16016 performance/step_time=134.609 performance/tokens_per_second=15.0659 training/foundation_loss=11.9147 training/grad_norm=5.19082 training/lr=0.0001 training/router_aux_loss=1.02207 training/total_loss=11.9147
+L01725  RESULT step=1 loss=11.91473858173077 norm=5.190818786621094
+L01726  configured dims {}
+L01727  configured dims {}
+L01728  step=2 bounds=[0, 164, 228, 334, 374, 466, 478, 486, 494, 506, 512] rank=5
+L01729  step=2 bounds=[0, 164, 228, 334, 374, 466, 478, 486, 494, 506, 512] rank=4
+L01732  MARKS 5 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01735  MARKS 4 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01736  configured dims {}
+L01737  configured dims {}
+L01740  configured dims {}
+L01741  step=2 bounds=[0, 406, 422, 510, 512] rank=3
+L01742  step=2 bounds=[0, 406, 422, 510, 512] rank=2configured dims
+L01744  step=2 bounds=[0, 168, 412, 490, 504, 512] rank=7
+L01745  step=2 bounds=[0, 168, 412, 490, 504, 512] rank=6
+L01746  step=2 bounds=[0, 240, 422, 492, 502, 508, 512] rank=0
+L01747  step=2 bounds=[0, 240, 422, 492, 502, 508, 512] rank=1
+L01750  MARKS 7 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01753  MARKS 0 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01756  MARKS 6 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01759  MARKS 1 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01762  MARKS 2 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01765  MARKS 3 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01766  2026-12-21 12:34:40,407 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 01:07] | step=2 epoch=0 data/consumed_samples=8 data/consumed_tokens=4063 data/step_samples=4 data/step_tokens=2035 memory/device_max_allocated_gb=1.09498 memory/device_max_reserved_gb=1.51758 performance/step_time=0.600387 performance/tokens_per_second=3389.48 training/foundation_loss=11.8312 training/grad_norm=5.82756 training/lr=0.0001 training/router_aux_loss=1.03363 training/total_loss=11.8312
+L01767  configured dims {}
+L01768  configured dims {}
+L01769  RESULT step=2 loss=11.83120393120393 norm=5.827563285827637
+L01770  step=3 bounds=[0, 272, 410, 444, 504, 510, 512] rank=7
+L01771  step=3 bounds=[0, 272, 410, 444, 504, 510, 512] rank=6
+L01776  MARKS 7 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01777  MARKS 6 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01778  configured dims {}
+L01779  configured dims {}
+L01780  configured dims {}
+L01781  step=3 bounds=[0, 198, 394, 486, 498, 506, 510, 512] rank=0
+L01782  step=3 bounds=[0, 198, 394, 486, 498, 506, 510, 512] rank=1
+L01783  configured dims {}
+L01784  step=3 bounds=[0, 218, 416, 422, 460, 486, 506, 512] rank=3
+L01785  step=3 bounds=[0, 218, 416, 422, 460, 486, 506, 512] rank=2
+L01788  MARKS 0 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01791  MARKS 1 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01794  MARKS 2 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01797  MARKS 3 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01798  configured dims {}
+L01799  step=3 bounds=[0, 236, 382, 468, 478, 486, 496, 510, 512] rank=5
+L01800  configured dims {}
+L01801  step=3 bounds=[0, 236, 382, 468, 478, 486, 496, 510, 512] rank=4
+L01804  MARKS 5 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01807  MARKS 4 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)']
+L01808  2026-12-21 12:34:41,944 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=12 data/consumed_tokens=6094 data/step_samples=4 data/step_tokens=2031 memory/device_max_allocated_gb=1.09574 memory/device_max_reserved_gb=1.59766 performance/step_time=1.44669 performance/tokens_per_second=1403.89 training/foundation_loss=11.8095 training/grad_norm=5.50969 training/lr=0.0001 training/router_aux_loss=1.03088 training/total_loss=11.8095
+L01809  RESULT step=3 loss=11.809499630723781 norm=5.509690284729004

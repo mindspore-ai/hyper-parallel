@@ -1,0 +1,18 @@
+L00855  [rank2]: RuntimeError: create_config:torch_npu/csrc/distributed/HCCLUtils.cpp:140 HCCL function error: hcclCommInitRootInfoConfig(numRanks, &rootInfo, rank, config, &(comm->hcclComm_)), error code is 1
+L00962  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 47, in _construct
+L00964  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 66, in __init__
+L00966  [rank0]:   File "hyper_parallel/trainer/base.py", line 465, in _build_model
+L00968  [rank0]:   File "hyper_parallel/trainer/base.py", line 473, in _finalize_model_build
+L00971  [rank0]:   File "hyper_parallel/trainer/config/target.py", line 110, in build
+L00974  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 2017, in load_model
+L00977  [rank0]:   File "hyper_parallel/models/_transformers/auto_model.py", line 411, in from_config
+L00980  [rank0]:   File "hyper_parallel/models/_transformers/auto_model.py", line 516, in _build_model
+L00983  [rank0]:   File "hyper_parallel/models/_transformers/model_builder.py", line 894, in apply_model_infrastructure
+L00986  [rank0]:   File "hyper_parallel/models/_transformers/model_builder.py", line 595, in _materialize_and_load_model
+L00988  [rank0]:   File "hyper_parallel/models/_transformers/model_builder.py", line 399, in _initialize_model_weights
+L01009  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 726, in _init_weights
+L01011  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 141, in _initialize_embedding_shard_safe
+L01022  [rank0]:   File "hyper_parallel/core/dtensor/dtensor_base.py", line 197, in __torch_function__
+L01025  [rank0]:   File "hyper_parallel/core/shard/_op_dispatch.py", line 863, in dispatch
+L01028  [rank0]:   File "hyper_parallel/core/shard/_op_dispatch.py", line 368, in _dispatch_random_op
+L01031  [rank0]:   File "hyper_parallel/core/dtensor/random.py", line 178, in __init__

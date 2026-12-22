@@ -1,0 +1,13 @@
+tag: cross_chunks
+ratio: 2
+k: 8
+mode: all
+online: false
+bounds:
+- - 0
+  - 256
+- - 0
+  - 39
+  - 272
+kl: 0.001
+probe: false

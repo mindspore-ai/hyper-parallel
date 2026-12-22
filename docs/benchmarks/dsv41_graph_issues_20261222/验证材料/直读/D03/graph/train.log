@@ -1,0 +1,20 @@
+L00815  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00816  step=1 bounds=[0, 220, 234, 244, 413, 434, 512] rank=1
+L00840  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00841  step=1 bounds=[0, 105, 193, 199, 310, 396, 492, 507, 512] rank=0
+L00871  CAPTURE_DONE
+L00890  CAPTURE_DONE
+L00914  2026-12-21 03:57:34,355 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:43] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=1024 data/step_samples=2 data/step_tokens=1024 memory/device_max_allocated_gb=1.86456 memory/device_max_reserved_gb=1.92383 performance/step_time=21.8007 performance/tokens_per_second=46.9711 training/foundation_loss=12.0001 training/grad_norm=7.75 training/lr=0.0001 training/router_aux_loss=1.02615 training/total_loss=12.0001
+L00915  RESULT step=1 loss=12.000070571899414 norm=7.75
+L00916  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00917  step=2 bounds=[0, 62, 73, 83, 165, 201, 217, 509, 512] rank=0
+L00918  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00919  step=2 bounds=[0, 12, 182, 324, 456, 512] rank=1
+L00920  2026-12-21 03:57:35,614 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:11] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=2048 data/step_samples=2 data/step_tokens=1024 memory/device_max_allocated_gb=2.26366 memory/device_max_reserved_gb=2.45117 performance/step_time=0.954955 performance/tokens_per_second=1072.3 training/foundation_loss=11.9435 training/grad_norm=8 training/lr=0.0001 training/router_aux_loss=1.03828 training/total_loss=11.9435
+L00921  RESULT step=2 loss=11.943500518798828 norm=8.0
+L00922  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00923  step=3 bounds=[0, 123, 438, 512] rank=1
+L00924  configured dims {'model_inputs.packed_seq_params.graph_block_starts.2': [0]}
+L00925  step=3 bounds=[0, 24, 72, 136, 147, 284, 447, 512] rank=0
+L00926  2026-12-21 03:57:36,846 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=3072 data/step_samples=2 data/step_tokens=1024 memory/device_max_allocated_gb=2.26366 memory/device_max_reserved_gb=2.45117 performance/step_time=0.925998 performance/tokens_per_second=1105.83 training/foundation_loss=11.9734 training/grad_norm=7.375 training/lr=0.0001 training/router_aux_loss=1.02922 training/total_loss=11.9734
+L00927  RESULT step=3 loss=11.973417282104492 norm=7.375

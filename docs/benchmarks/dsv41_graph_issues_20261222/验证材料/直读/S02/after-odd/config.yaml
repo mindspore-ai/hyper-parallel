@@ -1,0 +1,19 @@
+tag: vary_odd
+ratio: 2
+k: 8
+mode: all
+online: false
+bounds:
+- - 0
+  - 17
+  - 65
+- - 0
+  - 16
+  - 63
+- - 0
+  - 64
+- - 0
+  - 15
+  - 64
+kl: 0.001
+probe: false

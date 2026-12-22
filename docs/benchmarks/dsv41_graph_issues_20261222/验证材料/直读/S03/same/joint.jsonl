@@ -1,0 +1,3 @@
+{"case": "two_chunks", "mode": "all", "step": 1, "length": 288, "docs": 1, "loss": 0.0, "grad": 0.0, "norm": 0.0, "weight": 0.0}
+{"case": "two_chunks", "mode": "all", "step": 2, "length": 304, "docs": 2, "loss": 0.0, "grad": 0.0, "norm": 0.0, "weight": 0.0}
+{"case": "two_chunks", "mode": "all", "step": 3, "length": 512, "docs": 2, "loss": 0.0, "grad": 0.0, "norm": 0.0, "weight": 0.0}

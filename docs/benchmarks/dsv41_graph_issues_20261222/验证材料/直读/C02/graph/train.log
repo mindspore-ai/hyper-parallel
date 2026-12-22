@@ -1,0 +1,18 @@
+L00830  configured dims {}
+L00831  step=1 bounds=[0, 128] rank=1
+L00832  configured dims {}
+L00833  step=1 bounds=[0, 128] rank=0
+L00872  CAPTURE_DONE
+L00881  CAPTURE_DONE
+L00887  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L00890  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L00893  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L00895  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L00898  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L00901  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L00904  [rank0]:   File "hyper_parallel/trainer/base.py", line 1214, in forward_backward_step
+L00907  [rank0]:   File "hyper_parallel/compile/compiler.py", line 692, in forward_backward
+L00909  [rank0]:   File "hyper_parallel/compile/compiler.py", line 458, in compile
+L00914  [rank0]:   File "hyper_parallel/compile/compiler.py", line 541, in _compile
+L00916  [rank0]:   File "hyper_parallel/compile/compiler.py", line 547, in _run_post_compile_hooks
+L00923  [rank0]: ValueError: Initial weights differ on rank 0: ['lm_head.weight', 'model.layers.0.attn_hc.fn', 'model.layers.0.ffn_hc.fn', 'model.layers.0.mlp.experts.down_proj', 'model.layers.0.mlp.experts.gate_up_proj', 'model.layers.0.mlp.gate.weight', 'model.layers.0.mlp.shared_experts.down_proj.weight', 'model.layers.0.mlp.shared_experts.gate_proj.weight', 'mo

@@ -1,0 +1,25 @@
+{
+  "exit": 1,
+  "world": 2,
+  "capture_count": 2,
+  "first_error": "ValueError: Initial weights differ on rank 0: ['lm_head.weight', 'model.layers.0.attn_hc.fn', 'model.layers.0.ffn_hc.fn', 'model.layers.0.mlp.experts.down_proj', 'model.layers.0.mlp.experts.gate_up_proj', 'model.layers.0.mlp.gate.weight', '",
+  "eager_loss": [
+    11.949195861816406,
+    12.023380279541016,
+    11.931275367736816
+  ],
+  "eager_grad_norm": [
+    19.5,
+    16.875,
+    20.125
+  ],
+  "matched_batches": 2,
+  "batch_mismatches": 0,
+  "loss_max_abs": null,
+  "grad_norm_max_abs": null,
+  "expected_signatures": 212,
+  "signature_differences": {
+    "initial": 120
+  },
+  "eager_zero_vs_graph_none": 0
+}

@@ -1,0 +1,2 @@
+{"case": "vary_static", "mode": "static", "step": 1, "length": 64, "docs": 1, "loss": 0.0, "grad": 0.0, "norm": 0.0, "weight": 0.0}
+{"case": "vary_static", "mode": "static", "step": 2, "length": 80, "docs": 2, "error": "Graph input rank, dtype, device, layout, requires_grad, tensor type, tensor flags, shape/stride or Python constant changed"}

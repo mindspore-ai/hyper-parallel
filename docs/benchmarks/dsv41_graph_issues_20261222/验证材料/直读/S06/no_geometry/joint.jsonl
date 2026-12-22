@@ -1,0 +1,3 @@
+{"setup": "no_geometry", "ratios": [], "dynamic": true, "dims": {}}
+{"case": "no_geometry", "mode": "graph", "step": 1, "length": 64, "docs": 1, "slots": {}, "marked": [], "symbolic": ["torch.Size([1, 64, 16])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])"], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "no_geometry", "mode": "graph", "step": 2, "length": 64, "docs": 2, "error": "graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [2]); misaligned boundaries: [15]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy"}

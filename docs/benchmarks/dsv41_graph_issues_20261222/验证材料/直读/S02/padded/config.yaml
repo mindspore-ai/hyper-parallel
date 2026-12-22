@@ -1,0 +1,18 @@
+tag: vary_padded
+ratio: 2
+k: 8
+mode: all
+online: true
+bounds:
+- - 0
+  - 64
+- - 0
+  - 18
+  - 80
+- - 0
+  - 20
+  - 48
+- - 0
+  - 64
+kl: 0.001
+probe: false

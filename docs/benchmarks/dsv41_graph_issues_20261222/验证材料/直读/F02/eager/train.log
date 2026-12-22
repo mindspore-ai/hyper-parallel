@@ -1,0 +1,5 @@
+L01023  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 47, in _construct
+L01025  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 82, in __init__
+L01027  [rank0]:   File "hyper_parallel/trainer/base.py", line 640, in _compute_train_iters
+L01030  [rank0]:   File "hyper_parallel/trainer/base.py", line 680, in _compute_online_train_iters
+L01032  [rank0]: ValueError: Online requires training.epochs and training.max_steps

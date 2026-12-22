@@ -1,0 +1,12 @@
+L00862  step=1 bounds=[0, 128] rank=1
+L00863  step=1 bounds=[0, 128] rank=0
+L00901  2026-12-21 03:59:17,318 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:14] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=2.44694 memory/device_max_reserved_gb=2.80273 performance/step_time=6.76196 performance/tokens_per_second=37.8589 training/foundation_loss=12.1264 training/grad_norm=13.625 training/lr=0.0001 training/router_aux_loss=1.07317 training/total_loss=12.1264
+L00906  RESULT step=1 loss=12.126367568969727 norm=13.625
+L00907  step=2 bounds=[0, 46, 96] rank=0
+L00908  step=2 bounds=[0, 46, 96] rank=1
+L00909  2026-12-21 03:59:18,694 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:04] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=448 data/step_samples=2 data/step_tokens=192 memory/device_max_allocated_gb=3.17247 memory/device_max_reserved_gb=3.52539 performance/step_time=1.00918 performance/tokens_per_second=190.253 training/foundation_loss=12.0017 training/grad_norm=13.3125 training/lr=0.0001 training/router_aux_loss=1.05289 training/total_loss=12.0017
+L00910  RESULT step=2 loss=12.001742045084635 norm=13.3125
+L00911  step=3 bounds=[0, 26, 56, 58, 112] rank=0
+L00912  step=3 bounds=[0, 26, 56, 58, 112] rank=1
+L00913  2026-12-21 03:59:20,065 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=672 data/step_samples=2 data/step_tokens=224 memory/device_max_allocated_gb=3.17258 memory/device_max_reserved_gb=3.52539 performance/step_time=0.997392 performance/tokens_per_second=224.586 training/foundation_loss=11.9443 training/grad_norm=11.25 training/lr=0.0001 training/router_aux_loss=1.027 training/total_loss=11.9443
+L00914  RESULT step=3 loss=11.944318498883929 norm=11.25

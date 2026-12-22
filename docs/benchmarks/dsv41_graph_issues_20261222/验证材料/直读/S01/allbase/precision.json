@@ -1,0 +1,23 @@
+{
+  "exit": 1,
+  "world": 2,
+  "capture_count": 2,
+  "first_error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches ma",
+  "eager_loss": [
+    12.126367568969727,
+    12.001742045084635,
+    11.944318498883929
+  ],
+  "eager_grad_norm": [
+    13.625,
+    13.3125,
+    11.25
+  ],
+  "matched_batches": 4,
+  "batch_mismatches": 0,
+  "loss_max_abs": 0.0,
+  "grad_norm_max_abs": 0.0,
+  "expected_signatures": 832,
+  "signature_differences": {},
+  "eager_zero_vs_graph_none": 0
+}

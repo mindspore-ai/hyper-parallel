@@ -1,0 +1,29 @@
+{
+  "exit": 0,
+  "world": 2,
+  "capture_count": 2,
+  "eager_loss": [
+    12.126367568969727,
+    12.026188850402832,
+    11.92662525177002
+  ],
+  "eager_grad_norm": [
+    13.625,
+    14.375,
+    11.0
+  ],
+  "matched_batches": 6,
+  "batch_mismatches": 0,
+  "loss_max_abs": 0.0,
+  "grad_norm_max_abs": 0.0,
+  "expected_signatures": 2072,
+  "signature_differences": {
+    "grad-1": 8,
+    "postclip-1": 8,
+    "grad-2": 8,
+    "postclip-2": 8,
+    "grad-3": 8,
+    "postclip-3": 8
+  },
+  "eager_zero_vs_graph_none": 48
+}

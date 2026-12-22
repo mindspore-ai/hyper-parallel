@@ -1,0 +1,22 @@
+L00033  [default1]:[rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 47, in _construct
+L00035  [default1]:[rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 66, in __init__
+L00037  [default1]:[rank1]:   File "hyper_parallel/trainer/base.py", line 466, in _build_model
+L00039  [default1]:[rank1]:   File "hyper_parallel/trainer/base.py", line 474, in _finalize_model_build
+L00042  [default1]:[rank1]:   File "hyper_parallel/trainer/config/target.py", line 110, in build
+L00045  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/adapter/validation/cropped_model.py", line 563, in build_cropped_deepseek_v41
+L00048  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/adapter/validation/cropped_model.py", line 605, in _run_validation_model_builder
+L00051  [default1]:[rank1]:   File "hyper_parallel/models/_transformers/auto_model.py", line 391, in from_config
+L00054  [default1]:[rank1]:   File "hyper_parallel/models/_transformers/auto_model.py", line 496, in _build_model
+L00057  [default1]:[rank1]:   File "hyper_parallel/models/_transformers/model_builder.py", line 874, in apply_model_infrastructure
+L00060  [default1]:[rank1]:   File "hyper_parallel/models/_transformers/model_builder.py", line 702, in _maybe_apply_module_replacements
+L00063  [default1]:[rank1]:   File "hyper_parallel/models/module_build.py", line 298, in prepare_model_components
+L00066  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 718, in _apply_module_replacement_actions
+L00069  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 810, in apply_module_replacements
+L00072  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 775, in _prepare_replacement_batches
+L00075  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 772, in <genexpr>
+L00078  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 734, in _prepare_replacement_target
+L00081  [default1]:[rank1]:   File "hyper_parallel/models/replacement.py", line 842, in factory
+L00084  [default1]:[rank1]:   File "hyper_parallel/components/modules/module_family.py", line 647, in build_family
+L00087  [default1]:[rank1]:   File "hyper_parallel/components/modules/module_family.py", line 591, in _build_family_member
+L00089  [default1]:[rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2_family.py", line 133, in _validate
+L00091  [default1]:[rank1]: NotImplementedError: CSA2 fusion and Indexer load balancing currently require TP=1

@@ -1,0 +1,26 @@
+L00817  configured dims None
+L00818  step=1 bounds=[0, 128] rank=1
+L00866  configured dims None
+L00867  step=1 bounds=[0, 128] rank=0
+L00928  [rank1]:I1221 04:21:23.674000 2229770 site-packages/torch/fx/experimental/symbolic_shapes.py:8283] eval Eq(s20, 128) [guard added] (hyper_parallel/components/ops/impl/dsa/indexer.py:279 in native_dsa_indexer)
+L00935  [rank0]:I1221 04:21:24.000000 2229769 site-packages/torch/fx/experimental/symbolic_shapes.py:8283] eval Eq(s20, 128) [guard added] (hyper_parallel/components/ops/impl/dsa/indexer.py:279 in native_dsa_indexer)
+L00995  CAPTURE_DONE
+L00999  CAPTURE_DONE
+L01026  2026-12-21 04:21:38,278 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:47] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.8864 memory/device_max_reserved_gb=2.00195 performance/step_time=23.8865 performance/tokens_per_second=10.7174 training/foundation_loss=12.1264 training/grad_norm=13.625 training/lr=0.0001 training/router_aux_loss=1.07317 training/total_loss=12.1264
+L01027  RESULT step=1 loss=12.126367568969727 norm=13.625
+L01028  configured dims None
+L01029  step=2 bounds=[0, 46, 96] rank=0
+L01030  configured dims None
+L01031  step=2 bounds=[0, 46, 96] rank=1
+L01037  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L01040  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L01043  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L01045  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L01048  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L01051  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L01054  [rank0]:   File "hyper_parallel/trainer/base.py", line 1214, in forward_backward_step
+L01057  [rank0]:   File "hyper_parallel/compile/compiler.py", line 709, in forward_backward
+L01060  [rank0]:   File "hyper_parallel/compile/compiler.py", line 2140, in _run_graph
+L01063  [rank0]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 875, in run_traced_graph
+L01065  [rank0]:   File "hyper_parallel/compile/tracer/dynamic_shapes.py", line 241, in validate
+L01067  [rank0]: ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.

@@ -1,0 +1,9 @@
+L00020  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 47, in _construct
+L00022  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 66, in __init__
+L00024  [rank1]:   File "hyper_parallel/trainer/base.py", line 465, in _build_model
+L00026  [rank1]:   File "hyper_parallel/trainer/base.py", line 473, in _finalize_model_build
+L00029  [rank1]:   File "hyper_parallel/trainer/config/target.py", line 110, in build
+L00032  [rank1]:   File "hyper_parallel/models/deepseek_v41/adapter/validation/cropped_model.py", line 545, in build_cropped_deepseek_v41
+L00035  [rank1]:   File "hyper_parallel/models/deepseek_v41/adapter/validation/cropped_model.py", line 441, in build_deepseek_v41_validation_config
+L00038  [rank1]:   File "hyper_parallel/models/deepseek_v41/adapter/validation/cropped_model.py", line 145, in _scale_text_dimensions
+L00040  [rank1]: ValueError: Engram assets and text parameter crop use different head dimensions: expected 8, got 32

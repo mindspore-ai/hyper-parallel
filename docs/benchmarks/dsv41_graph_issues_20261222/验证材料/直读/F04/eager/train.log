@@ -1,0 +1,25 @@
+L01060  step=1 bounds=[0, 128] rank=0
+L01061  step=1 bounds=[0, 128] rank=1
+L01062  step=1 bounds=[0, 128] rank=2
+L01067  step=1 bounds=[0, 128] rank=3
+L01088  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L01091  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L01094  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L01096  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L01099  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L01102  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L01105  [rank0]:   File "hyper_parallel/trainer/base.py", line 1226, in forward_backward_step
+L01117  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1328, in forward
+L01132  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1202, in forward
+L01135  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1097, in _run_decoder_layers
+L01147  [rank0]:   File "hyper_parallel/core/activation_memory/wrapper.py", line 553, in forward
+L01150  [rank0]:   File "hyper_parallel/core/activation_memory/wrapper.py", line 545, in _do_checkpoint
+L01153  [rank0]:   File "hyper_parallel/core/activation_memory/api.py", line 489, in checkpoint
+L01156  [rank0]:   File "hyper_parallel/core/activation_memory/checkpoint.py", line 643, in checkpoint
+L01168  [rank0]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 714, in _v41_decoder_layer_forward
+L01177  [rank0]:   File "hyper_parallel/distributed/_builder/forward_rewriter.py", line 677, in local_region_forward
+L01180  [rank0]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 699, in forward
+L01183  [rank0]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 646, in _run_sparse_attention
+L01186  [rank0]:   File "hyper_parallel/components/ops/impl/dsa/sparse_attention.py", line 117, in deepseek_sparse_attention_compressed_banks
+L01189  [rank0]:   File "hyper_parallel/components/ops/impl/dsa/sparse_attention.py", line 540, in _cann_attention
+L01191  [rank0]: ValueError: Sparse Flash MLA requires supported BF16 NPU inputs, document segments and ordinary TopK

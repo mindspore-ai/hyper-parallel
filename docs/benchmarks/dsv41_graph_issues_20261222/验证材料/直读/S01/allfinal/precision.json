@@ -1,0 +1,22 @@
+{
+  "exit": 0,
+  "world": 2,
+  "capture_count": 2,
+  "eager_loss": [
+    12.126367568969727,
+    12.001742045084635,
+    11.944318498883929
+  ],
+  "eager_grad_norm": [
+    13.625,
+    13.3125,
+    11.25
+  ],
+  "matched_batches": 6,
+  "batch_mismatches": 0,
+  "loss_max_abs": 0.0,
+  "grad_norm_max_abs": 0.0,
+  "expected_signatures": 2072,
+  "signature_differences": {},
+  "eager_zero_vs_graph_none": 0
+}

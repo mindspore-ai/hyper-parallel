@@ -1,0 +1,22 @@
+L00856  step=1 bounds=[0, 128] rank=1
+L00859  step=1 bounds=[0, 128] rank=0
+L00880  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L00883  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L00886  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L00888  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L00891  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L00894  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L00897  [rank1]:   File "hyper_parallel/trainer/base.py", line 1226, in forward_backward_step
+L00909  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1328, in forward
+L00924  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1202, in forward
+L00927  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1097, in _run_decoder_layers
+L00939  [rank1]:   File "hyper_parallel/core/activation_memory/wrapper.py", line 553, in forward
+L00942  [rank1]:   File "hyper_parallel/core/activation_memory/wrapper.py", line 545, in _do_checkpoint
+L00945  [rank1]:   File "hyper_parallel/core/activation_memory/api.py", line 489, in checkpoint
+L00948  [rank1]:   File "hyper_parallel/core/activation_memory/checkpoint.py", line 643, in checkpoint
+L00960  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 714, in _v41_decoder_layer_forward
+L00969  [rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 697, in forward
+L00972  [rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 610, in _apply_indexer_loss
+L00975  [rank1]:   File "hyper_parallel/components/ops/impl/dsa/indexer_kl.py", line 126, in dsa_indexer_kl
+L00978  [rank1]:   File "hyper_parallel/components/ops/impl/dsa/indexer_kl.py", line 682, in _cann_kl
+L00980  [rank1]: ValueError: fused KL requires supported head counts and ordinary TopK512 indices

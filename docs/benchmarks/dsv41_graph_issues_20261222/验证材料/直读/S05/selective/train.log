@@ -1,0 +1,26 @@
+L00942  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L00943  step=1 bounds=[0, 128] rank=1
+L00946  MARKS 1 ['((1, 128), None)', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((64,), {0})']
+L00969  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L00970  step=1 bounds=[0, 128] rank=0
+L00974  MARKS 0 ['((1, 128), None)', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((64,), {0})']
+L01019  CAPTURE_DONE
+L01022  CAPTURE_DONE
+L01052  2026-12-21 08:41:50,083 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 01:04] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.86717 memory/device_max_reserved_gb=2.0332 performance/step_time=32.4613 performance/tokens_per_second=7.88632 training/foundation_loss=12.0066 training/grad_norm=10.8009 training/lr=0.0001 training/router_aux_loss=1.07034 training/total_loss=12.0066
+L01053  RESULT step=1 loss=12.006633758544922 norm=10.800860404968262
+L01054  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L01055  step=2 bounds=[0, 96] rank=0
+L01058  MARKS 0 ['((1, 96), None)', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((48,), {0})']
+L01059  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L01060  step=2 bounds=[0, 96] rank=1
+L01063  MARKS 1 ['((1, 96), None)', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((48,), {0})']
+L01064  2026-12-21 08:41:51,431 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:16] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=448 data/step_samples=2 data/step_tokens=192 memory/device_max_allocated_gb=2.5863 memory/device_max_reserved_gb=2.93164 performance/step_time=1.05172 performance/tokens_per_second=182.559 training/foundation_loss=11.8865 training/grad_norm=12.2127 training/lr=0.0001 training/router_aux_loss=1.06756 training/total_loss=11.8865
+L01065  RESULT step=2 loss=11.886459350585938 norm=12.212674140930176
+L01066  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L01067  step=3 bounds=[0, 112] rank=0
+L01070  MARKS 0 ['((1, 112), None)', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((56,), {0})']
+L01071  configured dims {'model_inputs.input_ids': [1], 'labels': [1]}
+L01072  step=3 bounds=[0, 112] rank=1
+L01075  MARKS 1 ['((1, 112), None)', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((1, 112), {1})', '((56,), {0})']
+L01076  2026-12-21 08:41:52,657 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=672 data/step_samples=2 data/step_tokens=224 memory/device_max_allocated_gb=2.58641 memory/device_max_reserved_gb=2.93164 performance/step_time=0.931739 performance/tokens_per_second=240.411 training/foundation_loss=11.9496 training/grad_norm=10.4743 training/lr=0.0001 training/router_aux_loss=1.06731 training/total_loss=11.9496
+L01077  RESULT step=3 loss=11.949590410505023 norm=10.474265098571777

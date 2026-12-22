@@ -1,0 +1,22 @@
+[
+  {
+    "rank": 0,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      512
+    ],
+    "odd": 4
+  },
+  {
+    "rank": 1,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      512
+    ],
+    "odd": 1
+  }
+]

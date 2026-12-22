@@ -1,0 +1,23 @@
+{
+  "exit": 1,
+  "world": 4,
+  "capture_count": 0,
+  "first_error": "RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)",
+  "eager_loss": [
+    11.895500183105469,
+    12.108025279471544,
+    12.058778762817383
+  ],
+  "eager_grad_norm": [
+    13.5,
+    13.0625,
+    14.5625
+  ],
+  "matched_batches": 4,
+  "batch_mismatches": 0,
+  "loss_max_abs": null,
+  "grad_norm_max_abs": null,
+  "expected_signatures": 0,
+  "signature_differences": {},
+  "eager_zero_vs_graph_none": 0
+}

@@ -1,0 +1,14 @@
+tag: tiny_to_long
+ratio: 8
+k: 8
+mode: all
+online: false
+bounds:
+- - 0
+  - 4
+- - 0
+  - 64
+- - 0
+  - 5
+kl: 0.001
+probe: false

@@ -1,0 +1,25 @@
+L00817  configured dims None
+L00818  step=1 bounds=[0, 128] rank=1
+L00842  configured dims None
+L00843  step=1 bounds=[0, 128] rank=0
+L00857  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L00860  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L00863  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L00865  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L00868  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L00871  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L00874  [rank1]:   File "hyper_parallel/trainer/base.py", line 1214, in forward_backward_step
+L00877  [rank1]:   File "hyper_parallel/compile/compiler.py", line 692, in forward_backward
+L00879  [rank1]:   File "hyper_parallel/compile/compiler.py", line 458, in compile
+L00884  [rank1]:   File "hyper_parallel/compile/compiler.py", line 518, in _compile
+L00887  [rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 729, in trace_model_graph
+L00918  [rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 538, in _fwd_bwd_fn
+L00921  [rank1]:   File "hyper_parallel/trainer/base.py", line 875, in _graph_train_fn
+L00942  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1328, in forward
+L00969  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1202, in forward
+L00972  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1097, in _run_decoder_layers
+L00996  [rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 714, in _v41_decoder_layer_forward
+L01017  [rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 686, in forward
+L01020  [rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/cp_compressed_sparse_attention2.py", line 546, in prepare_attention_inputs
+L01023  [rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/cp_compressed_sparse_attention2.py", line 584, in _attention_routes
+L01028  [rank1]: TypeError: unhashable type: non-nested SymInt

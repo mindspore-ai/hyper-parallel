@@ -1,0 +1,1023 @@
+{
+  "R066": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "packed.py",
+    "recipe": "R066",
+    "version": "8fd79f33（由首次训练时间及分支记录推定）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 15,
+        "first_error": "",
+        "source_sha256": "151d3620283276921794f0ab5b1a652c7b64686f5d888d896f6383ee52efc3d1",
+        "exit": 0,
+        "config_sha256": "1f913100d1893409a164f05be9d4f39e94510550867aa8f07071f1fcad6e5fcc",
+        "inject_schema": "0"
+      },
+      "graph": {
+        "steps": 0,
+        "line": 5,
+        "first_error": "NotImplementedError: fused DSA operators require Python document segments, not graph packing inputs",
+        "source_sha256": "36fd2cf8cc41bdf40049e3d73430b622a0123e7410d9058bea19b815d75a4c84",
+        "exit": 1,
+        "config_sha256": "36c9e3e352500ad81660ecdb343193112a4a610d3afab8ee7c45e1cf670b173a",
+        "inject_schema": "0"
+      }
+    }
+  },
+  "R068": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "packed.py",
+    "recipe": "R068",
+    "version": "8fd79f33（由首次训练时间及分支记录推定）",
+    "runs": {
+      "eager": {
+        "steps": 0,
+        "line": 1,
+        "first_error": "NotImplementedError: CSA2 fusion and Indexer load balancing currently require TP=1",
+        "source_sha256": "816c4477dcc89d34b0428ed394c88f3ed0fae26434a32328f9e3fe0746110801",
+        "exit": 1,
+        "config_sha256": "31218e335d6ee6d670206c18e69ce82af9facbec0d3a3568f10072a532ea66bb",
+        "inject_schema": "0"
+      },
+      "graph": {
+        "steps": 0,
+        "line": 22,
+        "first_error": "NotImplementedError: CSA2 fusion and Indexer load balancing currently require TP=1",
+        "source_sha256": "8011235ecad306a42f70dfd89ceaebb034ed8f9e6de52cbd016c9c58c869e1f5",
+        "exit": 1,
+        "config_sha256": "ee44abee6a1dde940eba816b3e149f29dadc2acbf6dc8fcf748e15d25fc43fc7",
+        "inject_schema": "0"
+      }
+    }
+  },
+  "R010": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "packed.py",
+    "recipe": "R010",
+    "version": "8fd79f33（由首次训练时间及分支记录推定）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 18,
+        "first_error": "",
+        "source_sha256": "dd9b5e7338a0e4faad46d02c7a623694514968b563a90cad7cbb55f60bd9ab92",
+        "exit": 0,
+        "config_sha256": "0ad97ec5a9c66a524c2132e9490b4739cdde761e3d16f6000b6184c032884fff",
+        "inject_schema": "1"
+      },
+      "graph": {
+        "steps": 1,
+        "line": 20,
+        "first_error": "ValueError: model inputs have a different pytree structure than during tracing (keys, nesting, or leaf types changed).",
+        "source_sha256": "f5f7fd1ef2a594022441adebf845667fea416b05ced375edf0480d2d08ac0edd",
+        "exit": 1,
+        "config_sha256": "df062a002a20ae6d80cb1588ee5bf4cc9ba5c065674847a5bcc788e64765df10",
+        "inject_schema": "1"
+      },
+      "stable": {
+        "steps": 3,
+        "line": 21,
+        "first_error": "",
+        "source_sha256": "a02ad0ab22480a0315b778110251c5afefa4066735b26a2d3817f692a0b2215b",
+        "exit": 0,
+        "config_sha256": "d8076c1f316284ba5e68baefd4d9fdcda0f3e246933e06ec3b95a5cf96c7bee9",
+        "inject_schema": "stable"
+      }
+    }
+  },
+  "R074": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "packed.py",
+    "recipe": "R074",
+    "version": "8fd79f33（由首次训练时间及分支记录推定）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 18,
+        "first_error": "",
+        "source_sha256": "d4a632e3f6c222c521b0c9b9bbd9da01485d335156890f573325f30412bf8621",
+        "exit": 0,
+        "config_sha256": "b0eae288a9249950ba8487d1d8d825f5f6536163ae51e1a2c040d272e005fc3e",
+        "inject_schema": "0"
+      },
+      "graph": {
+        "steps": 0,
+        "line": 2,
+        "first_error": "ValueError: dynamic_arg_dims input 'model_inputs.packed_seq_params.cu_seq_lens' must be a registered pytree tensor leaf",
+        "source_sha256": "4885c3b56b169e898f2a4658f7ff70b97a5ce7f4217608dc7e3db086a89f58dc",
+        "exit": 1,
+        "config_sha256": "2ffd963a1f3c1439a06f3836bfd72a3557f9e64c361f6c9f7424db7bef4156dd",
+        "inject_schema": "0"
+      },
+      "normal": {
+        "steps": 3,
+        "line": 21,
+        "first_error": "",
+        "source_sha256": "099d80b91b1cfec6c3045e1e38cc783f01793012f841eda5a7394259b92cc4d5",
+        "exit": 0,
+        "config_sha256": "74a5395681beedbf9a55d2b2f1b091b6f25ce39a44bf4e0294cdb47cde5e2ea8",
+        "inject_schema": "0"
+      }
+    }
+  },
+  "R076": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "packed.py",
+    "recipe": "R076",
+    "version": "8fd79f33（由首次训练时间及分支记录推定）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 18,
+        "first_error": "",
+        "source_sha256": "8f79f145dcb731bf1e2291846937698157fc576d959ab742be8260475e08599a",
+        "exit": 0,
+        "config_sha256": "044ef76acac98932927b1e3dc900322e4ba76d19b4384a1c330f7e35f141facd",
+        "inject_schema": "0"
+      },
+      "graph": {
+        "steps": 0,
+        "line": 2,
+        "first_error": "ValueError: graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [1, 2]); misaligned boundaries: [257, 441, 571, 597, 641, 657, 971, 1193]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy",
+        "source_sha256": "7a1a44a32df4479ff585bcd3eb8ea57684649d995ea4ffb945308d29c7b67326",
+        "exit": 1,
+        "config_sha256": "b355566e730abfcaa414a0e091d6e42fed720bf1076da17accea59b3f79fbdbe",
+        "inject_schema": "0"
+      }
+    }
+  },
+  "P076": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "parity.py",
+    "recipe": "P076",
+    "version": "b963293d 复核目录",
+    "runs": {
+      "eager": {
+        "steps": 10,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "21c0519c301c647361f880b862a7da501eb900ebc876b2c021c9b26f70672e72",
+        "config_sha256": "a1df34580003394f704cce8fe50d263f2c60070ab5a3ac2e8c6dcdafcafddf50"
+      },
+      "graph": {
+        "steps": 10,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "97596896af605f90a5102f01cd999915b464eeac38c3a25fbe4ecde12426787c",
+        "config_sha256": "3b20bd5cc0715c23bf04022a13bf9a35f94b327124a609406d2dd9b3b7b2e308",
+        "comparison": true
+      }
+    }
+  },
+  "Q076": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "parity.py",
+    "recipe": "Q076",
+    "version": "8e9e60b2 复核目录",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 6,
+        "first_error": "",
+        "source_sha256": "f075a6c33936006e10a5e238112cec952e60891f0185ef62d34674dbe8a9e38f",
+        "config_sha256": "42c28aeffbfe005e9e779bcf7d9ae509b29d3c984ce842842655dfd7055ee051"
+      },
+      "graph": {
+        "steps": 3,
+        "line": 6,
+        "first_error": "",
+        "source_sha256": "4fbe0645217382afb6ebf29dc526017716a7d4b9e546ba9f5fa4295e9f512442",
+        "config_sha256": "700c742ff8f93e255e50e47570b4bd80a2625bbefaf3aa1dc9bbdd88e7150371",
+        "comparison": true
+      }
+    }
+  },
+  "S01": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "vary-align-dense",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "7ed824fa3d66765dc1092c5611be1babc086d03b861d3791634333670eda48ae",
+        "exit": 0,
+        "config_sha256": "bcfaa67e6c70524f7ac28494522e9c848b6e4264afeb01d681f6ff877e5c09a3"
+      },
+      "allbase": {
+        "steps": 1,
+        "line": 26,
+        "first_error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "067c34c2c29b61d0f18022e48072449e5c057c0353c9b9d0690b3529a6cd0613",
+        "exit": 1,
+        "config_sha256": "ddd4ce0a762b5e356c61de503a51eff56154f768cbb0dab2439fca29048057fa",
+        "note": "基线，TRACE 中出现长度等值约束",
+        "comparison": true,
+        "precision": true
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "03085c3b19518f0409ea61b60dc1082ff89edda8b699f74fa73fdefed0e2d5ed",
+        "exit": 0,
+        "config_sha256": "01f84f33a39eca0b7817ffe407abd8123a2d0eace93889c0b0c7dc74af6b6fdb",
+        "note": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "S04": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "vary-align-lab",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复，调试版",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "2cb4fe2022cf7794838892b7182ed6abb1d15038f0721236b36edee90e1604ba",
+        "exit": 0,
+        "config_sha256": "d74d09e673aad7c0f8c7f69b9e7c9f33a6303fbfd950e903d6297e0529716ee3"
+      },
+      "alldebug": {
+        "steps": 1,
+        "line": 34,
+        "first_error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "8159db733200626fa592760053bf2717c7108b39b8b6c2182136fa16572bfb2c",
+        "exit": 1,
+        "config_sha256": "b7ec8991509cd9d94642e7204e5303e741fb6672ae38fd60ff49ee315534192f",
+        "comparison": true
+      }
+    },
+    "trace_marks": false
+  },
+  "S05": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "vary_dense",
+    "version": "mark_dynamic 实验工作树，含未提交的 Adapter 逻辑",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "9aa3872d03c6faaf68c1188a1a004e2358a3af66304495429901f789ee0b4a2d",
+        "exit": 0,
+        "config_sha256": "f1ec4c1527398aed3b7ce6d1f6606320f73e316f9939444881193d60fd65ee18"
+      },
+      "graph": {
+        "steps": 1,
+        "line": 25,
+        "first_error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "c2c5ad32c652c32b5d2ba20e8eb2728df53a0f906abfdb6b5c4c610e5a19711b",
+        "exit": 1,
+        "config_sha256": "c24e557fd9a0cc5d16c8bf25c5a1badff1f796ce88a0075bde481dcf667efd61",
+        "comparison": true
+      },
+      "extra": {
+        "steps": 3,
+        "line": 26,
+        "first_error": "",
+        "source_sha256": "6a8389949db62d2e69a55556b67a74278b4eea0faa2ff9f4115c4b80cf06bfc6",
+        "exit": 0,
+        "config_sha256": "ed02abefd14f76c732e2e865065fe44177131722a395c628a2a2f4745fd1e9cc",
+        "comparison": true
+      },
+      "selective": {
+        "steps": 3,
+        "line": 26,
+        "first_error": "",
+        "source_sha256": "d1a01fdf4aee55857e1a940bb8712a226b734c0bdace8c08711d4b9ab6b0ac55",
+        "exit": 0,
+        "config_sha256": "c7367a63c1e5941d17bbcde83047b0806e502ee00f742e0e69556cd4e832b9f6",
+        "note": "依赖实验 Adapter，不代表已提交版本",
+        "comparison": true
+      }
+    },
+    "trace_marks": true
+  },
+  "M01": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "online-tp2-ep2-3",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 18,
+        "first_error": "",
+        "source_sha256": "f9145db04556300140e5c917670004d1c671cd0e456d111adc6e84bce4a7f69a",
+        "exit": 0,
+        "config_sha256": "644604880fb5079113f4da9227ba952bfc92d47e5d83ef890adfc4099644e049"
+      },
+      "all": {
+        "steps": 0,
+        "line": 9,
+        "first_error": "RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)",
+        "source_sha256": "7661ca9cb342c1867625f9b20cb2550eb21d3e827f677edb1b28c441c45a7be3",
+        "exit": 1,
+        "config_sha256": "d9788d9f527ff5bc533129e47e527ecd15bf80a51f0827d1e0192dfa1a91b497",
+        "comparison": true,
+        "precision": true
+      },
+      "static": {
+        "steps": 3,
+        "line": 32,
+        "first_error": "",
+        "source_sha256": "85cab1beb128ed8129dfa2aaadebf45c7b0ff44b60c63e426da03e07654b493b",
+        "exit": 0,
+        "config_sha256": "aba7143df9af989eec0ea5f8912c60f1d01ee1767552b6d1e2f5506e6ecc4930",
+        "comparison": true,
+        "precision": true
+      },
+      "graph": {
+        "steps": 3,
+        "line": 34,
+        "first_error": "",
+        "source_sha256": "0f3bd94d09f0ec983b64f3e036911d747d03f04521d516d7a143e8a2e59fce10",
+        "exit": 0,
+        "config_sha256": "5f691f0f825f9fa1744035c0f515a81fc666b7c2a247e8685587040cdb908f48",
+        "comparison": true,
+        "precision": true
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 34,
+        "first_error": "",
+        "source_sha256": "7ca3bfbc1fff2efc024d77da515ff48dc57822a0e5ac7953aec05847c142c16f",
+        "exit": 0,
+        "config_sha256": "7766effb470e308509fd098817c5b23a02e736400eedab986b1f0e76a5ab57c5",
+        "note": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "C01": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "align-cp2-cpfull",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "dce70810945e470fcadec159e99e3e878e064a7dc473de74d2e1381d8b00c38e",
+        "exit": 0,
+        "config_sha256": "f4a2cede683d52683d8a897685d351b80818e2dbc78e42320351e49af17e4933"
+      },
+      "allbase": {
+        "steps": 0,
+        "line": 25,
+        "first_error": "TypeError: unhashable type: non-nested SymInt",
+        "source_sha256": "771d5c5300aa8f2aba303ae827ee008d142026450f65cb2100ecd8d7b6be10e5",
+        "exit": 1,
+        "config_sha256": "91d51db6f71937a5de283716a22f4850969618a87032762f4bdc65ea9688e536",
+        "comparison": true,
+        "precision": true
+      },
+      "alltest": {
+        "steps": 0,
+        "line": 29,
+        "first_error": "TypeError: unhashable type: non-nested SymInt",
+        "source_sha256": "a2e2ff6a8d766a7b1616f8427482e8a73cb47e7bce55d75c019d4daa2eb9adc7",
+        "exit": 1,
+        "config_sha256": "74ded58328651c6787cc521fb016add3ef9fdd939642c0dcb7293e2215572cdb",
+        "note": "仅绕过 LRU 的中间版本",
+        "comparison": true
+      },
+      "static": {
+        "steps": 3,
+        "line": 19,
+        "first_error": "",
+        "source_sha256": "040031ec858f2ce4cefa6eebac009d5465740305056aa73c8cc6163546d0b3ee",
+        "exit": 0,
+        "config_sha256": "3d45a1a5c533b937dac1b59329af239fa9310df51e48760fe8f1bc81caa48a24",
+        "comparison": true,
+        "precision": true
+      },
+      "graph": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "bf0a9dd4de1326f4b950110bd710ba5c6f1768591dd695cdfcd444d3eaa4aeb2",
+        "exit": 0,
+        "config_sha256": "044382ca068f84ec54cbed483070b7f01817c88de0dcaeecff59197f72339c89",
+        "comparison": true,
+        "precision": true
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "71ebb5f61f07b0062834c4329b10cdc14b31b4c8f9e4829c4d0ac04f11d9a11c",
+        "exit": 0,
+        "config_sha256": "6098a9810ad7f4e0b4fa8001e72f46ff55930a240ceeb8937d97e62593f9f426",
+        "note": "含历史 CP 修复的实验版本，后续 CP=1 提交未包含此修复",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "C02": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "align-cp2-2",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "6bfdab5a3495e37982b605d7ece03aba9b776bc9955ede326e510a99ba41c469",
+        "exit": 0,
+        "config_sha256": "dd3368a7846e2a82568054d8a520a01274e47a50d92d26df13ca2462f87ec9e6"
+      },
+      "static": {
+        "steps": 0,
+        "line": 17,
+        "first_error": "ValueError: Initial weights differ on rank 0: ['lm_head.weight', 'model.layers.0.attn_hc.fn', 'model.layers.0.ffn_hc.fn', 'model.layers.0.mlp.experts.down_proj', 'model.layers.0.mlp.experts.gate_up_proj', 'model.layers.0.mlp.gate.weight', 'model.layers.0.mlp.shared_experts.down_proj.weight', 'model.layers.0.mlp.shared_experts.gate_proj.weight', 'mo",
+        "source_sha256": "2c9597a93327c4ee5f8a0676ac8dc1d51537815a5586d0cb086cbb4c5752733e",
+        "exit": 1,
+        "config_sha256": "b1434ba4693e5e578b80a1b15897734ce5af888f983685e4736bd536ce833caa",
+        "comparison": true,
+        "precision": true
+      },
+      "graph": {
+        "steps": 0,
+        "line": 18,
+        "first_error": "ValueError: Initial weights differ on rank 0: ['lm_head.weight', 'model.layers.0.attn_hc.fn', 'model.layers.0.ffn_hc.fn', 'model.layers.0.mlp.experts.down_proj', 'model.layers.0.mlp.experts.gate_up_proj', 'model.layers.0.mlp.gate.weight', 'model.layers.0.mlp.shared_experts.down_proj.weight', 'model.layers.0.mlp.shared_experts.gate_proj.weight', 'mo",
+        "source_sha256": "47ce549eb028a0e62406a9664bd618f1b6eaa2748394b41976c95f67f3daf218",
+        "exit": 1,
+        "config_sha256": "0a1c4e9c8d8621b45f38b780b43646a9a45ffd2399996460299b382a6850e140",
+        "comparison": true,
+        "precision": true
+      },
+      "all": {
+        "steps": 0,
+        "line": 25,
+        "first_error": "TypeError: unhashable type: non-nested SymInt",
+        "source_sha256": "b186762c4ba7e3275ffe73a501c19d31c49bff04740f552228d1948eea4b6036",
+        "exit": 1,
+        "config_sha256": "4f7cc7f232c5cd57195bb06ebcaad038b2bb8b31cc88a8a8b17ca291ab554af4",
+        "comparison": true
+      }
+    },
+    "trace_marks": false
+  },
+  "K01": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "align-nokl",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "e15936d17f2be03068d1435e983e3e23a02c7742c727cf9978887d9a4598b526",
+        "exit": 0,
+        "config_sha256": "9a5aac1d51877b50044071da1cd3f61acd5ab16793ad114ce7e38c14ef467ed5"
+      },
+      "all": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "93f9b2cde1bbc9bb4723fa912097489aec3887e1862814053e2e158d7511860f",
+        "exit": 0,
+        "config_sha256": "d05c8cc46d0213cfaa03125787b9db9a42fd574272aa40cef885cc2935141b10",
+        "comparison": true,
+        "precision": true
+      },
+      "static": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "417596e22d68033b3108bb70c41fd8537d629696f07c0342a2d8d26336c14f94",
+        "exit": 0,
+        "config_sha256": "61a70e1b681cc44e0a8060c766f48247a006aaecf30ae26fd1f9d90d087aa034",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "D03": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "natural-reidx2",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "968fee500bc05d3e822f78727ea29c5eb9c2ffe63c095a2d3df00dd5fb8950eb",
+        "exit": 0,
+        "config_sha256": "aee3f545e4cd534a47eae7886ecccb97a9a64aa646fe040afb0e4ec662de63c7"
+      },
+      "static": {
+        "steps": 0,
+        "line": 12,
+        "first_error": "ValueError: graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [1, 2]); misaligned boundaries: [413]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy",
+        "source_sha256": "a6fab31041b1e851f7e8aa03049e82b137ae59a53c8e23bc721a336bc063a049",
+        "exit": 1,
+        "config_sha256": "9cb8b6c24ec79c5d3534f711735becac65849016e25d3a392d6e7f99ae38b025",
+        "comparison": true,
+        "precision": true
+      },
+      "graph": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "63fbd0f8d106c20a81868e8ac4de0e77f4aa4ba00b915f42b963dae970be741c",
+        "exit": 0,
+        "config_sha256": "55d300752221108a2e13aefde728c11259905e72beb65eacd565d5fd70d6e36d",
+        "comparison": true,
+        "precision": true
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 17,
+        "first_error": "",
+        "source_sha256": "86a2a85bb23c39e6a0442da87a5c112d09eacbe17a3c3edea3f7b14399aaf837",
+        "exit": 0,
+        "config_sha256": "2e4046bc820874e90f636dd59ae3bf47e0605ff20c152fe984e670797a741834",
+        "note": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "F01": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "inject-fsdp",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 0,
+        "line": 9,
+        "first_error": "ValueError: Engram assets and text parameter crop use different head dimensions: expected 8, got 32",
+        "source_sha256": "c52aa0f5b2896d365d9f19b712a4d5b419d778fa7272c18f63b7ffd5c5dd4ffc",
+        "exit": 1,
+        "config_sha256": "456d0821d8c187980bbe18608979514ae93f17e09b753689dd59835efb2791d8"
+      }
+    },
+    "trace_marks": false
+  },
+  "F02": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "online-tp2-ep2-1",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 0,
+        "line": 5,
+        "first_error": "ValueError: Online requires training.epochs and training.max_steps",
+        "source_sha256": "1f113d7064ee6c1965d6f90f6a17a0c88ce2766b7e9c5816d1f085bd01f5735d",
+        "exit": 1,
+        "config_sha256": "3119f39cfb3f21dbc288e1305d732945ac1c99cf08b1eba5f4ad6654c9f828f4"
+      }
+    },
+    "trace_marks": false
+  },
+  "F03": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "inject-fsdp1",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 0,
+        "line": 22,
+        "first_error": "ValueError: fused KL requires supported head counts and ordinary TopK512 indices",
+        "source_sha256": "e715476727460701bab3c2ab146487c57c681b622371d84e50401d0b05098054",
+        "exit": 1,
+        "config_sha256": "2c739f0a40a95ef571f4c6727035f6c7cb748379b3634783599393b3a08deed7"
+      }
+    },
+    "trace_marks": false
+  },
+  "F04": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "online-tp2-ep2-2",
+    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
+    "runs": {
+      "eager": {
+        "steps": 0,
+        "line": 25,
+        "first_error": "ValueError: Sparse Flash MLA requires supported BF16 NPU inputs, document segments and ordinary TopK",
+        "source_sha256": "e1072478c0944a41ff7e819b8059e09526490e04921fd870fb40ef5a7db6db7f",
+        "exit": 1,
+        "config_sha256": "751025447feb9e6068b43df3246cdd517bed2bd829959f94770c71e427ee57d5"
+      }
+    },
+    "trace_marks": false
+  },
+  "V01": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "fixed",
+    "version": "b3409bfb（CP=1）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 17,
+        "first_error": "",
+        "source_sha256": "5634da8e1b9fca2269743db6ebdd723039253a8782bb931881e0648816909816",
+        "exit": 0,
+        "config_sha256": "9dbc35fa12443444de4340b0525b33f695971da2a878bc7e05c63b2bd69c063c"
+      },
+      "graph": {
+        "steps": 3,
+        "line": 43,
+        "first_error": "",
+        "source_sha256": "3ee8136769c9c5b2f609a0d485d56c0b3e642c8b0f8726b3b25c8fc1c6b0f60f",
+        "exit": 0,
+        "config_sha256": "3673a886c8cb86e60ae589bf498b5d63672a2a601056ad02aaa1de794981d795",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": true
+  },
+  "V02": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "mixed",
+    "version": "b3409bfb（CP=1）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 14,
+        "first_error": "",
+        "source_sha256": "72f9863d1c8be82785a828a189baa45a82a98bfa8fe9c2d2b65bbd728b7e439f",
+        "exit": 0,
+        "config_sha256": "667509b063f552dadd4561aae3c692c818b4ecc81c2864bf272ed5394ec5f7be"
+      },
+      "graph": {
+        "steps": 0,
+        "line": 18,
+        "first_error": "RuntimeError: create_config:torch_npu/csrc/distributed/HCCLUtils.cpp:140 HCCL function error: hcclCommInitRootInfoConfig(numRanks, &rootInfo, rank, config, &(comm->hcclComm_)), error code is 1",
+        "source_sha256": "6d46a57d339a64dca75984ab1a212a328240243d249343c8853b66f2760771b1",
+        "exit": 1,
+        "config_sha256": "47dea90d80ebd4cf8d4b42316f97ef24cc3e0a9e1693974fde0cfe2d39313eef",
+        "note": "首次 HCCL 失败"
+      },
+      "replay": {
+        "steps": 3,
+        "line": 41,
+        "first_error": "",
+        "source_sha256": "b43a91fb964cd2836e88dd5720dfc913c7f33d8373219834ef60d55894640ed5",
+        "exit": 0,
+        "config_sha256": "436019f4b57e3714dec15ba55c16f4c8c02c327450449fcab9ac7a5afd71f689",
+        "note": "重试成功",
+        "comparison": true,
+        "precision": true
+      },
+      "selective": {
+        "steps": 3,
+        "line": 45,
+        "first_error": "",
+        "source_sha256": "204fc383b6d4e8d9c26c6790c9fb712bdea4055ef36e7528c470a88f5439ad56",
+        "exit": 0,
+        "config_sha256": "4ef1a2adff56dee9691c79abcd3b12399b69a7bb83df8b4160ddf273440ed1aa",
+        "note": "独立 Adapter 实验，未提交",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": true
+  },
+  "V03": {
+    "device": "NPU",
+    "ranks": 8,
+    "driver": "observe.py",
+    "recipe": "n8-online",
+    "version": "b3409bfb（CP=1）",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 30,
+        "first_error": "",
+        "source_sha256": "f337adb6bdb9872690adad7dd70daed767a0759e4fa6807d27a5632d56d3226a",
+        "exit": 0,
+        "config_sha256": "3c830dba4ae7d38d2f80a0985d4dcb0ac2f4c4ab51cc14002ca2efc6d19d0af2"
+      },
+      "graph": {
+        "steps": 3,
+        "line": 83,
+        "first_error": "",
+        "source_sha256": "d0cacb55ddaf970ce83e0879588aced5664bd70206c514a796a5b71db3702058",
+        "exit": 0,
+        "config_sha256": "a3ca5d1b3c250a58ce7072d0190692cfab5878b048922b02e030cd3c4b8d4040",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": true
+  },
+  "V04": {
+    "device": "NPU",
+    "ranks": 4,
+    "driver": "observe.py",
+    "recipe": "vary-align-dense-tp2-ep2",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 18,
+        "first_error": "",
+        "source_sha256": "0918500436c7849a0b1123be86b8f5b9f9d3c3bfbb34147c0c0ff959f03dbd89",
+        "exit": 0,
+        "config_sha256": "7b9b5e7dfd968fb63fe0571414268b00326867020ae3ff942f3ec43069507462"
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 34,
+        "first_error": "",
+        "source_sha256": "7cbc06082c08023ff1e5be5feed39d08a2998c43d810a59ba94cfa2a8fb089a6",
+        "exit": 0,
+        "config_sha256": "64420453d757911b9f28eb712e74bbfcbf05a741313c3ff8e8c07469c4e3da51",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "V05": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "align-candidate",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "b984c7a4c48cbf36dafd5c15a64eb876cc8740a3b5982640417c5eac33b17ef6",
+        "exit": 0,
+        "config_sha256": "d4153688c7e71df85a0307a4c6aae993e237a1b2904371ce8a9ad14aa8870251"
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "e16043cd024bade2caebd66022e898138020f72dce6acca380b347adacc8c140",
+        "exit": 0,
+        "config_sha256": "87d63389c97cef01403148674ef5ef22707e493d636b25f2db86894f190e046d",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "V06": {
+    "device": "NPU",
+    "ranks": 2,
+    "driver": "observe.py",
+    "recipe": "vary-align-dense-candidate",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+    "runs": {
+      "eager": {
+        "steps": 3,
+        "line": 12,
+        "first_error": "",
+        "source_sha256": "53f2a8d81d9ca2014dc6cd66d810c0f65dbcd4594df0c1605b3ed5b3e88ac1eb",
+        "exit": 0,
+        "config_sha256": "42a8ceae4206db377a3ec9d3494b7f3dcb45535da26639de6d39a7ee9124d9b6"
+      },
+      "allfinal": {
+        "steps": 3,
+        "line": 20,
+        "first_error": "",
+        "source_sha256": "0f27038b204731c7d79d00b18cb13b9ae1a87dbebbf29c6bf6861a9cd3b357f9",
+        "exit": 0,
+        "config_sha256": "c01f6e396d149ac77050bbab7cbeb0c8b0edf659e0b57671f088c38ac0f99627",
+        "comparison": true,
+        "precision": true
+      }
+    },
+    "trace_marks": false
+  },
+  "S02": {
+    "device": "CPU",
+    "ranks": 1,
+    "driver": "cpu.py",
+    "version": "单层 DSA 实验，前组仅改 Query 分块，后组再改滑窗",
+    "runs": {
+      "before": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "3ebc6956078c89b7cd874ffb26fd995ffe5e8eaae42b7b76b1a2c8deae8fcb6f",
+        "tag": "vary_all",
+        "expected": 4
+      },
+      "padded": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "3ebc6956078c89b7cd874ffb26fd995ffe5e8eaae42b7b76b1a2c8deae8fcb6f",
+        "tag": "vary_padded",
+        "expected": 4
+      },
+      "odd": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "3ebc6956078c89b7cd874ffb26fd995ffe5e8eaae42b7b76b1a2c8deae8fcb6f",
+        "tag": "vary_odd",
+        "expected": 4
+      },
+      "after": {
+        "steps": 4,
+        "line": 4,
+        "first_error": "",
+        "source_sha256": "7557c4e3440fd62a135ba03adaeb79aaab0c5b4db9e1eb3410feb01cb3a113fe",
+        "tag": "vary_all",
+        "expected": 4
+      },
+      "after-padded": {
+        "steps": 4,
+        "line": 4,
+        "first_error": "",
+        "source_sha256": "7557c4e3440fd62a135ba03adaeb79aaab0c5b4db9e1eb3410feb01cb3a113fe",
+        "tag": "vary_padded",
+        "expected": 4
+      },
+      "after-odd": {
+        "steps": 4,
+        "line": 4,
+        "first_error": "",
+        "source_sha256": "7557c4e3440fd62a135ba03adaeb79aaab0c5b4db9e1eb3410feb01cb3a113fe",
+        "tag": "vary_odd",
+        "expected": 4
+      }
+    }
+  },
+  "S03": {
+    "device": "CPU",
+    "ranks": 1,
+    "driver": "cpu.py",
+    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
+    "runs": {
+      "cross": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "1e3034b3560027eaad371fdb39f8f91ca5111bf432f7f434dfa639cbb4c71c32",
+        "tag": "cross_chunks",
+        "expected": 2
+      },
+      "same": {
+        "steps": 3,
+        "line": 3,
+        "first_error": "",
+        "source_sha256": "1e3034b3560027eaad371fdb39f8f91ca5111bf432f7f434dfa639cbb4c71c32",
+        "tag": "two_chunks",
+        "expected": 3
+      }
+    }
+  },
+  "S06": {
+    "device": "CPU",
+    "ranks": 1,
+    "driver": "cpu.py",
+    "version": "b25986f5 附近的模型 Adapter 探针，调用当时的私有方法",
+    "runs": {
+      "no_mark": {
+        "steps": 1,
+        "line": 3,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "no_mark",
+        "expected": 2
+      },
+      "no_geometry": {
+        "steps": 1,
+        "line": 3,
+        "first_error": "graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [2]); misaligned boundaries: [15]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "no_geometry",
+        "expected": 2
+      },
+      "mark_only_vary": {
+        "steps": 1,
+        "line": 3,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "mark_only_vary",
+        "expected": 2
+      },
+      "mark_plus_ids": {
+        "steps": 1,
+        "line": 3,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "mark_plus_ids",
+        "expected": 2
+      },
+      "baseline": {
+        "steps": 5,
+        "line": 6,
+        "first_error": "",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "baseline",
+        "expected": 5
+      },
+      "mark_only": {
+        "steps": 5,
+        "line": 6,
+        "first_error": "",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "mark_only",
+        "expected": 5
+      },
+      "mark_global": {
+        "steps": 4,
+        "line": 5,
+        "first_error": "",
+        "source_sha256": "9d3860a6a3d18de25a498d33bdf60d1ae1b86c9715b93bc66f5123e13cbeabd5",
+        "tag": "mark_global",
+        "expected": 4
+      }
+    }
+  },
+  "S07": {
+    "device": "CPU",
+    "ranks": 1,
+    "driver": "cpu.py",
+    "version": "前三组为选择性动态及静态负对照，tiny 为初始基线，未单独定位",
+    "runs": {
+      "vary_ids": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "e29856869e7382cf36cadb942be014c49b840a57916d4f43980d2766c52d16b8",
+        "tag": "vary_ids",
+        "expected": 3
+      },
+      "vary_fix": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "e29856869e7382cf36cadb942be014c49b840a57916d4f43980d2766c52d16b8",
+        "tag": "vary_fix",
+        "expected": 3
+      },
+      "vary_static": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input rank, dtype, device, layout, requires_grad, tensor type, tensor flags, shape/stride or Python constant changed",
+        "source_sha256": "e29856869e7382cf36cadb942be014c49b840a57916d4f43980d2766c52d16b8",
+        "tag": "vary_static",
+        "expected": 3
+      },
+      "tiny": {
+        "steps": 1,
+        "line": 2,
+        "first_error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.",
+        "source_sha256": "41193d403dd6f37a8fbf5cf7aa1a34e1a1d1d4587cc346a68cdab73a5ddd85b3",
+        "tag": "tiny_to_long",
+        "expected": 3
+      }
+    }
+  }
+}

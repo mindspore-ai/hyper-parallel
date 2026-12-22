@@ -1,0 +1,13 @@
+tag: mark_only_vary
+ratio: 2
+k: 8
+mode: graph
+online: false
+bounds:
+- - 0
+  - 64
+- - 0
+  - 17
+  - 80
+kl: 0.001
+probe: true

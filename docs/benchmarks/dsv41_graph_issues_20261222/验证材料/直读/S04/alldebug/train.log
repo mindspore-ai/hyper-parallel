@@ -1,0 +1,34 @@
+L00817  configured dims None
+L00818  step=1 bounds=[0, 128] rank=1
+L00839  configured dims None
+L00840  step=1 bounds=[0, 128] rank=0
+L00869  CAPTURE_DONE
+L00889  CAPTURE_DONE
+L00914  2026-12-21 04:03:46,284 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 01:06] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.8864 memory/device_max_reserved_gb=2.00195 performance/step_time=33.4482 performance/tokens_per_second=7.65364 training/foundation_loss=12.1264 training/grad_norm=13.625 training/lr=0.0001 training/router_aux_loss=1.07317 training/total_loss=12.1264
+L00915  RESULT step=1 loss=12.126367568969727 norm=13.625
+L00916  configured dims None
+L00917  step=2 bounds=[0, 46, 96] rank=0
+L00918  configured dims None
+L00919  step=2 bounds=[0, 46, 96] rank=1
+L00922  VIOLATED L['t0'].stride()[0] == L['t0'].size()[1]
+L00923  VIOLATED L['t1'].stride()[0] == L['t1'].size()[1]
+L00924  VIOLATED L['t2'].stride()[0] == L['t0'].size()[1]
+L00925  VIOLATED L['t3'].stride()[0] == L['t0'].size()[1]
+L00928  VIOLATED L['t0'].stride()[0] == L['t0'].size()[1]
+L00929  VIOLATED L['t1'].stride()[0] == L['t1'].size()[1]
+L00930  VIOLATED L['t2'].stride()[0] == L['t0'].size()[1]
+L00931  VIOLATED L['t3'].stride()[0] == L['t0'].size()[1]
+L00932  VIOLATED L['t11'].stride()[0] == L['t11'].size()[1]
+L00933  VIOLATED L['t11'].stride()[0] == L['t11'].size()[1]
+L00939  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L00942  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L00945  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L00947  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L00950  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L00953  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L00956  [rank0]:   File "hyper_parallel/trainer/base.py", line 1214, in forward_backward_step
+L00959  [rank0]:   File "hyper_parallel/compile/compiler.py", line 709, in forward_backward
+L00962  [rank0]:   File "hyper_parallel/compile/compiler.py", line 2140, in _run_graph
+L00965  [rank0]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 875, in run_traced_graph
+L00967  [rank0]:   File "hyper_parallel/compile/tracer/dynamic_shapes.py", line 247, in validate
+L00969  [rank0]: ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.

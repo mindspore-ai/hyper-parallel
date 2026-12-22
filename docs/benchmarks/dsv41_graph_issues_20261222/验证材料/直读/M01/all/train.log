@@ -1,0 +1,25 @@
+L00981  configured dims None
+L00982  step=1 bounds=[0, 128] rank=2
+L00983  configured dims None
+L00984  step=1 bounds=[0, 128] rank=3
+L01020  configured dims None
+L01021  step=1 bounds=[0, 128] rank=0
+L01022  configured dims None
+L01023  step=1 bounds=[0, 128] rank=1
+L01143  [rank2]: RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)
+L01149  [rank2]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L01256  [rank3]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L01275  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L01278  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L01281  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L01283  [rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L01286  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L01289  [rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L01292  [rank1]:   File "hyper_parallel/trainer/base.py", line 1214, in forward_backward_step
+L01295  [rank1]:   File "hyper_parallel/compile/compiler.py", line 692, in forward_backward
+L01297  [rank1]:   File "hyper_parallel/compile/compiler.py", line 458, in compile
+L01302  [rank1]:   File "hyper_parallel/compile/compiler.py", line 518, in _compile
+L01305  [rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 729, in trace_model_graph
+L01336  [rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 562, in _fwd_bwd_fn
+L01363  [rank1]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L01471  [rank0]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)

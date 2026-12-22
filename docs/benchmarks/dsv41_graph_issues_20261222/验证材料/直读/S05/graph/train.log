@@ -1,0 +1,28 @@
+L00945  configured dims {'model_inputs.input_ids': [1], 'model_inputs.position_ids': [1], 'labels': [1]}
+L00946  step=1 bounds=[0, 128] rank=1
+L00948  MARKS 1 ['((1, 128), None)', '((1, 128), None)', '((1, 128), None)', '((1, 128), None)', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((64,), {0})']
+L00971  configured dims {'model_inputs.input_ids': [1], 'model_inputs.position_ids': [1], 'labels': [1]}
+L00972  step=1 bounds=[0, 128] rank=0
+L00974  MARKS 0 ['((1, 128), None)', '((1, 128), None)', '((1, 128), None)', '((1, 128), None)', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((1, 128), {1})', '((64,), {0})']
+L01005  CAPTURE_DONE
+L01025  CAPTURE_DONE
+L01053  2026-12-21 08:37:56,300 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:48] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.86717 memory/device_max_reserved_gb=2.0332 performance/step_time=24.3895 performance/tokens_per_second=10.4963 training/foundation_loss=12.0066 training/grad_norm=10.8009 training/lr=0.0001 training/router_aux_loss=1.07034 training/total_loss=12.0066
+L01054  RESULT step=1 loss=12.006633758544922 norm=10.800860404968262
+L01055  configured dims {'model_inputs.input_ids': [1], 'model_inputs.position_ids': [1], 'labels': [1]}
+L01056  step=2 bounds=[0, 96] rank=0
+L01058  MARKS 0 ['((1, 96), None)', '((1, 96), None)', '((1, 96), None)', '((1, 96), None)', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((48,), {0})']
+L01064  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L01067  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L01070  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L01072  [rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L01075  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L01078  [rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L01081  [rank0]:   File "hyper_parallel/trainer/base.py", line 1209, in forward_backward_step
+L01084  [rank0]:   File "hyper_parallel/compile/compiler.py", line 709, in forward_backward
+L01087  [rank0]:   File "hyper_parallel/compile/compiler.py", line 2140, in _run_graph
+L01090  [rank0]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 875, in run_traced_graph
+L01092  [rank0]:   File "hyper_parallel/compile/tracer/dynamic_shapes.py", line 241, in validate
+L01094  [rank0]: ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph.
+L01095  configured dims {'model_inputs.input_ids': [1], 'model_inputs.position_ids': [1], 'labels': [1]}
+L01096  step=2 bounds=[0, 96] rank=1
+L01098  MARKS 1 ['((1, 96), None)', '((1, 96), None)', '((1, 96), None)', '((1, 96), None)', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((1, 96), {1})', '((48,), {0})']

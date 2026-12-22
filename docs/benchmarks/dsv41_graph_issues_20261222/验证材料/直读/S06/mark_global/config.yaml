@@ -1,0 +1,19 @@
+tag: mark_global
+ratio: 2
+k: 8
+mode: all
+online: false
+bounds:
+- - 0
+  - 64
+- - 0
+  - 17
+  - 80
+- - 0
+  - 19
+  - 48
+- - 0
+  - 15
+  - 64
+kl: 0.001
+probe: true

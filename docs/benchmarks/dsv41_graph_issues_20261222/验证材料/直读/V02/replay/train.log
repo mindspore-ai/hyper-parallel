@@ -1,0 +1,41 @@
+L01104  configured dims None
+L01105  step=1 bounds=[0, 220, 234, 244, 413, 434, 512] rank=2
+L01108  configured dims None
+L01109  step=1 bounds=[0, 220, 234, 244, 413, 434, 512] rank=3
+L01114  MARKS 2 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((255,), None)']
+L01124  MARKS 3 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((255,), None)']
+L01156  configured dims None
+L01157  step=1 bounds=[0, 105, 193, 199, 310, 396, 492, 507, 512] rank=0
+L01160  configured dims None
+L01161  step=1 bounds=[0, 105, 193, 199, 310, 396, 492, 507, 512] rank=1
+L01166  MARKS 0 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((254,), None)']
+L01175  MARKS 1 ['((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((1, 512), None)', '((254,), None)']
+L01219  CAPTURE_DONE
+L01237  CAPTURE_DONE
+L01272  CAPTURE_DONE
+L01273  CAPTURE_DONE
+L01313  2026-12-21 12:35:59,726 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 04:38] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=1024 data/step_samples=2 data/step_tokens=1024 memory/device_max_allocated_gb=1.02043 memory/device_max_reserved_gb=1.42383 performance/step_time=139.037 performance/tokens_per_second=7.36493 training/foundation_loss=11.972 training/grad_norm=6.52129 training/lr=0.0001 training/router_aux_loss=1.02731 training/total_loss=11.972
+L01314  RESULT step=1 loss=11.972027778625488 norm=6.521289825439453
+L01319  step=2 bounds=[0, 12, 182, 324, 384] rank=3step=2 bounds=[0, 12, 182, 324, 384] rank=2
+L01325  MARKS 2 ['((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((192,), None)']
+L01326  MARKS 3 ['((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((192,), None)']
+L01331  step=2 bounds=[0, 62, 73, 83, 165, 201, 217, 384] rank=1
+L01332  step=2 bounds=[0, 62, 73, 83, 165, 201, 217, 384] rank=0
+L01335  MARKS 1 ['((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((191,), None)']
+L01338  MARKS 0 ['((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((1, 384), None)', '((191,), None)']
+L01339  2026-12-21 12:36:00,816 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 01:10] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=1792 data/step_samples=2 data/step_tokens=768 memory/device_max_allocated_gb=1.32872 memory/device_max_reserved_gb=1.75977 performance/step_time=0.906723 performance/tokens_per_second=847.006 training/foundation_loss=11.8671 training/grad_norm=7.12825 training/lr=0.0001 training/router_aux_loss=1.03847 training/total_loss=11.8671
+L01340  RESULT step=2 loss=11.867113749186197 norm=7.128245830535889
+L01343  configured dims None
+L01344  configured dims None
+L01345  step=3 bounds=[0, 123, 438, 448] rank=3
+L01346  step=3 bounds=[0, 123, 438, 448] rank=2
+L01349  MARKS 3 ['((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((223,), None)']
+L01352  MARKS 2 ['((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((223,), None)']
+L01355  configured dims None
+L01356  step=3 bounds=[0, 24, 72, 136, 147, 284, 447, 448] rank=0
+L01357  configured dims None
+L01358  step=3 bounds=[0, 24, 72, 136, 147, 284, 447, 448] rank=1
+L01361  MARKS 0 ['((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((222,), None)']
+L01364  MARKS 1 ['((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((1, 448), None)', '((222,), None)']
+L01365  2026-12-21 12:36:01,917 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=2688 data/step_samples=2 data/step_tokens=896 memory/device_max_allocated_gb=1.32918 memory/device_max_reserved_gb=1.7793 performance/step_time=0.921508 performance/tokens_per_second=972.319 training/foundation_loss=11.8253 training/grad_norm=6.489 training/lr=0.0001 training/router_aux_loss=1.02903 training/total_loss=11.8253
+L01366  RESULT step=3 loss=11.825326102120536 norm=6.488999366760254

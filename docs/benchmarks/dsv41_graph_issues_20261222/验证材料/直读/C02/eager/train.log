@@ -1,0 +1,12 @@
+L00854  step=1 bounds=[0, 128] rank=1
+L00855  step=1 bounds=[0, 128] rank=0
+L00895  2026-12-21 03:56:42,772 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 01:08] | step=1 epoch=0 data/consumed_samples=1 data/consumed_tokens=128 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=3.24665 memory/device_max_reserved_gb=3.34375 performance/step_time=33.8029 performance/tokens_per_second=3.78666 training/foundation_loss=11.9492 training/grad_norm=19.5 training/lr=0.0001 training/router_aux_loss=1.0703 training/total_loss=11.9492
+L00896  RESULT step=1 loss=11.949195861816406 norm=19.5
+L00897  step=2 bounds=[0, 62, 128] rank=0
+L00898  step=2 bounds=[0, 62, 128] rank=1
+L00899  2026-12-21 03:56:45,328 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:18] | step=2 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=3.64562 memory/device_max_reserved_gb=3.93164 performance/step_time=1.95495 performance/tokens_per_second=65.4749 training/foundation_loss=12.0234 training/grad_norm=16.875 training/lr=0.0001 training/router_aux_loss=1.06844 training/total_loss=12.0234
+L00900  RESULT step=2 loss=12.023380279541016 norm=16.875
+L00901  step=3 bounds=[0, 30, 64, 66, 128] rank=0
+L00902  step=3 bounds=[0, 30, 64, 66, 128] rank=1
+L00903  2026-12-21 03:56:47,472 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=3 data/consumed_tokens=384 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=3.64562 memory/device_max_reserved_gb=3.93164 performance/step_time=1.55232 performance/tokens_per_second=82.4574 training/foundation_loss=11.9313 training/grad_norm=20.125 training/lr=0.0001 training/router_aux_loss=1.05889 training/total_loss=11.9313
+L00904  RESULT step=3 loss=11.931275367736816 norm=20.125

@@ -1,0 +1,2 @@
+{"case": "vary_fix", "mode": "graph", "step": 1, "length": 64, "docs": 1, "loss": 0.0, "grad": 0.0, "norm": 0.0, "weight": 0.0}
+{"case": "vary_fix", "mode": "graph", "step": 2, "length": 80, "docs": 2, "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}

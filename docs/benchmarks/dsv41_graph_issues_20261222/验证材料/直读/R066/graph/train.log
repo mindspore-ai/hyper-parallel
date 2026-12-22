@@ -1,0 +1,23 @@
+L01167  [default6]:OBS rank=6 step=1 boundaries=40 odd=[] extra=False sha256=fe6d27bcf1fd746e8f140402ea622bcd1a3647a43782c8fd3c8c1144acdc9ff1
+L01194  [default2]:OBS rank=2 step=1 boundaries=41 odd=[] extra=False sha256=5b2158c2a2fc9d6bbfaa179d33de538d06e6582c265572f12af43fb3d545889f
+L01212  [default4]:OBS rank=4 step=1 boundaries=47 odd=[] extra=False sha256=4fd48dbe323ed446d13dac93777c9ce8ee2ab99e4e45faf6b23c1d3a583db7ee
+L01240  [default0]:OBS rank=0 step=1 boundaries=53 odd=[] extra=False sha256=19ef281bd23821cecaabff863f7d3a4faf3e63429683afa6af8ee1e6a9158d0f
+L01425  [default5]:[rank5]: NotImplementedError: fused DSA operators require Python document segments, not graph packing inputs
+L02296  [default1]:[rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L02299  [default1]:[rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L02302  [default1]:[rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L02307  [default1]:[rank1]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L02310  [default1]:[rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L02316  [default1]:[rank1]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L02319  [default1]:[rank1]:   File "hyper_parallel/trainer/base.py", line 1163, in forward_backward_step
+L02322  [default1]:[rank1]:   File "hyper_parallel/compile/compiler.py", line 522, in forward_backward
+L02327  [default1]:[rank1]:   File "hyper_parallel/compile/compiler.py", line 421, in compile
+L02330  [default1]:[rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 724, in trace_model_graph
+L02361  [default1]:[rank1]:   File "hyper_parallel/compile/tracer/graph_tracer.py", line 549, in _fwd_bwd_fn
+L02364  [default1]:[rank1]:   File "hyper_parallel/trainer/base.py", line 857, in _graph_train_fn
+L02385  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1325, in forward
+L02412  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1199, in forward
+L02415  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 1096, in _run_decoder_layers
+L02439  [default1]:[rank1]:   File "hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py", line 690, in _v41_decoder_layer_forward
+L02460  [default1]:[rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 776, in forward
+L02463  [default1]:[rank1]:   File "hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py", line 500, in prepare_document_inputs

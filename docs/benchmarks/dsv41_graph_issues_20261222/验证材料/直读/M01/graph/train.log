@@ -1,0 +1,34 @@
+L00976  configured dims {}
+L00982  step=1 bounds=[0, 128] rank=2
+L00983  configured dims {}
+L00984  step=1 bounds=[0, 128] rank=3
+L01018  configured dims {}
+L01020  step=1 bounds=[0, 128] rank=0
+L01021  configured dims {}
+L01022  step=1 bounds=[0, 128] rank=1
+L01088  CAPTURE_DONE
+L01106  CAPTURE_DONE
+L01109  CAPTURE_DONE
+L01130  CAPTURE_DONE
+L01167  2026-12-21 03:58:37,970 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:43] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=0.963102 memory/device_max_reserved_gb=1.16016 performance/step_time=21.9837 performance/tokens_per_second=11.645 training/foundation_loss=11.8955 training/grad_norm=13.5 training/lr=0.0001 training/router_aux_loss=1.06616 training/total_loss=11.8955
+L01168  RESULT step=1 loss=11.895500183105469 norm=13.5
+L01169  configured dims {}
+L01170  configured dims {}
+L01171  step=2 bounds=[0, 88, 116, 126, 128] rank=0
+L01172  step=2 bounds=[0, 88, 116, 126, 128] rank=1
+L01173  configured dims {}
+L01174  configured dims {}
+L01175  step=2 bounds=[0, 4, 124, 128] rank=2
+L01176  step=2 bounds=[0, 4, 124, 128] rank=3
+L01177  2026-12-21 03:58:38,934 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:11] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=502 data/step_samples=2 data/step_tokens=246 memory/device_max_allocated_gb=1.32605 memory/device_max_reserved_gb=1.62891 performance/step_time=0.801921 performance/tokens_per_second=306.763 training/foundation_loss=12.108 training/grad_norm=13.0625 training/lr=0.0001 training/router_aux_loss=1.04481 training/total_loss=12.108
+L01178  RESULT step=2 loss=12.108025279471544 norm=13.0625
+L01179  configured dims {}
+L01180  configured dims {}
+L01181  step=3 bounds=[0, 128] rank=0
+L01182  step=3 bounds=[0, 128] rank=1
+L01183  configured dims {}
+L01184  configured dims {}
+L01185  step=3 bounds=[0, 128] rank=2
+L01186  step=3 bounds=[0, 128] rank=3
+L01187  2026-12-21 03:58:39,785 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=758 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.32605 memory/device_max_reserved_gb=1.62891 performance/step_time=0.686501 performance/tokens_per_second=372.906 training/foundation_loss=12.0588 training/grad_norm=14.5625 training/lr=0.0001 training/router_aux_loss=1.06665 training/total_loss=12.0588
+L01188  RESULT step=3 loss=12.058778762817383 norm=14.5625

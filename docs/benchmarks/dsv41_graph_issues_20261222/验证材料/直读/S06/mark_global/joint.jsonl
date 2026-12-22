@@ -1,0 +1,5 @@
+{"setup": "mark_global", "ratios": [2], "dynamic": true, "dims": null}
+{"case": "mark_global", "mode": "all", "step": 1, "length": 64, "docs": 1, "slots": {"2": 32}, "marked": [6], "symbolic": ["torch.Size([1, s13, 16])", "torch.Size([1, s13])", "torch.Size([1, s13])", "torch.Size([1, s60])", "torch.Size([1, s5])", "torch.Size([1, s13])", "torch.Size([s63])"], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "mark_global", "mode": "all", "step": 2, "length": 80, "docs": 2, "slots": {"2": 39}, "marked": [6], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "mark_global", "mode": "all", "step": 3, "length": 48, "docs": 2, "slots": {"2": 23}, "marked": [6], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "mark_global", "mode": "all", "step": 4, "length": 64, "docs": 2, "slots": {"2": 31}, "marked": [6], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}

@@ -1,0 +1,13 @@
+L01199  [default6]:OBS rank=6 step=1 boundaries=42 odd=[257, 441, 571, 597, 641, 657, 971, 1193] extra=False sha256=1d3f4889486c3c71123fe9c4b0e315f3edf02247535e138c9ff625b4b13a5b9c
+L01233  [default7]:[rank7]: ValueError: graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [1, 2]); misaligned boundaries: [257, 441, 571, 597, 641, 657, 971, 1193]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy
+L01269  [default0]:OBS rank=0 step=1 boundaries=52 odd=[37, 59, 405, 477, 703, 857, 883, 889] extra=False sha256=30a853e619b38cec1a69864a4b2d4e40c578165ad312de4a587c3c65b90e050e
+L01281  [default0]:[rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 78, in _run
+L01284  [default0]:[rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 423, in train
+L01287  [default0]:[rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 380, in _train_epoch
+L01292  [default0]:[rank0]:   File "hyper_parallel/trainer/runtime/worker_recovery.py", line 101, in _run_step
+L01295  [default0]:[rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 333, in train_step
+L01301  [default0]:[rank0]:   File "hyper_parallel/trainer/text_trainer.py", line 296, in forward_backward_step
+L01304  [default0]:[rank0]:   File "hyper_parallel/trainer/base.py", line 1154, in forward_backward_step
+L01307  [default0]:[rank0]:   File "hyper_parallel/models/deepseek_v41/adapter/data/runtime.py", line 119, in prepare_graph_inputs
+L01356  [default4]:OBS rank=4 step=1 boundaries=47 odd=[25, 251, 599, 815, 975, 1097, 1355, 1463] extra=False sha256=8d8b60222975f7c494eb3743d575a3f4491e19afb1ee2f620dd6d845eeb1ce10
+L01423  [default2]:OBS rank=2 step=1 boundaries=39 odd=[13, 185, 773, 959, 1279, 1475, 1681, 1737] extra=False sha256=254a911a229908a989c48672da599b58636e865286ce92a8d2a58444ae310270

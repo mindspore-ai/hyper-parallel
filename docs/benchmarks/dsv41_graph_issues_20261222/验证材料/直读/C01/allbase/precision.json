@@ -1,0 +1,23 @@
+{
+  "exit": 1,
+  "world": 2,
+  "capture_count": 0,
+  "first_error": "TypeError: unhashable type: non-nested SymInt",
+  "eager_loss": [
+    12.172911643981934,
+    12.07588005065918,
+    12.056663513183594
+  ],
+  "eager_grad_norm": [
+    19.0,
+    17.25,
+    20.875
+  ],
+  "matched_batches": 2,
+  "batch_mismatches": 0,
+  "loss_max_abs": null,
+  "grad_norm_max_abs": null,
+  "expected_signatures": 0,
+  "signature_differences": {},
+  "eager_zero_vs_graph_none": 0
+}

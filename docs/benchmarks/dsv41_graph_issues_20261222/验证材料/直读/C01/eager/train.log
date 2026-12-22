@@ -1,0 +1,12 @@
+L00864  step=1 bounds=[0, 128] rank=1
+L00865  step=1 bounds=[0, 128] rank=0
+L00905  2026-12-21 03:59:16,006 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:14] | step=1 epoch=0 data/consumed_samples=1 data/consumed_tokens=128 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=2.44648 memory/device_max_reserved_gb=2.80273 performance/step_time=6.64313 performance/tokens_per_second=19.268 training/foundation_loss=12.1729 training/grad_norm=19 training/lr=0.0001 training/router_aux_loss=1.07962 training/total_loss=12.1729
+L00910  RESULT step=1 loss=12.172911643981934 norm=19.0
+L00911  step=2 bounds=[0, 62, 128] rank=0
+L00912  step=2 bounds=[0, 62, 128] rank=1
+L00913  2026-12-21 03:59:17,284 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:04] | step=2 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=3.17224 memory/device_max_reserved_gb=3.48633 performance/step_time=0.96199 performance/tokens_per_second=133.057 training/foundation_loss=12.0759 training/grad_norm=17.25 training/lr=0.0001 training/router_aux_loss=1.06255 training/total_loss=12.0759
+L00914  RESULT step=2 loss=12.07588005065918 norm=17.25
+L00915  step=3 bounds=[0, 30, 64, 66, 128] rank=0
+L00916  step=3 bounds=[0, 30, 64, 66, 128] rank=1
+L00917  2026-12-21 03:59:18,540 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=3 data/consumed_tokens=384 data/step_samples=1 data/step_tokens=128 memory/device_max_allocated_gb=3.17224 memory/device_max_reserved_gb=3.48633 performance/step_time=0.947681 performance/tokens_per_second=135.067 training/foundation_loss=12.0567 training/grad_norm=20.875 training/lr=0.0001 training/router_aux_loss=1.05254 training/total_loss=12.0567
+L00918  RESULT step=3 loss=12.056663513183594 norm=20.875

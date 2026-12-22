@@ -1,0 +1,6 @@
+{"setup": "baseline", "ratios": [2], "dynamic": true, "dims": {"model_inputs.packed_seq_params.graph_block_starts.2": [0]}}
+{"case": "baseline", "mode": "graph", "step": 1, "length": 64, "docs": 1, "slots": {"2": 32}, "marked": [], "symbolic": ["torch.Size([1, 64, 16])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([1, 64])", "torch.Size([s63])"], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "baseline", "mode": "graph", "step": 2, "length": 64, "docs": 2, "slots": {"2": 31}, "marked": [], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "baseline", "mode": "graph", "step": 3, "length": 64, "docs": 64, "slots": {"2": 2}, "marked": [], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "baseline", "mode": "graph", "step": 4, "length": 64, "docs": 63, "slots": {"2": 2}, "marked": [], "loss": 0.0, "grad": 1.862645149230957e-09, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}
+{"case": "baseline", "mode": "graph", "step": 5, "length": 64, "docs": 1, "slots": {"2": 32}, "marked": [], "loss": 0.0, "grad": 0.0, "grad_presence_diff": 0, "norm": 0.0, "weight": 0.0}

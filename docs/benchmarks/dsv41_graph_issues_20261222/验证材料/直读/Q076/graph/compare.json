@@ -1,0 +1,1306 @@
+[
+  {
+    "rank": 0,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 24
+  },
+  {
+    "rank": 0,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 0,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 74,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 74,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 49,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 0,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 19
+  },
+  {
+    "rank": 0,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 0,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 18
+  },
+  {
+    "rank": 0,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 0,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 1,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 24
+  },
+  {
+    "rank": 1,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 1,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 74,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 74,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 1,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 19
+  },
+  {
+    "rank": 1,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 1,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 18
+  },
+  {
+    "rank": 1,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 1,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 2,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 18
+  },
+  {
+    "rank": 2,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 2,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 2,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 32
+  },
+  {
+    "rank": 2,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 2,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 22
+  },
+  {
+    "rank": 2,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 2,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 3,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 18
+  },
+  {
+    "rank": 3,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 3,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 3,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 32
+  },
+  {
+    "rank": 3,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 3,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 22
+  },
+  {
+    "rank": 3,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 73,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 3,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 4,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 23
+  },
+  {
+    "rank": 4,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 4,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 72,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 72,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 4,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 15
+  },
+  {
+    "rank": 4,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 4,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 21
+  },
+  {
+    "rank": 4,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 4,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 5,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 23
+  },
+  {
+    "rank": 5,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 5,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 73,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 73,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.attn_hc.scale"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 47,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 5,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 15
+  },
+  {
+    "rank": 5,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 102,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 5,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 21
+  },
+  {
+    "rank": 5,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 101,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 5,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 6,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 23
+  },
+  {
+    "rank": 6,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 6,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 69,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 69,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 6,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 17
+  },
+  {
+    "rank": 6,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 6,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 19
+  },
+  {
+    "rank": 6,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 6,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 7,
+    "phase": "batch-1",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 23
+  },
+  {
+    "rank": 7,
+    "phase": "initial",
+    "tensors": 106,
+    "different": 0,
+    "examples": []
+  },
+  {
+    "rank": 7,
+    "phase": "grad-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "postclip-1",
+    "tensors": 102,
+    "different": 70,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "weight-1",
+    "tensors": 106,
+    "different": 46,
+    "examples": [
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.fn",
+      "model.layers.0.mlp.experts.down_proj"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "metrics-1",
+    "loss_abs_diff": 0.0,
+    "grad_norm_abs_diff": 0.0
+  },
+  {
+    "rank": 7,
+    "phase": "batch-2",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 17
+  },
+  {
+    "rank": 7,
+    "phase": "grad-2",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "postclip-2",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "weight-2",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "metrics-2",
+    "loss_abs_diff": 0.0006885528564453125,
+    "grad_norm_abs_diff": 0.03125
+  },
+  {
+    "rank": 7,
+    "phase": "batch-3",
+    "matched": true,
+    "shape": [
+      1,
+      4096
+    ],
+    "odd": 19
+  },
+  {
+    "rank": 7,
+    "phase": "grad-3",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "postclip-3",
+    "tensors": 102,
+    "different": 94,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.attn_hc.fn"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "weight-3",
+    "tensors": 106,
+    "different": 72,
+    "examples": [
+      "lm_head.weight",
+      "model.embed_tokens.weight",
+      "model.layers.0.attn_hc.base",
+      "model.layers.0.ffn_hc.base"
+    ]
+  },
+  {
+    "rank": 7,
+    "phase": "metrics-3",
+    "loss_abs_diff": 0.000244140625,
+    "grad_norm_abs_diff": 0.0
+  }
+]

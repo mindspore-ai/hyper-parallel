@@ -1,0 +1,20 @@
+L00817  configured dims None
+L00818  step=1 bounds=[0, 128] rank=1
+L00839  configured dims None
+L00840  step=1 bounds=[0, 128] rank=0
+L00869  CAPTURE_DONE
+L00888  CAPTURE_DONE
+L00914  2026-12-21 04:26:05,883 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 01:07] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=256 data/step_samples=2 data/step_tokens=256 memory/device_max_allocated_gb=1.8864 memory/device_max_reserved_gb=2.00195 performance/step_time=33.6886 performance/tokens_per_second=7.59901 training/foundation_loss=12.1264 training/grad_norm=13.625 training/lr=0.0001 training/router_aux_loss=1.07317 training/total_loss=12.1264
+L00915  RESULT step=1 loss=12.126367568969727 norm=13.625
+L00916  configured dims None
+L00917  step=2 bounds=[0, 46, 96] rank=1
+L00918  configured dims None
+L00919  step=2 bounds=[0, 46, 96] rank=0
+L00920  2026-12-21 04:26:07,260 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:17] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=448 data/step_samples=2 data/step_tokens=192 memory/device_max_allocated_gb=2.61193 memory/device_max_reserved_gb=2.91992 performance/step_time=1.06963 performance/tokens_per_second=179.501 training/foundation_loss=12.0017 training/grad_norm=13.3125 training/lr=0.0001 training/router_aux_loss=1.05289 training/total_loss=12.0017
+L00921  RESULT step=2 loss=12.001742045084635 norm=13.3125
+L00922  configured dims None
+L00923  step=3 bounds=[0, 26, 56, 58, 112] rank=0
+L00924  configured dims None
+L00925  step=3 bounds=[0, 26, 56, 58, 112] rank=1
+L00926  2026-12-21 04:26:08,529 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=672 data/step_samples=2 data/step_tokens=224 memory/device_max_allocated_gb=2.61205 memory/device_max_reserved_gb=2.91992 performance/step_time=0.954089 performance/tokens_per_second=234.779 training/foundation_loss=11.9443 training/grad_norm=11.25 training/lr=0.0001 training/router_aux_loss=1.027 training/total_loss=11.9443
+L00927  RESULT step=3 loss=11.944318498883929 norm=11.25

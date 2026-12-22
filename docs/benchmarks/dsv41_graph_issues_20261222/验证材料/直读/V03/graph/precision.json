@@ -1,0 +1,498 @@
+{
+  "world": 8,
+  "sequence_lengths": [
+    512,
+    512,
+    512
+  ],
+  "steps": [
+    [
+      "1",
+      "11.91473858173077",
+      "5.190818786621094"
+    ],
+    [
+      "2",
+      "11.83120393120393",
+      "5.827563285827637"
+    ],
+    [
+      "3",
+      "11.809499630723781",
+      "5.509690284729004"
+    ]
+  ],
+  "captures": 8,
+  "tensor_checks": 8288,
+  "ranks": {
+    "0": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "1": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "2": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "3": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "4": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "5": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "6": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    },
+    "7": {
+      "initial": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "batch-1": true,
+      "grad-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-1": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-1": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-1": true,
+      "batch-2": true,
+      "grad-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-2": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-2": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-2": true,
+      "batch-3": true,
+      "grad-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "postclip-3": {
+        "total": 102,
+        "diffs": 0,
+        "examples": []
+      },
+      "weight-3": {
+        "total": 106,
+        "diffs": 0,
+        "examples": []
+      },
+      "metrics-3": true
+    }
+  },
+  "dims": [
+    " {}{}",
+    "{}"
+  ],
+  "source": "shape"
+}

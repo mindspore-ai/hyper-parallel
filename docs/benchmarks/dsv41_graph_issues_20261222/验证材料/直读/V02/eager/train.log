@@ -1,0 +1,14 @@
+L01206  step=1 bounds=[0, 220, 234, 244, 413, 434, 512] rank=3step=1 bounds=[0, 105, 193, 199, 310, 396, 492, 507, 512] rank=0step=1 bounds=[0, 220, 234, 244, 413, 434, 512] rank=2
+L01209  step=1 bounds=[0, 105, 193, 199, 310, 396, 492, 507, 512] rank=1
+L01320  2026-12-21 12:28:44,916 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  33%|######6             | 1/3 [ETA 00:18] | step=1 epoch=0 data/consumed_samples=2 data/consumed_tokens=1024 data/step_samples=2 data/step_tokens=1024 memory/device_max_allocated_gb=1.28591 memory/device_max_reserved_gb=1.42383 performance/step_time=8.95087 performance/tokens_per_second=114.402 training/foundation_loss=11.972 training/grad_norm=6.52129 training/lr=0.0001 training/router_aux_loss=1.02731 training/total_loss=11.972
+L01321  RESULT step=1 loss=11.972027778625488 norm=6.521289825439453
+L01326  step=2 bounds=[0, 62, 73, 83, 165, 201, 217, 384] rank=1step=2 bounds=[0, 12, 182, 324, 384] rank=2
+L01328  step=2 bounds=[0, 12, 182, 324, 384] rank=3
+L01329  step=2 bounds=[0, 62, 73, 83, 165, 201, 217, 384] rank=0
+L01330  2026-12-21 12:28:45,900 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training:  67%|#############3      | 2/3 [ETA 00:05] | step=2 epoch=0 data/consumed_samples=4 data/consumed_tokens=1792 data/step_samples=2 data/step_tokens=768 memory/device_max_allocated_gb=1.5895 memory/device_max_reserved_gb=1.85938 performance/step_time=0.816082 performance/tokens_per_second=941.082 training/foundation_loss=11.8671 training/grad_norm=7.12825 training/lr=0.0001 training/router_aux_loss=1.03847 training/total_loss=11.8671
+L01331  RESULT step=2 loss=11.867113749186197 norm=7.128245830535889
+L01334  step=3 bounds=[0, 123, 438, 448] rank=3step=3 bounds=[0, 123, 438, 448] rank=2
+L01338  step=3 bounds=[0, 24, 72, 136, 147, 284, 447, 448] rank=1
+L01339  step=3 bounds=[0, 24, 72, 136, 147, 284, 447, 448] rank=0
+L01340  2026-12-21 12:28:47,208 [INFO] hyper_parallel.trainer.callbacks.logging_callback: Training: 100%|####################| 3/3 [ETA 00:00] | step=3 epoch=0 data/consumed_samples=6 data/consumed_tokens=2688 data/step_samples=2 data/step_tokens=896 memory/device_max_allocated_gb=1.58998 memory/device_max_reserved_gb=1.97656 performance/step_time=1.14454 performance/tokens_per_second=782.849 training/foundation_loss=11.8253 training/grad_norm=6.489 training/lr=0.0001 training/router_aux_loss=1.02903 training/total_loss=11.8253
+L01341  RESULT step=3 loss=11.825326102120536 norm=6.488999366760254
