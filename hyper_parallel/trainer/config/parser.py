@@ -27,6 +27,7 @@ from typing import Sequence
 
 import yaml
 
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.resolver import (
     ConfigResolutionError,
     replace_override_path,
@@ -83,6 +84,11 @@ def _apply_typed_overrides(
 ) -> TrainerConfig:
     """Parse CLI override values and apply them to the resolved configuration."""
     config_with_overrides = config
+    # ``dry_run`` is collected and applied once, after the other overrides, so
+    # ``--dry_run.world_size=N --dry_run.rank_id=3`` does not depend on token
+    # order and the block is validated once with all overrides in place.
+    dry_run_fields: dict[str, object] = {}
+    dry_run_source = ""
     for dot_path, raw_value in _parse_override_tokens(overrides):
         try:
             parsed_value = yaml.safe_load(raw_value)
@@ -91,6 +97,20 @@ def _apply_typed_overrides(
                 f"CLI.{dot_path}", f"invalid YAML value {raw_value!r}: {exc}"
             ) from exc
         parts = dot_path.split(".")
+        if parts[0] == "dry_run" and len(parts) > 1:
+            # ``--dry_run.rank_id=N`` on a recipe without a ``dry_run`` block:
+            # one recipe file serves real runs and simulated runs. Every other
+            # unset optional section keeps failing with "component was not
+            # selected by the YAML".
+            if len(parts) != 2 or parts[1] not in ("level", "rank_id", "world_size"):
+                raise ConfigResolutionError(
+                    f"CLI.{dot_path}",
+                    f"unknown dry_run field {'.'.join(parts[1:])!r}: the block has "
+                    "only level, rank_id and world_size",
+                )
+            dry_run_fields[parts[1]] = parsed_value
+            dry_run_source = dot_path
+            continue
         if len(parts) == 2 and parts[0] == "ops":
             selections = {**config_with_overrides.ops, parts[1]: parsed_value}
             try:
@@ -99,6 +119,29 @@ def _apply_typed_overrides(
                 raise ConfigResolutionError(f"CLI.{dot_path}", str(exc)) from exc
         else:
             config_with_overrides = replace_override_path(config_with_overrides, parts, parsed_value, path="")
+
+    if not dry_run_fields:
+        return config_with_overrides
+    existing = config_with_overrides.dry_run
+    if existing is None:
+        merged_fields = dict(dry_run_fields)
+    else:
+        # Merge the block's existing values with every CLI override first and
+        # construct once: rebuilding per token would validate intermediate
+        # states (e.g. new rank_id against old world_size) and make the result
+        # depend on token order.
+        merged_fields = {
+            "level": existing.level,
+            "rank_id": existing.rank_id,
+            "world_size": existing.world_size,
+        }
+        merged_fields.update(dry_run_fields)
+    try:
+        config_with_overrides = replace(
+            config_with_overrides, dry_run=DryRunConfig(**merged_fields)
+        )
+    except ValueError as exc:
+        raise ConfigResolutionError(f"CLI.{dry_run_source}", str(exc)) from exc
     return config_with_overrides
 
 
@@ -156,10 +199,11 @@ def load_training_config(
         cli_overrides: Canonical ``--field=value`` dotted overrides.
 
     Returns:
-        Resolved training configuration, carrying the resolved YAML path for
-        callers that need the source of the configuration (codegen artifact
-        layout, signature).
+        Resolved training configuration, carrying the resolved YAML path and
+        remaining CLI overrides for callers that need the source of the
+        configuration (codegen artifact layout, signature, dry-run dispatch).
     """
     config = _load_training_config(config_file, cli_overrides)
     config._yaml_path = str(Path(config_file).resolve())  # pylint: disable=protected-access
+    setattr(config, "_cli_overrides", list(cli_overrides))
     return config

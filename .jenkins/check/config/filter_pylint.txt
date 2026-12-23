@@ -207,6 +207,12 @@
 # PyTorch has no public shutdown for a retained persistent DataLoader iterator.
 "hyper-parallel/hyper_parallel/data/distributed/metadata.py"             "protected-access"
 
+# The dry-run patches wrap existing module helpers, including private walk helpers.
+"hyper-parallel/hyper_parallel/tools/dryrun/runtime_patches.py"         "protected-access"
+
+# scripts/train_lm.py forwards the resolved recipe path to the codegen sidecar.
+"hyper-parallel/scripts/train_lm.py"                                     "protected-access"
+
 # Dry-run package __init__ uses PEP 562 __getattr__ lazy exports so importing
 # hyper_parallel.tools.dryrun does not eagerly load runner/torch submodules.
 "hyper-parallel/hyper_parallel/tools/dryrun/__init__.py"                 "undefined-all-variable"
@@ -236,6 +242,10 @@
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_param.py"           "missing-public-docstring"
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_state.py"           "missing-public-type-hints"
 "hyper-parallel/hyper_parallel/core/fully_shard/param_group.py"          "missing-public-docstring"
+
+# fake_backend verifies the bound fake backend through c10d's default group and
+# the process group's backend accessor; torch exposes no public getters for them.
+"hyper-parallel/hyper_parallel/distributed/fake_backend.py"              "protected-access"
 
 # 29. Qwen3-Omni family gate filters
 # clip_grad: torch exposes no public accessor for a process group's default

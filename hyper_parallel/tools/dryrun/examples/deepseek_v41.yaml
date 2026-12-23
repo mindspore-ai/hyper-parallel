@@ -139,7 +139,11 @@ memory:
   enable: true
   save_path: "outputs/dryrun/deepseek_v41"
 dry_run:
+  level: 0
   rank_id: 0
+  # ep_size/vp_size 128 and the dp_shard_size 64 x cp_size 4 shard layout
+  # require at least 128 ranks (the default 8 would fail topology checks).
+  world_size: 128
 
 ops:
   dsa_indexer: native

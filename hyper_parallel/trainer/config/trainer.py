@@ -41,6 +41,7 @@ from hyper_parallel.trainer.config.parallelism import (
 )
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 from hyper_parallel.trainer.config.stress_detect import StressDetectConfig
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.training import (
     DebugConfig,
     MemoryConfig,
@@ -88,7 +89,10 @@ class TrainerConfig:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
-    dry_run: Optional[Any] = None
+    dry_run: Optional[DryRunConfig] = None
+    """Simulation block. ``None`` means a real run; its presence enables the
+    simulation and selects the fake backend. Fields default to level 1, rank 0
+    and world size 8 (see ``hyper_parallel.trainer.config.dry_run``)."""
     magi: Optional[Any] = None
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
@@ -144,9 +148,81 @@ class TrainerConfig:
                 or self.accelerator.encoder_parallel.enabled):
             raise ValueError("MPipe VLM training requires TP1, CP1 and encoder_parallel disabled")
 
+    def _validate_dry_run(self) -> None:
+        """Select the fake backend and run the refusals owned by this level.
+
+        The levels patch different steps, so each level carries its own
+        validation: level 1 only replaces peer-dependent runtime steps and
+        refuses the settings below that need peers; level 0's FakeTensor
+        patches have their own limits and validate themselves inside
+        ``HyperModelsDryRunRunner``. Keeping the level branches explicit means
+        a level never inherits another level's extra checks.
+        """
+        if self.dry_run is None:
+            if self.training.backend == "fake":
+                raise ValueError(
+                    "training.backend='fake' is selected by the dry_run block and "
+                    "must not be set on its own. Add a dry_run block (for example "
+                    "--dry_run.rank_id=<rank>) to simulate one rank, or name a real "
+                    "backend (nccl, hccl or gloo)."
+                )
+            return
+        # Asking for a simulation *is* asking for the fake backend: the block only
+        # says which rank of which world this process is, and a real collective
+        # would immediately contradict it. A recipe names the backend its platform
+        # really uses (hccl on Ascend, nccl on CUDA, gloo on CPU); every one of
+        # them is upgraded in place.
+        if self.training.backend != "fake":
+            self.training.backend = "fake"
+        if not isinstance(self.dry_run, DryRunConfig):
+            # A resolved recipe always carries the typed block; the level-0
+            # runner's legacy config, when constructed directly, has no level
+            # and keeps the runner's own validation.
+            return
+        if self.dry_run.level == 1:
+            self._validate_level_one_dry_run()
+
+    def _validate_level_one_dry_run(self) -> None:
+        """Reject level-1 settings whose patch set cannot supply peer values."""
+        if self.accelerator.pp_size > 1:
+            # A single fake process only stands for one pipeline stage, so a
+            # "successful" run would silently mean stage 0 alone.
+            raise ValueError(
+                "training.backend='fake' supports pp_size == 1 only "
+                f"(got accelerator.pp_size={self.accelerator.pp_size}). "
+                "Pipeline-parallel questions need a real distributed run."
+            )
+        # Both settings ask for peers a dry run does not have: the async persist
+        # child waits for one plan file per rank, and load balancing coordinates
+        # the data pipeline across ranks.
+        for setting, selected, fix in (
+            ("checkpoint.is_async", self.checkpoint.is_async,
+             "set checkpoint.is_async=false"),
+            (
+                "dataloader.load_balance",
+                self.dataloader is not None and self.dataloader.load_balance is not None,
+                "remove dataloader.load_balance",
+            ),
+        ):
+            if selected:
+                raise ValueError(
+                    f"{setting} needs peers that a dry run does not have: {fix}, "
+                    "or remove the dry_run block."
+                )
+        # Loading matches read plans across every rank of the job, and a dry run
+        # is a single process: what it would read back is undefined.
+        if self.checkpoint.restore_from is not None:
+            raise ValueError(
+                "checkpoint.restore_from cannot be used with dry_run: loading "
+                "matches read plans across every rank of the job, and a dry run "
+                "is one process. Remove checkpoint.restore_from to simulate, or "
+                "run for real."
+            )
+
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
         builtin_registry.validate_selections(self.ops)
+        self._validate_dry_run()
         if (
             self.compile.enabled
             and not self.compile.selects_graph_compiler()

@@ -16,12 +16,21 @@
 
 from hyper_parallel.trainer.config.parser import parse_training_args
 from hyper_parallel.trainer.config import TrainerConfig
-from hyper_parallel.trainer.text_trainer import TextTrainer
 
 
 def main() -> None:
     """Build Trainer components and execute the configured training loop."""
     config: TrainerConfig = parse_training_args()
+    if getattr(config, "dry_run", None) is not None:
+        # A dry-run block turns this into a simulation; the same python entry
+        # point serves real, level-0 and level-1 runs so scripts stay one file.
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
+
+        run_dry_run(config)
+        return
+    # Imported after the dry-run branch so the real trainer loads only for real runs.
+    from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
+
     trainer = TextTrainer(config)
     trainer.train()
 

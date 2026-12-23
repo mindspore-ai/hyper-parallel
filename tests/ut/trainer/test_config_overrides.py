@@ -75,6 +75,50 @@ class TestConfigOverrides(unittest.TestCase):
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
             return parse_training_args([str(yaml_path), *overrides])
 
+    def test_dry_run_overrides_merge_before_validating(self) -> None:
+        """Feature: Dry-run CLI override merge. Description: Apply rank/world overrides together.
+        Expectation: Order-independent; no intermediate validation failure.
+        """
+        block = "dry_run:\n  rank_id: 3\n  world_size: 4\n"
+        for tokens in (
+            ("--dry_run.rank_id=5", "--dry_run.world_size=8"),
+            ("--dry_run.world_size=8", "--dry_run.rank_id=5"),
+        ):
+            with self.subTest(tokens=tokens):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    yaml_path = Path(tmpdir) / "train.yaml"
+                    yaml_path.write_text(
+                        _SAMPLE_YAML.format(module=__name__) + block, encoding="utf-8"
+                    )
+                    config = parse_training_args([str(yaml_path), *tokens])
+                self.assertEqual(
+                    (config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size),
+                    (1, 5, 8),
+                )
+                self.assertEqual(config._cli_overrides, list(tokens))
+
+    def test_dry_run_cli_creation_and_returned_overrides(self) -> None:
+        """Feature: Dry-run CLI creation. Description: Options before the recipe path.
+        Expectation: Remaining overrides exclude the recipe positional.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "train.yaml"
+            yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
+            config = parse_training_args([
+                "--memory.enable=true",
+                str(yaml_path),
+                "--dry_run.rank_id=3",
+                "--dry_run.world_size=4",
+            ])
+        self.assertEqual(
+            (config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size),
+            (1, 3, 4),
+        )
+        self.assertEqual(
+            config._cli_overrides,
+            ["--memory.enable=true", "--dry_run.rank_id=3", "--dry_run.world_size=4"],
+        )
+
     def test_worker_recovery_defaults_and_overrides(self) -> None:
         """Resolve the nested recovery switch and Controller endpoint overrides."""
         config = self._parse()

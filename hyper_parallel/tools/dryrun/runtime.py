@@ -97,6 +97,22 @@ class DryRunRuntime:
         return torch.device(simulation_device, getattr(torch, simulation_device).current_device())
 
 
+def resolve_level_zero_target_device() -> str:
+    """Return the target accelerator for a level-0 simulation on this host.
+
+    The unified ``dry_run`` block carries no ``target_device``. Accelerator
+    hosts keep their own type (``cuda`` or ``npu``) instead of the legacy
+    default ``npu`` falling back to CPU on CUDA; a host with neither keeps
+    ``npu`` so :func:`select_simulation_device` takes its CPU FakeTensor path.
+
+    Returns:
+        ``"cuda"``, ``"npu"``, or ``"npu"`` fallback when no accelerator is
+        detected.
+    """
+    device = get_device_type()
+    return device if device in ("cuda", "npu") else "npu"
+
+
 def resolve_target_device(configured_device: Optional[str]) -> str:
     """Resolve the target accelerator type without binding a real device.
 
@@ -247,6 +263,7 @@ __all__ = [
     "fake_process_group",
     "init_fake_process_group",
     "neutralize_device_capability_probes",
+    "resolve_level_zero_target_device",
     "resolve_target_device",
     "select_simulation_device",
     "simulation_runtime_context",

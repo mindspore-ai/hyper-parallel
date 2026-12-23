@@ -35,6 +35,7 @@ __all__ = [
     "DataLoaderConfig",
     "DatasetConfig",
     "DebugConfig",
+    "DryRunConfig",
     "FSDP2Config",
     "MemoryConfig",
     "MonitorConfig",
@@ -58,6 +59,7 @@ __all__ = [
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.data import (
     DataLoaderConfig,
     DatasetConfig,
