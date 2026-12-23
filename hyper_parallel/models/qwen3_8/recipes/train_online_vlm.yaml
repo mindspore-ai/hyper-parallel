@@ -84,9 +84,11 @@ dataset:
     _target_: hyper_parallel.data.omni.omni_transform.AutoProcessorTransform
 
 dataloader:
-  _target_: hyper_parallel.data.batching.OmniPackingLoader
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   collate_fn:
-    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    _target_: hyper_parallel.data.batching.build_collate_fn.OmniCollator
+    alignment_size: 1
+    pad_to_length: null
   get_batch:
     _target_: hyper_parallel.models.qwen3_5_moe.vlm_cp.QwenVLMParallelBatch
     sequence_alignment: 128
