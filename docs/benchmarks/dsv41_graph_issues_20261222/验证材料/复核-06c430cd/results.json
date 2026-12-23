@@ -1,0 +1,856 @@
+{
+  "version": {
+    "date": "2026-12-23",
+    "python": "3.12.10",
+    "torch": "2.14.0+cpu",
+    "torch_npu": "2.14.0.post1",
+    "torch_npu_git": "993a2810f7b766a4ce74f125c6dc9beaf636cf32",
+    "cann": "9.3.0",
+    "current": "06c430cde245eec72bae41c83b10793baf444fb5",
+    "parent": "a4e778dc21143d81ebaa2e9a8b5df7a6b4ad1df0"
+  },
+  "runs": {
+    "cpu": {
+      "cpu-base": [
+        ["SHAPE-1", "FAIL", "shape guard"],
+        ["SHAPE-2", "FAIL", "shape guard"],
+        ["SHAPE-3-same", "FAIL", "shape guard"],
+        ["SHAPE-3", "FAIL", "shape guard"],
+        ["SHAPE-6", "PASS", null],
+        ["SHAPE-7-unmarked", "FAIL", "shape guard"],
+        ["CHECK-1", "FAIL", "shape guard"],
+        ["CHECK-1-fixed", "PASS", null]
+      ],
+      "cpu-current": [
+        ["SHAPE-1", "PASS", null],
+        ["SHAPE-2", "PASS", null],
+        ["SHAPE-3-same", "PASS", null],
+        ["SHAPE-3", "FAIL", "shape guard"],
+        ["SHAPE-6", "PASS", null],
+        ["SHAPE-7-unmarked", "FAIL", "shape guard"],
+        ["CHECK-1", "FAIL", "shape guard"],
+        ["CHECK-1-fixed", "PASS", null]
+      ]
+    },
+    "variable": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [502, 500, 508],
+        [502, 500, 508],
+        [494, 432, 422],
+        [494, 432, 422],
+        [506, 472, 488],
+        [506, 472, 488],
+        [492, 490, 504],
+        [492, 490, 504]
+      ],
+      "marked_token_axes": ["__labels", "input_ids", "labels", "position_ids", "shift_labels"],
+      "paired_steps_by_rank": [3, 3, 3, 3, 3, 3, 3, 3],
+      "rank0_metrics": [
+        [11.910414172757056, 11.910414172757056, 5.125895023345947, 5.125895023345947],
+        [11.82631352567496, 11.82631352567496, 6.046898365020752, 6.046898365020752],
+        [11.804828247389034, 11.804828247389034, 5.717280864715576, 5.717280864715576]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 144,
+        "grad": 2448,
+        "postclip": 2448,
+        "weight": 2544,
+        "metrics": 24
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "eager_steps": 3,
+      "paired_steps_min": 3,
+      "observed": "native Token Permute backward with varying lengths"
+    },
+    "klzero": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0,
+      "decay": 0.01,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128],
+        [128, 128, 128]
+      ],
+      "blocks_by_rank": {
+        "0": [64, 64, 64],
+        "1": [64, 64, 64],
+        "2": [62, 63, 64],
+        "3": [62, 63, 64]
+      },
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [3, 3, 3, 3, 3, 3, 3, 3],
+      "rank0_metrics": [
+        [11.944828033447266, 11.944828033447266, 8.61762809753418, 8.61762809753418],
+        [11.859972953796387, 11.859972953796387, 7.353539943695068, 7.353539943695068],
+        [11.827051162719727, 11.827051162719727, 8.777395248413086, 8.777395248413086]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 144,
+        "grad": 2448,
+        "postclip": 2448,
+        "weight": 2544,
+        "metrics": 24
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 96,
+        "postclip": 96,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "mismatch_counts_by_rank": [24, 24, 24, 24, 24, 24, 24, 24],
+      "indexer_zero_to_none": 192,
+      "eager_steps": 3,
+      "paired_steps_min": 3,
+      "observed": "192 Indexer gradient mismatches, zero in Eager and None in Graph"
+    },
+    "indexed": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096],
+        [4096, 4096, 4096]
+      ],
+      "blocks_by_rank": {
+        "0": [2033, 2039, 2039],
+        "1": [2033, 2039, 2039],
+        "2": [2038, 2029, 2037],
+        "3": [2038, 2029, 2037],
+        "4": [2039, 2037, 2037],
+        "5": [2039, 2037, 2037],
+        "6": [2039, 2036, 2035],
+        "7": [2039, 2036, 2035]
+      },
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [3, 3, 3, 3, 3, 3, 3, 3],
+      "rank0_metrics": [
+        [11.92254638671875, 11.92254638671875, 3.604918956756592, 3.604918956756592],
+        [11.83664321899414, 11.83664321899414, 3.7402350902557373, 3.7402350902557373],
+        [11.759177207946777, 11.759177207946777, 3.5676586627960205, 3.5676586627960205]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 144,
+        "grad": 2448,
+        "postclip": 2448,
+        "weight": 2544,
+        "metrics": 24
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "eager_steps": 3,
+      "paired_steps_min": 3,
+      "observed": "changing document block counts"
+    },
+    "fixed": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512],
+        [512, 512, 512]
+      ],
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [3, 3, 3, 3, 3, 3, 3, 3],
+      "rank0_metrics": [
+        [11.91473858173077, 11.91473858173077, 5.190818786621094, 5.190818786621094],
+        [11.83120393120393, 11.83120393120393, 5.827563285827637, 5.827563285827637],
+        [11.809499630723781, 11.809499630723781, 5.509690284729004, 5.509690284729004]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 144,
+        "grad": 2448,
+        "postclip": 2448,
+        "weight": 2544,
+        "metrics": 24
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "eager_steps": 3,
+      "paired_steps_min": 3,
+      "observed": "fixed padding to 512"
+    },
+    "variable/parent": {
+      "exit": {
+        "eager": 0,
+        "parent": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [[502, 500], [502, 500], [494, 432], [494, 432], [506, 472], [506, 472], [492, 490], [492, 490]],
+      "marked_token_axes": ["__labels", "input_ids", "labels", "position_ids", "shift_labels"],
+      "paired_steps_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "rank0_metrics": [[11.910414172757056, 11.910414172757056, 5.125895023345947, 5.125895023345947]],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 96,
+        "grad": 816,
+        "postclip": 816,
+        "weight": 848,
+        "metrics": 8
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [9, 9, 9, 9, 9, 9, 9, 9],
+      "eager_steps": 3,
+      "paired_steps_min": 1,
+      "observed": "shape guard at step 2"
+    },
+    "wide": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 5120,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+        [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+      ],
+      "blocks_by_rank": {
+        "0": [2033, 2039, 2039, 2037, 2036, 2036, 2040, 2036, 2039, 2037],
+        "1": [2033, 2039, 2039, 2037, 2036, 2036, 2040, 2036, 2039, 2037],
+        "2": [2038, 2029, 2037, 2034, 2040, 2039, 2039, 2039, 2036, 2036],
+        "3": [2038, 2029, 2037, 2034, 2040, 2039, 2039, 2039, 2036, 2036],
+        "4": [2039, 2037, 2037, 2039, 2037, 2038, 2038, 2037, 2038, 2038],
+        "5": [2039, 2037, 2037, 2039, 2037, 2038, 2038, 2037, 2038, 2038],
+        "6": [2039, 2036, 2035, 2039, 2042, 2037, 2039, 2040, 2042, 2038],
+        "7": [2039, 2036, 2035, 2039, 2042, 2037, 2039, 2040, 2042, 2038]
+      },
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [10, 10, 10, 10, 10, 10, 10, 10],
+      "rank0_metrics": [
+        [11.946465492248535, 11.946465492248535, 3.4208157062530518, 3.4208157062530518],
+        [11.77942180633545, 11.77942180633545, 3.5129194259643555, 3.5129194259643555],
+        [11.606460571289062, 11.606460571289062, 3.799616575241089, 3.799616575241089],
+        [11.373324394226074, 11.373324394226074, 4.847975730895996, 4.847975730895996],
+        [11.131513595581055, 11.131513595581055, 5.778598308563232, 5.778598308563232],
+        [10.845919609069824, 10.845919609069824, 6.561068058013916, 6.561068058013916],
+        [10.51047134399414, 10.51047134399414, 7.193047046661377, 7.193047046661377],
+        [10.210866928100586, 10.210866928100586, 7.490320205688477, 7.490320205688477],
+        [9.932982444763184, 9.932982444763184, 7.72309684753418, 7.72309684753418],
+        [9.711339950561523, 9.711339950561523, 7.708999156951904, 7.708999156951904]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 480,
+        "grad": 8160,
+        "postclip": 8160,
+        "weight": 8480,
+        "metrics": 80
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "eager_steps": 10,
+      "paired_steps_min": 10,
+      "observed": "4096 tokens and hidden size 5120"
+    },
+    "edge": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272],
+        [128, 96, 112, 64, 80, 256, 272]
+      ],
+      "blocks_by_rank": {
+        "0": [64, 48, 56, 32, 40, 128, 136],
+        "1": [64, 48, 56, 32, 40, 128, 136]
+      },
+      "marked_token_axes": ["__labels", "input_ids", "labels", "position_ids", "shift_labels"],
+      "paired_steps_by_rank": [6, 6, 6, 6, 6, 6, 6, 6],
+      "rank0_metrics": [
+        [11.918713569641113, 11.918713569641113, 7.691027641296387, 7.691027641296387],
+        [11.913121541341146, 11.913121541341146, 8.435384750366211, 8.435384750366211],
+        [11.794712611607142, 11.794712611607142, 9.069926261901855, 9.069926261901855],
+        [11.809503555297852, 11.809503555297852, 9.171943664550781, 9.171943664550781],
+        [11.849209594726563, 11.849209594726563, 9.572503089904785, 9.572503089904785],
+        [11.723661422729492, 11.723661422729492, 7.20542049407959, 7.20542049407959]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 336,
+        "grad": 4896,
+        "postclip": 4896,
+        "weight": 5088,
+        "metrics": 48
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [4, 4, 4, 4, 4, 4, 4, 4],
+      "eager_steps": 7,
+      "paired_steps_min": 6,
+      "observed": "shape guard at step 7, 256 to 272"
+    },
+    "cpdyn": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 0,
+      "cp": 2,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "native_moe": [],
+      "input_lengths_by_rank": [[254], [254], [254], [254], [224], [224], [224], [224]],
+      "marked_token_axes": ["__labels", "input_ids", "labels", "position_ids", "shift_labels"],
+      "paired_steps_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "rank0_metrics": [],
+      "compared": {
+        "initial": 0,
+        "batch": 48,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [15, 15, 15, 15, 15, 15, 15, 15],
+      "eager_steps": 3,
+      "paired_steps_min": 0,
+      "observed": "non-nested SymInt hash in sliding_window_route"
+    },
+    "cpinit": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 0,
+      "cp": 2,
+      "dp_shard": 2,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "native_moe": [],
+      "input_lengths_by_rank": [[64], [64], [64], [64], [], [], [], []],
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "rank0_metrics": [],
+      "compared": {
+        "initial": 0,
+        "batch": 24,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [15, 15, 15, 15, 16, 16, 16, 16],
+      "eager_steps": 3,
+      "paired_steps_min": 0,
+      "observed": "document boundaries 25 and 115 not aligned to 2"
+    },
+    "strided": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [[128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96]],
+      "blocks_by_rank": {
+        "0": [64, 48],
+        "2": [64, 48],
+        "3": [64, 48],
+        "4": [64, 48],
+        "5": [64, 48],
+        "6": [64, 48],
+        "7": [64, 48]
+      },
+      "marked_token_axes": ["__labels", "input_ids", "labels", "position_ids", "shift_labels"],
+      "paired_steps_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "rank0_metrics": [[11.95608901977539, 11.95608901977539, 8.74051570892334, 8.74051570892334]],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 96,
+        "grad": 816,
+        "postclip": 816,
+        "weight": 848,
+        "metrics": 8
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [9, 9, 9, 9, 9, 9, 9, 9],
+      "eager_steps": 3,
+      "paired_steps_min": 1,
+      "observed": "stride (128, 1) at length 96, guard at step 2"
+    },
+    "unmarked": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [[128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96], [128, 96]],
+      "blocks_by_rank": {
+        "0": [64, 48],
+        "1": [64, 48],
+        "2": [64, 48],
+        "3": [64, 48],
+        "4": [64, 48],
+        "5": [64, 48],
+        "6": [64, 48],
+        "7": [64, 48]
+      },
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "rank0_metrics": [[11.95608901977539, 11.95608901977539, 8.74051570892334, 8.74051570892334]],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 96,
+        "grad": 816,
+        "postclip": 816,
+        "weight": 848,
+        "metrics": 8
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [9, 9, 9, 9, 9, 9, 9, 9],
+      "eager_steps": 3,
+      "paired_steps_min": 1,
+      "observed": "unmarked sequence axis, guard at step 2"
+    },
+    "tiny": {
+      "exit": {
+        "eager": 1
+      },
+      "version_checks": [8, 0],
+      "captures": 0,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "eager_steps": 0,
+      "observed": "Eager RmsNormGrad empty dy"
+    },
+    "F01": {
+      "exit": {
+        "eager": 1
+      },
+      "version_checks": [8, 0],
+      "captures": 0,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "eager_steps": 0,
+      "observed": "Engram head dimension mismatch"
+    },
+    "F02": {
+      "exit": {
+        "eager": 1
+      },
+      "version_checks": [8, 0],
+      "captures": 0,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "eager_steps": 0,
+      "observed": "missing Online epochs and max_steps"
+    },
+    "F03": {
+      "exit": {
+        "eager": 1
+      },
+      "version_checks": [8, 0],
+      "captures": 0,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "eager_steps": 0,
+      "observed": "fused KL input contract"
+    },
+    "F04": {
+      "exit": {
+        "eager": 1
+      },
+      "version_checks": [8, 0],
+      "captures": 0,
+      "cp": 1,
+      "dp_shard": 4,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "eager_steps": 0,
+      "observed": "Sparse Flash MLA input contract"
+    },
+    "cpfix": {
+      "exit": {
+        "eager": 0,
+        "graph": 0
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 2,
+      "dp_shard": 2,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [[64, 64, 64], [64, 64, 64], [64, 64, 64], [64, 64, 64], [64, 64, 64], [64, 64, 64], [64, 64, 64], [64, 64, 64]],
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [3, 3, 3, 3, 3, 3, 3, 3],
+      "rank0_metrics": [
+        [11.996267318725586, 11.996267318725586, 10.948321342468262, 10.948321342468262],
+        [11.92855453491211, 11.92855453491211, 11.856209754943848, 11.856209754943848],
+        [11.967411041259766, 11.967411041259766, 9.890947341918945, 9.890947341918945]
+      ],
+      "max_abs_diff_all_ranks": {
+        "loss": 0,
+        "grad_norm": 0
+      },
+      "compared": {
+        "initial": 848,
+        "batch": 144,
+        "grad": 2448,
+        "postclip": 2448,
+        "weight": 2544,
+        "metrics": 24
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [0, 0, 0, 0, 0, 0, 0, 0],
+      "eager_steps": 3,
+      "paired_steps_min": 3,
+      "observed": "static graph with single-document input and shard sizes 2/4"
+    },
+    "normal": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 0,
+      "cp": 2,
+      "dp_shard": 2,
+      "edp_shard": 4,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "native_moe": [],
+      "input_lengths_by_rank": [[64], [64], [64], [64], [], [], [], []],
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "rank0_metrics": [],
+      "compared": {
+        "initial": 0,
+        "batch": 24,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "differences": {
+        "initial": 0,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [15, 15, 15, 15, 16, 16, 16, 16],
+      "eager_steps": 3,
+      "paired_steps_min": 0,
+      "observed": "dynamic enabled, CP2 still rejects boundaries 25 and 115"
+    },
+    "cp12": {
+      "exit": {
+        "eager": 0,
+        "graph": 1
+      },
+      "version_checks": [8, 8],
+      "captures": 8,
+      "cp": 2,
+      "dp_shard": 1,
+      "edp_shard": 2,
+      "hidden_size": 1280,
+      "kl": 0.001,
+      "decay": 0,
+      "captures_by_rank": [1, 1, 1, 1, 1, 1, 1, 1],
+      "native_moe": [{"permute": 8, "grad_v2": 4, "ranks": 8}],
+      "input_lengths_by_rank": [[64], [64], [64], [64], [64], [64], [64], [64]],
+      "marked_token_axes": [],
+      "paired_steps_by_rank": [0, 0, 0, 0, 0, 0, 0, 0],
+      "rank0_metrics": [],
+      "compared": {
+        "initial": 848,
+        "batch": 48,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "differences": {
+        "initial": 484,
+        "batch": 0,
+        "grad": 0,
+        "postclip": 0,
+        "weight": 0,
+        "metrics": 0
+      },
+      "missing_phase_counts": [14, 14, 14, 14, 14, 14, 14, 14],
+      "mismatch_counts_by_rank": [60, 61, 60, 61, 60, 61, 60, 61],
+      "indexer_zero_to_none": 0,
+      "eager_steps": 3,
+      "paired_steps_min": 0,
+      "observed": "comparison stopped before first update: 484 initial weight signatures differ with matching shapes and dtypes"
+    }
+  }
+}
