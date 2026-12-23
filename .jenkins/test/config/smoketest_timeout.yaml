@@ -24,3 +24,4 @@ ascend910b:
   compile: 7200
   tools: 960
   predict: 720
+  integration: 4000
