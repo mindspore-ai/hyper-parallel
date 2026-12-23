@@ -63,6 +63,13 @@ def build_online_iterable_source(
     def dataset_factory() -> Any:
         """Build the configured single-source or multi-source stream."""
         iterable_dataset = dataset_builder.build_source(sample_filter=sample_filter)
+        if data_config.get("elastic_iterable", False):
+            if data_config.get("sources") is not None or not data_config.get("split_by_data_parallel", True):
+                raise ValueError("elastic_iterable requires one DP-sharded data_path")
+            if data_config.get("shuffle", True) and not {"shuffle_prefix", "shuffle_snapshot"}.intersection(
+                    iterable_dataset.state_dict()):
+                raise ValueError("elastic_iterable requires shuffle=false or a replayable shuffle")
+            return _LogicalSource(iterable_dataset, dataset_builder, sample_filter)
         return iterable_dataset
 
     iterable_source = build_dataset_for_dataloader(
@@ -71,6 +78,44 @@ def build_online_iterable_source(
         barrier_needed=False,
     )
     return iterable_source
+
+
+class _LogicalSource(IterableDataset):
+    """Keep a local source recipe without serializing the dataset or mesh into checkpoints."""
+
+    def __init__(self, source: Any, builder: _OnlineIterableSourceBuilder, sample_filter: Any) -> None:
+        self.source = source
+        self.builder = builder
+        self.sample_filter = sample_filter
+        self.dp_rank = builder.dataloader_context.dp_rank
+        self.dp_world_size = builder.dataloader_context.dp_world_size
+
+    def rebuild(self, rank: int, size: int) -> _LogicalSource:
+        """Recreate the original shard without entering a distributed construction barrier."""
+        context = DataLoaderParallelContext(dp_rank=rank, dp_world_size=size)
+        builder = _OnlineIterableSourceBuilder(self.builder.data_path, self.builder.data_config, context)
+        source = builder.build_source(sample_filter=self.sample_filter)
+        return _LogicalSource(source, builder, self.sample_filter)
+
+    def __iter__(self) -> Any:
+        return iter(self.source)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Bind the upstream cursor to its original dataset path and logical rank."""
+        return {"path": self.builder.data_path, "rank": self.dp_rank, "size": self.dp_world_size,
+                "shuffled": self.builder.data_config.get("shuffle", True), "cursor": self.source.state_dict()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Reject attempts to apply a local cursor to another stream."""
+        if (state["path"] != self.builder.data_path or state["rank"] != self.dp_rank
+                or state["size"] != self.dp_world_size
+                or state["shuffled"] != self.builder.data_config.get("shuffle", True)):
+            raise ValueError("Incompatible logical iterable stream")
+        self.source.load_state_dict(state["cursor"])
+
+    def set_epoch(self, epoch: int) -> None:
+        """Forward deterministic source reseeding."""
+        self.source.set_epoch(epoch)
 
 
 def _supports_output_index_for_resume(dataset: Any) -> bool:

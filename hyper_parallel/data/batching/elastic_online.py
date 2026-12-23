@@ -22,6 +22,8 @@ from itertools import chain, islice
 from math import gcd
 from typing import Any
 
+import torch.distributed as dist
+
 
 def online_state(state: Mapping[str, Any]) -> Mapping[str, Any]:
     """Unwrap the repeating loader's source-pass bookkeeping.
@@ -222,3 +224,58 @@ class ElasticOnlineStreams:
         """Save each reader at its original packing boundary plus its exact row position."""
         return {"size": self.size, "next_row": self.next_row, "step_offset": self.step_offset,
                 "streams": [reader.state_dict() for reader in self.readers.values()]}
+
+
+class SharedOnlineStreams:
+    """Read each original packing stream once in a synchronous CPU data-parallel group."""
+
+    def __init__(self, states: Iterable[Mapping[str, Any]], *, dp_rank: int, dp_size: int, batch_size: int,
+                 factory: Callable[[Mapping[str, Any]], Any], encode: Callable[[list], Any]) -> None:
+        """Assign stable ownership independently of the destination of the next batch."""
+        if (not dist.is_initialized() or dist.get_backend() != "gloo"
+                or dist.get_world_size() != dp_size or dist.get_rank() != dp_rank):
+            raise ValueError("Shared readers require the default CPU group to match the DP layout")
+        entries, width, consumed = _merge_readers(states)
+        if width != batch_size or consumed % width:
+            raise ValueError("Shared readers require complete fixed-width packing groups")
+        self.rank = dp_rank
+        self.dp_size = dp_size
+        self.width = width
+        self.consumed = consumed
+        self.size = len(entries)
+        self.encode = encode
+        self.readers = {rank: _LogicalReader(entry, factory, False) for rank, entry in entries.items()
+                        if rank % dp_size == dp_rank}
+
+    def __iter__(self) -> Iterator[Any]:
+        return self
+
+    def __next__(self) -> Any:
+        """Propagate source failures to all ranks in the same exchange as the packed batches."""
+        outgoing = {}
+        failure = None
+        try:
+            for destination in range(self.dp_size):
+                group, lane = divmod(self.consumed // self.width + destination, self.size)
+                if lane in self.readers:
+                    rows = self.readers[lane].take(group * self.width, self.width)
+                    if len(rows) != self.width:
+                        raise RuntimeError("Unexpected end of repeating stream")
+                    outgoing[destination] = self.encode(rows)
+        except Exception as error:  # All participants must enter the collective even on read errors.
+            failure = f"Reader {self.rank} failed: {error}"
+            outgoing.clear()
+        received = [None] * self.dp_size
+        dist.all_gather_object(received, (failure, outgoing))
+        for error, _ in received:
+            if error is not None:
+                raise RuntimeError(error)
+        lane = (self.consumed // self.width + self.rank) % self.size
+        batch = received[lane % self.dp_size][1][self.rank]
+        self.consumed += self.dp_size * self.width
+        return batch
+
+    def state_dict(self) -> dict[str, Any]:
+        """Save only owned lanes, including empty owner sets on expansion."""
+        return {"shared": True, "size": self.size, "next_row": self.consumed + self.rank * self.width,
+                "step_offset": 0, "streams": [reader.state_dict() for reader in self.readers.values()]}
