@@ -68,7 +68,7 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
         )
         eager_loss.backward()
 
-        loss_fn = ChunkedCausalLMLoss(chunk_size=3)
+        loss_fn = ChunkedCausalLMLoss(chunk_size=3, fp32_accum=True)
         setup = SimpleNamespace(
             mesh_context=SimpleNamespace(tp_size=1, pp_size=1, loss_parallel=False)
         )
@@ -80,6 +80,7 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
         with patch.object(model.lm_head, "forward", wraps=model.lm_head.forward) as head:
             output = model(**prepared)
         self.assertIs(head.call_args.kwargs["targets"], targets)
+        self.assertIs(head.call_args.kwargs["fp32_accum"], True)
         self.assertIsNone(output.logits)
         chunk_loss = loss_fn(model_output=output, labels=targets)
         chunk_loss.backward()

@@ -27,8 +27,9 @@ __all__ = [
     "chunked_cross_entropy",
 ]
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 # This loss is a PyTorch Trainer component and differentiates through
@@ -40,6 +41,125 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 from torch.nn import functional
 from transformers.utils import ModelOutput
+
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
+
+
+# Bound the FP32 product of a mixed-dtype scaling tile to 80 MiB.
+_SCALE_TILE_ELEMENTS = 20 * 1024 * 1024
+# Bound the workspace of mixed-dtype NPU addmm independently of the full vocabulary.
+_WEIGHT_TILE_ROWS = 16384
+
+
+def _scale_in_tiles(
+    weight_grad: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype,
+) -> torch.Tensor:
+    """Keep the saved gradient intact for subsequent backwards on a retained graph."""
+    result = torch.empty_like(weight_grad, dtype=dtype)
+    sources = weight_grad.view(-1).split(_SCALE_TILE_ELEMENTS)
+    destinations = result.view(-1).split(_SCALE_TILE_ELEMENTS)
+    for source, destination in zip(sources, destinations, strict=True):
+        torch.mul(source, scale, out=destination)
+    return result
+
+
+def _scale_weight_grad(weight_grad: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Apply the real upstream scale before narrowing an FP32 accumulator to the weight dtype."""
+    mixed_npu_scale = weight_grad.device.type == "npu" and weight_grad.dtype == torch.bfloat16
+    if (
+        (mixed_npu_scale or weight_grad.dtype != dtype)
+        and weight_grad.__class__ is torch.Tensor
+        and scale.__class__ is torch.Tensor
+        and scale.dtype == torch.float32
+        and weight_grad.is_contiguous()
+        and weight_grad.numel() > _SCALE_TILE_ELEMENTS
+    ):
+        return _scale_in_tiles(weight_grad, scale, dtype)
+    return (weight_grad * scale).to(dtype)
+
+
+def _can_project_gradients(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> bool:
+    """Keep subclass dispatch and dtype-changing autocast under the original linear backward."""
+    if hidden.__class__ is not torch.Tensor or weight.__class__ not in (torch.Tensor, nn.Parameter):
+        return False
+    device = hidden.device.type
+    if targets.__class__ is not torch.Tensor or device not in ("cpu", "npu", "cuda"):
+        return False
+    return not torch.is_autocast_enabled(device) or torch.get_autocast_dtype(device) == hidden.dtype
+
+
+def _summed_ce(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int) -> torch.Tensor:
+    """Use the same FP32 objective for the explicit and autograd projection paths."""
+    return functional.cross_entropy(logits, targets, ignore_index=ignore_index, reduction="sum")
+
+
+def _project_weight_grad(
+    accumulator: torch.Tensor | None, grad: torch.Tensor, hidden: torch.Tensor,
+) -> torch.Tensor:
+    """Accumulate dZ.T @ X in the private gradient buffer, never in the parameter's .grad."""
+    if accumulator is None:
+        return grad.t() @ hidden
+    if (
+        grad.device.type == "npu" and grad.dtype == torch.bfloat16
+        and accumulator.dtype == torch.float32 and accumulator.is_contiguous()
+        and not _is_tracing_or_compiling()
+    ):
+        # NPU addmm_ accepts BF16 operands and an FP32 destination. Pack one
+        # vocabulary slice at a time instead of materializing a full partial dW.
+        for block, part in zip(accumulator.split(_WEIGHT_TILE_ROWS), grad.split(_WEIGHT_TILE_ROWS, dim=1), strict=True):
+            block.addmm_(part.contiguous().t(), hidden)
+    else:
+        accumulator.add_(grad.t() @ hidden)
+    return accumulator
+
+
+@dataclass
+class _WeightGradient:
+    """Private dW storage for one loss call; native gradients may arrive column-major."""
+
+    buffer: torch.Tensor | None
+    check_layout: bool = False
+    transposed: bool = False
+
+    def add_native(self, grad: torch.Tensor) -> None:
+        """Accumulate in the first native gradient's storage order when possible.
+
+        Args:
+            grad: Weight gradient for one sequence chunk.
+        """
+        if self.check_layout:
+            self.check_layout = False
+            self.transposed = _use_transposed_accumulator(self.buffer, grad)
+            if self.transposed:
+                # The buffer is still zero. Reinterpret its storage only before the first addition.
+                self.buffer = self.buffer.view(grad.size(1), grad.size(0))
+        self.buffer.add_(grad.t() if self.transposed else grad)
+
+    def result(self) -> torch.Tensor | None:
+        """Restore the weight layout once, after the final addition."""
+        return self.buffer.t().contiguous() if self.transposed else self.buffer
+
+
+def _projected_chunk_grads(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    ignore_index: int,
+    grad_weight: _WeightGradient,
+    *,
+    argnums: tuple[int, ...],
+    ce_grad: Callable,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Differentiate CE at the logits and emit dW directly in [vocabulary, hidden] order."""
+    logits = functional.linear(hidden, weight).float()
+    grad_logits, loss = ce_grad(logits, targets, ignore_index)
+    del logits
+    grad = grad_logits.to(hidden.dtype)
+    del grad_logits
+    grad_hidden = grad @ weight if 0 in argnums else None
+    if 1 in argnums:
+        grad_weight.buffer = _project_weight_grad(grad_weight.buffer, grad, hidden)
+    return grad_hidden, loss
 
 
 def _linear_cross_entropy_chunk(
@@ -53,12 +173,79 @@ def _linear_cross_entropy_chunk(
         hidden_chunk.reshape(-1, hidden_chunk.size(-1)),
         weight,
     ).float()
-    return functional.cross_entropy(
-        logits,
-        target_chunk.reshape(-1),
-        ignore_index=ignore_index,
-        reduction="sum",
-    )
+    return _summed_ce(logits, target_chunk.reshape(-1), ignore_index)
+
+
+def _autograd_chunk_grads(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    ignore_index: int,
+    grad_weight: _WeightGradient,
+    *,
+    argnums: tuple[int, ...],
+    linear_grad: Callable,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Keep native linear derivatives for batched, autocast and subclass inputs."""
+    grads, loss = linear_grad(hidden, weight, targets, ignore_index)
+    if 1 in argnums:
+        grad_weight.add_native(grads[-1])
+    return grads[0] if 0 in argnums else None, loss
+
+
+def _prepare_chunks(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    argnums: tuple[int, ...],
+    *,
+    single_example: bool,
+    multiple_chunks: bool,
+    fp32_accum: bool,
+) -> tuple[Callable, _WeightGradient]:
+    """Build one derivative transform per loss and choose the initial weight accumulator."""
+    if not argnums:
+        return _linear_cross_entropy_chunk, _WeightGradient(None)
+    promote = fp32_accum and multiple_chunks and weight.dtype in (torch.float16, torch.bfloat16)
+    # At larger B * chunk_size, retaining FP32 logits for a separate CE transform can raise the peak.
+    if single_example and _can_project_gradients(hidden, weight, targets):
+        compute = partial(_projected_chunk_grads, argnums=argnums, ce_grad=torch.func.grad_and_value(_summed_ce))
+        # The first matrix product owns its storage. Preserve the original layout for
+        # transposed weights and a connected zero for ranks without supervised rows.
+        if not promote and targets.numel() and weight.stride(1) == 1:
+            return compute, _WeightGradient(None)
+    else:
+        compute = partial(
+            _autograd_chunk_grads, argnums=argnums,
+            linear_grad=torch.func.grad_and_value(_linear_cross_entropy_chunk, argnums=argnums),
+        )
+    dtype = torch.float32 if promote else weight.dtype
+    buffer = torch.zeros_like(weight, dtype=dtype) if 1 in argnums else None
+    return compute, _WeightGradient(buffer, check_layout=multiple_chunks)
+
+
+def _select_supervised_rows(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    ignore_index: int,
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Keep dense batch boundaries and pack only supervised positions for sparse labels."""
+    # A dynamic nonzero changes the projection shape. Traced calls use CE's
+    # ignore_index on the original slices, so masks can change between replays.
+    if not _is_tracing_or_compiling():
+        flat_targets = targets.reshape(-1)
+        indices = flat_targets.ne(ignore_index).nonzero(as_tuple=True)[0]
+        # Batched projections with strided weights rely on the exact sequence groups
+        # of native linear backward. Flattening across samples changes those sums.
+        keep_groups = targets.size(0) > 1 and not weight.is_contiguous()
+        if indices.numel() != targets.numel() and (not keep_groups or indices.numel() == 0):
+            flat_hidden = hidden.reshape(-1, hidden.size(-1))
+            return flat_hidden.index_select(0, indices), flat_targets.index_select(0, indices), indices
+    # Flattening a dense batch would regroup the low-precision dW partial sums.
+    if targets.size(0) == 1:
+        return hidden[0], targets[0], None
+    return hidden, targets, None
 
 
 def _use_transposed_accumulator(buffer: torch.Tensor, grad: torch.Tensor) -> bool:
@@ -74,7 +261,6 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
     """Precompute per-chunk gradients and replay them in outer backward."""
 
     @staticmethod
-
     def forward(
         ctx: Any,
         hidden_states: torch.Tensor,
@@ -82,73 +268,90 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
         targets: torch.Tensor,
         chunk_size: int,
         ignore_index: int,
+        fp32_accum: bool,
     ) -> torch.Tensor:
         """Compute the loss sum and retain accumulated first-order gradients.
 
         Args:
-            ctx: Autograd context used to retain the two gradients.
-            hidden_states: Local hidden states in batch, sequence, hidden order.
-            head_weight: Output projection weight in vocabulary, hidden order.
-            targets: Token labels aligned with the local sequence.
-            chunk_size: Maximum number of sequence positions per chunk.
-            ignore_index: Label excluded from the loss.
+            ctx: Autograd context owning gradient requirements and saved tensors.
+            hidden_states: Local activations in [B, S, H] layout.
+            head_weight: Full output projection weight in [V, H] layout.
+            targets: Aligned next-token targets in [B, S] layout.
+            chunk_size: Maximum sequence rows per batch item in one projection.
+            ignore_index: Target value excluded before output projection.
+            fp32_accum: Sum low-precision weight gradients across chunks in FP32.
 
         Returns:
-            The scalar FP32 loss summed over all chunks.
+            FP32 sum of cross-entropy over supervised local rows.
         """
-        grad_hidden = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros_like(head_weight)
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
-
-        grad_and_value = torch.func.grad_and_value(
-            _linear_cross_entropy_chunk,
-            argnums=(0, 1),
+        need_hidden, need_weight = ctx.needs_input_grad[:2]
+        selected_hidden, selected_targets, valid_indices = _select_supervised_rows(
+            hidden_states, targets, ignore_index, head_weight,
         )
-        hidden_chunks = torch.split(hidden_states, chunk_size, dim=1)
-        target_chunks = torch.split(targets, chunk_size, dim=1)
-        grad_hidden_chunks = torch.split(grad_hidden, chunk_size, dim=1)
-        transposed = False
-        chunks = zip(hidden_chunks, target_chunks, grad_hidden_chunks, strict=True)
-        for index, (hidden_chunk, target_chunk, grad_hidden_chunk) in enumerate(chunks):
-            (chunk_grad_hidden, chunk_grad_weight), chunk_loss = grad_and_value(
-                hidden_chunk,
-                head_weight,
-                target_chunk,
-                ignore_index,
+        grad_hidden = None
+        if need_hidden:
+            if valid_indices is None:
+                grad_hidden = torch.empty_like(selected_hidden)
+            else:
+                grad_hidden = hidden_states.new_zeros((targets.numel(), hidden_states.size(-1)))
+        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
+        argnums = tuple(index for index, needed in enumerate((need_hidden, need_weight)) if needed)
+        # Packed rows share the same B * chunk_size logits bound as a dense sequence slice.
+        chunk_rows = chunk_size if valid_indices is None else hidden_states.size(0) * chunk_size
+        compute_chunk, grad_weight = _prepare_chunks(
+            selected_hidden, head_weight, selected_targets, argnums, single_example=hidden_states.size(0) == 1,
+            multiple_chunks=selected_targets.size(-1) > chunk_rows, fp32_accum=fp32_accum,
+        )
+        for start in range(0, selected_targets.size(-1), chunk_rows):
+            end = start + chunk_rows
+            chunk_args = (
+                selected_hidden[..., start:end, :], head_weight, selected_targets[..., start:end], ignore_index,
             )
-            grad_hidden_chunk.copy_(chunk_grad_hidden)
-            if index == 0 and len(hidden_chunks) > 1:
-                transposed = _use_transposed_accumulator(grad_weight, chunk_grad_weight)
-                if transposed:
-                    # The buffer is still zero. Accumulate in storage order and transpose back only once.
-                    grad_weight = grad_weight.view(grad_weight.shape[1], grad_weight.shape[0])
-            grad_weight.add_(chunk_grad_weight.t() if transposed else chunk_grad_weight)
+            if argnums:
+                chunk_hidden_grad, chunk_loss = compute_chunk(*chunk_args, grad_weight)
+                if need_hidden:
+                    if valid_indices is None:
+                        grad_hidden[..., start:end, :].copy_(chunk_hidden_grad)
+                    else:
+                        grad_hidden.index_copy_(0, valid_indices[start:end], chunk_hidden_grad)
+                del chunk_hidden_grad
+            else:
+                chunk_loss = compute_chunk(*chunk_args)
             loss_sum.add_(chunk_loss)
-            del chunk_grad_hidden, chunk_grad_weight, chunk_loss
+            del chunk_loss
+        if grad_hidden is not None:
+            grad_hidden = grad_hidden.view_as(hidden_states)
 
-        if transposed:
-            grad_weight = grad_weight.t().contiguous()
-        ctx.save_for_backward(grad_hidden, grad_weight)
+        ctx.weight_dtype = head_weight.dtype
+        ctx.save_for_backward(grad_hidden, grad_weight.result())
         return loss_sum
 
     @staticmethod
     @once_differentiable
-
     def backward(ctx: Any, grad_loss_sum: torch.Tensor | None) -> tuple:
-        """Replay private gradients with the Trainer's upstream scale."""
+        """Replay private gradients with the Trainer's upstream scale.
+
+        Args:
+            ctx: Autograd context holding accumulated hidden and weight gradients.
+            grad_loss_sum: Upstream scale for the local summed objective.
+
+        Returns:
+            Scaled hidden/weight gradients and None for nondifferentiable inputs.
+        """
         if grad_loss_sum is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         grad_hidden, grad_weight = ctx.saved_tensors
         return (
-            grad_hidden * grad_loss_sum,
-            grad_weight * grad_loss_sum,
+            grad_hidden * grad_loss_sum if grad_hidden is not None else None,
+            _scale_weight_grad(grad_weight, grad_loss_sum, ctx.weight_dtype) if grad_weight is not None else None,
+            None,
             None,
             None,
             None,
         )
 
 
-def _validate_chunk_options(chunk_size: int, ignore_index: int) -> None:
+def _validate_chunk_options(chunk_size: int, ignore_index: int, fp32_accum: bool) -> None:
     """Validate scalar chunk-loss options."""
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
         raise TypeError(
@@ -160,6 +363,8 @@ def _validate_chunk_options(chunk_size: int, ignore_index: int) -> None:
         raise TypeError(
             f"ignore_index must be an integer, got {type(ignore_index).__name__}"
         )
+    if not isinstance(fp32_accum, bool):
+        raise TypeError("fp32_accum must be a bool")
 
 
 def _validate_chunk_shapes(
@@ -222,21 +427,30 @@ def chunked_cross_entropy(
     head_weight: torch.Tensor,
     chunk_size: int = 1024,
     ignore_index: int = -100,
+    *,
+    fp32_accum: bool = False,
 ) -> torch.Tensor:
-    """Compute summed linear cross-entropy without full-sequence logits.
+    """Compute summed linear cross-entropy over supervised rows only.
+
+    Targets are already aligned to hidden states. Eager execution skips
+    ignored rows before projection and restores their hidden gradients as
+    zeros. A fully ignored rank still participates in gradient reduction.
 
     Args:
         hidden_states: Local hidden states in ``[B, S, H]`` layout.
         targets: Integer targets aligned with ``hidden_states`` in ``[B, S]``.
         head_weight: Full-vocabulary output weight in ``[V, H]`` layout.
-        chunk_size: Maximum local sequence length evaluated per chunk.
+        chunk_size: Maximum sequence rows per batch item. Each projection has
+            at most ``B * chunk_size`` rows.
         ignore_index: Target value excluded from the summed loss.
+        fp32_accum: Accumulate BF16/FP16 weight gradients in FP32 when multiple
+            chunks contribute. Scale before casting back to the weight dtype.
 
     Returns:
         A scalar FP32 loss sum connected to ``hidden_states`` and
         ``head_weight``.
     """
-    _validate_chunk_options(chunk_size, ignore_index)
+    _validate_chunk_options(chunk_size, ignore_index, fp32_accum)
     _validate_chunk_shapes(hidden_states, targets, head_weight)
     _validate_chunk_dtypes_and_device(hidden_states, targets, head_weight)
     return _PrecomputedChunkLoss.apply(
@@ -245,6 +459,7 @@ def chunked_cross_entropy(
         targets,
         chunk_size,
         ignore_index,
+        fp32_accum,
     )
 
 
@@ -281,7 +496,7 @@ class ChunkedCausalLMLoss(nn.Module):
     """
 
     def __init__(self, chunk_size: int = 1024, ignore_index: int = -100,
-                 labels_are_shifted: bool = True) -> None:
+                 labels_are_shifted: bool = True, *, fp32_accum: bool = False) -> None:
         """Initialize chunk options and the dataset target alignment.
 
         Args:
@@ -289,14 +504,16 @@ class ChunkedCausalLMLoss(nn.Module):
             ignore_index: Target value excluded from CE and token accounting.
             labels_are_shifted: Require pre-shifted targets by default. False permits raw labels
                 and shifts their mask with them; explicit shift_labels always take precedence.
+            fp32_accum: Accumulate low-precision LM head weight gradients across chunks in FP32.
         """
         super().__init__()
-        _validate_chunk_options(chunk_size, ignore_index)
+        _validate_chunk_options(chunk_size, ignore_index, fp32_accum)
         if not isinstance(labels_are_shifted, bool):
             raise TypeError("labels_are_shifted must be a bool")
         self.chunk_size = chunk_size
         self.ignore_index = ignore_index
         self.labels_are_shifted = labels_are_shifted
+        self.fp32_accum = fp32_accum
         self._model_is_bound = False
 
     @staticmethod
@@ -384,7 +601,15 @@ class ChunkedCausalLMLoss(nn.Module):
         model_inputs: Mapping[str, Any],
         loss_inputs: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Move labels to the model-family no-full-logits protocol."""
+        """Prepare aligned targets and optional supervision masks for the model adapter.
+
+        Args:
+            model_inputs: Model arguments to copy without passing labels to the decoder.
+            loss_inputs: Shifted targets or configured raw labels and an optional loss mask.
+
+        Returns:
+            Model arguments with aligned chunk loss targets, mask and projection options.
+        """
         if not self._model_is_bound:
             raise RuntimeError("ChunkedCausalLMLoss must be bound before model forward")
         targets = loss_inputs.get("shift_labels")
@@ -417,6 +642,8 @@ class ChunkedCausalLMLoss(nn.Module):
                 "chunk_loss_ignore_index": self.ignore_index,
             }
         )
+        if self.fp32_accum:
+            prepared["chunk_loss_fp32_accum"] = True
         return prepared
 
     def forward(  # pylint: disable=unused-argument
