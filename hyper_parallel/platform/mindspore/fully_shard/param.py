@@ -162,6 +162,7 @@ class MindSporeHSDPParamV2(HSDPParamV2):
     """
     supports_replica_provider = True
     supports_unsharded_replica_reducer = True
+    supports_replica_publication = True
 
     def __init__(
         self,
@@ -819,6 +820,11 @@ class MindSporeHSDPParamV2(HSDPParamV2):
 
     def _materialize_local_unsharded_param(self) -> None:
         """Materialize a deferred unshard that does not require communication."""
+        # A local replica may still be receiving an optimizer owner's update.
+        # Fence before reset/cast/copy, at consumption rather than prefetch.
+        publication = getattr(getattr(self, "sharded_param", None), "_hsdp_replica_publication", None)
+        if publication is not None:
+            publication.ensure_ready(self.sharded_param)
         _, handle = self._get_unsharded_param_data(async_op=False)
         if handle is not None:
             raise RuntimeError("Expected no communication handle for local unshard")

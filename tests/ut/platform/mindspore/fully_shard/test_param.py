@@ -342,6 +342,23 @@ class TestMindSporeParam(unittest.TestCase):
         self.assertIs(gathered, output)
         self.assertIsNone(handle)
 
+    def test_local_replica_waits_for_publication_at_consumption(self) -> None:
+        """Prefetch must not block, but the first local copy must see fresh weights."""
+        events = []
+        param = _new_hsdp_param_v2()
+        param.sharded_state = ShardedState.SHARDED
+        param.is_sharded = False
+        param.prefetch_handle = None
+        publication = SimpleNamespace(ensure_ready=lambda p: events.append(p.name))
+        param.sharded_param = SimpleNamespace(name="publish", _hsdp_replica_publication=publication)
+        param._get_unsharded_param_data = lambda async_op: (events.append("copy"), None)
+        param.init_unsharded_param = lambda: events.append("init")
+        param.to_unsharded = lambda: None
+        param.unshard(async_op=True)
+        self.assertEqual(events, [])
+        param.wait_for_unshard()
+        self.assertEqual(events, ["publish", "copy", "init"])
+
     def test_no_comm_async_unshard_defers_materialization_until_wait(self):
         """A local prefetch should only record pending work until it is consumed."""
         hsdp_param = _new_hsdp_param_v2()

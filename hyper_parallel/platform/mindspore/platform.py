@@ -1429,6 +1429,20 @@ class MindSporePlatform(Platform):
         )
 
     @staticmethod
+    def wait_async_collective(tensor: Tensor) -> Tensor:
+        """Order subsequent work on the current stream after a lazy collective.
+
+        Args:
+            tensor: A lazy collective result or an already materialized tensor.
+
+        Returns:
+            The underlying tensor after inserting the stream dependency once.
+        """
+        if isinstance(tensor, AsyncCollectiveTensor):
+            return tensor._wait_and_unwrap()  # pylint: disable=protected-access
+        return tensor
+
+    @staticmethod
     def differentiable_all_to_all_single_async(input_tensor, input_splits, output_splits, group):
         """Launch an asynchronous, differentiable all-to-all-single.
 
