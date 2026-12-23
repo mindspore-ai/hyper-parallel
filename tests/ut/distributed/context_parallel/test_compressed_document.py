@@ -17,18 +17,30 @@
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional
 
 from hyper_parallel.distributed.context_parallel.compressed_document import (
-    document_compression_plan, launch_compressed_bank,
+    aligned_compression_plan, document_compression_plan, launch_compressed_bank,
 )
 
 
 class TestCompressionPlan(unittest.TestCase):
     """Check ownership independently of interval planning."""
+
+    def test_aligned_grid_matches_document_plan(self):
+        """Feature: Graph CP compression across shards.
+        Description: Compare equal shards that split compressed blocks, including empty owners.
+        Expectation: Block ownership and boundary transfers agree with eager planning for every rank.
+        """
+        for size, ratio, local in ((2, 2, 63), (4, 4, 5), (4, 4, 1)):
+            for rank in range(size):
+                with self.subTest(size=size, ratio=ratio, local=local, rank=rank):
+                    expected = document_compression_plan((0, size * local), ratio, local, size, rank)
+                    self.assertEqual(aligned_compression_plan(ratio, local, size, rank), expected)
 
     def test_block_can_cross_multiple_shards(self):
         """
@@ -53,6 +65,30 @@ class TestCompressionPlan(unittest.TestCase):
 
 class TestCompactBankGather(unittest.TestCase):
     """De-padding must return each gradient once and discard padded rows."""
+
+    def test_symbolic_compaction_backward(self):
+        """Feature: Uneven CP block ownership.
+        Description: Replay a compact bank and its gradient with different per-rank capacities.
+        Expectation: The padding between owners is skipped and receives zero gradient.
+        """
+        def compact(bank):
+            capacity = bank.shape[1] // 2
+            handle = SimpleNamespace(wait=lambda: bank)
+            pending = launch_compressed_bank(bank[:, :capacity], (capacity - 1, capacity), lambda *_: handle)
+            output = pending.wait()
+            return output, torch.autograd.grad(output.sum(), bank)[0]
+
+        with patch("hyper_parallel.distributed.context_parallel.compressed_document._is_tracing_or_compiling",
+                   return_value=True):
+            traced = make_fx(compact, tracing_mode="symbolic")(torch.randn(1, 64, 4, requires_grad=True))
+        for capacity in (32, 24, 28):
+            bank = torch.randn(1, 2 * capacity, 4)
+            output, grad = traced(bank)
+            expected = torch.cat((bank[:, :capacity - 1], bank[:, capacity:]), dim=1)
+            torch.testing.assert_close(output, expected)
+            expected_grad = torch.ones_like(bank)
+            expected_grad[:, capacity - 1] = 0
+            torch.testing.assert_close(grad, expected_grad)
 
     def test_uneven_owners_and_noncontiguous_gradient(self):
         """Match independent owner banks, including empty owners and BF16 gradients."""

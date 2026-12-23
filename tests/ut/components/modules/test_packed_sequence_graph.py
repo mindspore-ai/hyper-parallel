@@ -21,6 +21,7 @@ from types import MethodType, SimpleNamespace
 
 import torch
 from torch import nn
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph, run_traced_graph
@@ -34,6 +35,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.distributed.context_parallel import compressed_document
+from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig, prepare_cp_batch
 from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 from hyper_parallel.components.losses.aux_loss import sequence_load_balancing_loss
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
@@ -440,6 +442,51 @@ class TestCompressionGraphInputs(unittest.TestCase):
                     grads = torch.autograd.grad(output.float().square().sum(), (query, bank, sinks))
                     results.append((indices, output, grads))
                 torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+
+    def test_cp_compression_reuses_batch_plan(self) -> None:
+        """Reuse the prepared plan and skip incomplete document tails on rank zero."""
+        context = SimpleNamespace(size=2, rank=0)
+        module = SimpleNamespace(is_kv_source=True, compress_ratio=2, cp_context=context)
+        batch = prepare_cp_batch((3, 1, 4), CPBatchPlanConfig(size=2, rank=0, ratios=(2,)))
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 3, 4, 8]), 0, 4, 8)
+        document = SimpleNamespace(packed=packed, global_length=8, batch_plan=Mock(wraps=batch))
+        cos = torch.arange(4).view(1, 4, 1)
+
+        plan, positions = CPCompressedSparseAttention2.prepare_compression(
+            module, document, {"compress": (cos, -cos)}, cos.device,
+        )
+        document.batch_plan.for_ratio.assert_called_once_with(2)
+        self.assertIs(plan, batch.for_ratio(2).compression)
+        torch.testing.assert_close(positions, (cos[:, :1], -cos[:, :1]))
+
+    def test_cp_symbolic_split_blocks_preserve_rope(self) -> None:
+        """Replay rank one's split block with different odd shard lengths and its peer's last row."""
+        context = SimpleNamespace(size=2, rank=1, mesh=Mock())
+        module = SimpleNamespace(is_kv_source=True, compress_ratio=2, cp_context=context)
+
+        def inputs(length):
+            packed = _inputs([0, 2 * length], cp_size=2, cp_rank=1, compress_ratios=(2,))["packed_seq_params"]
+            cos = torch.arange(length - 1, 2 * length).view(1, -1, 1)
+            return tree_flatten(packed), torch.cat((cos, -cos), dim=-1)
+
+        (leaves, spec), example = inputs(5)
+
+        def compress(tensors, tables):
+            packed = tree_unflatten(tensors, spec)
+            document = SimpleNamespace(packed=packed, global_length=packed.global_sequence_length, batch_plan=None)
+            embeddings = {"compress": tables[:, 1:].chunk(2, dim=-1)}
+            with patch.object(compressed_document.funcol, "all_to_all_single_autograd",
+                              return_value=tables[:, :1].transpose(0, 1)):
+                _, positions = CPCompressedSparseAttention2.prepare_compression(
+                    module, document, embeddings, tables.device,
+                )
+            return torch.cat(positions, dim=-1)
+
+        with patch.object(compressed_document, "_is_tracing_or_compiling", return_value=True):
+            traced = make_fx(compress, tracing_mode="symbolic")(leaves, example)
+        for length in (5, 7, 9):
+            (tensors, _), tables = inputs(length)
+            torch.testing.assert_close(traced(tensors, tables), tables[:, ::2])
 
     def test_cp_split_blocks_preserve_rope_and_ownership(self) -> None:
         """Only complete global blocks contribute keys, even for empty local banks."""
