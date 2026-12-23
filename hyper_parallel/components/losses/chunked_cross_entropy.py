@@ -61,6 +61,15 @@ def _linear_cross_entropy_chunk(
     )
 
 
+def _use_transposed_accumulator(buffer: torch.Tensor, grad: torch.Tensor) -> bool:
+    """Match a column-major gradient without changing subclass or distributed layouts."""
+    if buffer.__class__ is not torch.Tensor or grad.__class__ is not torch.Tensor:
+        return False
+    if buffer.ndim != 2 or buffer.shape != grad.shape or buffer.dtype != grad.dtype:
+        return False
+    return buffer.is_contiguous() and not grad.is_contiguous() and grad.t().is_contiguous()
+
+
 class _PrecomputedChunkLoss(torch.autograd.Function):
     """Precompute per-chunk gradients and replay them in outer backward."""
 
@@ -74,7 +83,19 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
         chunk_size: int,
         ignore_index: int,
     ) -> torch.Tensor:
-        """Compute the loss sum and retain accumulated first-order gradients."""
+        """Compute the loss sum and retain accumulated first-order gradients.
+
+        Args:
+            ctx: Autograd context used to retain the two gradients.
+            hidden_states: Local hidden states in batch, sequence, hidden order.
+            head_weight: Output projection weight in vocabulary, hidden order.
+            targets: Token labels aligned with the local sequence.
+            chunk_size: Maximum number of sequence positions per chunk.
+            ignore_index: Label excluded from the loss.
+
+        Returns:
+            The scalar FP32 loss summed over all chunks.
+        """
         grad_hidden = torch.empty_like(hidden_states)
         grad_weight = torch.zeros_like(head_weight)
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
@@ -86,9 +107,9 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
         hidden_chunks = torch.split(hidden_states, chunk_size, dim=1)
         target_chunks = torch.split(targets, chunk_size, dim=1)
         grad_hidden_chunks = torch.split(grad_hidden, chunk_size, dim=1)
-        for hidden_chunk, target_chunk, grad_hidden_chunk in zip(
-                hidden_chunks, target_chunks, grad_hidden_chunks, strict=True
-        ):
+        transposed = False
+        chunks = zip(hidden_chunks, target_chunks, grad_hidden_chunks, strict=True)
+        for index, (hidden_chunk, target_chunk, grad_hidden_chunk) in enumerate(chunks):
             (chunk_grad_hidden, chunk_grad_weight), chunk_loss = grad_and_value(
                 hidden_chunk,
                 head_weight,
@@ -96,10 +117,17 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
                 ignore_index,
             )
             grad_hidden_chunk.copy_(chunk_grad_hidden)
-            grad_weight.add_(chunk_grad_weight)
+            if index == 0 and len(hidden_chunks) > 1:
+                transposed = _use_transposed_accumulator(grad_weight, chunk_grad_weight)
+                if transposed:
+                    # The buffer is still zero. Accumulate in storage order and transpose back only once.
+                    grad_weight = grad_weight.view(grad_weight.shape[1], grad_weight.shape[0])
+            grad_weight.add_(chunk_grad_weight.t() if transposed else chunk_grad_weight)
             loss_sum.add_(chunk_loss)
             del chunk_grad_hidden, chunk_grad_weight, chunk_loss
 
+        if transposed:
+            grad_weight = grad_weight.t().contiguous()
         ctx.save_for_backward(grad_hidden, grad_weight)
         return loss_sum
 
