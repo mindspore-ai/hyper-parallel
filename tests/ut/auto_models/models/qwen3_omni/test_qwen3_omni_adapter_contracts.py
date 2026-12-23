@@ -58,8 +58,8 @@ def test_model_adapter_declares_its_providers() -> None:
 
     assert spec.materialization is not None
     assert spec.materialization(nn.Module()) is None
-    assert spec.fsdp_wrap_modules is not None
-    assert spec.fsdp_wrap_modules(nn.Module()) == []
+    assert spec.fsdp_plan is not None
+    assert spec.fsdp_plan(nn.Module()) == []
 
 
 class _VisualStub(nn.Module):
@@ -72,17 +72,17 @@ class _VisualStub(nn.Module):
         self.merger = nn.Linear(4, 4)
 
 
-def test_fsdp_wrap_modules_declares_vision_projection_units() -> None:
+def test_fsdp_plan_declares_vision_projection_units() -> None:
     """The provider names patch_embed and merger on the nested vision tower."""
     spec = get_model_adapter("qwen3_omni_moe")
-    provider = spec.fsdp_wrap_modules
+    provider = spec.fsdp_plan
 
     thinker = nn.Module()
     thinker.visual = _VisualStub()  # type: ignore[attr-defined]
     wrapper = nn.Module()
     wrapper.thinker = thinker  # type: ignore[attr-defined]
 
-    assert provider(wrapper) == ["thinker.visual.patch_embed", "thinker.visual.merger"]
+    assert [unit.fqn for unit in provider(wrapper)] == ["thinker.visual.patch_embed", "thinker.visual.merger"]
     assert provider(nn.Module()) == []
 
 

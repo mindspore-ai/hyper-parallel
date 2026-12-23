@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.registry import register_model_adapter
 
@@ -83,6 +84,7 @@ def _load_codegen():
 
 
 QWEN3_MOE_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3MoeForCausalLM",
     model_type="qwen3_moe",
     replacements=_load_replacements,

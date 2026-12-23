@@ -33,10 +33,9 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5MoeDecoderLayer
-    - Embedding
-    - Qwen3_5MoeVisionBlock
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 1
   mix_precision:
     param_dtype: bfloat16

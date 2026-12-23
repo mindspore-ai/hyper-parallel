@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
 from hyper_parallel.models.registry import register_model_adapter
@@ -37,11 +38,13 @@ def _register_rotary_buffers(model: nn.Module) -> None:
 
 
 register_model_adapter(ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen4MoeForConditionalGeneration",
     model_type="qwen4_moe",
     materialization=_register_rotary_buffers,
 ))
 register_model_adapter(ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen4MoeForCausalLM",
     model_type="qwen4_moe_text",
     materialization=_register_rotary_buffers,

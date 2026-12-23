@@ -15,6 +15,7 @@
 """Register the Kimi K3 adapter capabilities."""
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.kimi_k3.adapter.policies.sharding import (
     build_parameter_sharding_rules,
 )
@@ -35,6 +36,7 @@ def _load_codegen():
 
 
 KIMI_K3_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="KimiK3ForConditionalGeneration",
     model_type="kimi_k3",
     replacements=_load_replacements,

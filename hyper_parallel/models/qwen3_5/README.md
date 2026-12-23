@@ -28,7 +28,6 @@ hyper_parallel/models/qwen3_5/
 │   ├── replacements.py               # 模块替换注册
 │   ├── sharding.py                   # 参数分片规则与并行度校验
 │   ├── validation_inputs.py          # 验证输入身份投影
-│   ├── vision_sharding.py            # 视觉塔 FSDP 边界和执行顺序
 │   ├── vlm.py                        # 图文构建与 CP forward 安装
 │   ├── vlm_chunk_loss.py             # 图文分块 loss
 │   └── vlm_cp.py                     # 图文 CP 批次、collator 和输入几何

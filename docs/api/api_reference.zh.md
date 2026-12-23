@@ -53,6 +53,10 @@ class HSDPModule
 
 HSDPModule 封装了 HSDP 参数切分的核心逻辑，包括参数 unshard/reshard、梯度同步等。
 
+#### 模型包装与预取
+
+`ModelAdapterSpec.fsdp_plan` 声明子单元、执行顺序和跨层预取关系。详见[各模型的包装策略与预取映射](fsdp_plan.zh.md)。
+
 #### 选择性通信融合
 
 在 eager Trainer 配置中，`comm_fusion_modules` 为已有的 FSDP 包装单元开启通信融合。

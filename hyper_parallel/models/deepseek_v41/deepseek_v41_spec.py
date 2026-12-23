@@ -38,6 +38,7 @@ from hyper_parallel.distributed.expert_parallel.experts import (
 )
 from hyper_parallel.distributed.recipe_spec import local_compute
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import vision_first_fsdp_plan
 from hyper_parallel.models.deepseek_v41.checkpoint_mapping import register_deepseek_v41_checkpoint_mapping
 from hyper_parallel.models.external_state import ExternalBuildContext
 from hyper_parallel.models.registry import register_custom_model
@@ -55,58 +56,6 @@ def build_parameter_sharding_rules() -> list[tuple[list[str] | str, Any]]:
         # The drafter still contains non-family attention and mHC parameters.
         (["dspark"], ParamRole.REPLICATED),
     ]
-
-
-def _visual_units(names: dict[str, Any]) -> tuple[str, ...]:
-    """Bound FSDP unshard size by running one ViT block at a time."""
-    blocks = tuple(name for name in names if name.startswith("model.vision.blocks.") and name.count(".") == 3)
-    aligner = ("model.aligner",) if "model.aligner" in names else ()
-    if not blocks:
-        return aligner
-    return ("model.vision.patch_embed", *blocks, "model.vision.norm", *aligner)
-
-
-def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
-    """Wrap the visual encoder, device embeddings, fusion projections and draft stages.
-
-    Args:
-        model: V4.1 model before FSDP wrapping.
-    """
-    modules = dict(model.named_modules())
-    engram = tuple(name for name, module in modules.items()
-                   if name.endswith(".engram.wkv")
-                   or (name.endswith(".engram.embed") and not isinstance(module, HostEngramTable)))
-    stages = tuple(name for name in modules if name.startswith("dspark.stages.") and name.count(".") == 2)
-    return _visual_units(modules) + engram + stages
-
-
-def get_fsdp_excluded_subtrees(model: Any) -> tuple[str, ...]:
-    """Exclude the visual tower from decoder-container discovery.
-
-    Args:
-        model: V4.1 model before FSDP wrapping.
-    """
-    return ("model.vision",) if "model.vision" in dict(model.named_modules()) else ()
-
-
-def get_fsdp_execution_order(model: Any, module_fqns: tuple[str, ...]) -> tuple[str, ...]:
-    """Prefetch the vision tower first and each decoder's children in forward order.
-
-    Args:
-        model: V4.1 model before FSDP wrapping.
-        module_fqns: Selected execution units in the default traversal order.
-    """
-    selected = set(module_fqns)
-    order = [name for name in _visual_units(dict(model.named_modules())) if name in selected]
-    for layer in module_fqns:
-        if layer.startswith("model.layers.") and layer.count(".") == 2:
-            order.append(layer)
-            for suffix in ("engram.embed", "engram.wkv", "mlp.experts"):
-                child = f"{layer}.{suffix}"
-                if child in selected:
-                    order.append(child)
-    seen = set(order)
-    return (*order, *(name for name in module_fqns if name not in seen))
 
 
 def _enable_indexer_selection_exclude(module: Any, configured: set[int]) -> None:
@@ -371,14 +320,12 @@ def _load_pipeline():
 
 
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=vision_first_fsdp_plan,
     architecture="DeepseekV41ForCausalLM",
     model_type="deepseek_v41",
     expert_parallel=_load_expert_parallel,
     external_state=build_deepseek_v41_external_state,
     sharding_rules=build_parameter_sharding_rules,
-    fsdp_wrap_modules=get_fsdp_wrap_modules,
-    fsdp_excluded_subtrees=get_fsdp_excluded_subtrees,
-    fsdp_execution_order=get_fsdp_execution_order,
     activation_checkpointing=configure_deepseek_v41_activation_checkpointing,
     encoder_parallel=_load_encoder_parallel_spec,
     pipeline_parallel=_load_pipeline,

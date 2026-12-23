@@ -15,6 +15,7 @@
 """Register the upstream Diffusers Wan model and its HyperParallel adapters."""
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_model_adapter
 
 
@@ -31,6 +32,7 @@ def _load_dit_provider():
 
 
 WAN_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="WanTransformer3DModel",
     model_type="wan",
     replacements=_load_replacements,

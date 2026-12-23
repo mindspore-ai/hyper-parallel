@@ -537,6 +537,7 @@ class DistributedSetup:
     fp32_main_params: bool = False
     pipeline_config: Any = None
     pipeline_chunk_index: int = 0
+    loss_reads_head_weight: bool = False
 
     @classmethod
     def from_config(
@@ -555,6 +556,9 @@ class DistributedSetup:
         return cls(
             mesh_context=mesh_context,
             strategy_config=config.fsdp_config if strategy_enabled else None,
+            loss_reads_head_weight=getattr(
+                getattr(getattr(config, "loss_fn", None), "callable", None), "reads_lm_head_weight", False
+            ) is True,
             low_precision_config=getattr(
                 getattr(config, "training", None), "low_precision", None
             ),

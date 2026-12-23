@@ -30,7 +30,10 @@ Provider fields stay ``None`` until the family's adapter modules land
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
+
+if TYPE_CHECKING:
+    from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 
 
 @dataclass(frozen=True)
@@ -65,18 +68,8 @@ class ModelAdapterSpec:
             before the default naming rules in Phase 1 (e.g. DeepSeek MLA's
             replicated down-projections). Lives here so the generic planner
             never carries per-family knowledge.
-        fsdp_wrap_modules: provider accepting the built model and returning
-            exact module FQNs that form additional FSDP child units. Use this
-            for non-decoder execution branches such as a vision tower or
-            multimodal projector; the generic HF decoder discovery remains the
-            default when this provider is absent.
-        fsdp_excluded_subtrees: provider returning exact module FQNs whose
-            subtrees must not be interpreted as HF decoder containers. The
-            adapter may still declare nested FSDP units inside those branches.
-        fsdp_execution_order: provider accepting the built model and every
-            selected child-unit FQN, then returning their first-forward
-            execution order. This lets conditional multimodal models override
-            module-registration order for FSDP communication prefetching.
+        fsdp_plan: provider returning the complete ordered sequence of FSDPUnitSpec
+            child calls. The root owns all remaining parameters.
         activation_checkpointing: optional post-install provider for model-specific
             replay invariants. It receives the built model after activation checkpoint
             wrappers have been installed and must return ``None``.
@@ -115,9 +108,7 @@ class ModelAdapterSpec:
     context_parallel: Optional[Callable[..., Any]] = None
     expert_parallel: Optional[Callable[..., Any]] = None
     sharding_rules: Optional[Callable[..., Any]] = None
-    fsdp_wrap_modules: Optional[Callable[..., Any]] = None
-    fsdp_excluded_subtrees: Optional[Callable[..., Any]] = None
-    fsdp_execution_order: Optional[Callable[..., Any]] = None
+    fsdp_plan: Optional[Callable[[Any], Sequence[FSDPUnitSpec]]] = None
     activation_checkpointing: Optional[Callable[[Any], None]] = None
     validation: Optional[Callable[..., Any]] = None
     loss: Optional[Callable[..., Any]] = None

@@ -15,10 +15,12 @@
 """Qwen3 Dense model identity."""
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_model_adapter
 
 
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3ForCausalLM",
     model_type="qwen3",
 )

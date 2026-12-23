@@ -469,7 +469,7 @@ class _Facade(nn.Module):
 
 
 def test_glm5_next_fsdp_units():
-    """T4.3: glm5_next declares no adapter FSDP policy; FSDP still passes grads."""
+    """T4.3: Apply the GLM plan and verify gradients through the vision tower."""
     rank = int(os.environ["RANK"])
     torch.manual_seed(0)
     torch.npu.set_device(rank)
@@ -479,21 +479,10 @@ def test_glm5_next_fsdp_units():
     config = _vision_config()
     model = _Facade(config).to("npu")
 
-    # fsdp_adapter.py:468-470 treats a missing hook as "no adapter-declared
-    # units" and falls back to generic decoder-container discovery, so this
-    # family must leave all three hooks unset instead of inventing a policy.
-    assert MODEL_SPEC.fsdp_wrap_modules is None
-    assert MODEL_SPEC.fsdp_excluded_subtrees is None
-    assert MODEL_SPEC.fsdp_execution_order is None
-
     from hyper_parallel.core.fully_shard.api import fully_shard  # pylint: disable=C0415
-    # Wrap what the fallback path covers plus the vision blocks, so the gradient
-    # assertion below exercises FSDP-wrapped vision parameters rather than an
-    # adapter hook this family does not declare. Wrapping a unit twice would
-    # nest HSDP over HSDP and fail on MRO, so each FQN appears once.
-    wrapped = [f"model.visual.blocks.{index}" for index in range(config.depth)]
-    wrapped += [f"model.language_model.layers.{index}"
-                for index in range(len(model.model.language_model.layers))]
+    wrapped = [unit.fqn for unit in MODEL_SPEC.fsdp_plan(model)]
+    assert all(f"model.visual.blocks.{index}" in wrapped for index in range(config.depth))
+    assert len(set(wrapped)) == len(wrapped)
     for fqn in wrapped:
         fully_shard(model.get_submodule(fqn), mesh=mesh)
 
@@ -509,7 +498,7 @@ def test_glm5_next_fsdp_units():
     emit_line(f"[evidence] case=T4.3 rank={rank} item=fsdp_units "
           f"world/cp/tp=2/1/1 dtype=float32 device=npu:{rank} "
           f"sequence_length=64 grids=[(1,4,4)] "
-          f"max_abs=na max_rel=na threshold=structure_case declared_policy=none "
+          f"max_abs=na max_rel=na threshold=structure_case declared_policy=fsdp_plan "
           f"wrapped={sorted(wrapped)}")
     dist.destroy_process_group()
 

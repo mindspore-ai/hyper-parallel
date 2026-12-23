@@ -19,6 +19,7 @@ HF-native implementation with generic framework templates.
 """
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen2_moe.adapter.policies.sharding import (
     build_parameter_sharding_rules,
 )
@@ -26,6 +27,7 @@ from hyper_parallel.models.registry import register_model_adapter
 
 
 QWEN2_MOE_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen2MoeForCausalLM",
     model_type="qwen2_moe",
     sharding_rules=build_parameter_sharding_rules,

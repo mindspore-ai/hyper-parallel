@@ -280,6 +280,8 @@ class ChunkedCausalLMLoss(nn.Module):
     ``mean_global_loss``.
     """
 
+    reads_lm_head_weight = True
+
     def __init__(self, chunk_size: int = 1024, ignore_index: int = -100,
                  labels_are_shifted: bool = True) -> None:
         """Initialize chunk options and the dataset target alignment.
