@@ -53,6 +53,7 @@ def _to_dtype_if_needed(
 
 class MindSporeHSDPStateV2(HSDPState):
     """MindSpore HSDP cell state"""
+    supports_deferred_replica_sum = True
     # DTensor compat parameters in pure-TP mode can accumulate gradients
     # directly on ``sharded_param.grad`` without materializing an
     # ``_unsharded_param``. Track those async all-reduces separately from the
@@ -347,10 +348,26 @@ class MindSporeHSDPStateV2(HSDPState):
             if not self._has_pending_unsharded_grad(hsdp_param):
                 continue
             if self._should_run_all_reduce(hsdp_param):
-                self._queue_compat_all_reduce(hsdp_param)
+                bucket = getattr(hsdp_param.sharded_param, "_hsdp_deferred_sum", None)
+                if bucket is None:
+                    self._queue_compat_all_reduce(hsdp_param)
+                else:
+                    self._stage_replica_sum(hsdp_param, bucket)
             else:
                 need_synchronize = self._apply_pending_unsharded_grad_locally(hsdp_param)
                 self._synchronize_current_stream_if_needed(need_synchronize)
+
+    def _stage_replica_sum(self, hsdp_param: MindSporeHSDPParamV2, bucket: object) -> None:
+        """Stage one local SUM contribution for a trainer-owned pre-optimizer reduction."""
+        param = hsdp_param.sharded_param
+        if (self._resolve_reduce_op() != ops.ReduceOp.SUM or hsdp_param.offload_to_cpu
+                or not self.mp_policy.apply_grad_on_fp32_main_grad or hsdp_param.reduce_dtype != ms.float32
+                or getattr(param, "main_grad", None) is not None or getattr(param, "_hsdp_replica_reducer", None)):
+            raise RuntimeError("Deferred replica SUM requires a fresh local FP32 main gradient without offload")
+        grad = _to_dtype_if_needed(self._get_pending_unsharded_grad(hsdp_param), ms.float32).contiguous()
+        apply_gradient_scaling_factor(grad, hsdp_param.gradient_scaling_factor)
+        hsdp_param.apply_reduced_grad(grad, hsdp_param.orig_dtype)
+        bucket.register(param, hsdp_param.unsharded_group_info)
 
     def _drain_reduce_scatter_params(self) -> bool:
         """Wait pending reduce-scatter ops and apply sharded grads."""

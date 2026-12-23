@@ -1797,7 +1797,8 @@ class MindSporePlatform(Platform):
 
     @staticmethod
     def checkpoint_exclude_wrapper(
-        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None
+        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None,
+        swap: bool = False, pinned_pool: Optional[Any] = None,
     ) -> Any:
         """Wrap a Cell or callable whose activations should not be recomputed.
 
@@ -1806,6 +1807,8 @@ class MindSporePlatform(Platform):
             preserve_inputs: Retain saved inputs for backward without outer replay.
             exclude_single_op: True for local kernels, False for the entire region.
                 None defaults to False for Cells and True for other callables.
+            swap: Register eligible outputs and saved intermediates in the active layer swap group.
+            pinned_pool: Optional shared pool for the excluded tensors.
 
         Returns:
             The platform-specific checkpoint exclusion wrapper.
@@ -1815,7 +1818,8 @@ class MindSporePlatform(Platform):
             checkpoint_exclude_wrapper,
         )
         return checkpoint_exclude_wrapper(
-            module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op
+            module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op,
+            swap=swap, pinned_pool=pinned_pool,
         )
 
     @staticmethod
