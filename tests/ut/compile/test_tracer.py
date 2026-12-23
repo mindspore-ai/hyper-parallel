@@ -150,10 +150,11 @@ class TestTraceModelGraph(unittest.TestCase):
         reference["trainable"].to(torch.float16)
         expected_loss = train_fn(reference, **inputs)
         expected_grad, = torch.autograd.grad(expected_loss, tuple(reference["trainable"].parameters()))
-        for dynamic_dims in (None, {"x": [0]}):
-            with self.subTest(dynamic_dims=dynamic_dims):
-                joint = trace_model_graph(model, train_fn, inputs, dynamic_arg_dims=dynamic_dims,
-                                          mixed_precision=precision)
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                if dynamic:
+                    torch._dynamo.mark_dynamic(inputs["x"], 0)
+                joint = trace_model_graph(model, train_fn, inputs, dynamic=dynamic, mixed_precision=precision)
                 placeholders = joint.graph_module.graph.find_nodes(op="placeholder")
                 self.assertEqual(joint.state_fqns, ["frozen.weight", "trainable.weight", "buf"])
                 self.assertEqual([node.meta.get("fsdp_compute_dtype") for node in placeholders],

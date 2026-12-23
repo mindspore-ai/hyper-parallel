@@ -35,10 +35,10 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, ops
 from hyper_parallel.components.ops.impl.dsa._utils import needs_symbolic_matmul_workaround
 from hyper_parallel.data.batching.runtime_input import IndexedBoundaryResolver, OnlineBoundaryResolver
+from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 
 
-_BLOCK_START_DIMS = {"model_inputs.packed_seq_params.graph_block_starts.2": [0]}
 _ATTENTION_LENGTH = 64
 # Nine seven-token documents leave one complete eight-token block.
 _SINGLE_BLOCK_BOUNDS = [0, 8, 15, 22, 29, 36, 43, 50, 57, 64]
@@ -100,9 +100,15 @@ class TestGraphDocumentBlocks(unittest.TestCase):
             "packed_seq_params": SharedCompressedPackedSequence(torch.tensor(bounds), 0, 12, 12),
         }
 
+    def _configure_indexed(self, runtime):
+        """Enable document blocks supported by the active attention layers."""
+        runtime.configure_graph_inputs(
+            CompileConfig(dynamic=True), model=self.attention_model, batch_runtime=self.batch_runtime,
+        )
+
     def test_incomplete_blocks_are_excluded(self):
         """Keep only complete within-document blocks and retain original boundaries."""
-        self.runtime.configure_graph_inputs(_BLOCK_START_DIMS)
+        self._configure_indexed(self.runtime)
         original = self._inputs([0, 3, 4, 12])
         prepared = self.runtime.prepare_graph_inputs(original)
         leaves, spec = pytree.tree_flatten(prepared)
@@ -131,10 +137,12 @@ class TestGraphDocumentBlocks(unittest.TestCase):
 
     def test_aligned_path_without_dynamic_block_count(self):
         """Preserve aligned packing with no dynamic dimensions or unrelated dimensions."""
-        for dims in (None, {"model_inputs.input_ids": [1]}):
-            with self.subTest(dims=dims):
-                self.runtime.configure_graph_inputs(dims)
-                prepared = self.runtime.prepare_graph_inputs(self._inputs([0, 4, 12]))
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                inputs = self._inputs([0, 4, 12])
+                if marked:
+                    torch._dynamo.mark_dynamic(inputs["input_ids"], 1)
+                prepared = self.runtime.prepare_graph_inputs(inputs)
                 leaves, spec = pytree.tree_flatten(prepared)
                 packed = pytree.tree_unflatten(leaves, spec)["packed_seq_params"]
                 self.assertIsNone(packed.block_plan(2))
@@ -146,20 +154,49 @@ class TestGraphDocumentBlocks(unittest.TestCase):
     def test_only_declared_ratio_can_be_unaligned(self):
         """Apply the original alignment check to ratios with static block counts."""
         runtime = DeepseekV41Runtime(compress_ratios=[1, 2, 3])
-        runtime.configure_graph_inputs(_BLOCK_START_DIMS)
+        self._configure_indexed(runtime)
         prepared = runtime.prepare_graph_inputs(self._inputs([0, 3, 12]))
         self.assertEqual(set(prepared["packed_seq_params"].graph_block_starts), {"2"})
         with self.assertRaisesRegex(ValueError, "multiple of 3"):
             runtime.prepare_graph_inputs(self._inputs([0, 4, 12]))
 
-    def test_automatic_dimensions_keep_explicit_mapping(self):
-        """Add only the model-owned block dimension without modifying trainer configuration."""
-        configured = {"model_inputs.input_ids": [1]}
-        effective = self.runtime.configure_graph_inputs(
-            configured, dynamic=True, model=self.attention_model, batch_runtime=self.batch_runtime,
-        )
-        self.assertEqual(effective, {**configured, **_BLOCK_START_DIMS})
-        self.assertEqual(configured, {"model_inputs.input_ids": [1]})
+    def test_automatic_document_blocks_mark_only_starts(self):
+        """Mark only the final block starts, including aligned and padded cases."""
+        self._configure_indexed(self.runtime)
+        for bounds in ([0, 4, 12], [0, 3, 12], list(range(13))):
+            original = self._inputs(bounds)
+            packed = self.runtime.prepare_graph_inputs(original)["packed_seq_params"]
+            starts = packed.graph_block_starts["2"]
+            self.assertEqual(getattr(starts, "_dynamo_dynamic_indices", None), {0})
+            self.assertFalse(original["packed_seq_params"].graph_block_starts)
+            for tensor in pytree.tree_leaves(packed):
+                if tensor is not starts:
+                    self.assertFalse(getattr(tensor, "_dynamo_dynamic_indices", None))
+
+    def test_token_metadata_follows_marked_sequence(self) -> None:
+        """A producer mark on the sequence axis propagates only to per-token packing tensors."""
+        inputs = self._inputs([0, 4, 12])
+        torch._dynamo.mark_dynamic(inputs["input_ids"], 1)
+        packed = self.runtime.prepare_graph_inputs(inputs)["packed_seq_params"]
+        for tensor in pytree.tree_leaves(packed):
+            self.assertEqual(getattr(tensor, "_dynamo_dynamic_indices", None), {1})
+
+    def test_sequence_marks_follow_token_axis_only(self) -> None:
+        """Handle negative axes and aliased targets without widening fixed-length inputs."""
+        for axis, expected in ((0, set()), (-1, {1})):
+            with self.subTest(axis=axis):
+                inputs = self._inputs([0, 4, 12])
+                tokens = torch.arange(12).reshape(1, 12)
+                labels = tokens.clone()
+                torch._dynamo.mark_dynamic(tokens, axis)
+                inputs.update(input_ids=tokens, position_ids=tokens.clone(), labels=labels, shift_labels=labels,
+                              chunk_loss_targets=tokens.clone(), chunk_loss_mask=tokens.bool())
+                prepared = self.runtime.prepare_graph_inputs(inputs)
+                self.assertIs(prepared["labels"], prepared["shift_labels"])
+                for name in ("position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask"):
+                    self.assertEqual(getattr(prepared[name], "_dynamo_dynamic_indices", set()), expected)
+                for tensor in pytree.tree_leaves(prepared["packed_seq_params"]):
+                    self.assertEqual(getattr(tensor, "_dynamo_dynamic_indices", set()), expected)
 
     def test_automatic_document_blocks_respect_attention_and_data(self):
         """Keep existing graph input structure for Online or unsupported attention paths."""
@@ -178,10 +215,12 @@ class TestGraphDocumentBlocks(unittest.TestCase):
                 self.batch_runtime.parallel_context.cp_world_size = cp_size
                 ops.set_backends({"dsa_indexer": "cann" if fused else "native"})
                 self.attention.candidate_source_layer_idx = candidate
-                effective = self.runtime.configure_graph_inputs(
-                    {}, dynamic=dynamic, model=self.attention_model, batch_runtime=self.batch_runtime,
+                self.runtime.configure_graph_inputs(
+                    CompileConfig(dynamic=dynamic),
+                    model=self.attention_model, batch_runtime=self.batch_runtime,
                 )
-                self.assertEqual(effective, {})
+                packed = self.runtime.prepare_graph_inputs(self._inputs([0, 4, 12]))["packed_seq_params"]
+                self.assertFalse(packed.graph_block_starts)
 
     def test_same_graph_reuses_mixed_geometry(self):
         """Compare eager and graph training when aligned capture is followed by odd boundaries."""
@@ -194,13 +233,8 @@ class TestGraphDocumentBlocks(unittest.TestCase):
         graph_optimizer = torch.optim.SGD(compiled.parameters(), lr=0.01, foreach=False, fused=False)
         compiler = GraphCompiler(
             compiled, _loss, pass_config=PassConfig(fsdp_enabled=False), dynamic=True,
-            dynamic_arg_dims={},
         )
-        compiler.dynamic_arg_dims = self.runtime.configure_graph_inputs(
-            compiler.dynamic_arg_dims, dynamic=compiler.dynamic, model=self.attention_model,
-            batch_runtime=self.batch_runtime,
-        )
-        self.assertEqual(compiler.dynamic_arg_dims, _BLOCK_START_DIMS)
+        self._configure_indexed(self.runtime)
         with patch.object(compiler, "compile", wraps=compiler.compile) as capture:
             for bounds in ([0, 4, 12], [0, 3, 4, 12], [0, 2, 5, 8, 9, 12], [0, 6, 12]):
                 with self.subTest(bounds=bounds):
@@ -274,16 +308,14 @@ class TestGraphAttentionReplay(unittest.TestCase):
         compiled = deepcopy(eager)
         optimizers = [torch.optim.SGD(model.parameters(), lr=0.01, foreach=False, fused=False)
                       for model in (eager, compiled)]
+        config = CompileConfig(dynamic=True)
         compiler = GraphCompiler(
-            compiled, _attention_loss, pass_config=PassConfig(fsdp_enabled=False), dynamic=True,
-            dynamic_arg_dims={},
+            compiled, _attention_loss, pass_config=PassConfig(fsdp_enabled=False), dynamic=config.dynamic,
         )
         resolver = IndexedBoundaryResolver(eod_token_id=1)
         batch_runtime = SimpleNamespace(boundary_resolver=resolver, parallel_context=SimpleNamespace(cp_world_size=1))
         runtime = DeepseekV41Runtime(compress_ratios=[ratio])
-        compiler.dynamic_arg_dims = runtime.configure_graph_inputs(
-            compiler.dynamic_arg_dims, dynamic=True, model=compiled, batch_runtime=batch_runtime,
-        )
+        runtime.configure_graph_inputs(config, model=compiled, batch_runtime=batch_runtime)
         generator = torch.Generator().manual_seed(42)
         pairs = list(zip(compiled.named_parameters(), eager.named_parameters()))
         with patch.object(compiler, "compile", wraps=compiler.compile) as capture:
@@ -366,7 +398,11 @@ class TestGraphAttentionReplay(unittest.TestCase):
     def test_graph_block_starts_reserve_two_slots(self):
         """Pad block starts below two slots and leave larger block lists unchanged."""
         runtime = DeepseekV41Runtime(compress_ratios=[2])
-        runtime.configure_graph_inputs(_BLOCK_START_DIMS)
+        batch_runtime = SimpleNamespace(
+            boundary_resolver=IndexedBoundaryResolver(None), parallel_context=SimpleNamespace(cp_world_size=1),
+        )
+        runtime.configure_graph_inputs(CompileConfig(dynamic=True), model=_attention(2, 8, 0.0),
+                                       batch_runtime=batch_runtime)
         single = [0, 2, *range(3, 13)]
         for bounds, expected in (([0, 3, 4, 12], [0, 4, 6, 8, 10]), (single, [0, 0]), (list(range(13)), [0, 0])):
             with self.subTest(bounds=bounds):

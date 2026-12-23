@@ -624,24 +624,12 @@ def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
     }
 
 
-def _resolve_dynamic_dims(
-    dynamic: bool, dynamic_arg_dims: dict[str, int | list[int]] | None, marked: bool
-) -> dict[str, int | list[int]] | None:
-    """Select only producer-marked dimensions when the caller requested a static trace."""
-    if not isinstance(dynamic, bool):
-        raise ValueError("dynamic must be a bool")
-    if marked and not dynamic and dynamic_arg_dims is None:
-        return {}
-    return dynamic_arg_dims
-
-
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
     inputs: Dict[str, Any],
     *,
     dynamic: bool = False,
-    dynamic_arg_dims: dict[str, int | list[int]] | None = None,
     mixed_precision: GraphMixedPrecision | None = None,
 ) -> JointGraph:
     """
@@ -652,11 +640,9 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         train_fn: Training function signature:
             ``train_fn(model, **inputs) -> loss``
         inputs: Model inputs, forwarded to ``train_fn`` as keyword arguments
-        dynamic: Symbolize all user tensor dimensions when no explicit mapping is supplied.
-        dynamic_arg_dims: Dotted input paths to dynamic dimensions (supports negative indices).
-            Providing a mapping enables selective symbolic tracing, even when dynamic is False.
-            Producer-marked input dimensions supplement this mapping.
-            Parameters and buffers always remain static.
+        dynamic: Enable symbolic tracing. Only dimensions marked with
+            torch._dynamo.mark_dynamic vary. Marks also enable symbolic tracing
+            when dynamic is False. Parameters and buffers remain static.
         mixed_precision: Resolved FSDP policy for capture without eager HSDP hooks.
 
     Returns:
@@ -686,11 +672,12 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
     _reject_state_aliases(model_state, user_inputs_flat)
 
+    if not isinstance(dynamic, bool):
+        raise ValueError("dynamic must be a bool")
     marked = has_dynamic_marks(user_inputs_flat)
-    dynamic_arg_dims = _resolve_dynamic_dims(dynamic, dynamic_arg_dims, marked)
-    symbolic = dynamic or dynamic_arg_dims is not None
+    symbolic = dynamic or marked
     if symbolic:
-        fake_mode, fake_args = build_symbolic_inputs(state_flat, inputs, dynamic_arg_dims)
+        fake_mode, fake_args = build_symbolic_inputs(state_flat, user_inputs_flat)
     else:
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(), static_shapes=True)
         fake_args = tuple(_fakeify_input(fake_mode, value) for value in (*state_flat, *user_inputs_flat))

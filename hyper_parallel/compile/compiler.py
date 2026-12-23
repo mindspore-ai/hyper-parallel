@@ -70,7 +70,7 @@ from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.parallel.pp_pass import PpPass
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .passes.aclgraph_runtime import teardown_aclgraph
-from .tracer.dynamic_shapes import has_dynamic_marks, normalize_dynamic_arg_dims
+from .tracer.dynamic_shapes import has_dynamic_marks
 from .tracer.graph_tracer import logical_parameter_shapes, run_traced_graph, trace_model_graph
 
 _LOG = logging.getLogger(__name__)
@@ -108,7 +108,6 @@ class GraphCompiler:
         device: Optional[torch.device] = None,
         mesh_context: Optional[Any] = None,
         dynamic: Optional[bool] = None,
-        dynamic_arg_dims: dict[str, int | list[int]] | None = None,
         source_shard_info: Optional[dict] = None,
     ) -> None:
         """
@@ -128,9 +127,7 @@ class GraphCompiler:
                 ``"fsdp"``, the expert EDP shard sub-mesh under
                 ``"fsdp_expert"``, and (when the expert mesh replicates) the
                 expert EDP replicate sub-mesh under ``"fsdp_expert_replicate"``.
-            dynamic: Symbolize user input dimensions; inherits trainer_config.compile.dynamic when omitted.
-            dynamic_arg_dims: Optional dotted input paths to dynamic dimensions, e.g. {"x": [0, 1]}.
-                Overrides automatic dimension selection and inherits trainer configuration when omitted.
+            dynamic: Enable symbolic tracing of marked dimensions. Defaults to trainer_config.compile.dynamic.
             source_shard_info: Source placements and meshes returned by apply_sharding_plan,
                 before FSDP cuts the localized parameters.
         """
@@ -144,9 +141,6 @@ class GraphCompiler:
         )
         if not isinstance(self.dynamic, bool):
             raise ValueError("dynamic must be a bool")
-        if dynamic_arg_dims is None:
-            dynamic_arg_dims = getattr(compile_config, "dynamic_arg_dims", None)
-        self.dynamic_arg_dims = normalize_dynamic_arg_dims(dynamic_arg_dims)
         self.model = model
         self.train_fn = train_fn
         # Snapshot the pre-partition parameter identities: graph PP prunes
@@ -389,9 +383,7 @@ class GraphCompiler:
         # the live model, so a missing DVM backend fails on a retry-safe state.
         validate_inductor_backend(self.pass_config)
 
-        if (
-            self.dynamic or self.dynamic_arg_dims is not None
-        ) and self.pass_config.pp_enabled:
+        if self.dynamic and self.pass_config.pp_enabled:
             raise ValueError(
                 "Dynamic shapes with pipeline parallel are not supported yet; disable PP or dynamic shapes"
             )
@@ -437,11 +429,8 @@ class GraphCompiler:
         trace_kwargs: dict[str, Any] = {}
         if self._mixed_precision is not None:
             trace_kwargs["mixed_precision"] = self._mixed_precision
-        if self.dynamic or self.dynamic_arg_dims is not None:
-            trace_kwargs.update({
-                "dynamic": self.dynamic,
-                "dynamic_arg_dims": self.dynamic_arg_dims,
-            })
+        if self.dynamic:
+            trace_kwargs["dynamic"] = True
         return trace_kwargs
 
     def compile(self, **inputs: Any) -> None:
@@ -961,7 +950,7 @@ class GraphCompiler:
         """
         traced_meta, traced_types, traced_values = self._traced_leaf_signatures(micro_batches[0])
         spec = self._pp_input_spec
-        check_shapes = not self.dynamic and self.dynamic_arg_dims is None
+        check_shapes = not self.dynamic
         for batch_index, batch in enumerate(micro_batches):
             flat = spec.flatten_up_to(batch) if spec is not None else tree_flatten(batch)[0]
             for leaf_index, (traced, value) in enumerate(zip(traced_meta, flat)):

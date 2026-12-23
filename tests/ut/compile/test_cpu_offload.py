@@ -690,9 +690,8 @@ class TestSwapOffload(unittest.TestCase):
 
     def test_dynamic_shapes_are_supported(self):
         """Dynamic trace keeps symbolic sizes out of the reload args."""
-        dynamic_joint = trace_model_graph(
-            self.model, _train_fn, {"x": self.x}, dynamic_arg_dims={"x": [0, 1]}
-        )
+        torch._dynamo.mark_dynamic(self.x, [0, 1])
+        dynamic_joint = trace_model_graph(self.model, _train_fn, {"x": self.x}, dynamic=True)
         guards_before = len(dynamic_joint.input_guards.shape_env.guards)
         gm = _run_pass(dynamic_joint, self.model, _selective_swap_config())
         self.assertGreater(len(_offload_sources(gm)), 0)

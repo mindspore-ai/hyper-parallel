@@ -23,6 +23,7 @@ from functools import partial
 from typing import Any
 
 import torch
+from torch._dynamo import mark_dynamic
 from torch.utils.data import default_collate
 
 from hyper_parallel.data.constants import (
@@ -207,6 +208,18 @@ class TextPackingCollator:
         """Validate fixed padding before any samples are read."""
         _validate_padding_config(self.alignment_size, self.pad_to_length)
         _validate_padding_config(self.alignment_size, self.max_seq_len)
+
+    def mark_dynamic_inputs(self, inputs: Mapping[str, Any], labels: torch.Tensor | None) -> None:
+        """Mark the final sequence axes when padding follows the longest packed row."""
+        if self.pad_to_length is not None:
+            return
+        fields = ("input_ids", "labels", "shift_labels", "position_ids", "chunk_loss_targets", "chunk_loss_mask")
+        for tensor in (labels, *(inputs.get(name) for name in fields)):
+            if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+                mark_dynamic(tensor, 1)
+        mask = inputs.get("attention_mask")
+        if isinstance(mask, torch.Tensor) and mask.ndim == 4:
+            mark_dynamic(mask, [2, 3])
 
     def collate_fixed_batch(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
         """Keep legacy single-row packing when the fixed group fits in one row."""

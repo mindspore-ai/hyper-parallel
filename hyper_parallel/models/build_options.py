@@ -44,7 +44,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal, Optional
 
 import torch
 
@@ -120,9 +120,8 @@ from hyper_parallel.components.quantization.config import (  # pylint: disable=C
 class CompileConfig:
     """Decoder-layer and joint-graph compile options exposed by the Trainer.
 
-    In joint-graph mode, ``dynamic`` symbolizes user tensor dimensions.
-    ``dynamic_arg_dims`` optionally selects dimensions by dotted input path;
-    a mapping enables dynamic tracing and takes precedence over ``dynamic``.
+    In joint-graph mode, ``dynamic`` enables symbolic tracing. Only dimensions
+    marked with ``torch._dynamo.mark_dynamic`` can vary between batches.
     ``fsdp_allgather_prefetch`` and ``fsdp_overlap_grad_reduce`` independently
     schedule FSDP parameter gathers and gradient reductions, including wait sinking.
     ``max_in_flight_gb`` follows PyTorch's overlap scheduler naming and binary
@@ -148,8 +147,6 @@ class CompileConfig:
     backend: Optional[str] = None
     options: Optional[dict[str, Any]] = None
     dynamo_cache_size_limit: int = 256
-    # Joint-graph input paths, e.g. model_inputs.input_ids: [0, 1].
-    dynamic_arg_dims: Optional[dict[str, Union[int, list[int]]]] = None
     fsdp_allgather_prefetch: bool = True
     fsdp_overlap_grad_reduce: bool = True
     max_in_flight_gb: float = 0.25
@@ -188,9 +185,7 @@ class CompileConfig:
                 raise TypeError(f"compile.{name} must be a bool")
 
     def _validate_mode_and_backend(self) -> None:
-        """Validate the dynamic input dims, compile mode and backend strings."""
-        if self.dynamic_arg_dims is not None and not isinstance(self.dynamic_arg_dims, dict):
-            raise ValueError("compile.dynamic_arg_dims must be a mapping or None")
+        """Validate the compile mode and backend strings."""
         if not isinstance(self.mode, str) or not self.mode.strip():
             raise ValueError("compile.mode must be a non-empty string")
         if self.backend is not None and (

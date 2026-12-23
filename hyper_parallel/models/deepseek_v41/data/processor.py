@@ -23,9 +23,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import lcm
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+from torch._dynamo import mark_dynamic
 from transformers import AutoTokenizer
 
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
@@ -65,6 +66,9 @@ from hyper_parallel.models.deepseek_v41.data.image_processor import (
     prepare_image_input,
     prepare_vl_inputs as prepare_native_vl_inputs,
 )
+
+if TYPE_CHECKING:
+    from hyper_parallel.models.build_options import CompileConfig
 
 logger = get_dataset_logger("hyper_parallel.data.deepseek_v41")
 
@@ -655,33 +659,15 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
 
     def configure_graph_inputs(
             self,
-            dynamic_arg_dims: dict[str, list[int]] | None,
+            compile_config: CompileConfig,
             *,
-            dynamic: bool = False,
             model: torch.nn.Module | None = None,
             batch_runtime: Any = None,
-    ) -> dict[str, list[int]] | None:
-        """Register document-local block counts for Indexed dynamic graphs.
-
-        Capture and replay need the same input tree, so these leaves are
-        supplied even when the first batch has only aligned documents.
-        """
-        automatic = self._indexed_graph_block_ratios(model, batch_runtime) if dynamic else set()
+    ) -> None:
+        """Select document blocks before capture, even when the first batch is aligned."""
         ratios = {ratio for ratio in self.compress_ratios if ratio > 1}
-        if dynamic_arg_dims is None:
-            self._graph_document_block_ratios = tuple(sorted(ratios & automatic))
-            return None
-
-        dims_by_path = dict(dynamic_arg_dims)
-        document_block_ratios = []
-        for ratio in sorted(ratios):
-            path = f"model_inputs.packed_seq_params.graph_block_starts.{ratio}"
-            if ratio in automatic:
-                dims_by_path.setdefault(path, [0])
-            if {0, -1}.intersection(dims_by_path.get(path, ())):
-                document_block_ratios.append(ratio)
-        self._graph_document_block_ratios = tuple(document_block_ratios)
-        return dims_by_path
+        supported = self._indexed_graph_block_ratios(model, batch_runtime) if compile_config.dynamic else set()
+        self._graph_document_block_ratios = tuple(sorted(ratios & supported))
 
     @staticmethod
     def _indexed_graph_block_ratios(model: torch.nn.Module | None, batch_runtime: Any) -> set[int]:
@@ -743,7 +729,18 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                     "boundary (per-doc alignment) so eager and the graph share one shape policy"
                 )
         object.__setattr__(packed, "_packing_alignment", alignment)  # pylint: disable=protected-access
-        packed.prepare_graph_packing_geometry(device, document_block_ratios=self._graph_document_block_ratios)
+        tokens = inputs["input_ids"]
+        dims = getattr(tokens, "_dynamo_dynamic_indices", ())
+        dynamic_sequence = 1 in dims or 1 - tokens.ndim in dims
+        packed.prepare_graph_packing_geometry(
+            device, document_block_ratios=self._graph_document_block_ratios, dynamic_sequence=dynamic_sequence,
+        )
+        if dynamic_sequence:
+            # Model-side targets can be distinct from the trainer's loss-only labels.
+            for name in ("position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask"):
+                tensor = inputs.get(name)
+                if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+                    mark_dynamic(tensor, 1)
         inputs["packed_seq_params"] = packed
         return inputs
 

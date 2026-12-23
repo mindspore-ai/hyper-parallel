@@ -402,8 +402,8 @@ rejects an incompatible input before any peer enters captured HCCL work. This
 coordination also runs when the inputs are unchanged. Dynamic mode uses the same
 CPU group to coordinate recapture. All ranks must enable the same
 mode and execute the same region order. To change tensor shapes across calls,
-also enable `dynamic` or `dynamic_arg_dims` on the compiler; ACLGraph does not
-remove the tracer's input guards. Dynamic mode re-records graphs; it does not
+mark the varying input dimensions with `torch._dynamo.mark_dynamic` before
+capture. ACLGraph retains the tracer's input guards. Dynamic mode re-records graphs; it does not
 update recorded kernel dimensions or collective splits in place.
 
 The YAML-driven Trainer exposes the same option:
@@ -549,50 +549,43 @@ for batch in dataloader:
 
 ## Dynamic input shapes
 
-Static tracing remains the default. Enable symbolic user inputs with one option:
-
-```python
-compiler = GraphCompiler(model=model, train_fn=train_fn, dynamic=True)
-```
-
-For precise control, pass `dynamic_arg_dims` to `GraphCompiler`:
+By default, inputs have static shapes. With `dynamic=True`, the joint tracer
+only symbolizes dimensions marked with `torch._dynamo.mark_dynamic`. Mark the
+final tensors after device transfers, slicing and padding, before capture.
 
 ```python
 compiler = GraphCompiler(
     model=model,
     train_fn=lambda m, x, y: ((m(x) - y) ** 2).mean(),
-    dynamic_arg_dims={"x": [0, 1], "y": [0, 1]},
+    dynamic=True,
 )
-# x: [batch, sequence, input_features]; y: [batch, sequence, output_features]
+# x and y have shape [batch, sequence, features].
+torch._dynamo.mark_dynamic(x, [0, 1])
+torch._dynamo.mark_dynamic(y, [0, 1])
 loss, loss_dict = compiler.forward_backward(x=x, y=y)
 ```
 
-The first call captures one symbolic forward/backward graph. Later batches with
-compatible batch/sequence lengths reuse it; gradients still accumulate into the
-live parameters. The caller owns the optimizer steps.
-Numerical and graph-reuse regressions live in
-[the CPU unit tests](../../tests/ut/compile/test_dynamic_shapes.py).
+The first call captures one forward/backward graph. Later batches can reuse it
+with compatible batch and sequence lengths. The original marks and min/max
+bounds apply even if replay tensors have no marks. See the
+[CPU regression tests](../../tests/ut/compile/test_dynamic_shapes.py).
 
-For the existing **BaseTrainer + GraphCompiler** path, configure:
+For BaseTrainer, enable the joint tracer in YAML and mark varying dimensions
+in the input producer or the model adapter's `prepare_graph_inputs` hook.
 
 ```yaml
 compile:
   enabled: true
   use_joint_graph: true
-  dynamic_arg_dims:
-    model_inputs.input_ids: [0, 1]
-    labels: [0, 1]
+  dynamic: true
 ```
 
-Add paths for other tensors whose sizes vary, such as
-`model_inputs.attention_mask: [0, 1]`. Paths refer to the keyword arguments of
-`train_fn`; BaseTrainer supplies `model_inputs` and `labels`. Use `dynamic: true`
-instead of the mapping to automatically symbolize all user tensor dimensions.
-
-- `dynamic_arg_dims` overrides `dynamic`. Dimensions marked by
-  `torch._dynamo.mark_dynamic` supplement the mapping and retain
-  their explicit min/max constraints. Other dimensions stay static.
-  Nested input paths and negative dimension indices are supported.
+- Mark each independently allocated input that varies, including loss targets.
+  The tracer reads marks on tensor leaves of the prepared input pytree.
+  An explicit mark also enables symbolic tracing when `dynamic=False`.
+- With Indexed packing and supported native attention, the DSV4.1 adapter
+  marks document block counts automatically when `dynamic: true` and CP is 1.
+  A fixed token length can coexist with a variable number of blocks.
 - Model parameters and buffers keep static shapes. Runtime guards reject
   incompatible shapes, metadata and Python constants without recompiling.
 - Static and dynamic graphs check the input structure, tensor metadata,

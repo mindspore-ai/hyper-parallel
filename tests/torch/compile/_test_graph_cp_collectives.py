@@ -182,7 +182,7 @@ def _check_packed_replay(model: nn.Module, rank: int, batches: tuple) -> None:
         batch = runtime.prepare_graph_inputs({"input_ids": torch.arange(length)[None], "packed_seq_params": packed})
         inputs = {"packed": batch["packed_seq_params"]}
         if graph is None:
-            graph = trace_model_graph(model, _train_fn, inputs, dynamic=True, dynamic_arg_dims={})
+            graph = trace_model_graph(model, _train_fn, inputs, dynamic=True)
             _check_collectives(graph)
         _check_replay(graph, model, inputs)
 

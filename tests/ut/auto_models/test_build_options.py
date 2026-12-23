@@ -89,7 +89,6 @@ class TestBuildOptionsValidation(unittest.TestCase):
     def test_validation_messages(self) -> None:
         """Identify invalid option fields and preserve valid mixed precision overrides."""
         cases = (
-            (CompileConfig, {"dynamic_arg_dims": []}, ValueError, "dynamic_arg_dims"),
             (CompileConfig, {"backend": ""}, ValueError, "backend"),
             (CompileConfig, {"options": []}, TypeError, "options"),
             (CompileConfig, {"max_in_flight_gb": -1}, ValueError, "max_in_flight_gb"),
@@ -136,7 +135,6 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("backend", "None"),
                 ("options", "None"),
                 ("dynamo_cache_size_limit", "256"),
-                ("dynamic_arg_dims", "None"),
                 ("fsdp_allgather_prefetch", "True"),
                 ("fsdp_overlap_grad_reduce", "True"),
                 ("max_in_flight_gb", "0.25"),
