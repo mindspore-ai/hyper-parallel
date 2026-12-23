@@ -36,6 +36,7 @@ from torch import distributed as dist
 from hyper_parallel.distributed.mesh import (
     DistributedSetup,
     MeshContext,
+    ParallelLayout,
     ParallelTopologySpec,
     resolve_parallel_layout,
 )
@@ -195,6 +196,34 @@ def _populate_mesh_ranks(mesh_context: MeshContext, dp_shard_size: int) -> None:
     )
 
 
+def _format_parallel_config(layout: ParallelLayout, backend: str) -> str:
+    """Compare resolved FSDP domains within one pipeline stage."""
+    spec = layout.spec
+    parallel = "  {:<16}" + "{:^8}" * 4 + "{:^10}" * 2
+    domain = "  {:<20}" + "{:^16}" * 3
+    ep = spec.ep_size if spec.ep_size > 1 else "Disabled"
+    vp = spec.vp_size if spec.vp_size > 1 else "Disabled"
+    lines = [
+        "Parallel configuration",
+        "=" * 70,
+        f"  World Size   : {layout.world_size}",
+        f"  Backend      : {backend}",
+        "-" * 70,
+        parallel.format("Parallelism", "DP", "TP", "CP", "PP", "EP", "VP"),
+        parallel.format("Size", layout.dp_size, spec.tp_size, spec.cp_size, spec.pp_size, ep, vp),
+        "-" * 70,
+        domain.format("FSDP Domain", "Shard", "Replicate", "Total"),
+        domain.format("Dense", spec.dp_shard_size, layout.dp_replicate_size, layout.dp_size * spec.cp_size),
+    ]
+    if spec.ep_size > 1:
+        edp = layout.dense_world_size // spec.ep_size
+        lines.append(domain.format("Expert", spec.edp_shard_size, edp // spec.edp_shard_size, edp))
+    if spec.vp_size > 1:
+        lines.append(domain.format("Vocabulary", spec.vdp_shard_size, layout.vdp_replicate_size, layout.vdp_size))
+    lines.append("=" * 70)
+    return "\n".join(line.rstrip() for line in lines)
+
+
 def create_distributed_setup_from_config(cfg: Any) -> DistributedSetup:
     """Create DistributedSetup and build the configured mesh domains.
 
@@ -211,6 +240,17 @@ def create_distributed_setup_from_config(cfg: Any) -> DistributedSetup:
     topology_spec = ParallelTopologySpec.from_config(cfg)
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     layout = resolve_parallel_layout(topology_spec, world_size)
+    spec = layout.spec
+    backend = dist.get_backend() if dist.is_initialized() else "Not initialized"
+    logger.info("%s", _format_parallel_config(layout, backend))
+    for section, fields in ((accel, ("tp_size", "cp_size", "pp_size", "ep_size")),
+                            (cfg.fsdp_config, ("dp_shard_size", "edp_shard_size", "vdp_shard_size"))):
+        for field in fields:
+            requested = getattr(section, field, 1)
+            effective = getattr(spec, field)
+            if requested != effective:
+                reason = "VP is disabled" if field == "vdp_shard_size" else "minimum parallel degree is 1"
+                logger.warning("%s changed from %s to %s because %s", field, requested, effective, reason)
     mesh_context = MeshContext.from_layout(layout)
     if dist.is_initialized():
         mesh_context.build_meshs(get_device_type(), world_size)

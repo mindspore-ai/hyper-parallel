@@ -20,6 +20,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -28,6 +29,7 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.trainer.runtime.timers import Timers, configure_timers
+from hyper_parallel.core.dtensor import _utils
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.fully_shard.hsdp_param import ParameterHookMigrator
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
@@ -98,9 +100,12 @@ class TestMonitorSession(unittest.TestCase):
         """Inspect decoded host events without adding an output backend."""
         return self.captured
 
-    def test_console_combines_all_diagnostics_after_progress(self) -> None:
-        """Feature: Step summary. Description: Multiple recorders. Expectation: One diagnostic line."""
-        self.config.report_to.append("console")
+    def test_progress_and_jsonl_split_diagnostics(self) -> None:
+        """Feature: Step summary. Description: Multiple recorders. Expectation: One progress line and one JSON record."""
+        self.config.report_to.extend(["console", "jsonl"])
+        self.session.writer.close()
+        self.session.writer = OutputWriter(self.config, 0, self.session.run_id)
+        self.session.writer.emit = self.captured.append
         self.trainer.config.training.logging_steps = 1
         self.trainer.train_iters = 20
         self.trainer.step_env_metrics = {"training/total_loss": 2.5}
@@ -130,24 +135,21 @@ class TestMonitorSession(unittest.TestCase):
             state = TrainerState(global_step=3)
             callback.on_step_end(state, loss=2.5, loss_dict={}, grad_norm=1.0)
             callback.on_step_end(state, loss=2.5, loss_dict={}, grad_norm=1.0)
-        self.assertEqual(len(logs.records), 2)
-        self.assertTrue(logs.records[0].getMessage().startswith("Training:"))
-        message = logs.records[1].getMessage()
-        self.assertTrue(message.startswith("training metrics: step=3 rank=0 "))
-        for field in ("training/local_foundation_loss=3.5", "training/local_grad_norm=",
-                      "moe/<root>/max_vio=0.5", "data/valid_tokens=2",
-                      "optimizer/ns_norm_mean/call_0=2", "optimizer/ns_norm_mean/call_1=4"):
-            self.assertIn(field, message)
-        gradients, _ = json.JSONDecoder().raw_decode(message.split("training/local_grad_norm=", 1)[1])
-        self.assertEqual(gradients, {
-            "0.weight": {"mean": 2.44949, "max": 2.44949, "micro_batches": 1},
-            "other.weight": {"mean": 1.0, "max": 1.0, "micro_batches": 1},
-        })
-        self.assertEqual(message.count("training/local_grad_norm="), 1)
-        for detail in ("\n", "\r", "training/total_loss", "data/local/", "training/local_grad_norm/"):
-            self.assertNotIn(detail, message)
-        self.assertFalse(self.session.console_metrics)
-        self.assertEqual(sum(record["event"] == "local_micro_loss" for record in self.records()), 2)
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertIn("Loss 2.50000", message)
+        self.assertNotIn("local_", message)
+        self.session.close()
+        path, = Path(self.config.output_dir).rglob("rank_0.jsonl")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(record["step"], 3)
+        self.assertEqual(record["training"]["local_foundation_loss"], 3.5)
+        self.assertAlmostEqual(record["training"]["local_grad_norm"]["0.weight"]["max"], 6 ** 0.5, places=5)
+        self.assertEqual(record["moe"]["layers"]["<root>"]["max_vio"], 0.5)
+        self.assertEqual(record["data"]["valid_tokens"], 2)
+        self.assertEqual(record["optimizer"]["ns_norm_mean"], [2, 4])
+        self.assertNotIn("micro", str(record))
+        self.assertFalse(any(record["event"] == "local_micro_loss" for record in self.records()))
         self.assertEqual(sum(record["event"] == "train_step" for record in self.records()), 1)
 
 
@@ -175,9 +177,9 @@ class TestMonitorSession(unittest.TestCase):
         record = records[0]
         expected = torch.tensor([6**0.5, 3 * 6**0.5], dtype=torch.bfloat16)
         self.assertEqual(record["values"], [expected.mean().item(), expected.max().item()])
-        self.assertEqual((record["parameter"], record["micro_batches"], record["stage"]), ("0.weight", 2, "pre_reduce"))
+        self.assertEqual((record["parameter"], record["stage"]), ("0.weight", "pre_reduce"))
         self.assertEqual(set(record["metrics"]), {
-            "training/local_grad_norm/0.weight/micro_mean", "training/local_grad_norm/0.weight/micro_max",
+            "training/local_grad_norm/0.weight/mean", "training/local_grad_norm/0.weight/max",
         })
 
     def test_parameter_selectors_and_migrated_hooks(self) -> None:
@@ -205,8 +207,32 @@ class TestMonitorSession(unittest.TestCase):
         self.assertFalse(self.session.gradient_norms)
         self.assertFalse(self.session.gradient_hooks)
 
+    def test_jsonl_keeps_sampled_steps_between_progress_lines(self) -> None:
+        """A non-reporting rank persists its sample once without an SDK or console event."""
+        self.config.report_to = ["jsonl"]
+        self.config.datasets.sampler_steps = 3
+        self.trainer.config.training.logging_steps = 5
+        self.trainer.world_size = 2
+        session = MonitorSession(self.trainer)
+        session.initialize()
+        self.trainer.monitor = session
+        self.trainer.step_env_metrics = {"training/total_loss": 1.0}
+        callback = LoggingCallback(self.trainer)
+        for step in (2, 3, 5):
+            session.begin_step(step)
+            session.end_step()
+            state = TrainerState(global_step=step)
+            callback.on_step_end(state, 1.0, {}, None)
+            callback.on_step_end(state, 1.0, {}, None)
+        session.close()
+        path, = Path(self.config.output_dir).rglob("rank_0.jsonl")
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([item["step"] for item in records], [3, 5])
+        self.assertIn("data", records[0])
+        self.assertEqual(records[1]["training"]["total_loss"], 1.0)
+
     def test_summaries_make_one_host_copy_and_log_each_rank(self) -> None:
-        """One packed copy serves all micro losses; global ranks retain separate diagnostic lines."""
+        """One packed copy serves step loss without a second progress line."""
         self.config.local_loss = True
         self.config.report_to = ["console"]
         original_cpu = torch.Tensor.cpu
@@ -224,13 +250,29 @@ class TestMonitorSession(unittest.TestCase):
 
             with patch.object(torch.Tensor, "cpu", copy_to_host):
                 self.session.end_step()
-            self.assertEqual(copies, [6])
-            with self.assertLogs("hyper_parallel.trainer.runtime.monitor.session", level="INFO") as logs:
+            self.assertEqual(copies, [2])
+            self.assertEqual(self.records()[-1]["loss"], 3.5)
+            with self.assertNoLogs("hyper_parallel.trainer.runtime.monitor.session", level="INFO"):
                 self.session.log_step(TrainerState(global_step=1), {})
-            self.assertEqual(len(logs.records), 1)
-            self.assertIn(f"step=1 rank={rank}", logs.output[0])
-            self.assertIn("training/local_foundation_loss=3.5", logs.output[0])
         self.assertFalse(self.session.pending)
+
+    def test_group_creation_and_reuse(self) -> None:
+        """A mesh split reports its local ranks and never recreates cached groups."""
+        configure_timers(True)
+        self.addCleanup(configure_timers, False)
+        with patch.dict(_utils.EXISTING_COMM_GROUPS, clear=True), patch.object(
+            _utils.dist, "get_rank", return_value=1
+        ), patch.object(_utils.dist, "new_group") as create, self.assertLogs(
+            "hyper_parallel.trainer.runtime.timers"
+        ) as logs:
+            _utils.split_group(split_ranks=[[0, 1], [2, 3]], group_desc="cp")
+            for _ in range(2):
+                _utils.split_group(split_ranks=[[0, 1], [2, 3]], group_desc="fsdp_shard")
+        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(create.call_count, 2)
+        self.assertIn("Created CP groups", logs.output[0])
+        self.assertIn("ranks=[0, 1]", logs.output[0])
+        self.assertIn("Reused FSDP_SHARD group", logs.output[1])
 
     def test_timing_follows_monitor_switch(self) -> None:
         """Monitor controls all host timing; disabling skips clock reads and logs."""
@@ -245,8 +287,8 @@ class TestMonitorSession(unittest.TestCase):
                     if enabled:
                         self.assertEqual(clock.call_count, 2)
                         log.assert_called_once_with(
-                            "timing: rank=%s step=%s phase=%s duration_seconds=%.6f outcome=%s",
-                            timers.rank, 0, "model_build", 2, "ok",
+                            "timing: %s completed in %s (rank=%d step=%d)",
+                            "Model build", "2.000s", timers.rank, 0,
                         )
                     else:
                         clock.assert_not_called()
@@ -270,8 +312,7 @@ class TestMonitorSession(unittest.TestCase):
         records = self.records()
         micros = [r for r in records if r["event"] == "local_micro_loss"]
         steps = {r["name"]: r for r in records if r["event"] == "local_step_loss"}
-        self.assertEqual([r["step"] for r in micros], [2, 2, 2, 2])
-        self.assertEqual([r["values"] for r in micros], [[2, 2], [3, 2], [5, 1], [9, 1]])
+        self.assertFalse(micros)
         for name, expected in (("foundation_loss", 3.0), ("foundation_loss_mtp", 5.0)):
             self.assertEqual((steps[name]["loss"], steps[name]["tokens"], steps[name]["step"]), (expected, 3.0, 2))
         self.assertFalse(any(r.get("metric") == "local_loss" for r in records))
@@ -515,6 +556,24 @@ class TestMonitorSession(unittest.TestCase):
         self.assertEqual(self.session.run_id, expected_id)
         self.assertEqual(self.session.step, 12)
 
+    def test_jsonl_references_unchanged_details_and_preserves_dynamic_work(self) -> None:
+        """Static details share one source step while dynamic values remain current."""
+        self.config.report_to = ["jsonl"]
+        writer = OutputWriter(self.config, 0, "details")
+        for step, work in enumerate((12, 12, 16), 1):
+            writer.write_step(step, 0, {"performance": {"flops_blocks": {"layer": work}},
+                                        "optimizer": {"ns_norm_matrix_owners": [["weight"]]}})
+        with self.assertLogs("hyper_parallel.trainer.runtime.monitor.output", level="WARNING"):
+            writer.write_step(4, 0, {"training": {"total_loss": float("nan")}})
+        writer.close()
+        path, = writer.directory.rglob("rank_0.jsonl")
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records[0]["performance"]["flops_blocks"], {"layer": 12})
+        self.assertEqual(records[1]["performance"], {"flops_blocks_step": 1})
+        self.assertEqual(records[2]["performance"]["flops_blocks"], {"layer": 16})
+        self.assertEqual(records[2]["optimizer"], {"ns_norm_matrix_owners_step": 1})
+        self.assertIsNone(records[3]["training"]["total_loss"])
+
     def test_flops_coverage_records_meter_results(self) -> None:
         """Feature: FLOPs detail. Description: Complete/missing blocks. Expectation: Preserve meter results."""
         self.session.record_flops({"linear": 1920.0}, ())
@@ -683,7 +742,6 @@ class TestMonitorDataAndOutput(unittest.TestCase):
                     {"event": "datasets", "step": 7, "top_tokens": [{"token_id": 3, "count": 4, "fraction": 0.5}]}
                 )
                 writer.emit({"event": "flops_coverage", "step": 7, "blocks": {"q": 123}, "complete": True})
-                writer.emit({"event": "local_micro_loss", "step": 7, "values": [2.5, 10]})
                 writer.emit({"event": "expert_load", "step": 7, "module": "layer.0", "counts": [20, 10],
                              "scope": "dp_cp_and_sequence_tp",
                              "metrics": {"moe/max_vio": 1 / 3}})

@@ -246,8 +246,11 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         model = _VlmOwner()
         aligner_modules = tuple(model.aligner.children())
 
-        result = _apply_activation_checkpointing(model, ActivationCheckpointConfig(mode="full"))
+        with self.assertLogs(_ACTIVATION_CHECKPOINT_MODULE) as logs:
+            result = _apply_activation_checkpointing(model, ActivationCheckpointConfig(mode="full"))
 
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("mode=full, count=5", logs.output[0])
         self.assertIs(result, model)
         containers = (model.layers, model.vision.blocks, model.output_layers)
         wrapped_layers = [layer for container in containers for layer in container]
@@ -600,9 +603,13 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         with patch(
             f"{_ACTIVATION_CHECKPOINT_MODULE}.checkpoint_wrapper",
             side_effect=fail_second_wrapper,
-        ), self.assertRaisesRegex(RuntimeError, "injected wrapper failure"):
+        ), self.assertLogs(_ACTIVATION_CHECKPOINT_MODULE, level="WARNING") as logs, self.assertRaisesRegex(
+            RuntimeError, "injected wrapper failure"
+        ):
             _apply_activation_checkpointing(model, config)
 
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Failed to enable recomputation for", logs.output[0])
         self.assertEqual(tuple(model.tower.decoder.values()), originals)
         self.assertTrue(all(not hasattr(module, "_is_wrapped") for module in model.modules()))
         self.assertEqual(SwapManager().active_group_count(), 0)

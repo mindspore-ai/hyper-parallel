@@ -209,6 +209,7 @@ class HuggingFaceCheckpointer(CheckpointerBase):
                 f"nn.Module to load into, got {type(model).__name__}"
             )
 
+        logger.info("Loading pretrained weights from %s", path)
         state[_LOAD_REPORT_KEY] = self._load_model(
             model, path, strict=strict_model, external_target_fqns=external_target_fqns,
             claimed_source_keys=claimed_source_keys,

@@ -443,7 +443,7 @@ class DeviceMesh:
             if rank == dist.get_rank():
                 group_key = str(sorted_rank)
         split_ranks = sorted([list(item) for item in split_ranks])
-        _utils.split_group(split_ranks=split_ranks)
+        _utils.split_group(split_ranks=split_ranks, group_desc="_".join(dim_name))
         return group_key
 
     @staticmethod
@@ -500,7 +500,7 @@ class DeviceMesh:
             if _should_defer_group_init(sub_layout, backend_override[dim]):
                 dim_group_names.append(None)
                 continue
-            group = _utils.split_group(split_ranks=split_ranks)
+            group = _utils.split_group(split_ranks=split_ranks, group_desc=mesh_dim_names[dim])
             DeviceMesh._cache_group_if_needed(group_key, group)
             dim_group_names.append(group_key)
         return dim_group_names
@@ -1312,7 +1312,8 @@ class DeviceMesh:
             return group_key
 
         split_ranks, group_key = DeviceMesh._build_dim_split_ranks(self._layout[mesh_dim], self._rank_map)
-        group = _utils.split_group(split_ranks=split_ranks)
+        name = self.mesh_dim_names[mesh_dim] if self.mesh_dim_names else f"dim_{mesh_dim}"
+        group = _utils.split_group(split_ranks=split_ranks, group_desc=name)
         DeviceMesh._cache_group_if_needed(group_key, group)
         self._dim_group_names[mesh_dim] = group_key
         return group_key

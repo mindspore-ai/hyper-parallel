@@ -445,7 +445,7 @@ def test_local_compute_fn_resolution(make_mesh):
 #          TestLocalRegionWithCustomComputeFn
 # ==========================================================================
 
-def test_custom_compute_fn_executes_in_region(make_mesh):
+def test_custom_compute_fn_executes_in_region(make_mesh, caplog):
     """End-to-end execution of a custom compute_fn: apply derives the gated
     injection, and in both production and validate modes the compute_fn
     receives (module, local tensor)."""
@@ -468,8 +468,11 @@ def test_custom_compute_fn_executes_in_region(make_mesh):
     spec = _identity_spec()
     spec.local_compute_fn = my_compute
     spec.region_dispatch = False   # injection discipline: explicit declaration (black-box hosting)
-    plan = ShardingPlan(modules={"mod": spec}, mesh_dim_names=("tp",))
-    _apply_phase_c(model, plan, mesh, validate_mode=False)
+    model.mod2 = _TinyMod()
+    plan = ShardingPlan(modules={"mod": spec, "mod2": spec}, mesh_dim_names=("tp",))
+    with caplog.at_level("INFO", logger="hyper_parallel.distributed._builder.applier"):
+        _apply_phase_c(model, plan, mesh, validate_mode=False)
+    assert "Replaced _TinyMod.forward with compute_fn via my_compute, count=2, modules=[mod, mod2]" in caplog.text
 
     x = torch.randn(2, 4)
     out = model.mod(x)

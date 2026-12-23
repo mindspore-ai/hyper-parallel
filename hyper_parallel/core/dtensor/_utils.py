@@ -25,6 +25,7 @@ attributes on this module, so ``_utils.<name>`` keeps working for that path;
 callers elsewhere should import from :mod:`hyper_parallel.core.utils`.
 """
 # pylint: disable=C9006,C9007
+import time
 from contextlib import contextmanager
 from typing import Any, Optional, Union
 
@@ -138,6 +139,10 @@ def create_group(rank_list):
     return group
 
 
+# Optional host-side observer, installed only by monitored Trainer runs.
+group_timing_observer = None
+
+
 def split_group(parent_pg: Optional[ProcessGroup] = None,
                 split_ranks: Optional[list] = None,
                 timeout: Optional[Any] = None,
@@ -148,19 +153,30 @@ def split_group(parent_pg: Optional[ProcessGroup] = None,
 
     Returns the split process group relative to the current rank id.
     """
-    del parent_pg, timeout, group_desc
+    del parent_pg, timeout
     if split_ranks is None or len(split_ranks) == 0:
         raise ValueError("split_ranks cannot be None or empty")
 
+    observer = group_timing_observer
+    started = time.perf_counter() if observer else None
+    local_ranks = None
+    created = 0
     split_group_pg = None
     for split_rank in split_ranks:
         dist_group = get_created_group(split_rank)
         if dist_group is None:
+            before = time.perf_counter() if observer else None
             dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options)
+            if observer:
+                created += 1
+                observer(group_desc, split_rank, time.perf_counter() - before, None)
             EXISTING_COMM_GROUPS[str(tuple(sorted(split_rank)))] = dist_group
         if dist.get_rank() in split_rank:
             split_group_pg = dist_group
+            local_ranks = split_rank
 
+    if observer and local_ranks is not None:
+        observer(group_desc, local_ranks, time.perf_counter() - started, created)
     return split_group_pg
 
 
