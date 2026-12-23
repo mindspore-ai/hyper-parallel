@@ -53,8 +53,9 @@ loss_sum = chunked_cross_entropy(
 | `hidden_states` | `[B, S_local, H]`, floating | 当前 rank 的 final hidden |
 | `targets` | `[B, S_local]`, `torch.long` | 已和 hidden 对齐的目标 token |
 | `lm_head.weight` | `[V, H]`, floating | 当前 root forward 中可计算的完整 LM Head 权重 |
-| `chunk_size` | positive `int` | 单次处理的最大本地序列长度 `C` |
+| `chunk_size` | positive `int` | 每个样本的分块上限 `C`，每次最多投影 `B * C` 行 |
 | `ignore_index` | `int` | 不参与交叉熵的目标值 |
+| `fp32_accum` | `bool`，默认 `False` | 用 FP32 跨块累加 BF16/FP16 输出头权重梯度 |
 
 接口返回图连接的 FP32 标量 `loss_sum`，不在内部做 DP、CP、micro-batch 或 token 数归一化。
 
@@ -64,7 +65,7 @@ loss_sum = chunked_cross_entropy(
 
 | 项目 | 普通完整 logits | Chunk Loss |
 | --- | --- | --- |
-| 单次 logits 范围 | `[B, S_local, V]` | `[B, C, V]` |
+| 单次 logits 范围 | `[B, S_local, V]` | 最多 `B * C * V` 个元素 |
 | 交叉熵主要临时量 | `O(B * S_local * V)` | `O(B * C * V)` |
 | outer backward 前保留 | 完整 logits 图及必要激活 | `dHidden`、累计 `dWeight` |
 | 参数/FSDP 梯度 | 必须存在 | 仍必须存在 |
@@ -74,23 +75,24 @@ FSDP all-gather 权重或最终参数梯度变成零。
 
 ## 3. 完整前反向流程
 
-每个本地序列块执行以下过程：
+在 eager 模式下，Chunk Loss 每次调用只检查一次对齐后的目标。全部目标都参与监督时，
+保持原有的序列分块。存在 `ignore_index` 时，按原顺序收集有监督的行，每块最多投影
+`B * chunk_size` 行。提示词仍参与解码器计算，也能通过后续 token 的注意力获得梯度。
 
-1. 取 `hidden_chunk [B, C, H]` 和对应 `target_chunk [B, C]`；
-2. 计算 `hidden_chunk @ weight.T`，只生成 `[B, C, V]` logits；
-3. logits 转 FP32，执行 `reduction="sum"` 的交叉熵；
-4. 用 `torch.func.grad_and_value` 同时得到该块的 loss、`dHidden_chunk` 和 `dWeight_chunk`；
-5. 把 `dHidden_chunk` 写入完整本地 `dHidden` 的对应区间，并把 `dWeight_chunk` 加到一个
-   `[V, H]` accumulator；
-6. 释放该块 logits 和块级梯度后再进入下一块。
+1. 计算当前块的 LM Head 投影，将 logits 转为 FP32 并求交叉熵之和。
+2. 对兼容的单样本输入，先对 logits 求导，再按需计算 `dHidden = dZ @ weight` 和
+   `dWeight = dZ.T @ hidden`。首块的连续权重梯度可以直接用作累加缓冲区。
+   其他输入沿用线性投影和交叉熵的联合求导。若首块原生权重梯度按列连续且与累加缓冲区兼容，
+   则按存储顺序累加，最后一次性恢复权重布局。
+3. 将 `dHidden` 写回原位置，忽略行在输出头处的直接梯度为零。
+   同一张权重的梯度按块累加，默认累加类型跟随权重。冻结的输入无需分配梯度缓冲区。
+4. 外层反向先用上游标量缩放已保存的梯度，再转回权重类型。大型连续 FP32 累加结果和
+   NPU 上的大型连续 BF16 权重梯度分块缩放，以限制临时显存。该实现只支持一阶梯度，无需重算 logits。
 
-自定义 autograd Function 的 outer backward 不会重新生成 logits。它把保存的 `dHidden`、
-`dWeight` 乘以上游标量，分别交回 decoder graph 与 LM Head 参数。这样支持 Trainer 的 token
-加权和梯度累积，同时避免保存完整 logits graph。
-
-该实现保证一阶梯度并显式拒绝二阶梯度。首版面向全参数训练，固定分配 `dHidden` 和
-`dWeight` 两个 accumulator，不为冻结 decoder 或冻结 LM Head 增加分支。accumulator dtype
-跟随输入和权重 dtype，交叉熵数值计算使用 FP32。
+当本地目标全部被忽略时，eager 模式跳过投影，同时为需要梯度的输入返回零梯度，
+保证 FSDP 仍可执行梯度规约。动态选择可能触发一次设备同步。压缩行会改变分块边界，
+低精度累加结果可能略有差异。对于部分目标被忽略的多样本批次，若权重不连续，则保留原始
+序列分块，维持原生归约顺序。追踪或编译时也保留原始分块，由交叉熵处理 `ignore_index`。
 
 ## 4. Trainer 配置
 
@@ -101,7 +103,17 @@ loss_fn:
   _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
   chunk_size: 1024
   ignore_index: -100
+  fp32_accum: false
 ```
+
+若分块较多，小梯度在逐块相加时可能被舍入掉。可设置 `fp32_accum: true`，让可训练的
+BF16/FP16 输出头在有多个分块时使用 FP32 私有累加缓冲区，占用从 `2 * V * H` 字节增加到
+`4 * V * H` 字节。单块、eager 下的全忽略分片和冻结头无需升精度。投影输入、FP32 交叉熵、
+隐状态梯度、有效 token 归一化和 FSDP 规约类型不受此选项影响。
+
+对兼容的 NPU 单样本 BF16 输入，eager 模式用 `addmm_` 按词表分片，直接累加到连续的 FP32
+缓冲区。其他路径把每块投影算出的权重梯度加入 FP32 缓冲区。后者的单块结果可能已经按权重类型
+舍入，因此两条路径的数值不保证逐位一致。
 
 `BaseTrainer._build_loss()` 在模型完成替换、分片、FSDP、加载和 dtype 转换后构建该模块，并调用
 它的 `bind_model(model, distributed_setup)`。Qwen3-MoE 的 provider 通过模型 adapter registry
@@ -127,16 +139,15 @@ loss_fn:
 
 ## 5. 预先 shifted 的 labels 契约
 
-首版只接受 `shift_labels`。该 tensor 已经表示每个 hidden 位置要预测的下一个 token：
+默认配置使用 `shift_labels`，每个位置对应当前 hidden 要预测的下一个 token。
 
 ```text
 hidden[:, 0:S, :] <-> shift_labels[:, 0:S]
 ```
 
-实现保留全部本地 hidden 位置，再用 `loss_mask` 把无效目标覆盖为 `ignore_index`。数据路径必须
-在 CP 切分前完成 next-token shift，再把 input 和 target 一起切到各 rank；这样 CP=1 与 CP>1
-使用同一语义，也不会丢失 rank 边界目标。只提供普通 `labels` 会直接报错，避免 CP=1 静默
-二次 shift 或 CP>1 静默漏算边界 token。
+模型适配器先用 `loss_mask` 把无监督目标设为 `ignore_index`，再调用分块损失。
+使用 CP 时，在序列切分前完成标签移位，确保跨 rank 边界的预测目标正确。
+CP=1 时，可设置 `labels_are_shifted=False`，由损失模块在缺少 `shift_labels` 时对齐原始标签与掩码。
 
 ## 6. Qwen3-MoE 专用行为
 

@@ -53,8 +53,9 @@ loss_sum = chunked_cross_entropy(
 | `hidden_states` | `[B, S_local, H]`, floating | Final hidden states on the current rank |
 | `targets` | `[B, S_local]`, `torch.long` | Target tokens already aligned with hidden states |
 | `lm_head.weight` | `[V, H]`, floating | Full LM Head weights available for computation in the current root forward |
-| `chunk_size` | positive `int` | Maximum local sequence length `C` processed per chunk |
+| `chunk_size` | positive `int` | Per-example limit `C`, up to `B * C` projected rows per chunk |
 | `ignore_index` | `int` | Target value excluded from cross-entropy |
+| `fp32_accum` | `bool`, default `False` | Sum BF16/FP16 LM head weight gradients across chunks in FP32 |
 
 The interface returns a graph-connected FP32 scalar `loss_sum`. It does not normalize internally by DP, CP, micro-batch count, or token count.
 
@@ -64,7 +65,7 @@ The main output temporary in the ordinary path grows with `B * S_local * V`. Chu
 
 | Item | Ordinary full logits | Chunk Loss |
 | --- | --- | --- |
-| Logits extent per computation | `[B, S_local, V]` | `[B, C, V]` |
+| Logits extent per computation | `[B, S_local, V]` | At most `B * C * V` elements |
 | Main cross-entropy temporaries | `O(B * S_local * V)` | `O(B * C * V)` |
 | Retained before outer backward | Full logits graph and required activations | `dHidden` and accumulated `dWeight` |
 | Parameter/FSDP gradients | Required | Still required |
@@ -74,23 +75,28 @@ FSDP all-gathered weights, or final parameter gradients.
 
 ## 3. Complete Forward and Backward Flow
 
-For each local sequence chunk:
+In eager mode, Chunk Loss checks the aligned targets once per call. Fully supervised batches keep the
+original sequence slices. When targets include `ignore_index`, the loss gathers supervised rows in order
+and projects at most `B * chunk_size` rows at a time. Prompt tokens remain in the decoder context and can
+receive gradients through attention from later tokens.
 
-1. Take `hidden_chunk [B, C, H]` and the corresponding `target_chunk [B, C]`.
-2. Compute `hidden_chunk @ weight.T`, generating only `[B, C, V]` logits.
-3. Convert logits to FP32 and compute cross-entropy with `reduction="sum"`.
-4. Use `torch.func.grad_and_value` to obtain the chunk loss, `dHidden_chunk`, and `dWeight_chunk` together.
-5. Write `dHidden_chunk` into its interval of the full local `dHidden`, and add `dWeight_chunk` to one
-   `[V, H]` accumulator;
-6. Release the chunk logits and chunk-level gradients before proceeding to the next chunk.
+1. Project the current rows through the LM head and compute summed cross-entropy on FP32 logits.
+2. For compatible single-example inputs, differentiate at the logits and compute `dHidden = dZ @ weight`
+   and `dWeight = dZ.T @ hidden` as needed. The first contiguous weight gradient can serve as the accumulator.
+   Other inputs use the joint derivative of the linear projection and cross-entropy. When the first
+   native weight gradient is column-major and the accumulator is compatible, accumulate in storage
+   order and restore the weight layout once.
+3. Restore hidden gradients to their original positions. Ignored rows receive zero direct gradient from the head.
+   Accumulate weight gradients in the weight dtype by default. Frozen inputs need no gradient buffers.
+4. The outer backward applies the upstream scalar before converting the accumulated gradient to the weight dtype.
+   Scaling large contiguous FP32 accumulators and large contiguous BF16 gradients on NPU uses tiles to bound
+   temporary memory. This supports first-order gradients without recomputing logits.
 
-The custom autograd Function's outer backward does not regenerate logits. It multiplies the saved `dHidden` and
-`dWeight` by the upstream scalar, returning them to the decoder graph and LM Head parameter respectively. This supports the Trainer's token
-weighting and gradient accumulation without retaining a full logits graph.
-
-The implementation supports first-order gradients and explicitly rejects second-order gradients. The initial version targets full-parameter training, always allocating
-`dHidden` and `dWeight` accumulators without branches for a frozen decoder or frozen LM Head. Accumulator dtypes
-follow the input and weight dtypes; cross-entropy numerical computation uses FP32.
+When all local targets are ignored, eager execution skips projection and returns connected zero gradients
+for trainable inputs so FSDP can still reduce gradients. Selection can synchronize the device once per call.
+Compaction can change chunk boundaries and low-precision rounding. For partially masked batches with
+multiple examples and non-contiguous weights, keep the original sequence slices to preserve the native
+reduction order. Tracing and compilation also use the original slices with `ignore_index`.
 
 ## 4. Trainer Configuration
 
@@ -101,7 +107,17 @@ loss_fn:
   _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
   chunk_size: 1024
   ignore_index: -100
+  fp32_accum: false
 ```
+
+Set `fp32_accum: true` to keep small contributions when many chunks update the same LM head weight.
+For multiple chunks and trainable BF16/FP16 weights, the private accumulator takes `4 * V * H` bytes instead of
+`2 * V * H`. One chunk, an empty eager shard, or a frozen head needs no promotion. This option does not change
+the projection inputs, FP32 cross-entropy, hidden gradients, token normalization, or FSDP reduction dtype.
+
+For compatible single-example BF16 inputs on NPU, eager execution uses tiled `addmm_` into a contiguous FP32
+accumulator. Other paths add each projection's weight gradient to the FP32 buffer. Those partial gradients
+can already have rounded to the weight dtype, so the two paths need not produce identical values.
 
 `BaseTrainer._build_loss()` constructs this module after model replacement, sharding, FSDP, loading, and dtype conversion, then invokes
 its `bind_model(model, distributed_setup)`. The model adapter registry resolves the Qwen3-MoE provider
@@ -127,16 +143,15 @@ and DP/CP token weighting statistics consistent.
 
 ## 5. Preshifted Label Contract
 
-The initial version accepts only `shift_labels`. This tensor already represents the next token predicted at each hidden-state position:
+The default configuration uses `shift_labels`. Each hidden state predicts the next token.
 
 ```text
 hidden[:, 0:S, :] <-> shift_labels[:, 0:S]
 ```
 
-The implementation retains all local hidden positions, then uses `loss_mask` to replace invalid targets with `ignore_index`. The data path must
-perform the next-token shift before CP sharding and then shard inputs and targets together. This preserves identical semantics for CP=1 and CP>1
-and avoids losing targets at rank boundaries. Supplying only ordinary `labels` raises an error, preventing a silent
-second shift for CP=1 or omitted boundary tokens for CP>1.
+The model adapter applies `loss_mask` by setting unsupervised targets to `ignore_index` before Chunk Loss.
+With CP, shift targets before sharding so predictions at rank boundaries keep the correct targets.
+At CP=1, `labels_are_shifted=False` lets the loss align raw labels and masks when `shift_labels` is absent.
 
 ## 6. Qwen3-MoE-Specific Behavior
 

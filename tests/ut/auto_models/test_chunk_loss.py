@@ -17,15 +17,21 @@
 
 import os
 import unittest
+from typing import Optional
+from unittest.mock import patch
 
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 import torch  # pylint: disable=wrong-import-position
 from torch.nn import functional  # pylint: disable=wrong-import-position
 
-from hyper_parallel.components.losses.chunked_cross_entropy import (  # pylint: disable=wrong-import-position
-    _use_transposed_accumulator,
+from hyper_parallel.components.losses import (  # pylint: disable=wrong-import-position
+    ChunkedCausalLMLoss,
     chunked_cross_entropy,
+)
+from hyper_parallel.components.losses.chunked_cross_entropy import (  # pylint: disable=wrong-import-position
+    _scale_in_tiles,
+    _use_transposed_accumulator,
 )
 
 
@@ -48,7 +54,11 @@ class TestChunkedCrossEntropy(unittest.TestCase):
     """Compare Chunk Loss with ordinary eager autograd."""
 
     def test_matches_eager_loss_and_scaled_gradients(self) -> None:
-        """Match uneven chunks, ignored targets, and upstream scaling."""
+        """Feature: Chunked linear cross-entropy.
+
+        Description: Compare uneven chunks and ignored labels under a non-unit loss scale.
+        Expectation: Match the dense loss and the scaled gradients of both inputs.
+        """
         torch.manual_seed(7)
         hidden = torch.randn(2, 7, 5, requires_grad=True)
         weight = torch.randn(13, 5, requires_grad=True)
@@ -125,7 +135,11 @@ class TestChunkedCrossEntropy(unittest.TestCase):
         self.assertFalse(_use_transposed_accumulator(torch.nn.Parameter(buffer), grad))
 
     def test_all_ignored_targets_produce_zero_loss_and_gradients(self) -> None:
-        """Keep an all-padding local shard finite and exactly zero."""
+        """Feature: Fully ignored local targets.
+
+        Description: Backpropagate on a shard with no supervised rows.
+        Expectation: Return zero loss and connected zero gradients for both inputs.
+        """
         hidden = torch.randn(2, 5, 4, requires_grad=True)
         weight = torch.randn(9, 4, requires_grad=True)
         targets = torch.full((2, 5), -100, dtype=torch.long)
@@ -137,8 +151,225 @@ class TestChunkedCrossEntropy(unittest.TestCase):
         torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
         torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
 
+    def test_projects_only_supervised_rows_including_empty_shards(self) -> None:
+        """Feature: Eager SFT projection compaction.
+
+        Description: Trace actual linear inputs with mixed/all/zero supervision.
+        Expectation: Project exactly the supervised rows within the old memory bound.
+        """
+        hidden = torch.randn(2, 5, 4, requires_grad=True)
+        weight = torch.randn(9, 4, requires_grad=True)
+        for count in (0, 3, 10):
+            with self.subTest(valid_rows=count):
+                targets = torch.full((2, 5), -100, dtype=torch.long)
+                targets.view(-1)[:count] = 1
+                rows = []
+                linear = functional.linear
+
+                def record_linear(
+                    inputs: torch.Tensor, head: torch.Tensor, bias: Optional[torch.Tensor] = None,
+                ) -> torch.Tensor:
+                    """Record actual projected rows while retaining the original linear operation."""
+                    rows.append(inputs.shape[0])
+                    return linear(inputs, head, bias)
+
+                with patch.object(functional, "linear", side_effect=record_linear):
+                    loss = chunked_cross_entropy(hidden, targets, weight, chunk_size=2)
+                self.assertEqual(sum(rows), count, f"projected rows={rows}, supervised={count}")
+                self.assertTrue(all(size <= 4 for size in rows), f"chunk exceeded B * chunk_size: {rows}")
+                torch.testing.assert_close(loss, _eager_loss(hidden, weight, targets))
+
+    def test_compiled_loss_replays_different_supervision_masks(self) -> None:
+        """Feature: Chunk Loss with fixed projection shapes during capture.
+
+        Description: Replay one graph with dense, mixed and fully ignored labels.
+        Expectation: Loss and both gradients agree with eager selection for each mask.
+        """
+        torch.manual_seed(13)
+        hidden = torch.randn(1, 7, 5, requires_grad=True)
+        weight = torch.randn(9, 5, requires_grad=True)
+        compiled = torch.compile(chunked_cross_entropy, backend="eager", fullgraph=True)
+        for count in (7, 4, 0):
+            with self.subTest(valid_rows=count):
+                targets = torch.randint(0, 9, (1, 7))
+                targets[:, count:] = -100
+                actual = compiled(hidden, targets, weight, chunk_size=3)
+                expected = chunked_cross_entropy(hidden, targets, weight, chunk_size=3)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, (hidden, weight)),
+                    torch.autograd.grad(expected, (hidden, weight)),
+                )
+
+    def test_dense_batch_keeps_sequence_chunk_order(self) -> None:
+        """Feature: Multi-example gradient accumulation.
+
+        Description: Check the original sequence groups with a partial last chunk and padded weight rows.
+        Expectation: Preserve per-chunk order, gradients and layout for dense inputs.
+        """
+        torch.manual_seed(19)
+        hidden = torch.randn(2, 7, 5, requires_grad=True)
+        weight = torch.randn(13, 8)[:, :5].requires_grad_()
+        labels = torch.randint(0, 13, (2, 7))
+        expected_dw = torch.zeros_like(weight)
+        parts = []
+        for chunk, target in zip(hidden.split(3, dim=1), labels.split(3, dim=1), strict=True):
+            loss = _eager_loss(chunk.reshape(-1, 5), weight, target)
+            dh, dw = torch.autograd.grad(loss, (chunk, weight))
+            expected_dw.add_(dw)
+            parts.append(dh)
+
+        loss = chunked_cross_entropy(hidden, labels, weight, chunk_size=3)
+        dh, dw = torch.autograd.grad(loss * 0.375, (hidden, weight))
+        torch.testing.assert_close(loss, _eager_loss(hidden, weight, labels))
+        torch.testing.assert_close(dh, torch.cat(parts, dim=1) * 0.375, rtol=0, atol=0, check_stride=True)
+        torch.testing.assert_close(dw, expected_dw * 0.375, rtol=0, atol=0, check_stride=True)
+
+    def test_noncontiguous_inputs_and_frozen_parameters(self) -> None:
+        """Feature: Compacted loss autograd contracts.
+
+        Description: Compare strided hidden states with either or both gradients enabled.
+        Expectation: Match dense autograd and leave frozen inputs without gradients.
+        """
+        for need_hidden, need_weight in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(hidden_grad=need_hidden, weight_grad=need_weight):
+                hidden = torch.randn(2, 4, 5).transpose(1, 2).detach().requires_grad_(need_hidden)
+                weight = torch.randn(9, 4, requires_grad=need_weight)
+                reference_hidden = hidden.detach().clone().requires_grad_(need_hidden)
+                reference_weight = weight.detach().clone().requires_grad_(need_weight)
+                targets = torch.tensor([[1, -100, 3, -100, 2], [-100, 2, -100, 4, -100]])
+                actual = chunked_cross_entropy(hidden, targets, weight, chunk_size=2)
+                expected = _eager_loss(reference_hidden, reference_weight, targets)
+                torch.testing.assert_close(actual, expected)
+                if need_hidden or need_weight:
+                    (actual * 0.3).backward()
+                    (expected * 0.3).backward()
+                for tensor, reference in ((hidden, reference_hidden), (weight, reference_weight)):
+                    if tensor.requires_grad:
+                        torch.testing.assert_close(tensor.grad, reference.grad)
+                    else:
+                        self.assertIsNone(tensor.grad)
+
+    def test_weight_layout_and_repeated_backward(self) -> None:
+        """Feature: Project weight gradients directly into their accumulation layout.
+
+        Description: Compare sliced and transposed weights with ordered eager chunk derivatives.
+        Expectation: Preserve gradient strides and apply a fresh scale on each backward.
+        """
+        torch.manual_seed(51)
+        hidden = torch.randn(1, 9, 5, requires_grad=True)
+        labels = torch.tensor([[1, 2, -7, 4, 0, -7, 3, 5, 2]])
+        for weight in (torch.randn(11, 8)[:, :5], torch.randn(5, 11).t(), torch.randn(11, 10)[:, ::2]):
+            with self.subTest(stride=weight.stride()):
+                weight.requires_grad_()
+                valid = labels.ne(-7)
+                inputs = hidden[valid]
+                expected_dw = torch.zeros_like(weight)
+                expected_dh = torch.zeros_like(hidden)
+                parts = []
+                for chunk, target in zip(inputs.split(3), labels[valid].split(3), strict=True):
+                    loss = functional.cross_entropy(functional.linear(chunk, weight), target, reduction="sum")
+                    dh, dw = torch.autograd.grad(loss, (chunk, weight))
+                    expected_dw.add_(dw)
+                    parts.append(dh)
+                expected_dh[valid] = torch.cat(parts)
+                actual = chunked_cross_entropy(hidden, labels, weight, chunk_size=3, ignore_index=-7)
+                for scale in (0.375, -1.25):
+                    dh, dw = torch.autograd.grad(actual * scale, (hidden, weight), retain_graph=True)
+                    torch.testing.assert_close(dh, expected_dh * scale, rtol=0, atol=0)
+                    torch.testing.assert_close(dw, expected_dw * scale, rtol=0, atol=0, check_stride=True)
+
+    def test_tiled_weight_scale_preserves_saved_gradient(self) -> None:
+        """Feature: Mixed-dtype gradient scaling.
+
+        Description: Force an uneven tile boundary and repeat with different FP32 scalars.
+        Expectation: Match the ordinary product without overwriting the saved BF16 matrix.
+        """
+        saved = torch.randn(11, 5, dtype=torch.bfloat16)
+        original = saved.clone()
+        with patch("hyper_parallel.components.losses.chunked_cross_entropy._SCALE_TILE_ELEMENTS", 13):
+            for factor in (0.00731, -3.25, 0.0):
+                scale = torch.tensor(factor, dtype=torch.float32)
+                actual = _scale_in_tiles(saved, scale, saved.dtype)
+                torch.testing.assert_close(actual, original * scale, rtol=0, atol=0)
+                torch.testing.assert_close(saved, original, rtol=0, atol=0)
+
+    def test_fp32_accum_keeps_small_contributions_until_scaling(self) -> None:
+        """Feature: Optional FP32 accumulation across chunks.
+
+        Description: Each example contributes 256, 0.5 and 0.5 to one BF16 weight entry.
+        Expectation: Preserve the two small contributions and scale the sum before rounding.
+        """
+        for batch in (1, 2):
+            with self.subTest(batch=batch):
+                hidden = torch.tensor([512, 0, 1, 0, 1], dtype=torch.bfloat16).view(1, 5, 1).repeat(batch, 1, 1)
+                labels = torch.zeros(batch, 5, dtype=torch.long)
+                weight = torch.zeros(2, 1, dtype=torch.bfloat16, requires_grad=True)
+                default = chunked_cross_entropy(hidden, labels, weight, chunk_size=2)
+                promoted = chunked_cross_entropy(hidden, labels, weight, chunk_size=2, fp32_accum=True)
+                torch.testing.assert_close(default, promoted, rtol=0, atol=0)
+                signs = torch.tensor([[-1.0], [1.0]])
+                (low,) = torch.autograd.grad(default, weight)
+                torch.testing.assert_close(low, (signs * (256 * batch)).bfloat16(), rtol=0, atol=0)
+                for scale in (1.25, -0.375, 0.0):
+                    (actual,) = torch.autograd.grad(promoted * scale, weight, retain_graph=True)
+                    expected = (signs * (257 * batch * scale)).bfloat16()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_fp32_accum_masked_and_empty_shards(self) -> None:
+        """Feature: Filtering with FP32 accumulation and bounded scaling.
+
+        Description: Use an uneven tail and vary the number of supervised rows down to zero.
+        Expectation: Only multi-chunk weights need FP32 storage; hidden gradients remain unchanged.
+        """
+        torch.manual_seed(17)
+        hidden = torch.randn(1, 9, 5, dtype=torch.float16, requires_grad=True)
+        weight = torch.randn(11, 5, dtype=torch.float16, requires_grad=True)
+        labels = torch.arange(9).view(1, 9)
+        for valid in (7, 2, 0):
+            with self.subTest(valid=valid):
+                targets = labels.masked_fill(labels >= valid, -100)
+                actual = chunked_cross_entropy(hidden, targets, weight, chunk_size=3, fp32_accum=True)
+                saved = actual.grad_fn.saved_tensors[1]
+                self.assertEqual(saved.dtype, torch.float32 if valid > 3 else weight.dtype)
+                reference = chunked_cross_entropy(hidden, targets, weight, chunk_size=3)
+                (expected_hidden,) = torch.autograd.grad(reference * 0.37, hidden)
+                with patch("hyper_parallel.components.losses.chunked_cross_entropy._SCALE_TILE_ELEMENTS", 13):
+                    dh, dw = torch.autograd.grad(actual * 0.37, (hidden, weight))
+                torch.testing.assert_close(dh, expected_hidden, rtol=0, atol=0)
+                torch.testing.assert_close(dw, (saved * 0.37).to(weight.dtype), rtol=0, atol=0)
+                if not valid:
+                    torch.testing.assert_close(dw, torch.zeros_like(weight))
+
+    def test_autocast_preserves_linear_backward_dtype(self) -> None:
+        """Feature: Mixed precision with FP32 parameters.
+
+        Description: Accumulate uneven chunks under CPU BF16 autocast.
+        Expectation: Retain the FP32 gradients of the original autocast linear layer.
+        """
+        hidden = torch.randn(1, 7, 8, requires_grad=True)
+        weight = torch.nn.Parameter(torch.randn(13, 8))
+        labels = torch.arange(7).view(1, 7)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = chunked_cross_entropy(hidden, labels, weight, chunk_size=4)
+        actual = torch.autograd.grad(loss, (hidden, weight))
+        expected_dw = torch.zeros_like(weight)
+        parts = []
+        for chunk, target in zip(hidden.split(4, dim=1), labels.split(4, dim=1), strict=True):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                loss = _eager_loss(chunk, weight, target)
+            dh, dw = torch.autograd.grad(loss, (chunk, weight))
+            expected_dw.add_(dw)
+            parts.append(dh)
+        torch.testing.assert_close(actual[0], torch.cat(parts, dim=1))
+        torch.testing.assert_close(actual[1], expected_dw)
+
     def test_rejects_invalid_core_inputs(self) -> None:
-        """Reject invalid chunk size, target shape, and target dtype."""
+        """Feature: Chunk loss input validation.
+
+        Description: Pass invalid chunk sizes, target shapes and target dtypes.
+        Expectation: Reject invalid dimensions and types before output projection.
+        """
         hidden = torch.randn(1, 3, 4)
         targets = torch.randint(0, 7, (1, 3))
         weight = torch.randn(7, 4)
@@ -149,6 +380,10 @@ class TestChunkedCrossEntropy(unittest.TestCase):
             chunked_cross_entropy(hidden, targets[:, :-1], weight)
         with self.assertRaises(TypeError):
             chunked_cross_entropy(hidden, targets.int(), weight)
+        with self.assertRaisesRegex(TypeError, "fp32_accum"):
+            chunked_cross_entropy(hidden, targets, weight, fp32_accum="false")
+        with self.assertRaisesRegex(TypeError, "fp32_accum"):
+            ChunkedCausalLMLoss(fp32_accum=1)
 
 
 if __name__ == "__main__":

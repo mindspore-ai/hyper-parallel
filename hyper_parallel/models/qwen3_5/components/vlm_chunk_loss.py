@@ -30,6 +30,7 @@ from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewrite
 def _chunk_loss_forward(
     model: nn.Module, *, chunk_loss_targets: torch.Tensor, chunk_loss_mask: torch.Tensor | None,
     chunk_loss_chunk_size: int, chunk_loss_ignore_index: int, past_key_values: Any = None,
+    chunk_loss_fp32_accum: bool = False,
     use_cache: bool | None = None, logits_to_keep: int | torch.Tensor = 0,
     output_router_logits: bool | None = None, **kwargs: Any,
 ) -> ChunkedCausalLMOutput:
@@ -57,6 +58,7 @@ def _chunk_loss_forward(
     loss_sum = chunked_cross_entropy(
         outputs.last_hidden_state, targets, model.lm_head.weight,
         chunk_size=chunk_loss_chunk_size, ignore_index=chunk_loss_ignore_index,
+        fp32_accum=chunk_loss_fp32_accum,
     )
     return ChunkedCausalLMOutput(
         loss_sum=loss_sum, valid_token_count=targets.ne(chunk_loss_ignore_index).sum(), logits=None,

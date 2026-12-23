@@ -69,11 +69,23 @@ class CausalLMHeadModule(nn.Linear):
         loss_mask: torch.Tensor | None = None,
         chunk_size: int = 1024,
         ignore_index: int = -100,
+        fp32_accum: bool = False,
     ) -> torch.Tensor | ChunkedCausalLMOutput:
         """Project to logits or compute summed CE from already aligned targets.
 
         Targets are pre-shifted by the data owner; this component never shifts a
         locally sharded sequence. Chunked mode never creates full-sequence logits.
+
+        Args:
+            input: Hidden states to project.
+            targets: Aligned next-token labels, or None to return logits.
+            loss_mask: Optional mask selecting supervised targets.
+            chunk_size: Maximum sequence rows per batch item in one projection.
+            ignore_index: Target value excluded from the loss and token count.
+            fp32_accum: Accumulate low-precision weight gradients across chunks in FP32.
+
+        Returns:
+            Logits without targets, otherwise the summed loss and count of supervised tokens.
         """
         if targets is None:
             if loss_mask is not None:
@@ -83,7 +95,9 @@ class CausalLMHeadModule(nn.Linear):
             if loss_mask.shape != targets.shape:
                 raise ValueError("loss_mask and targets must have identical shapes")
             targets = targets.masked_fill(~loss_mask.bool(), ignore_index)
-        loss = chunked_cross_entropy(input, targets, self.weight, chunk_size=chunk_size, ignore_index=ignore_index)
+        loss = chunked_cross_entropy(
+            input, targets, self.weight, chunk_size=chunk_size, ignore_index=ignore_index, fp32_accum=fp32_accum,
+        )
         return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=(targets != ignore_index).sum())
 
 

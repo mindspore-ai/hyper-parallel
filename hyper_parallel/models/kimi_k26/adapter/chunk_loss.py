@@ -77,6 +77,7 @@ def _kimi_k26_chunk_loss_forward(
     chunk_loss_mask: torch.Tensor | None,
     chunk_loss_chunk_size: int,
     chunk_loss_ignore_index: int,
+    chunk_loss_fp32_accum: bool = False,
     **kwargs: Any,
 ) -> ChunkedCausalLMOutput:
     """Run Kimi-K2.6 through final hidden states and skip full logits."""
@@ -116,6 +117,7 @@ def _kimi_k26_chunk_loss_forward(
         model.lm_head.weight,
         chunk_size=chunk_loss_chunk_size,
         ignore_index=chunk_loss_ignore_index,
+        fp32_accum=chunk_loss_fp32_accum,
     )
     valid_token_count = aligned_targets.ne(chunk_loss_ignore_index).sum()
 
