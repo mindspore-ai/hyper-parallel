@@ -295,7 +295,7 @@ class TestFSDPStageAutograd(unittest.TestCase):
         observed = []
 
         def observe_forward(inputs):
-            observed.append((bool(scheduler.scheduler_ctx.pre_reduce_scatter_params),
+            observed.append((bool(scheduler.scheduler_ctx.reduce_ctx.shard_batches),
                              param.reduce_scatter_comm_ctx.reduce_scatter_output is not None))
             return original_forward(inputs)
 
@@ -322,7 +322,7 @@ class TestFSDPStageAutograd(unittest.TestCase):
         self.assertIs(param.reduce_scatter_comm_ctx.reduce_scatter_output, first_output)
 
         scheduler._finalize_gradients()
-        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.reduce_ctx.shard_batches)
         torch.testing.assert_close(model.weight.grad.to_local(), torch.full((2, 2), 2.0))
 
     def test_async_unshard_reuses_work_and_completed_parameters(self):
@@ -467,13 +467,13 @@ class TestFSDPStageAutograd(unittest.TestCase):
             stage.grad_recv_info[micro_index] = [SimpleNamespace(buffer=torch.ones(1, 2))]
             stage.forward_one_chunk(micro_index)
             stage.backward_one_chunk(micro_index)
-            self.assertEqual(list(context.pre_reduce_scatter_params),
+            self.assertEqual([batch.direct_params for batch in context.reduce_ctx.shard_batches],
                              [model.layers[0].hsdp_scheduler.hsdp_state.hsdp_params])
             reference(inputs.detach()).sum().backward()
 
         original_post_backward.assert_not_called()
         controller.finalize()
-        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.reduce_ctx.shard_batches)
         self.assertFalse(context.defer_grad_finalize)
         for actual, expected in zip(model.parameters(), reference.parameters()):
             torch.testing.assert_close(actual.grad.to_local(), expected.grad)
@@ -482,16 +482,16 @@ class TestFSDPStageAutograd(unittest.TestCase):
         model(inputs).sum().backward()
         reference(inputs.detach()).sum().backward()
         original_post_backward.assert_called_once_with()
-        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.reduce_ctx.shard_batches)
 
         context.defer_grad_finalize = True
         model(inputs).sum().backward()
         reference(inputs.detach()).sum().backward()
-        self.assertEqual(list(context.pre_reduce_scatter_params),
+        self.assertEqual([batch.direct_params for batch in context.reduce_ctx.shard_batches],
                          [model.layers[0].hsdp_scheduler.hsdp_state.hsdp_params])
 
         model.hsdp_scheduler._finalize_gradients()
-        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.reduce_ctx.shard_batches)
         for actual, expected in zip(model.parameters(), reference.parameters()):
             torch.testing.assert_close(actual.grad.to_local(), expected.grad)
 
@@ -515,7 +515,7 @@ class TestFSDPStageAutograd(unittest.TestCase):
 
         stage.backward_input_one_chunk(0)
         stage.backward_weight_one_chunk(0)
-        self.assertEqual([len(params) for params in controller.stage_contexts[1].pre_reduce_scatter_params], [2])
+        self.assertEqual([len(batch.direct_params) for batch in controller.stage_contexts[1].reduce_ctx.shard_batches], [2])
         stage.backward_one_chunk(1)
         controller.finalize()
 

@@ -35,10 +35,8 @@ communication groups or element types:
   reduce-scatter bucket; it takes over the completed RS output and reduces it
   in place without per-parameter repacking.
 
-``ParamGroupCommCtx`` tracks which ``HSDPParamGroup`` owns each in-flight backward
-stage so the next module's backward can wait on it, giving the three-way
-overlap: layer N reduce-scatter with layer N-1 backward compute, and layer N
-all-reduce with layer N-1 reduce-scatter.
+The tree's reduction context schedules the two backward stages. A group
+owns its buckets and never needs a reference to the scheduler.
 """
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -49,9 +47,9 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_factor
-from hyper_parallel.core.fully_shard.hsdp_scheduler import ParamGroupCommCtx
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 
 @dataclass
@@ -453,6 +451,33 @@ def reduce_scatter_copy_in(
             column_offset += padded_shard_numel
 
 
+class GradientWriteback:
+    """Apply one device's gradients and fence CPU offloads once per batch."""
+
+    def __init__(self) -> None:
+        self.offload_device: Optional[torch.device] = None
+
+    def apply(self, param: HSDPParamV2, grad: torch.Tensor) -> None:
+        """Track the source device before the gradient moves to host memory."""
+        if param.offload_to_cpu:
+            self.offload_device = grad.device
+        param.apply_reduced_grad(grad)
+
+    def apply_replica_gradients(self, params: list[HSDPParamV2]) -> None:
+        """Consume completed replica views without touching a later reduce-scatter."""
+        for param in params:
+            grad = param.all_reduce_comm_ctx.all_reduce_output
+            if grad is not None:
+                self.apply(param, grad)
+                param.clear_all_reduce_output()
+
+    def synchronize(self) -> None:
+        """Finish nonblocking copies before a subsequent CPU accumulation."""
+        if self.offload_device is not None and not is_device_runtime_simulated():
+            torch.get_device_module(self.offload_device).current_stream(self.offload_device).synchronize()
+        self.offload_device = None
+
+
 class HSDPParamGroup:
     """Fuse communication for the managed parameters in one fully_shard unit.
 
@@ -464,12 +489,11 @@ class HSDPParamGroup:
            and issues one ``all_gather_into_tensor`` per bucket.
         2. Forward (wait) -- ``wait_for_unshard()`` waits each bucket and copies
            the gathered data out into the per-parameter unsharded buffers.
-        3. Backward -- ``foreach_reduce()`` packs the unsharded gradients and
-           issues one fused ``reduce_scatter_tensor`` per bucket, then parks
-           itself on ``ParamGroupCommCtx`` so a later module's backward waits for it.
+        3. Backward -- ``foreach_reducescatter()`` packs the unsharded gradients and
+           issues one fused ``reduce_scatter_tensor`` per bucket.
         4. Backward (finalize) -- ``wait_reduce_scatter_and_issue_all_reduce()``
            waits the RS buckets and launches the HSDP all-reduces;
-           ``wait_all_reduce_and_save_grad()`` waits those and exposes each
+           ``wait_and_split_grads()`` waits those and exposes each
            parameter's reduced-gradient view.
 
     Steps 3 and 4 are deliberately split across modules: that is what allows one
@@ -482,7 +506,7 @@ class HSDPParamGroup:
     output there and skips the all-reduce entirely; the next synchronizing
     micro-step adds it back with a single whole-buffer ``add_`` and lets the
     fused all-reduce see the total. The dict lives on the group rather than on
-    the bucket because ``foreach_reduce`` rebuilds the buckets every micro-step,
+    the bucket because ``foreach_reducescatter`` rebuilds the buckets every micro-step,
     and holds whole buffers rather than per-parameter views so accumulation
     costs one kernel per bucket instead of one per parameter.
     """
@@ -492,11 +516,9 @@ class HSDPParamGroup:
         hsdp_params: list[HSDPParamV2],
         device: Optional[torch.device] = None,
         enable_zero_copy: bool = True,
-        comm_ctx: Optional[ParamGroupCommCtx] = None,
     ) -> None:
         self.device = device
         self.hsdp_params = hsdp_params
-        self.comm_ctx = comm_ctx or ParamGroupCommCtx()
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
         self.requires_all_reduce = True
@@ -793,7 +815,7 @@ class HSDPParamGroup:
         self,
         reduce_scatter_reduce_op: Optional[dist.ReduceOp] = dist.ReduceOp.AVG,
         async_op: bool = True,
-    ) -> Optional[torch.Tensor]:
+    ) -> None:
         """Launch fused reduce-scatter buckets for this module's gradients."""
         self.reduce_scatter_buckets = self._build_reduce_scatter_buckets(
             reduce_scatter_reduce_op,
@@ -802,12 +824,9 @@ class HSDPParamGroup:
             return
         self.all_reduce_buckets = self._build_all_reduce_buckets(self.reduce_scatter_buckets)
         self._issue_reduce_scatter_buckets(async_op)
-        if async_op:
-            self.comm_ctx.pre_param_group = self
-        else:
+        if not async_op:
             self.wait_reduce_scatter_and_issue_all_reduce(async_op=False)
-            self.wait_all_reduce_and_save_grad()
-        return
+            self.wait_and_split_grads()
 
     def _wait_reduce_scatter_buckets(self) -> None:
         """Wait prepared RS buckets and finish shard-dimension averaging."""
@@ -907,28 +926,23 @@ class HSDPParamGroup:
         self.reduce_scatter_buckets = []
         # Step3: luanch async allreduce buckets
         self._issue_all_reduce_buckets(self.all_reduce_buckets, async_op)
-        if self.all_reduce_buckets:
-            self.comm_ctx.all_reduce_param_group = self
 
     @staticmethod
     def _apply_final_reduce_scatter_bucket(bucket: ReduceScatterBucket) -> None:
         """Apply final FSDP gradients and finish any copies to the host."""
         # Take ownership of the output before releasing the bucket. Each gradient below is a view of it.
         output = bucket.move_reducescatter_output()
-        need_synchronize = False
+        writeback = GradientWriteback()
         for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
             grad_view = output.narrow(0, offset, numel)
             if param.source_shard_info is None:
-                need_synchronize = param.apply_reduced_grad(grad_view) or need_synchronize
+                writeback.apply(param, grad_view)
             else:
                 # Keep the view for the root to finish the source-layout reduction before writeback.
                 param.reduce_scatter_comm_ctx.reduce_scatter_output = grad_view
-        if need_synchronize:
-            # Finish first-bind nonblocking copies before a later backward can
-            # accumulate into the CPU gradient, including an FP32 main_grad.
-            torch.get_device_module(output.device).current_stream(output.device).synchronize()
+        writeback.synchronize()
 
-    def wait_all_reduce_and_save_grad(self) -> None:
+    def wait_and_split_grads(self) -> None:
         """Wait HSDP all-reduces and expose their per-parameter output views."""
         for all_reduce_bucket in self.all_reduce_buckets:
             if all_reduce_bucket.handle is not None:
@@ -950,8 +964,6 @@ class HSDPParamGroup:
                 )
             all_reduce_bucket.all_reduce_output = None
         self.all_reduce_buckets = []
-        if self.comm_ctx.all_reduce_param_group is self:
-            self.comm_ctx.all_reduce_param_group = None
 
     def reset_iter_state(self) -> None:
         """Drop communication references after a completed iteration."""
@@ -972,10 +984,6 @@ class HSDPParamGroup:
         self.reduce_scatter_buckets = []
         self.all_reduce_buckets = []
         self.reduce_partial_outputs.clear()
-        if self.comm_ctx.pre_param_group is self:
-            self.comm_ctx.pre_param_group = None
-        if self.comm_ctx.all_reduce_param_group is self:
-            self.comm_ctx.all_reduce_param_group = None
 
 
 class AllReduceParamGroup:

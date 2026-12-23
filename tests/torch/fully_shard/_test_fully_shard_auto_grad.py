@@ -16,6 +16,7 @@
 # pylint: disable=W0611,C0413,C0412
 from contextlib import nullcontext
 from copy import deepcopy
+from itertools import cycle
 
 import pytest
 import torch
@@ -69,7 +70,7 @@ class TransformerWithChunkLoss(SimpleTransformer):
         return torch.stack(chunk_losses).sum()
 
 
-def _apply_fully_shard_with_prefetch(model, mesh, comm_fusion: bool = False) -> None:
+def _apply_fully_shard_with_prefetch(model, mesh, fusion_pattern: tuple[bool, ...] = (False,)) -> None:
     """Shard the model in-place and configure prefetch in execution order.
 
     Each transformer block is an independent fully_shard unit. The root owns
@@ -82,9 +83,9 @@ def _apply_fully_shard_with_prefetch(model, mesh, comm_fusion: bool = False) -> 
         output_dtype=torch.float32,
         cast_forward_inputs=False,
     )
-    for transformer_layer in model.layers:
-        fully_shard(transformer_layer, mesh=mesh, mp_policy=mixed_precision_policy, comm_fusion=comm_fusion)
-    fully_shard(model, mesh=mesh, mp_policy=mixed_precision_policy, comm_fusion=comm_fusion)
+    for layer, fused in zip(model.layers, cycle(fusion_pattern)):
+        fully_shard(layer, mesh=mesh, mp_policy=mixed_precision_policy, comm_fusion=fused)
+    fully_shard(model, mesh=mesh, mp_policy=mixed_precision_policy, comm_fusion=fusion_pattern[0])
     model.set_reduce_op_type("sum")
 
     model.set_modules_to_forward_prefetch([model.layers[0]])
@@ -127,7 +128,9 @@ def _assert_accumulated_gradients_match(standalone_model, sharded_model, rank: i
         )
 
 
-def _run_fully_shard_autograd_parity(mesh_shape, mesh_dim_names, forward_pass_count: int) -> None:
+def _run_fully_shard_autograd_parity(
+    mesh_shape, mesh_dim_names, forward_pass_count: int, fusion_pattern: tuple[bool, ...] = (False,)
+) -> None:
     """Run a shared standalone-parity flow for FSDP, HSDP, and FFBB."""
     rank, _ = init_dist()
     world_size = torch.distributed.get_world_size()
@@ -149,7 +152,7 @@ def _run_fully_shard_autograd_parity(mesh_shape, mesh_dim_names, forward_pass_co
     )
     standalone_model = deepcopy(base_model).npu()
     sharded_model = deepcopy(base_model).npu()
-    _apply_fully_shard_with_prefetch(sharded_model, mesh)
+    _apply_fully_shard_with_prefetch(sharded_model, mesh, fusion_pattern)
 
     standalone_optimizer = optim.Adam(standalone_model.parameters(), lr=1e-3)
     sharded_optimizer = optim.Adam(sharded_model.parameters(), lr=1e-3)
@@ -209,18 +212,30 @@ def test_single_rank_hsdp_autograd_parity():
     _run_fully_shard_autograd_parity((1, 1), ("replicate", "shard"), forward_pass_count=1)
 
 
-def test_hsdp_ffbb_autograd_parity():
-    """Verify two-rank HSDP replica reduction with forward-forward-backward-backward."""
-    _run_fully_shard_autograd_parity((2, 1), ("replicate", "shard"), forward_pass_count=2)
+@pytest.mark.parametrize("fusion_pattern", [(False,), (False, True)], ids=["unfused", "mixed"])
+def test_hsdp_ffbb_autograd_parity(fusion_pattern: tuple[bool, ...]) -> None:
+    """Verify two-rank HSDP replica reduction with forward-forward-backward-backward.
+
+    Args:
+        fusion_pattern: Repeating per-layer communication policy in forward order.
+    """
+    _run_fully_shard_autograd_parity((2, 1), ("replicate", "shard"), 2, fusion_pattern)
 
 
-@pytest.mark.parametrize("comm_fusion", [False, True], ids=["unfused", "fused"])
-def test_fsdp_transformer_chunkloss_ga_mem(comm_fusion: bool) -> None:
+@pytest.mark.parametrize(
+    "fusion_pattern",
+    [(False,), (True,), (True, False, False, True, True, False, True)],
+    ids=["unfused", "fused", "mixed"],
+)
+def test_fsdp_transformer_chunkloss_ga_mem(fusion_pattern: tuple[bool, ...]) -> None:
     """Check Transformer chunk loss, accumulated gradients, and RS storage lifetime.
 
     Feature: FSDP gradient accumulation.
     Description: Reuse a sharded output head for sequence chunks over accumulated microbatches.
     Expectation: Loss and gradients match dense CE, and previous RS outputs are released promptly.
+
+    Args:
+        fusion_pattern: Repeating per-layer communication policy in forward order.
     """
     rank, _ = init_dist()
     world_size = torch.distributed.get_world_size()
@@ -235,8 +250,8 @@ def test_fsdp_transformer_chunkloss_ga_mem(comm_fusion: bool) -> None:
     sharded_model = TransformerWithChunkLoss(**model_config).npu()
     sharded_model.load_state_dict(base_model.state_dict())
     del base_model
-    fully_shard(sharded_model.head, mesh=mesh, comm_fusion=comm_fusion)
-    _apply_fully_shard_with_prefetch(sharded_model, mesh, comm_fusion=comm_fusion)
+    fully_shard(sharded_model.head, mesh=mesh, comm_fusion=fusion_pattern[0])
+    _apply_fully_shard_with_prefetch(sharded_model, mesh, fusion_pattern)
     sharded_model.layers[-1].set_modules_to_forward_prefetch([sharded_model.head])
     sharded_model.set_modules_to_backward_prefetch([sharded_model.head])
     sharded_model.head.set_modules_to_backward_prefetch([sharded_model.layers[-1]])
@@ -244,7 +259,8 @@ def test_fsdp_transformer_chunkloss_ga_mem(comm_fusion: bool) -> None:
         MemTrackerWrapper(layer, enabled=False) for layer in standalone_model.layers
     )
     sharded_model.layers = nn.ModuleList(
-        MemTrackerWrapper(layer, comm_fusion=comm_fusion) for layer in sharded_model.layers
+        MemTrackerWrapper(layer, comm_fusion=layer.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+        for layer in sharded_model.layers
     )
     for layer, next_layer in zip(sharded_model.layers[:-1], sharded_model.layers[1:]):
         layer.set_next_layer(next_layer)
@@ -270,7 +286,7 @@ def test_fsdp_transformer_chunkloss_ga_mem(comm_fusion: bool) -> None:
                 torch.testing.assert_close(sharded_loss, expected, rtol=1e-5, atol=1e-6)
                 total_tokens = global_batch_size * sequence_length * microbatches
                 (standalone_losses.sum() / total_tokens).backward()
-                with observe_fused_sources(sharded_model.layers) if comm_fusion else nullcontext():
+                with observe_fused_sources(sharded_model.layers) if any(fusion_pattern) else nullcontext():
                     (sharded_loss / total_tokens).backward()
             sharded_model.layers[0].check_pending()
             _assert_accumulated_gradients_match(standalone_model, sharded_model, rank, training_step)

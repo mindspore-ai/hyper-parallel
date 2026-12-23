@@ -161,7 +161,7 @@ class TestFrameworkBoundary(unittest.TestCase):
             "hyper_parallel.auto_parallel.hyper_offload.api.session.has_managed_inputs",
             side_effect=RuntimeError("native gradients should not require a pytree scan"),
         ):
-            self.assertFalse(param.apply_reduced_grad(source))
+            param.apply_reduced_grad(source)
         gradient = param.sharded_param.grad
         torch.testing.assert_close(gradient, source[:2], rtol=0, atol=0)
         self.assertEqual(gradient.untyped_storage().data_ptr(), source.untyped_storage().data_ptr())

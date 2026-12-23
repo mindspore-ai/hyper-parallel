@@ -640,9 +640,8 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         hsdp_param._unsharded_param.grad = torch.ones(2)
         hsdp_param.orig_dtype = torch.float16
 
-        need_sync = hsdp_param.apply_reduced_grad(torch.tensor([1.0, 2.0]))
+        hsdp_param.apply_reduced_grad(torch.tensor([1.0, 2.0]))
 
-        self.assertFalse(need_sync)
         torch.testing.assert_close(
             hsdp_param.sharded_param.grad._local_tensor,
             torch.tensor([1.0, 2.0], dtype=torch.float16),
@@ -692,7 +691,7 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
                 hsdp_param.unsharded_param.grad = full_grad
                 hsdp_param.unsharded_accumulated_grad = accumulated_grad
 
-                self.assertTrue(hsdp_param.apply_reduced_grad(torch.tensor([2.0, 3.0])))
+                hsdp_param.apply_reduced_grad(torch.tensor([2.0, 3.0]))
 
                 applied = hsdp_param.sharded_param.main_grad if main_grad else hsdp_param.sharded_param.grad
                 torch.testing.assert_close(applied._local_tensor, torch.tensor([2.0, 3.0]) + int(existing_grad))
