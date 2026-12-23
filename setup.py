@@ -273,7 +273,7 @@ if __name__ == '__main__':
             'hyper_parallel.tools.dryrun': ['README.md'],
             'hyper_parallel.tools.dryrun.examples': ['*.yaml'],
             'hyper_parallel.auto_parallel': ['op_profiles/*.yaml', 'op_records.yaml'],
-            'hyper_parallel.models.deepseek_v3': ['recipes/*.yaml'],
+            'hyper_parallel.models.deepseek_v3': ['recipe/*.yaml', 'recipe/*.sh', 'recipe/compat/*.yaml'],
             'hyper_parallel.auto_parallel.sapp_nd.memory_estimation': [
                 'configs_eval/default.yaml',
             ],

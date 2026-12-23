@@ -317,6 +317,11 @@ def model_weight_mapping(model: nn.Module) -> list:
     Returns:
         Model-owned or HF-normalized checkpoint conversion rules.
     """
+    # Native layouts can differ from their HF config class. Loaders overwrite
+    # _weight_conversions with only the rules used by a particular checkpoint.
+    native_rules = getattr(model, "_hp_weight_conversions", None)
+    if native_rules is not None:
+        return deepcopy(list(native_rules))
     if getattr(model, "config_class", None) is not None:
         return get_model_conversion_mapping(model)
     declared = getattr(model, "_weight_conversions", None)

@@ -34,7 +34,7 @@ from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForSe
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_context import collect_module_contexts
 from hyper_parallel.models.module_build import (
-    build_module_context, construct_family_model, resolve_effective_model_spec,
+    build_module_context, construct_family_model, model_weight_mapping, resolve_effective_model_spec,
     prepare_model_components,
 )
 from hyper_parallel.models.replacement import (
@@ -55,6 +55,20 @@ from tests.common.module_family_fixtures import (
 
 class TestModuleBuild(unittest.TestCase):
     """Exercise the complete non-distributed mechanisms with real Torch math."""
+
+    def test_hf_mapping_precedes_checkpoint_history(self) -> None:
+        """Feature: HF mapping precedence
+        Description: Resolve empty and populated conversion histories with and without a config class.
+        Expectation: HF rules take precedence when present and history supplies the fallback.
+        """
+        for history in ([], ["previous"]):
+            model = nn.Module()
+            model.config_class = BertConfig
+            model._weight_conversions = history
+            with patch("hyper_parallel.models.module_build.get_model_conversion_mapping", return_value=["hf"]):
+                self.assertEqual(model_weight_mapping(model), ["hf"])
+            del model.config_class
+            self.assertEqual(model_weight_mapping(model), history)
 
     def setUp(self) -> None:
         """Isolate registries, builtin discovery and the random generator."""

@@ -13,3 +13,16 @@
 # limitations under the License.
 # ============================================================================
 """DeepSeek-V3 model family package."""
+
+from typing import Optional
+
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.registry import get_model_adapter
+
+
+def get_adapter_spec() -> Optional[ModelAdapterSpec]:
+    """Return this family's lazily discovered registration information."""
+    return get_model_adapter("deepseek_v3")
+
+
+__all__ = ["get_adapter_spec"]
