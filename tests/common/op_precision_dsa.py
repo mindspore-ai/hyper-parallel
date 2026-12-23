@@ -179,26 +179,28 @@ def _compressed_kl(x, key, weights, teacher_query, teacher_key, indices, sinks, 
 
 
 def _packed_kl(x, index_key, weights, query, key, indices, maximum, total, q_rope, k_rope,
-               query_ends, key_ends, scale, loss_coeff, *, kl_term=_kl_term):
+               query_ends, key_ends, scale, loss_coeff, *, kl_term=_kl_term, query_mask=None):
     del maximum, total
     return _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                             query_ends, key_ends, scale, loss_coeff, indices, kl_term)
+                             query_ends, key_ends, scale, loss_coeff, indices, kl_term, query_mask)
 
 
 def _dense_kl(x, index_key, weights, query, key, maximum, total, q_rope, k_rope,
-              query_ends, key_ends, *, scale, loss_coeff, kl_term=_kl_term):
+              query_ends, key_ends, *, scale, loss_coeff, kl_term=_kl_term, query_mask=None):
     del maximum, total
     return _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                             query_ends, key_ends, scale, loss_coeff, None, kl_term)
+                             query_ends, key_ends, scale, loss_coeff, None, kl_term, query_mask)
 
 
 def _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                      query_ends, key_ends, scale, loss_coeff, indices, kl_term):
+                      query_ends, key_ends, scale, loss_coeff, indices, kl_term, query_mask):
     """Reconstruct packed dense or sparse teacher distributions and student KL."""
     loss = (x.float().sum() + index_key.float().sum() + weights.float().sum()) * 0.0
     qs = ks = 0
     for qe, ke in zip(query_ends.tolist(), key_ends.tolist()):
         for token in range(qs, qe):
+            if query_mask is not None and not query_mask[token]:
+                continue
             visible = token - qs + ke - ks - (qe - qs)
             selected = list(range(visible + 1)) if indices is None else [
                 index for index in indices[token, 0].tolist() if 0 <= index <= visible
@@ -358,6 +360,10 @@ def _packed_dsa_cases(
                                {"scale": scale, "loss_coeff": 0.7}, dtype,
                                backend_forward_references={"cann": partial(_dense_kl, kl_term=_cann_kl_term)}))
     for case in cases[-2:]:
+        # A masked query can still supply a key to the next valid row.
+        for name, mask in (("masked_queries", torch.tensor([True, False, True, True, True, False])),
+                           ("empty_queries", torch.zeros(length, dtype=torch.bool))):
+            cases.append(replace(case, name=name, kwargs={**case.kwargs, "query_mask": mask}))
         # Keep nontrivial score differences comparable across CPU/ST dimensions.
         moderate_student = (inputs.tensor(*flat_student.shape, scale=0.02)
                             + 16.0 / (width * heads)).to(dtype)

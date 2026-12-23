@@ -21,6 +21,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from typing import Any
 
 import torch
+import torch.distributed._functional_collectives as funcol
 
 from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 from hyper_parallel.components.ops import dsa_indexer_packed
@@ -34,7 +35,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.distributed.context_parallel.batch_plan import (
-    CPBatchPlan, CPBatchPlanConfig, PackedDocumentPlan, packed_document_plan, prepare_cp_batch,
+    CPBatchPlan, CPBatchPlanConfig, CPRatioPlan, PackedDocumentPlan, packed_document_plan, prepare_cp_batch,
 )
 from hyper_parallel.distributed.context_parallel.indexer_balance import launch_indexer_inputs
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
@@ -191,6 +192,12 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         super().bind_parallel(binding)
         self._cp_context = context
 
+    def _valid_query_scale(self, mask: torch.Tensor) -> torch.Tensor:
+        """Account for CP gradient averaging, including ranks without valid queries."""
+        context = self._cp_context
+        count = funcol.all_reduce(mask.sum(dtype=torch.float32), "sum", context.mesh.get_group())
+        return (mask.numel() * context.size) / funcol.wait_tensor(count).clamp_min(1)
+
     def prepare_key_bank(
         self, index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
         metadata: CPSparseAttentionSequenceMetadata,
@@ -211,27 +218,10 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         """
         return _gather_key_banks(self._cp_context, self.cp_comm_overlap, index_states, attention_states, metadata)
 
-    def prepare_attention_inputs(
-        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        metadata: CPSparseAttentionSequenceMetadata, *, use_dense: bool,
-    ) -> SparseAttentionInputs:
-        """Keep owner Q inside this invocation but project it after TopK submission.
-
-        Args:
-            hidden_states: Local hidden states.
-            position_embeddings: Original-position cosine/sine tensors, or None.
-            metadata: Owner geometry and optional shared CP plan.
-            use_dense: Whether this invocation uses dense warm-up instead of sparse selection.
-        """
-        if (self.indexer is None or use_dense or not self.cp_comm_overlap or metadata.batch_plan is None
-                or metadata.batch_plan.for_ratio(1).worker_route is None):
-            return super().prepare_attention_inputs(
-                hidden_states, position_embeddings, metadata, use_dense=use_dense,
-            )
-        qr, index_states, states = self._project_local_inputs(
-            hidden_states, position_embeddings, use_dense=use_dense, defer_index_query=True,
-        )
-        return SparseAttentionInputs(index_states, states, metadata, use_dense, qr, position_embeddings)
+    def _defer_index_query(self, metadata: CPSparseAttentionSequenceMetadata) -> bool:
+        """Overlap the owner projection with the worker's Top-K return transfer."""
+        return (self.cp_comm_overlap and metadata.batch_plan is not None
+                and metadata.batch_plan.for_ratio(1).worker_route is not None)
 
     def _enable_indexer_exclusion(self) -> None:
         """Exclude the completed owner result without caching async handles or worker buffers."""
@@ -326,6 +316,14 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             )
         return query, weights
 
+    def _start_worker_exchange(
+        self, inputs: SparseAttentionInputs, plan: CPRatioPlan,
+    ) -> tuple[bool, Any]:
+        """Keep the balanced return route on replay even when the selection is cached."""
+        balanced = not inputs.use_dense and plan.worker_route is not None
+        replay = self.exclude_indexer_recompute and is_recomputing()
+        return balanced, self._launch_worker_inputs(inputs) if balanced and not replay else None
+
     def exchange_attention(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
         """Exchange banks and sparse selection while retaining the original owner learning layout.
 
@@ -344,9 +342,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             return replace(inputs, attention_states=(query, main[0], query_rope, main[1]),
                            query_residual=None, position_embeddings=None)
         plan = inputs.metadata.batch_plan.for_ratio(1)
-        balanced = not inputs.use_dense and plan.worker_route is not None
-        replay = self.exclude_indexer_recompute and is_recomputing()
-        exchange = self._launch_worker_inputs(inputs) if balanced and not replay else None
+        balanced, exchange = self._start_worker_exchange(inputs, plan)
         index_pending = self._launch_index_bank(inputs)
         main_pending = self._launch_main_banks(inputs)
         main = None
