@@ -13,7 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """CPU tests of sharing ownership, invocation isolation and autograd replay."""
+from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
 from types import SimpleNamespace
 import unittest
@@ -23,19 +25,23 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 
-from hyper_parallel.core.activation_memory.api import checkpoint
+from hyper_parallel.core.activation_memory.api import checkpoint, checkpoint_wrapper
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     deepseek_sparse_attention as impl,
 )
-from hyper_parallel.components.modules import DeepseekSparseAttention
+from hyper_parallel.components.modules import (
+    DeepseekSparseAttention, MTPLayer, MTPLayerOutput, build_mtp, prepare_mtp_inputs,
+)
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule, CPSparseAttentionSequenceMetadata, _gather_key_banks,
 )
+from hyper_parallel.components.modules.linear.linear_family import replace_mxfp8_linear
 from hyper_parallel.components.ops import ops
+from hyper_parallel.components.quantization.functional.base_linear_func import LinearStrategy
 from hyper_parallel.models.module_build import prepare_model_components
 
 
-def config(**overrides):
+def config(**overrides: object) -> SimpleNamespace:
     """Small native dimensions, independent of Transformers or an accelerator."""
     values = {
         "hidden_size": 16, "num_attention_heads": 2, "q_lora_rank": 8, "kv_lora_rank": 8,
@@ -47,13 +53,15 @@ def config(**overrides):
     return SimpleNamespace(**(values | overrides))
 
 
-def select(query, key, weights, *_args, **_kwargs):
+def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+           *_args: object, **_kwargs: object) -> tuple[torch.Tensor, ...]:
     """CPU selection surrogate; assertions separately inspect the reused selection."""
     indices = torch.arange(4, dtype=torch.int32).expand(query.shape[0] * query.shape[1], 1, 4).clone()
     return indices, query.flatten(0, 1), key.flatten(0, 1), weights.flatten(0, 1)
 
 
-def sparse(query, key, qrope, krope, indices, scale, *_args, **_kwargs):
+def sparse(query: torch.Tensor, key: torch.Tensor, qrope: torch.Tensor, krope: torch.Tensor,
+           indices: torch.Tensor, scale: float, *_args: object, **_kwargs: object) -> tuple[torch.Tensor, ...]:
     """Differentiable CPU attention with detached teacher statistics."""
     del indices
     qfull, kfull = torch.cat((query, qrope), -1), torch.cat((key, krope), -1)
@@ -63,7 +71,8 @@ def sparse(query, key, qrope, krope, indices, scale, *_args, **_kwargs):
     return output, scores.amax(-1).detach(), torch.ones_like(scores[..., 0]).detach()
 
 
-def dense(query, key, value, *lengths, scale, need_stats):
+def dense(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *lengths: tuple,
+          scale: float, need_stats: bool) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Dense CPU kernel boundary with real Q/K/V projections."""
     del lengths
     scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * scale
@@ -73,12 +82,14 @@ def dense(query, key, value, *lengths, scale, need_stats):
     return output, scores.amax(-1).detach(), scores.sum(-1).detach()
 
 
-def sparse_loss(query, key, weights, *args, **_kwargs):
+def sparse_loss(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+                *args: torch.Tensor, **_kwargs: object) -> torch.Tensor:
     """Known objective with each served teacher's different magnitude."""
     return args[-1] * (1 + args[0].square().mean()) * sum(t.square().mean() for t in (query, key, weights))
 
 
-def dense_loss(query, key, weights, *args, loss_coeff, **_kwargs):
+def dense_loss(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+               *args: torch.Tensor, loss_coeff: float, **_kwargs: object) -> torch.Tensor:
     """The same known objective for dense warm-up."""
     if _kwargs["student_lse"] is not None:
         _kwargs["student_lse"](query, key, weights, *args[-2:])
@@ -88,7 +99,7 @@ def dense_loss(query, key, weights, *args, loss_coeff, **_kwargs):
 
 
 @contextmanager
-def kernels():
+def kernels() -> Iterator[tuple[MagicMock, ...]]:
     """Mock only unavailable accelerator kernels, retaining projections/autograd."""
     with ExitStack() as stack:
         index = stack.enter_context(patch.object(impl, "dsa_indexer_packed", side_effect=select))
@@ -113,7 +124,7 @@ class Stack(nn.Module):
         self.recompute = recompute
         self.reentrant = reentrant
 
-    def forward(self, hidden, **kwargs):
+    def forward(self, hidden: torch.Tensor, **kwargs: object) -> torch.Tensor:
         """Pass each layer the immutable result of the preceding layer."""
         index_state = None
         for layer in self.layers:
@@ -127,17 +138,37 @@ class Stack(nn.Module):
         return hidden
 
 
+class PredictionDecoder(nn.Module):
+    """Propagate the attention state across the model-owned decoder boundary."""
+
+    def __init__(self, step: int, model_config: SimpleNamespace | None = None) -> None:
+        super().__init__()
+        model_config = model_config or config(index_share_for_mtp_iteration=True)
+        self.attn = DeepseekSparseAttention(config=model_config, layer_idx=3 + step)
+
+    def forward(self, hidden: torch.Tensor, *, mtp_state: impl.IndexShareState | None = None,
+                **kwargs: object) -> torch.Tensor | MTPLayerOutput:
+        """Map the decoder's opaque prediction state to the DSA call."""
+        output, _, *state = self.attn(hidden, index_state=mtp_state, **kwargs)
+        return MTPLayerOutput(hidden + output, state[0]) if state else hidden + output
+
+
 class TestIndexerShare(unittest.TestCase):
     """Validate the new behavior without importing NPU kernels."""
 
     def setUp(self) -> None:
+        """Isolate RNG and checkpoint defaults from other tests."""
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
         torch.manual_seed(42)
 
     def test_native_packed_backends(self) -> None:
-        """Real packed kernels preserve the shared student gradients under recomputation."""
+        """
+        Feature: Native packed DSA kernels
+        Description: Compare ordinary execution with activation checkpoint replay.
+        Expectation: Both paths preserve the shared student's parameter gradients and updates.
+        """
         self.addCleanup(ops.set_backends, ops.get_backends())
         for warmup in (False, True):
             with self.subTest(warmup=warmup):
@@ -165,7 +196,7 @@ class TestIndexerShare(unittest.TestCase):
                                         if "indexer" in name))
                     torch.optim.SGD(model.parameters(), lr=.01, foreach=False).step()
                     outputs.append((result, value.grad, gradients, model.state_dict()))
-                torch.testing.assert_close(*outputs)
+                torch.testing.assert_close(outputs[0], outputs[1])
 
     def test_config_resolves_leaders_and_short_group(self) -> None:
         """Cover periodic configuration, its aliases, and explicit role precedence."""
@@ -324,7 +355,11 @@ class TestIndexerShare(unittest.TestCase):
                     self.assertIs(parameter, dict(source.named_parameters())[name])
 
     def test_cp_shared_gathers_only_main_banks(self) -> None:
-        """Shared layers exchange both main KV banks and reuse the gathered Indexer key."""
+        """
+        Feature: CP exchange of shared Indexer keys
+        Description: Compare synchronous and overlapped gathers in Full and Shared layers.
+        Expectation: Shared layers gather both main KV banks and reuse the Indexer key.
+        """
         for leader in (True, False):
             for overlap in (True, False):
                 with self.subTest(leader=leader, overlap=overlap):
@@ -334,7 +369,8 @@ class TestIndexerShare(unittest.TestCase):
                     metadata = CPSparseAttentionSequenceMetadata(6, torch.tensor([4]), torch.tensor([6]))
                     context.gather_sequence.side_effect = lambda x, dim: (torch.cat((x, x), dim=dim), None)
 
-                    def launch(x, dim):
+                    def launch(x: torch.Tensor, dim: int) -> MagicMock:
+                        """Emulate a pending gather over two identical shards."""
                         receipt = MagicMock()
                         receipt.wait.return_value = (torch.cat((x, x), dim=dim), None)
                         return receipt
@@ -377,3 +413,391 @@ class TestIndexerShare(unittest.TestCase):
         (ready.attention_states[1].sum() + ready.attention_states[3].sum()).backward()
         self.assertIsNotNone(module.linear_qkv.weight.grad)
         self.assertIsNone(module.indexer)
+
+    def test_mtp_reuses_post_gather_banks_and_only_projects_query(self) -> None:
+        """
+        Feature: MTP sharing after CP gather
+        Description: Backpropagate a consumer loss through the shared Top-K and KV bank.
+        Expectation: Only the producer projects KV and the consumer still receives query gradients.
+        """
+        model_config = config(index_share_for_mtp_iteration=True, attention_bias=True)
+        producer, consumer = [
+            DeepseekSparseAttention(config=model_config, layer_idx=i, kv_cp_size=2)
+            for i in (3, 4)
+        ]
+        producer, consumer = [prepare_model_components(m, {"cp_size": 2})[0] for m in (producer, consumer)]
+        context = MagicMock(size=2, rank=1)
+        context.gather_sequence.side_effect = lambda value, dim: (torch.cat((value, value), dim), None)
+        producer._cp_context = consumer._cp_context = context
+        hidden = torch.randn(1, 4, 16)
+        with kernels() as (index, attention, _, loss, _):
+            _, _, state = producer(hidden, actual_seq_len=[3, 8])
+            output, _, returned = consumer(hidden, actual_seq_len=[3, 8], index_state=state)
+            output.sum().backward()
+        self.assertEqual((context.gather_sequence.call_count, index.call_count, loss.call_count), (3, 1, 1))
+        self.assertIs(returned, state)
+        self.assertEqual(state.leader, 3)
+        self.assertEqual(state.kv_bank[0].shape[1], 5)
+        self.assertIs(attention.call_args.args[1], state.kv_bank[0])
+        self.assertIs(attention.call_args.args[3], state.kv_bank[1])
+        self.assertIs(attention.call_args.args[4], state.topk)
+        self.assertIsNone(consumer.kv_a_layernorm.weight.grad)
+        rows = consumer.q_lora_rank
+        for layer, has_kv_grad in ((producer, True), (consumer, False)):
+            gradient = layer.linear_qkv.weight.grad
+            self.assertEqual(bool(gradient[rows:].count_nonzero()), has_kv_grad)
+        self.assertGreater(consumer.linear_qkv.weight.grad[:rows].norm().item(), 0)
+
+    def test_replaced_latent_projection_preserves_shared_kv(self) -> None:
+        """
+        Feature: Low-precision replacement for a KV-sharing decoder
+        Description: Bind a CPU strategy through the real Linear replacement entry point.
+        Expectation: The replaced projection runs normally and the consumer uses only its query rows.
+        """
+        options = config(mtp_dsa_indexer_types=["full", "shared"], mtp_share_parameters=True,
+                         mtp_share_kv_cache=True, attention_bias=True)
+        layer = DeepseekSparseAttention(config=options, layer_idx=3)
+        hidden = torch.randn(1, 4, 16)
+        strategy = MagicMock(spec=LinearStrategy)
+        strategy.forward.side_effect = lambda _, inputs, weight: inputs @ weight.T
+        original = layer.linear_qkv
+        with kernels(), torch.no_grad():
+            _, _, state = layer(hidden)
+            expected, _, _ = layer(hidden, index_state=state, mtp_step=1)
+            factory = "hyper_parallel.components.modules.linear.linear_family.build_linear_strategy"
+            with patch(factory, return_value=strategy):
+                layer.linear_qkv = replace_mxfp8_linear(module=original, module_fqn="mtp.linear_qkv", context={})
+            self.assertIs(layer.linear_qkv.weight, original.weight)
+            actual, _, returned = layer(hidden, index_state=state, mtp_step=1)
+            self.assertIs(returned.kv_bank, state.kv_bank)
+            strategy.forward.assert_called_once()
+            torch.testing.assert_close(actual, expected)
+
+    def test_mtp_config_matches_decoder(self) -> None:
+        """
+        Feature: One source of MTP construction settings
+        Description: Build from a model config and then deliberately mismatch a manual stack.
+        Expectation: Tied KV reuse has one physical layer and mismatches fail before forward.
+        """
+        options = config(num_nextn_predict_layers=2, mtp_dsa_indexer_types=["full", "shared"],
+                         mtp_share_parameters=True, mtp_share_kv_cache=True)
+        factory = MagicMock(side_effect=lambda step: MTPLayer(16, PredictionDecoder(step, options)))
+        model = build_mtp(config=options, layer_factory=factory)
+        self.assertEqual((model.mtp_num_layers, len(model.layers)), (2, 1))
+        factory.assert_called_once_with(0)
+        with self.assertRaisesRegex(ValueError, "mtp_share_parameters"):
+            build_mtp(2, layer_factory=factory)
+        with self.assertRaisesRegex(ValueError, "mtp_num_layers"):
+            build_mtp(3, layer_factory=factory, mtp_share_parameters=True)
+        with self.assertRaisesRegex(ValueError, "either config"):
+            build_mtp(2, config=options, layer_factory=factory)
+
+    def test_masked_teacher_kl_matches_trimmed_queries(self) -> None:
+        """
+        Feature: Per-teacher query validity under dense and sparse Indexer KL
+        Description: Compare a padded two-step group with a reference that trims each teacher independently.
+        Expectation: Each teacher uses its own denominator and invalid queries never train the shared student.
+        """
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        ops.set_backends(dict.fromkeys(("rope", "rms_norm", "dsa_indexer", "deepseek_sparse_attention",
+                                        "dsa_indexer_kl", "attention"), "native"))
+        hidden = torch.randn(1, 6, 16)
+        ids = torch.arange(6)[None]
+        prepared = prepare_mtp_inputs(ids, num_depths=2, position_ids=ids, token_mask=ids < 5)
+        for dense_stage in (False, True):
+            options = config(mtp_num_layers=2, mtp_share_parameters=True, mtp_share_kv_cache=True,
+                             mtp_dsa_indexer_types=["full", "shared"], dsa_dense_warm_up=dense_stage)
+            layer = DeepseekSparseAttention(config=options, layer_idx=3)
+
+            def gradients(valid_masks: tuple[torch.Tensor | None, ...], length: int) -> tuple[torch.Tensor, ...]:
+                """Run the two attention calls with explicit per-teacher masks."""
+                loss, state = 0, None
+                for index, mask in enumerate(valid_masks):
+                    output, _, state = layer(hidden[:, :length], token_mask=mask, index_state=state, mtp_step=index)
+                    loss = loss + output.sum()
+                return torch.autograd.grad(loss, tuple(layer.indexer.parameters()))
+
+            masks = tuple(step["token_mask"] for step in prepared.decoder_kwargs)
+            with self.subTest(dense=dense_stage):
+                actual = gradients(masks, 6)
+                first = gradients((None,), 4)
+                second = gradients((None,), 3)
+                expected = tuple(a + b for a, b in zip(first, second))
+                torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+                self.assertGreater(sum(g.abs().sum() for g in actual), 0)
+                empty = gradients((ids < 0, ids < 0), 6)
+                self.assertTrue(all(g.count_nonzero() == 0 for g in empty))
+
+    def test_mtp_dense_warmup_and_stage_change(self) -> None:
+        """
+        Feature: MTP dense warm-up
+        Description: Switch the second prediction step to sparse attention after a dense pass.
+        Expectation: Both dense indexers train and the sparse step rejects the stale state.
+        """
+        first, second = [PredictionDecoder(step).attn for step in (0, 1)]
+        first.dsa_dense_warm_up = second.dsa_dense_warm_up = True
+        hidden = torch.randn(1, 4, 16)
+        with kernels() as (index, _, flash, _, loss):
+            _, _, state = first(hidden)
+            _, _, returned = second(hidden, index_state=state)
+            self.assertIs(returned, state)
+            self.assertIsNone(state.kv_bank)
+            self.assertEqual((index.call_count, flash.call_count, loss.call_count), (0, 2, 2))
+            second.dsa_dense_warm_up = False
+            with self.assertRaisesRegex(ValueError, "matching stage"):
+                second(hidden, index_state=state)
+            with self.assertRaisesRegex(ValueError, "step zero"):
+                second(hidden)
+
+    def test_mtp_recompute_keeps_step_zero_gradients(self) -> None:
+        """
+        Feature: MTP checkpoint replay
+        Description: Compare two independent three-step forwards with and without recomputation.
+        Expectation: Recomputation preserves input and parameter gradients across all steps.
+        """
+        model = build_mtp(3, layer_factory=lambda step: MTPLayer(16, PredictionDecoder(step)))
+        embedding = nn.Embedding(8, 16)
+        inputs = [torch.randn(1, 6, 16, requires_grad=True) for _ in range(2)]
+        tokens = torch.arange(6).unsqueeze(0)
+        prepared = prepare_mtp_inputs(tokens, num_depths=3, position_ids=tokens)
+        results = []
+        for recompute in (False, True):
+            if recompute:
+                model.layers = nn.ModuleList(checkpoint_wrapper(layer) for layer in model.layers)
+            with kernels() as (index, attention, *_):
+                states = [
+                    model(hidden, prepared.input_ids, embedding=embedding,
+                          decoder_kwargs=prepared.decoder_kwargs).hidden_states
+                    for hidden in inputs
+                ]
+                self.assertEqual(index.call_count, 2)
+                banks = [call.args[1] for call in attention.call_args_list]
+                self.assertEqual(len(banks), 6)
+                self.assertIsNot(banks[0], banks[3])
+                for step, bank in enumerate(banks):
+                    self.assertIs(bank, banks[step // 3 * 3])
+                gradients = torch.autograd.grad(
+                    sum(output[-1].sum() for output in states),
+                    (*inputs, embedding.weight, *model.parameters()), allow_unused=True,
+                )
+                results.append((states, gradients))
+        torch.testing.assert_close(results[0], results[1])
+
+    def test_mtp_starts_each_group_without_previous_state(self) -> None:
+        """
+        Feature: Logical prediction groups across physical layers
+        Description: Observe decoder inputs across two adjacent Full steps and a final Shared step.
+        Expectation: Only consumers receive state, including when the same decoder runs every step.
+        """
+        tokens = torch.arange(8)[None]
+        prepared = prepare_mtp_inputs(tokens, position_ids=tokens, num_depths=5)
+        hidden, embedding = torch.randn(1, 8, 16), nn.Embedding(8, 16)
+        for tied in (False, True):
+            options = config(mtp_num_layers=5, mtp_share_parameters=tied,
+                             mtp_dsa_indexer_types=["full", "shared", "full", "full", "shared"])
+            model = build_mtp(config=options, layer_factory=lambda step: MTPLayer(16, PredictionDecoder(step, options)))
+            observed = []
+
+            def record(decoder: nn.Module, _args: tuple, kwargs: dict) -> None:
+                """Observe the actual state crossing the decoder boundary."""
+                state = kwargs["mtp_state"]
+                observed.append((kwargs["mtp_step"], decoder.attn.layer_idx, state.leader if state else None))
+
+            for layer in model.layers:
+                layer.mtp_block.register_forward_pre_hook(record, with_kwargs=True)
+            with self.subTest(tied=tied), kernels():
+                actual = model(hidden, prepared, embedding=embedding)
+                expected = [(i, 3 if tied else 3 + i, owner) for i, owner in enumerate((None, 3, None, None, 6))]
+                self.assertEqual(observed, expected)
+                original = model(
+                    hidden, prepared.input_ids, embedding=embedding, decoder_kwargs=prepared.decoder_kwargs,
+                )
+                torch.testing.assert_close(actual.hidden_states, original.hidden_states)
+                self.assertEqual(observed, expected * 2)
+                with self.assertRaisesRegex(ValueError, "fixed-length"):
+                    model(hidden, tokens, embedding=embedding)
+                self.assertEqual(observed, expected * 2)
+
+    def test_mtp_rejects_inconsistent_decoder_groups(self) -> None:
+        """
+        Feature: Consistent decoder schedules
+        Description: Build physical layers that disagree about the last group's producer.
+        Expectation: Construction rejects the conflict before any parameter-dependent computation.
+        """
+        grouped = config(mtp_num_layers=3, mtp_dsa_indexer_types=["full", "shared", "shared"])
+        for roles in (["full", "full", "shared"], None):
+            other = config(mtp_num_layers=3, mtp_dsa_indexer_types=roles)
+            options = (grouped, other, other)
+            with self.subTest(roles=roles), self.assertRaisesRegex(ValueError, "group boundaries"):
+                build_mtp(3, layer_factory=lambda i: MTPLayer(16, PredictionDecoder(i, options[i])))
+
+    def test_mtp_groups_and_recurrent_replay(self) -> None:
+        """
+        Feature: MTP group changes during checkpoint replay
+        Description: Interleave two forwards with group sizes two and three and compare replay gradients.
+        Expectation: Each group reuses its own selection and scales KL by the actual group size.
+        """
+        roles = ["full", "shared", "full", "shared", "shared"]
+        tokens = torch.arange(6)[None]
+        prepared = prepare_mtp_inputs(tokens, num_depths=5, position_ids=tokens)
+        embedding = nn.Embedding(8, 16)
+        hidden = [torch.randn(1, 6, 16, requires_grad=True) for _ in range(2)]
+        for tied, kv in ((False, False), (True, False), (True, True)):
+            options = config(mtp_num_layers=5, mtp_dsa_indexer_types=roles, mtp_share_parameters=tied,
+                             mtp_share_kv_cache=kv)
+            model = build_mtp(5, layer_factory=lambda step: MTPLayer(16, PredictionDecoder(step, options)),
+                              mtp_share_parameters=tied)
+            self.assertEqual([layer.mtp_block.attn.indexer is not None for layer in model.layers],
+                             [True] if tied else [True, False, True, False, False])
+            results = []
+            for replay in (False, True):
+                if replay:
+                    model.layers = nn.ModuleList(checkpoint_wrapper(layer) for layer in model.layers)
+                with self.subTest(tied=tied, kv=kv, replay=replay), kernels() as (index, attention, _, loss, _):
+                    states = [model(h, prepared.input_ids, embedding=embedding,
+                                    decoder_kwargs=prepared.decoder_kwargs).hidden_states for h in hidden]
+                    self._check_prediction_groups(index, attention, loss, kv)
+                    gradients = torch.autograd.grad(sum(group[-1].sum() for group in states),
+                                                    (*hidden, embedding.weight, *model.parameters()))
+                    results.append((states, gradients))
+            if len(results) == 2:
+                torch.testing.assert_close(results[0], results[1])
+
+    def _check_prediction_groups(self, index: MagicMock, attention: MagicMock, loss: MagicMock, kv: bool) -> None:
+        """Check two independent forwards with two Full steps and unequal group sizes."""
+        self.assertEqual(index.call_count, 4)
+        self.assertEqual(len({id(call.args[4]) for call in attention.call_args_list}), 4)
+        self.assertEqual(len({id(call.args[1]) for call in attention.call_args_list}), 4 if kv else 10)
+        for i, call in enumerate(attention.call_args_list):
+            leader = (i // 5) * 5 + (0 if i % 5 < 2 else 2)
+            self.assertIs(call.args[4], attention.call_args_list[leader].args[4])
+            self.assertAlmostEqual(loss.call_args_list[i].args[-1], 0.3 / (2 if i % 5 < 2 else 3))
+
+    def test_mtp_topk_only_gathers_current_kv_and_validates_owner(self) -> None:
+        """
+        Feature: MTP Top-K reuse with independent KV
+        Description: Run two groups on simulated CP shards and pass stale or mismatched state.
+        Expectation: Shared steps gather their own KV and reject state from a different group or layout.
+        """
+        options = config(mtp_dsa_indexer_types=["full", "shared", "full", "shared"],
+                         dsa_index_share_loss="leader")
+        layers = [DeepseekSparseAttention(config=options, layer_idx=i, context={"cp_size": 2}, kv_cp_size=2)
+                  for i in range(3, 7)]
+        context = MagicMock(size=2, rank=1)
+        context.gather_sequence.side_effect = lambda value, dim: (torch.cat((value, value), dim), None)
+        for layer in layers:
+            layer._cp_context = context
+        hidden = torch.randn(1, 4, 16)
+        with kernels() as (index, attention, _, loss, _):
+            _, _, first = layers[0](hidden)
+            output, _, state = layers[1](hidden, index_state=first)
+            output.sum().backward()
+            self.assertIs(state, first)
+            self.assertIsNone(first.kv_bank)
+            self.assertEqual((context.gather_sequence.call_count, index.call_count, loss.call_count), (5, 1, 1))
+            self.assertIsNot(attention.call_args.args[1], attention.call_args_list[0].args[1])
+            self.assertIs(attention.call_args.args[4], first.topk)
+            self.assertIsNone(layers[0].kv_a_layernorm.weight.grad)
+            self.assertGreater(layers[1].kv_a_layernorm.weight.grad.norm(), 0)
+            with self.assertRaisesRegex(ValueError, "Full layer 5"):
+                layers[3](hidden, index_state=first)
+            with self.assertRaisesRegex(ValueError, "document lengths"):
+                layers[1](hidden, index_state=first, actual_seq_len=(3, 8))
+            _, _, second = layers[2](hidden, index_state=first)
+            self.assertEqual(second.leader, 5)
+            self.assertIsNot(first, second)
+
+    def test_mtp_explicit_warmup_serves_dense_teachers(self) -> None:
+        """
+        Feature: Dense warm-up with recurrent MTP
+        Description: Share student projections and KV between two dense attention calls.
+        Expectation: Two teachers train one student without running Top-K selection.
+        """
+        options = config(mtp_dsa_indexer_types=["full", "shared"], mtp_share_parameters=True,
+                         mtp_share_kv_cache=True, dsa_dense_warm_up=True)
+        layer = DeepseekSparseAttention(config=options, layer_idx=3)
+        hidden = torch.randn(1, 4, 16)
+        with kernels() as (index, _, flash, _, loss):
+            _, _, state = layer(hidden)
+            output, _, returned = layer(hidden, index_state=state, mtp_step=1)
+            output.sum().backward()
+            self.assertIs(returned, state)
+            self.assertIsNone(state.topk)
+            self.assertEqual((index.call_count, flash.call_count, loss.call_count), (0, 2, 2))
+            self.assertEqual(loss.call_args.args[0].data_ptr(), loss.call_args_list[0].args[0].data_ptr())
+            self.assertGreater(layer.indexer.wk.weight.grad.norm(), 0)
+
+    def test_mtp_role_configuration(self) -> None:
+        """
+        Feature: MTP role validation
+        Description: Build invalid and all-Full schedules under a backbone with shared roles.
+        Expectation: Invalid schedules fail and independent steps keep the ordinary two-value result.
+        """
+        invalid = (
+            {"mtp_dsa_indexer_types": []}, {"mtp_dsa_indexer_types": ["shared", "full"]},
+            {"mtp_dsa_indexer_types": ["full", "unknown"]}, {"mtp_dsa_indexer_types": ["full"]},
+            {"mtp_share_kv_cache": True}, {"mtp_share_kv_cache": 1}, {"mtp_share_parameters": "yes"},
+            {"mtp_dsa_indexer_types": ["full", "shared"], "mtp_share_kv_cache": True},
+            {"mtp_dsa_indexer_types": ["full", "full"], "mtp_share_parameters": True, "mtp_share_kv_cache": True},
+        )
+        for settings in invalid:
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "mtp_"):
+                DeepseekSparseAttention(config=config(mtp_num_layers=2, **settings), layer_idx=3)
+        for roles in (None, ["full", "full"]):
+            options = config(mtp_num_layers=2, mtp_dsa_indexer_types=roles)
+            with kernels() as (index, *_):
+                for step in range(2):
+                    layer = DeepseekSparseAttention(config=options, layer_idx=3 + step)
+                    self.assertEqual(len(layer(torch.randn(1, 4, 16))), 2)
+                self.assertEqual(index.call_count, 2)
+
+    def test_mtp_legacy_switch_overrides(self) -> None:
+        """
+        Feature: Legacy MTP IndexShare compatibility
+        Description: Set the old switch with a KV opt-out or a new all-Full schedule.
+        Expectation: KV can be recomputed and the explicit schedule takes precedence.
+        """
+        hidden = torch.randn(1, 4, 16)
+        options = config(index_share_for_mtp_iteration=True, mtp_share_kv_cache=False)
+        with kernels() as (index, attention, *_):
+            first, second = [DeepseekSparseAttention(config=options, layer_idx=i) for i in (3, 4)]
+            _, _, state = first(hidden)
+            self.assertIsNone(state.kv_bank)
+            self.assertIsNotNone(second.indexer)
+            second(hidden, index_state=state)
+            self.assertEqual(index.call_count, 1)
+            self.assertIsNot(attention.call_args.args[1], attention.call_args_list[0].args[1])
+        options = config(index_share_for_mtp_iteration=True, mtp_dsa_indexer_types=["full", "full"])
+        with kernels() as (index, *_):
+            for step in range(2):
+                layer = DeepseekSparseAttention(config=options, layer_idx=3 + step)
+                self.assertEqual(len(layer(hidden)), 2)
+            self.assertEqual(index.call_count, 2)
+
+    def test_planned_cp_mtp_uses_owner_selection_once(self) -> None:
+        """
+        Feature: Recurrent MTP on the shared DSA CP plan
+        Description: Execute two Full/Shared groups with overlapping owner selection and a tied decoder.
+        Expectation: Each Full selects once during exchange and each Shared reuses its group's post-gather KV.
+        """
+        options = config(mtp_share_parameters=True, mtp_share_kv_cache=True,
+                         mtp_dsa_indexer_types=["full", "shared", "full", "shared"])
+        layer = DeepseekSparseAttention(config=options, layer_idx=3, kv_cp_size=2,
+                                        cp_comm_overlap=True, context={"cp_size": 2})
+        context = MagicMock(size=2, rank=1)
+        context.launch_gather_sequence.side_effect = lambda value, dim: SimpleNamespace(
+            wait=lambda: (torch.cat((value, value), dim), None),
+        )
+        layer._cp_context = context
+        hidden = torch.randn(1, 4, 16, requires_grad=True)
+        state = None
+        with kernels() as (index, attention, *_):
+            for step in range(4):
+                hidden, _, state = layer(hidden, index_state=state, mtp_step=step, actual_seq_len=(3, 8))
+                self.assertEqual(state.leader, 3 + 2 * (step // 2))
+                self.assertIs(attention.call_args.args[4], state.topk)
+                self.assertIs(attention.call_args.args[1], state.kv_bank[0])
+            hidden.sum().backward()
+            self.assertEqual(index.call_count, 2)
+            self.assertEqual(context.launch_gather_sequence.call_count, 6)
+            self.assertIsNotNone(layer.indexer.wk.weight.grad)
