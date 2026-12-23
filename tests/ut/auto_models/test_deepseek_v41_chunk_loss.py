@@ -80,6 +80,8 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
         with patch.object(model.lm_head, "forward", wraps=model.lm_head.forward) as head:
             output = model(**prepared)
         self.assertIs(head.call_args.kwargs["targets"], targets)
+        self.assertNotIn("chunk_loss_fp32_accum", prepared)
+        self.assertNotIn("chunk_loss_skip_ignored_tokens", prepared)
         self.assertIsNone(output.logits)
         chunk_loss = loss_fn(model_output=output, labels=targets)
         chunk_loss.backward()
@@ -90,6 +92,24 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
             model.model.embed_tokens.weight.grad,
             reference.model.embed_tokens.weight.grad,
         )
+
+    def test_chunk_loss_options_reach_shared_head(self) -> None:
+        """Feature: Independent Trainer options for weight accumulation and projection.
+        Description: Disable compaction and enable FP32 accumulation with one masked label.
+        Expectation: The shared head receives both options and still counts only valid tokens.
+        """
+        model = _tiny_model()
+        loss_fn = ChunkedCausalLMLoss(chunk_size=2, fp32_accum=True, skip_ignored_tokens=False)
+        loss_fn.bind_model(model)
+        prepared = loss_fn.prepare_model_inputs(
+            {"input_ids": torch.tensor([[1, 2, 3]])},
+            {"shift_labels": torch.tensor([[2, IGNORE_INDEX, 4]])},
+        )
+        with patch.object(model.lm_head, "forward", wraps=model.lm_head.forward) as head:
+            output = model(**prepared)
+        self.assertIs(head.call_args.kwargs["fp32_accum"], True)
+        self.assertIs(head.call_args.kwargs["skip_ignored_tokens"], False)
+        self.assertEqual(output.valid_token_count.item(), 2)
 
     def test_binding_preserves_ordinary_forward(self) -> None:
         """Feature: Native loss binding.

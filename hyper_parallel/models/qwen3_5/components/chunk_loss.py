@@ -14,6 +14,8 @@
 # ============================================================================
 """Model-integrated chunked CE for Qwen3.5 text and image-text training."""
 
+from __future__ import annotations
+
 from functools import wraps
 from typing import Any
 
@@ -74,6 +76,8 @@ def _chunk_loss_forward(
     chunk_loss_mask: torch.Tensor | None,
     chunk_loss_chunk_size: int,
     chunk_loss_ignore_index: int,
+    chunk_loss_fp32_accum: bool = False,
+    chunk_loss_skip_ignored_tokens: bool = True,
     past_key_values: Any = None,
     use_cache: bool | None = None,
     output_router_logits: bool | None = None,
@@ -106,6 +110,8 @@ def _chunk_loss_forward(
         model.lm_head.weight,
         chunk_size=chunk_loss_chunk_size,
         ignore_index=chunk_loss_ignore_index,
+        fp32_accum=chunk_loss_fp32_accum,
+        skip_ignored_tokens=chunk_loss_skip_ignored_tokens,
     )
     return ChunkedCausalLMOutput(
         loss_sum=loss_sum,
