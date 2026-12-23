@@ -18,7 +18,6 @@ from __future__ import annotations
 
 __all__ = [
     "parse_training_args",
-    "parse_training_args_with_overrides",
 ]
 
 import argparse
@@ -163,31 +162,6 @@ def _load_training_config(
     return _apply_typed_overrides(config, cli_overrides)
 
 
-def parse_training_args_with_overrides(
-    argv: Sequence[str] | None = None,
-) -> tuple[TrainerConfig, list[str]]:
-    """Parse a YAML configuration and return any remaining override tokens.
-
-    Args:
-        argv: Argument tokens excluding the program name. Uses ``sys.argv[1:]``
-            when ``None``.
-
-    Returns:
-        The resolved configuration and the unparsed ``--field=value`` tokens,
-        in the form downstream helpers (codegen sidecar, dry-run dispatch)
-        expect.
-
-    Example:
-        config, overrides = parse_training_args_with_overrides(
-            ["train.yaml", "--accelerator.tp_size=4"]
-        )
-    """
-    parser = argparse.ArgumentParser(description="HyperParallel training config")
-    parser.add_argument("config_file", help="Path to the YAML training config")
-    args, overrides = parser.parse_known_args(argv)
-    return load_training_config(args.config_file, overrides), list(overrides)
-
-
 def parse_training_args(argv: Sequence[str] | None = None) -> TrainerConfig:
     """Parse a YAML configuration path and CLI overrides into a ``TrainerConfig``.
 
@@ -208,7 +182,10 @@ def parse_training_args(argv: Sequence[str] | None = None) -> TrainerConfig:
     Example:
         config = parse_training_args(["train.yaml", "--accelerator.tp_size=4"])
     """
-    return parse_training_args_with_overrides(argv)[0]
+    parser = argparse.ArgumentParser(description="HyperParallel training config")
+    parser.add_argument("config_file", help="Path to the YAML training config")
+    args, overrides = parser.parse_known_args(argv)
+    return load_training_config(args.config_file, overrides)
 
 
 def load_training_config(
@@ -222,10 +199,11 @@ def load_training_config(
         cli_overrides: Canonical ``--field=value`` dotted overrides.
 
     Returns:
-        Resolved training configuration, carrying the resolved YAML path for
-        callers that need the source of the configuration (codegen artifact
-        layout, signature).
+        Resolved training configuration, carrying the resolved YAML path and
+        remaining CLI overrides for callers that need the source of the
+        configuration (codegen artifact layout, signature, dry-run dispatch).
     """
     config = _load_training_config(config_file, cli_overrides)
     config._yaml_path = str(Path(config_file).resolve())  # pylint: disable=protected-access
+    setattr(config, "_cli_overrides", list(cli_overrides))
     return config

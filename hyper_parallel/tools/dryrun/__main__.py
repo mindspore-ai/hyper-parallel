@@ -29,16 +29,16 @@ def main() -> None:
     """
     # pylint: disable=import-outside-toplevel
     from hyper_parallel.tools.dryrun import run_dry_run
-    from hyper_parallel.trainer.config.parser import parse_training_args_with_overrides
+    from hyper_parallel.trainer.config.parser import parse_training_args
 
-    config, overrides = parse_training_args_with_overrides()
+    config = parse_training_args()
     if getattr(config, "dry_run", None) is None:
         raise ValueError(
             "recipe has no dry_run block: add dry_run: {} (level 1, rank 0, "
             "world size 8 by default) to simulate, or run the real training "
             "entry point"
         )
-    run_dry_run(config, overrides)
+    run_dry_run(config)
 
 
 if __name__ == "__main__":

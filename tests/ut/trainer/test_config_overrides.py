@@ -29,10 +29,7 @@ from typing import Dict, Optional
 
 from hyper_parallel.trainer.config import MemoryConfig, ProfilingConfig
 from hyper_parallel.trainer.config.monitor import ExpertMonitorConfig
-from hyper_parallel.trainer.config.parser import (
-    parse_training_args,
-    parse_training_args_with_overrides,
-)
+from hyper_parallel.trainer.config.parser import parse_training_args
 from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
 from tests.common.mark_utils import arg_mark
@@ -93,14 +90,12 @@ class TestConfigOverrides(unittest.TestCase):
                     yaml_path.write_text(
                         _SAMPLE_YAML.format(module=__name__) + block, encoding="utf-8"
                     )
-                    config, overrides = parse_training_args_with_overrides(
-                        [str(yaml_path), *tokens]
-                    )
+                    config = parse_training_args([str(yaml_path), *tokens])
                 self.assertEqual(
                     (config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size),
                     (1, 5, 8),
                 )
-                self.assertEqual(overrides, list(tokens))
+                self.assertEqual(config._cli_overrides, list(tokens))
 
     def test_dry_run_cli_creation_and_returned_overrides(self) -> None:
         """Feature: Dry-run CLI creation. Description: Options before the recipe path.
@@ -109,7 +104,7 @@ class TestConfigOverrides(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             yaml_path = Path(tmpdir) / "train.yaml"
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
-            config, overrides = parse_training_args_with_overrides([
+            config = parse_training_args([
                 "--memory.enable=true",
                 str(yaml_path),
                 "--dry_run.rank_id=3",
@@ -120,7 +115,7 @@ class TestConfigOverrides(unittest.TestCase):
             (1, 3, 4),
         )
         self.assertEqual(
-            overrides,
+            config._cli_overrides,
             ["--memory.enable=true", "--dry_run.rank_id=3", "--dry_run.world_size=4"],
         )
 

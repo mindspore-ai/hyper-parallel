@@ -16,24 +16,23 @@
 
 from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar
 from hyper_parallel.trainer.config import TrainerConfig
-from hyper_parallel.trainer.config.parser import parse_training_args_with_overrides
+from hyper_parallel.trainer.config.parser import parse_training_args
 
 
 def main() -> None:
     """Resolve configured components and execute language-model training."""
-    config: TrainerConfig
-    config, overrides = parse_training_args_with_overrides()
+    config: TrainerConfig = parse_training_args()
     if getattr(config, "dry_run", None) is not None:
         # Same recipe, same command as a real run; a dry_run block turns it into
         # a simulation. Dispatching here keeps one python entry point for both.
         from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
 
-        run_dry_run(config, overrides)
+        run_dry_run(config)
         return
     # Imported after the dry-run branch so the real trainer loads only for real runs.
     from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
 
-    start_codegen_sidecar(config._yaml_path, overrides)
+    start_codegen_sidecar(config._yaml_path, config._cli_overrides)
     trainer = TextTrainer(config)
     trainer.train()
 

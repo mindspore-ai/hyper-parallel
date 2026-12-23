@@ -109,7 +109,7 @@ class TestRunDryRunLevelOne(unittest.TestCase):
             patch.dict(sys.modules, {"hyper_parallel.trainer.text_trainer": text_trainer}),
             patch.object(entry, "dry_run_patches", fake_patches),
         ):
-            entry.run_dry_run(config, [])
+            entry.run_dry_run(config)
             self.assertEqual(os.environ["RANK"], "3")
             self.assertEqual(os.environ["WORLD_SIZE"], "16")
             self.assertEqual(os.environ["LOCAL_RANK"], "0")
@@ -166,7 +166,7 @@ class TestRunDryRunLevelOne(unittest.TestCase):
             patch.object(entry, "dry_run_patches", fake_patches),
             patch("builtins.__import__", side_effect=recording_import),
         ):
-            entry.run_dry_run(config, [])
+            entry.run_dry_run(config)
         level_zero_modules = [
             name for name in loaded
             if name.startswith((
@@ -184,11 +184,11 @@ class TestRunDryRunLevelOne(unittest.TestCase):
             "hyper_parallel.codegen.train_sidecar",
             start_codegen_sidecar=lambda path, overrides: calls.append((path, overrides)),
         )
-        config = SimpleNamespace(_yaml_path="/tmp/recipe.yaml")
+        config = SimpleNamespace(_yaml_path="/tmp/recipe.yaml", _cli_overrides=["--a=1"])
         with patch.dict(sys.modules, {"hyper_parallel.codegen.train_sidecar": sidecar}):
-            entry._start_codegen_sidecar(config, ["--a=1"])  # pylint: disable=protected-access
+            entry._start_codegen_sidecar(config)  # pylint: disable=protected-access
             entry._start_codegen_sidecar(  # pylint: disable=protected-access
-                SimpleNamespace(_yaml_path=None), ["--a=1"])
+                SimpleNamespace(_yaml_path=None))
         self.assertEqual(calls, [("/tmp/recipe.yaml", ["--a=1"])])
 
 
@@ -287,25 +287,28 @@ class TestDryRunCliEntry(unittest.TestCase):
     def test_requires_a_dry_run_block_in_the_recipe(self):
         config = SimpleNamespace(dry_run=None)
         with patch(
-            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
-            return_value=(config, []),
+            "hyper_parallel.trainer.config.parser.parse_training_args",
+            return_value=config,
         ), patch.object(sys, "argv", ["dryrun", "recipe.yaml"]):
             with self.assertRaisesRegex(ValueError, "no dry_run block"):
                 dryrun_main.main()
 
-    def test_dispatches_to_run_dry_run_with_parsed_overrides(self):
-        """``__main__`` forwards the parsed config and raw overrides to run_dry_run."""
-        config = SimpleNamespace(dry_run=DryRunConfig(level=0, rank_id=1, world_size=4))
+    def test_dispatches_to_run_dry_run(self):
+        """``__main__`` forwards the parsed config to run_dry_run."""
+        config = SimpleNamespace(
+            dry_run=DryRunConfig(level=0, rank_id=1, world_size=4),
+            _cli_overrides=["--memory.enable=false"],
+        )
         calls = []
         with patch(
-            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
-            return_value=(config, ["--memory.enable=false"]),
+            "hyper_parallel.trainer.config.parser.parse_training_args",
+            return_value=config,
         ), patch(
             "hyper_parallel.tools.dryrun.run_dry_run",
-            side_effect=lambda cfg, overrides: calls.append((cfg, list(overrides))),
+            side_effect=calls.append,
         ), patch.object(sys, "argv", ["dryrun", "recipe.yaml", "--memory.enable=false"]):
             dryrun_main.main()
-        self.assertEqual(calls, [(config, ["--memory.enable=false"])])
+        self.assertEqual(calls, [config])
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ It owns three decisions a real run never makes:
 import logging
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 from hyper_parallel.trainer.config.dry_run import DryRunConfig
@@ -53,15 +53,13 @@ from hyper_parallel.trainer.config.dry_run import DryRunConfig
 logger = logging.getLogger(__name__)
 
 
-def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
+def run_dry_run(config: Any) -> None:
     """Run one simulated rank from the resolved ``dry_run`` block.
 
     Args:
         config: Resolved ``TrainerConfig`` whose ``dry_run`` block is set. The
             block already selected ``training.backend="fake"`` at configuration
             time.
-        overrides: Remaining CLI overrides, forwarded to the codegen sidecar
-            exactly as ``scripts/train_lm.py`` does.
 
     Raises:
         ValueError: The config carries no unified ``dry_run`` block, or the
@@ -74,19 +72,19 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     if dry_run.level == 0:
         _run_level_zero(config, dry_run)
     elif dry_run.level == 1:
-        _run_level_one(config, dry_run, overrides)
+        _run_level_one(config, dry_run)
     else:
         raise ValueError(
             f"run_dry_run does not implement dry_run.level={dry_run.level}")
 
 
-def _run_level_one(config: Any, dry_run: DryRunConfig, overrides: Sequence[str]) -> None:
+def _run_level_one(config: Any, dry_run: DryRunConfig) -> None:
     """Run one simulated rank with fake collectives and real compute."""
     rank_id = dry_run.rank_id
     _refuse_multi_process_launch()
     _adopt_identity(rank_id, dry_run.world_size)
     _scope_checkpoint_dir(config, rank_id)
-    _start_codegen_sidecar(config, overrides)
+    _start_codegen_sidecar(config)
     logger.warning(
         "DRY RUN | level: 1 | collectives: local no-ops | compute: real | this "
         "process runs the code path of global rank %s of %s | "
@@ -222,14 +220,14 @@ def _scope_checkpoint_dir(config: Any, rank: int) -> None:
     checkpoint.checkpoint_dir = str(path / f"rank_{rank}")
 
 
-def _start_codegen_sidecar(config: Any, overrides: Sequence[str]) -> None:
+def _start_codegen_sidecar(config: Any) -> None:
     """Start the codegen sidecar exactly like ``scripts/train_lm.py``."""
     yaml_path = getattr(config, "_yaml_path", None)
     if not yaml_path:
         return
     from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar  # pylint: disable=C0415
 
-    start_codegen_sidecar(yaml_path, list(overrides))
+    start_codegen_sidecar(yaml_path, list(getattr(config, "_cli_overrides", ())))
 
 
 __all__ = ["run_dry_run"]

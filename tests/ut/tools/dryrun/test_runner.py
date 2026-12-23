@@ -264,26 +264,25 @@ class TestDryRunConfiguration(unittest.TestCase):
         from hyper_parallel.trainer.config.dry_run import DryRunConfig as TrainerDryRunConfig
 
         cfg = _config(TrainerDryRunConfig(level=0, rank_id=3, world_size=8))
+        cfg._cli_overrides = ["--dry_run.level=0"]  # pylint: disable=protected-access
         calls = []
         with patch(
-            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
-            return_value=(cfg, ["--dry_run.level=0"]),
+            "hyper_parallel.trainer.config.parser.parse_training_args",
+            return_value=cfg,
         ), patch(
             "hyper_parallel.tools.dryrun.run_dry_run",
-            side_effect=lambda config, overrides: calls.append((config, list(overrides))),
+            side_effect=calls.append,
         ), patch.object(sys, "argv", ["dryrun", "recipe.yaml", "--dry_run.level=0"]):
             dryrun_main.main()
-        self.assertEqual(len(calls), 1)
-        self.assertIs(calls[0][0], cfg)
-        self.assertEqual(calls[0][1], ["--dry_run.level=0"])
+        self.assertEqual(calls, [cfg])
 
     def test_cli_entry_rejects_a_recipe_without_a_dry_run_block(self):
         """The CLI needs a dry_run block; a plain training recipe is not simulated."""
         cfg = _config()
         cfg.dry_run = None
         with patch(
-            "hyper_parallel.trainer.config.parser.parse_training_args_with_overrides",
-            return_value=(cfg, []),
+            "hyper_parallel.trainer.config.parser.parse_training_args",
+            return_value=cfg,
         ), patch.object(sys, "argv", ["dryrun", "recipe.yaml"]):
             with self.assertRaisesRegex(ValueError, "no dry_run block"):
                 dryrun_main.main()
