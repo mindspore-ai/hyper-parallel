@@ -21,6 +21,8 @@ from unittest.mock import patch
 import torch
 
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
+from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn, build_omni_collate_fn
+from hyper_parallel.data.batching.packing import SamplePacker
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
@@ -41,6 +43,31 @@ class TestPackedBatchFlattening(unittest.TestCase):
                 include_position_ids=False, include_image_sequence_start=False,
             ),
         )
+
+    def test_kl_padding_is_independent_of_ce_supervision(self):
+        """Both collators preserve real ignored tokens and mark only physical padding."""
+        sample = {"input_ids": torch.arange(3), "labels": torch.tensor([-100, 2, -100]),
+                  "cu_seq_lens": torch.tensor([0, 3])}
+        for build in (build_online_text_collate_fn, build_omni_collate_fn):
+            collate = build(max_seq_len=5, emit_token_valid_mask=True)
+            result = collate([sample])
+            self.assertEqual(result["token_valid_mask"].tolist(), [[True, True, True, False, False]])
+            self.assertNotIn("token_valid_mask", build(max_seq_len=5)([sample]))
+            self.assertNotIn("token_valid_mask", sample)
+
+    def test_partial_input_masks_preserve_independent_row_offsets(self) -> None:
+        """An externally supplied mask must cover exactly its own sample before packing."""
+        left = {"input_ids": torch.arange(4), "labels": torch.arange(4)}
+        right = {"input_ids": torch.arange(3), "labels": torch.arange(3),
+                 "token_valid_mask": torch.tensor([True, True, False])}
+        packed = SamplePacker().pack_selected_samples([left, right])
+        self.assertEqual(packed["token_valid_mask"].tolist(), [True] * 6 + [False])
+        rows = build_omni_collate_fn(max_seq_len=4)([left, right])
+        self.assertEqual(rows["token_valid_mask"].tolist(), [[True] * 4, [True, True, False, False]])
+        self.assertNotIn("token_valid_mask", left)
+        for bad in (torch.ones(2, dtype=torch.bool), torch.ones(3, dtype=torch.int32)):
+            with self.assertRaisesRegex(ValueError, "token_valid_mask"):
+                SamplePacker().pack_selected_samples([left, {**right, "token_valid_mask": bad}])
 
     def test_multiple_rows_keep_documents_positions_and_masks_across_cp_tp(self):
         """Check arbitrary logical B and CP boundaries crossing rows and odd documents."""
@@ -85,6 +112,9 @@ class TestPackedBatchFlattening(unittest.TestCase):
                         model, loss = dict(pair[0]), dict(pair[1])
                         self.assertEqual(loss.get("logical_batch_size", 1), batch_size)
                         self.assertNotIn("logical_batch_size", model)
+                        torch.testing.assert_close(
+                            model["kl_token_valid_mask"], batch["token_valid_mask"].reshape(1, -1)[:, interval])
+                        self.assertIs(model["kl_token_valid_mask"], model["router_token_mask"])
                         torch.testing.assert_close(
                             model["input_ids"], batch["input_ids"].reshape(1, -1)[:, interval])
                         torch.testing.assert_close(

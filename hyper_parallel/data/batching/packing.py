@@ -28,6 +28,26 @@ from hyper_parallel.data.dataset_logging import get_dataset_logger
 logger = get_dataset_logger(__name__)
 
 
+def sample_valid_mask(sample: Mapping[str, Any]) -> torch.Tensor:
+    """Preserve physical validity before concatenation or sample-level padding."""
+    tokens = sample["input_ids"]
+    if "token_valid_mask" not in sample:
+        return torch.ones_like(tokens, dtype=torch.bool)
+    mask = sample["token_valid_mask"]
+    if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != tokens.shape:
+        raise ValueError("token_valid_mask must be a bool tensor matching each sample's input_ids")
+    return mask
+
+
+def with_valid_masks(
+        samples: Sequence[Mapping[str, Any]], *, enabled: bool = False,
+) -> Sequence[Mapping[str, Any]]:
+    """Fill missing masks when any input supplies one, even for independently packed rows."""
+    if not enabled and not any("token_valid_mask" in sample for sample in samples):
+        return samples
+    return [{**sample, "token_valid_mask": sample_valid_mask(sample)} for sample in samples]
+
+
 class PackingSelector(ABC):
     """Define the pre-packing seam over prepared sample metadata."""
 
@@ -131,6 +151,7 @@ class SamplePacker:
         if not samples:
             raise ValueError("samples must contain at least one encoded model sample")
 
+        samples = with_valid_masks(samples)
         packed_sample = {}
         sample_fields = set()
         for sample in samples:

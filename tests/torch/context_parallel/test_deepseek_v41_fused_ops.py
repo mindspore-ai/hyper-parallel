@@ -39,8 +39,8 @@ def test_native_geometry_cp8_gloo():
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level1",
           card_mark="allcards", essential_mark="essential")
 def test_indexer_tp_gloo() -> None:
-    """Feature: Candidate pools with TP-sharded student and teacher heads.
-    Description: Compare two-rank TopK, Reindex and KL to unsharded tensors.
+    """Feature: Replicated CSA2 Indexer and independent sharded-score operation.
+    Description: Compare two-rank TopK, Reindex and teacher reduction to unsharded tensors.
     Expectation: Selected IDs, scalar loss and student gradients agree.
     """
     with patch.dict("os.environ", {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}):

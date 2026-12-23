@@ -32,9 +32,13 @@ except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
 from hyper_parallel.components.modules import CompressedSparseAttention2
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
+    compressed_sparse_attention2_family as csa2_family,
+)
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
+from hyper_parallel.components.modules.module_family import FamilyShardingContext
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
@@ -134,6 +138,35 @@ class TestV41SharedExpert(unittest.TestCase):
         torch.testing.assert_close(hidden.grad, separate_hidden.grad)
         for parameter, target in zip(module.parameters(), reference.parameters()):
             torch.testing.assert_close(parameter.grad, target.grad)
+
+    def test_router_aux_does_not_seed_padding_attention_gradients(self) -> None:
+        """The routed FFN must not seed gradients on an isolated all-zero padding document."""
+        torch.manual_seed(237)
+        config = _config()
+        config.pad_token_id = 2
+        config.router_aux_loss_coef = config.moe_aux_loss_coeff = 0.0001
+        config.hc_mult = 4
+        config.hc_sinkhorn_iters = 20
+        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
+                   mock_open(read_data='{"layer_ids": []}')):
+            model = DeepseekV41Model(config)
+        ids = torch.tensor([[1, 4, 8, 9, 11, 2, 2, 2]])
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 5, 8], dtype=torch.int32), 0, 8, 8)
+        gradients = []
+
+        def capture(module, args, output):
+            del module, args
+            output[0].register_hook(gradients.append)
+
+        handle = model.layers[0].self_attn.register_forward_hook(capture)
+        try:
+            output = model(input_ids=ids, packed_seq_params=packed, router_token_mask=ids != 2)
+            output.last_hidden_state[:, :5].square().sum().backward()
+        finally:
+            handle.remove()
+        self.assertEqual(len(gradients), 1)
+        self.assertGreater(gradients[0][:, :5].count_nonzero().item(), 0)
+        self.assertEqual(gradients[0][:, 5:].count_nonzero().item(), 0)
 
     def test_shifted_mhc_preserves_dspark_targets_and_backbone_gradients(self) -> None:
         """The deferred FFN residual must reach the detached drafter targets and backbone gradients."""
@@ -237,6 +270,30 @@ class TestV41SharedExpert(unittest.TestCase):
         shared.load_state_dict(reference.state_dict(), strict=True)
         states = torch.randn(2, 16)
         torch.testing.assert_close(shared(states), _native_shared_oracle(reference, states), rtol=0, atol=0)
+
+    def test_decoder_replicates_full_and_reindex_projections(self) -> None:
+        """Only the main heads and output groups must divide evenly across TP."""
+        config = _config()
+        config.num_hidden_layers = 2
+        config.index_n_heads = 3
+        config.layer_types = ["sliding_attention"] * 2
+        config.mlp_layer_types = ["moe"] * 2
+        config.v41_compress_ratios = [2, 2]
+        config.v41_kv_source_layer_ids = [0]
+        config.v41_index_source_layer_ids = [0, 1]
+        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
+                   mock_open(read_data='{"layer_ids": []}')):
+            model = DeepseekV41Model(config)
+        context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 2}, {})
+        self.assertEqual(len(model.layers), 2)
+        for i, layer in enumerate(model.layers):
+            attn = layer.self_attn
+            layout = csa2_family._sharding(module=attn, module_fqn="", member=None, context=context)
+            csa2_family._validate_layout(module=attn, sharding=layout, context=context)
+            self.assertEqual("indexer.wk.weight" in layout.params, i == 0)
+            for name in ("indexer.q_b_proj.weight", "indexer.weights_proj.weight"):
+                self.assertTrue(layout.params[name]["tp"].is_replicate())
+            self.assertEqual(attn.indexer.weights_proj.weight.shape[0], 3)
 
     def test_model_constructor_binds_text_and_multimodal_shared_experts(self) -> None:
         """The real backbone installs the math before any EP recipe runs."""

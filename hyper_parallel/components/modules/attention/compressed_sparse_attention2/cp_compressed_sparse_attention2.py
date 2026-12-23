@@ -322,12 +322,12 @@ class _CPIndexer(CSA2Indexer):
 
 
 def sum_head_scores(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
-    """Sum TP head contributions before Top-K selection and KL normalization."""
+    """Sum partial head contributions over the TP group."""
     return funcol.all_reduce(tensor.contiguous(), "sum", group)
 
 
 class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
-    """Only internal head SUM; framework boundaries own input/output TP and SP."""
+    """Sum teacher mass over TP while the framework handles input and output layouts."""
 
     _parallel_bound = False
     _head_sum = None
@@ -336,13 +336,17 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
         """Borrow the existing TP group without installing another TP executor."""
         if self._parallel_bound:
             raise ValueError("CSA2 parallel resources are already bound")
-        if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
+        context = binding.mesh_binding.mesh_context
+        if getattr(context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            # Non-loss-parallel training already averages the replicated gradients.
+            if getattr(context, "loss_parallel", True):
+                self.indexer_gradient_divisor = context.tp_size
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
-        """Provide head SUM before TopK and KL normalization."""
+        """Sum detached main-head contributions before KL normalization."""
         return self._head_sum
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
@@ -379,6 +383,10 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     """Own CP preparation/exchange stages while inheriting the complete local forward."""
 
     cp_context = None
+
+    def kl_group(self) -> Any:
+        """Normalize owner-local KL contributions across this pack's CP group only."""
+        return self.cp_context.mesh.get_group()
 
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True,

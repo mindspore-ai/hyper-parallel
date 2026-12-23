@@ -124,7 +124,7 @@ training:
   enable_full_determinism: true
 
 accelerator:
-  tp_size: 1  # The fused CSA2 attention path requires TP1.
+  tp_size: 1  # CSA2 replicates the Indexer and shards the main attention heads.
   cp_size: 4
   ep_size: 8
   vp_size: 8
@@ -202,6 +202,7 @@ dataset:
 dataloader:
   _target_: hyper_parallel.data.batching.OmniPackingLoader
   collate_fn:
+    emit_token_valid_mask: true
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
     _target_: hyper_parallel.data.batching.OmniParallelBatch

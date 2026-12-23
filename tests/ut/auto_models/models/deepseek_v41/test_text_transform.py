@@ -69,6 +69,18 @@ class TestDeepseekV41TextTransform(unittest.TestCase):
         self.assertEqual(int(samples[0]["labels"][-2]), 9)
         self.assertEqual(int(samples[0]["labels"][-1]), IGNORE_INDEX)
         self.assertEqual(int(samples[0]["input_ids"][-1]), 9)
+        self.assertEqual(samples[0]["token_valid_mask"].tolist(), [True] * 5 + [False])
+
+    def test_aligned_and_natural_samples_keep_physical_positions(self) -> None:
+        """The packer concatenates all samples even if only one supplied a mask."""
+        transform = DeepseekV41TextTransform(_StubTokenizer(), max_seq_len=12, sample_alignment_size=2)
+        first = transform({"text": "abcde"})[0]
+        second = transform({"text": "abcd"})[0]
+        collate = TextPackingCollator(pad_to_length=12, emit_token_valid_mask=True)
+        packed = collate([first, second])
+        self.assertEqual(packed["cu_seq_lens"].tolist(), [0, 6, 10, 12])
+        self.assertEqual(packed["token_valid_mask"].tolist(), [[True] * 5 + [False] + [True] * 4 + [False] * 2])
+        self.assertNotIn("token_valid_mask", second)
 
     def test_pad_token_id_preferred_over_eos(self) -> None:
         """A dedicated pad token is used for the aligned tail."""
