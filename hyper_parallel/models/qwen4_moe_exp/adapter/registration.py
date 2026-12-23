@@ -19,7 +19,7 @@ from torch import nn
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
-from hyper_parallel.models.qwen3_5.adapter.checkpoint import export_text_checkpoint
+from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
 from hyper_parallel.models.registry import register_model_adapter
 
 
