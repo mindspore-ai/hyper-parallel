@@ -52,8 +52,6 @@ def build_parameter_sharding_rules() -> list[tuple[list[str] | str, Any]]:
     return [
         # Image rows are projected before insertion into CP-local decoder shards.
         (["aligner.w1", "aligner.w2"], ParamRole.REPLICATED),
-        # The drafter still contains non-family attention and mHC parameters.
-        (["dspark"], ParamRole.REPLICATED),
     ]
 
 

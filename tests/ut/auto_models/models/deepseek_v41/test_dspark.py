@@ -27,11 +27,23 @@ import torch
 from torch import nn
 
 from hyper_parallel import init_empty_weights
+from hyper_parallel.components.modules import RotaryEmbedding
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
+    SharedCompressedPackedSequence,
+)
 from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.core.activation_memory import CheckpointWrapper
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.data.constants import IGNORE_INDEX
+from hyper_parallel.distributed import ShardingPlanner
+from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41DSpark
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig, SelectiveCheckpointConfig
 
 
 def _small_config() -> SimpleNamespace:
@@ -84,7 +96,11 @@ class _TinyMlp(nn.Module):
 def _build(config: SimpleNamespace) -> tuple[DeepseekV41DSpark, nn.Linear]:
     """Construct the drafter plus the tied backbone head surface."""
     torch.manual_seed(7)
-    dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size))
+    rotary = RotaryEmbedding(config=SimpleNamespace(
+        dim=int(config.head_dim * config.partial_rotary_factor), base=config.rope_theta, rope_type="default",
+        factor=1.0, attention_factor=1.0, max_position_embeddings=4096, mrope_section=(),
+    ))
+    dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size), rotary_emb=rotary)
     head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
     return dspark, head
 
@@ -155,6 +171,25 @@ class DSparkComponentTest(unittest.TestCase):
         # t+2 (four valid positions); the padded tail carries IGNORE_INDEX.
         self.assertEqual(int(metrics["dspark_supervised_tokens"]), (seq - 1) + (seq - 2))
 
+    def test_packed_documents_match_independent_draft_losses(self):
+        """Feature: DSpark packed document boundaries.
+        Description: Compare a packed row against processing each document in isolation.
+        Expectation: No draft slot attends to or predicts a token from another document.
+        """
+        config = _small_config()
+        dspark, head = _build(config)
+        ids, _, hiddens, embeds = _batch(config, batch=1, seq=10)
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 3, 10]), 0, 10, 10)
+        loss, metrics = dspark(hiddens, ids, None, embeds, head, packed)
+        # The 3-token document contributes 2+1 targets and the 7-token one contributes 6+5+4.
+        self.assertEqual(int(metrics["dspark_supervised_tokens"]), 18)
+        expected = 0
+        for part, count in ((slice(0, 3), 3), (slice(3, 10), 15)):
+            states = [x[:, part] for x in hiddens]
+            doc_loss, _ = dspark(states, ids[:, part], None, embeds[:, part], head)
+            expected = expected + doc_loss * count
+        torch.testing.assert_close(loss, expected / 18)
+
     def test_shifted_labels_keep_targets_from_input_ids(self):
         """Pre-shifted trainer labels must only mask, never shift the targets.
 
@@ -181,8 +216,7 @@ class DSparkComponentTest(unittest.TestCase):
             captured.append(target.detach().clone())
             return original(logits, target, **kwargs)
 
-        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.functional.cross_entropy",
-                   side_effect=_spy):
+        with patch.object(torch.nn.functional, "cross_entropy", side_effect=_spy):
             _, metrics = dspark(hiddens, input_ids, labels, embeds, head)
         got = torch.cat(captured).view(batch, seq, 2)
         expected = torch.tensor([[[2, 3], [3, 4], [4, 5], [5, 6],
@@ -221,7 +255,7 @@ class DSparkComponentTest(unittest.TestCase):
         config = _small_config()
         config.v41_dspark_block_size = 0
         with self.assertRaises(ValueError):
-            DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size))
+            _build(config)
 
 
 # Leaf parameter names of the released DeepSeek-V4.1-Flash drafter, taken from
@@ -306,7 +340,7 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
     """
 
     @staticmethod
-    def _model(depth: int) -> DeepseekV41ForCausalLM:
+    def _model(depth: int, **context) -> DeepseekV41ForCausalLM:
         """Use a small explicit backbone and the real drafter MoE on meta."""
         fields = vars(_small_config())
         fields.update(
@@ -325,7 +359,7 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
                             '"num_embeddings":[],"bucket_base":16}', encoding="utf-8")
             config = build_config(fields, str(path))
             with init_empty_weights():
-                return DeepseekV41ForCausalLM(config)
+                return DeepseekV41ForCausalLM(config, context=context)
 
     def _drafter_leaves(self) -> set:
         """Collapse stage and expert indices in drafter checkpoint names."""
@@ -347,6 +381,86 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
         mapped = set(_DRAFTER_RENAMES.values())
         self.assertEqual(sorted(ours - mapped - _OURS_ONLY), [])
 
+    def test_drafter_owns_only_parameters_without_child_layouts(self) -> None:
+        """Feature: Nested DSpark family layouts.
+        Description: Plan a multi-stage drafter with local and distributed experts.
+        Expectation: Every parameter has one owner and EP only partitions routed experts.
+        """
+        # The VLM recipe declares its image boundary embeddings separately from the drafter.
+        markers = {name: {"tp": Replicate()} for name in ("image_start", "image_end", "image_newline")}
+        overrides = {"model": ModuleShardingSpec(params=markers)}
+        for tp, cp, ep, sp in ((1, 1, 1, False), (2, 1, 2, False), (2, 1, 2, True), (1, 2, 2, False), (2, 2, 2, True)):
+            with self.subTest(tp=tp, cp=cp, ep=ep, sp=sp):
+                context = {"tp_size": tp, "cp_size": cp, "ep_size": ep, "sequence_parallel": sp}
+                model = self._model(2, **context)
+                mesh = LogicalDeviceMesh(("dp", "cp", "tp"), (2, cp, tp))
+                plan = ShardingPlanner(plan_overrides=overrides).plan(model, mesh, **context)
+                self.assertEqual(plan.parallel_modules["dspark.sequence"].binding_kind, "cp" if cp > 1 else "mesh")
+                declared = [
+                    f"{path}.{name}" for path, spec in plan.modules.items()
+                    if path == "dspark" or path.startswith("dspark.") for name in spec.params
+                ]
+                self.assertCountEqual(declared, [f"dspark.{name}" for name, _ in model.dspark.named_parameters()])
+                parent = plan.modules["dspark"].params
+                self.assertIn("noise_embedding", parent)
+                self.assertIn("stages.1.mlp.shared_experts.gate_proj.weight", parent)
+                self.assertTrue(all(axis == Replicate() for layout in parent.values() for axis in layout.values()))
+                attention = plan.modules["dspark.stages.1.self_attn"]
+                self.assertIn("attn_sink", attention.params)
+                self.assertEqual(attention.in_dst["draft_states"], attention.in_dst["main_states"])
+                if cp > 1 or sp:
+                    self.assertEqual(attention.in_dst["draft_states"]["cp" if cp > 1 else "tp"], Shard(1))
+                if ep > 1:
+                    experts = plan.modules["dspark.stages.1.mlp.experts"]
+                    self.assertEqual(experts.params["gate_up_proj"]["ep"], Shard(0))
+
+    def test_drafter_recompute_targets(self) -> None:
+        """Feature: Framework-controlled DSpark activation checkpointing.
+        Description: Select draft modules by path without wrapping expert dispatch.
+        Expectation: Only requested modules are wrapped and parameter keys stay unchanged.
+        """
+        model = self._model(1)
+        keys = set(model.dspark.state_dict())
+        targets = ["dspark.stages.0.self_attn", "dspark.stages.0.mlp.shared_experts", "dspark.chunk_loss"]
+        _apply_activation_checkpointing(model, ActivationCheckpointConfig(mode="off"))
+        self.assertFalse(any(isinstance(module, CheckpointWrapper) for module in model.dspark.modules()))
+
+        policy = ActivationCheckpointConfig(mode="selective", selective=SelectiveCheckpointConfig(recompute=targets))
+        _apply_activation_checkpointing(model, policy)
+        wrapped = [name for name, module in model.named_modules() if isinstance(module, CheckpointWrapper)]
+        self.assertCountEqual(wrapped, targets)
+        self.assertEqual(set(model.dspark.state_dict()), keys)
+
+    def test_drafter_initialization_follows_global_seed(self):
+        """Feature: DSpark random initialization after meta materialization.
+        Description: Initialize the real draft modules from empty storage with repeated and distinct seeds.
+        Expectation: Every parameter is initialized, random weights follow the seed and constants stay fixed.
+        """
+        def snapshot(seed: int) -> dict[str, torch.Tensor]:
+            """Return freshly initialized draft parameters for the given CPU seed."""
+            # Poison empty storage to catch skipped initializers even when the allocator reuses memory.
+            with torch.no_grad():
+                for parameter in model.dspark.parameters():
+                    parameter.fill_(float("nan"))
+            torch.random.default_generator.manual_seed(seed)
+            _initialize_model_weights(model)
+            return {name: param.detach().clone() for name, param in model.dspark.named_parameters()}
+
+        with torch.random.fork_rng(devices=[]):
+            model = self._model(1).to_empty(device="cpu")
+            first, repeated, changed = snapshot(42), snapshot(42), snapshot(43)
+
+        torch.testing.assert_close(first, repeated, rtol=0, atol=0)
+        for name in ("noise_embedding", "stages.0.attn_hc.fn", "stages.0.ffn_hc.fn",
+                     "stages.0.mlp.experts.gate_up_proj", "stages.0.mlp.experts.down_proj"):
+            with self.subTest(name=name):
+                self.assertFalse(torch.equal(first[name], changed[name]))
+        stage = model.dspark.stages[0]
+        for boundary in (stage.attn_hc, stage.ffn_hc):
+            torch.testing.assert_close(boundary.base, torch.zeros_like(boundary.base))
+            torch.testing.assert_close(boundary.scale, torch.ones_like(boundary.scale))
+        torch.testing.assert_close(stage.self_attn.attn_sink, torch.zeros_like(stage.self_attn.attn_sink))
+
     def test_model_builds_the_drafter_only_when_depth_is_positive(self):
         """Feature: DSpark construction with the V4.1 gate family.
         Description: Build the real backbone with and without a draft stage.
@@ -358,6 +472,12 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
         self.assertEqual(on.config.v41_dspark_target_layer_ids, [1, 2, 3])
         self.assertGreater(on.dspark_loss_coeff, 0.0)
         stage = on.dspark.stages[0]
+        self.assertEqual(get_family_build_info(on.dspark).origin, "direct")
+        self.assertIs(get_family_build_info(on.dspark.rotary_emb).resolved.family.baseline, RotaryEmbedding)
+        self.assertIsNot(on.dspark.rotary_emb, on.model.rotary_emb["main"])
+        self.assertEqual(get_family_build_info(stage.self_attn).origin, "direct")
+        for projection in (on.dspark.main_proj, on.dspark.markov_head.head, on.dspark.confidence_head.proj):
+            self.assertIs(type(projection), nn.Linear)
         for boundary in (stage.attn_hc, stage.ffn_hc):
             self.assertEqual(get_family_build_info(boundary).origin, "direct")
             self.assertIsInstance(boundary.input_norm, torch.nn.RMSNorm)
