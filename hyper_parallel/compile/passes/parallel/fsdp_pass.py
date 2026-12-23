@@ -55,6 +55,7 @@ lives in this pass; the trainer simply feeds ``model.parameters()``.
 
 __all__ = ["FSDPPass", "SourceGradientReductionPass", "FsdpParamSpec", "FsdpPlan"]
 
+import hashlib
 import logging
 import operator
 from contextlib import contextmanager
@@ -377,6 +378,84 @@ def _insertion_point(
             yield
 
 
+def _usage_summary(degree: int, entries: list, unused: set[str]) -> tuple:
+    """Keep ordered membership in the digest and only transmit missing names."""
+    digest = hashlib.blake2b(digest_size=16)
+    missing = {}
+    for name, sharded in entries:
+        encoded = name.encode("utf-8")
+        digest.update(len(encoded).to_bytes(4, "big"))
+        digest.update(encoded)
+        digest.update(bytes([sharded]))
+        if name in unused:
+            missing[name] = sharded
+    return degree, len(entries), digest.digest(), missing
+
+
+def _resolve_usage(plans: list, rank: int) -> set[str]:
+    """Check all schedules before propagating presence in gradient reduction order."""
+    checked = set()
+    received = [set() for _ in plans]
+    for owner, groups in enumerate(plans):
+        for key, summary in groups.items():
+            axis, ranks = key
+            if owner not in ranks or summary[0] != len(ranks):
+                raise ValueError(f"Invalid {axis} group {ranks} for rank {owner} with degree {summary[0]}")
+            if key in checked:
+                continue
+            checked.add(key)
+            for peer in ranks:
+                if key not in plans[peer] or plans[peer][key][:3] != summary[:3]:
+                    raise ValueError(f"Inconsistent {axis} parameter schedule on ranks {ranks}")
+            missing = [plans[peer][key][3] for peer in ranks]
+            sharded = [{name for name, shard in mask.items() if shard} for mask in missing]
+            mismatch = set.union(*sharded) - set.intersection(*sharded)
+            if mismatch:
+                raise ValueError(f"Sharded parameters used on only some ranks of {ranks}: {sorted(mismatch)[:8]}")
+
+    # A contribution acquired on one axis becomes a local contribution on the next.
+    for axis in ("primary", "source", "replica"):
+        for key, ranks in sorted(checked):
+            if key != axis:
+                continue
+            missing = [set(plans[peer][axis, ranks][3]) - received[peer] for peer in ranks]
+            absent = set.intersection(*missing)
+            for peer, mask in zip(ranks, missing):
+                received[peer].update(mask - absent)
+    return received[rank]
+
+
+def _exchange_usage(groups: dict, error: Optional[Exception]) -> set[str]:
+    """Report local failures through the same world exchange as successful plans."""
+    plans = [None] * dist.get_world_size()
+    dist.all_gather_object(plans, groups if error is None else None)
+    if error is not None:
+        raise error
+    if None in plans:
+        raise ValueError(f"Gradient usage planning failed on rank {plans.index(None)}")
+    return _resolve_usage(plans, dist.get_rank())
+
+
+@contextmanager
+def _usage_plan(graph_module: fx.GraphModule, kwargs: dict) -> Iterator[dict]:
+    """Include empty plans and failed ranks before any subgroup operation."""
+    if "unused_params" not in kwargs:
+        yield {}
+        return
+    axes = {}
+    groups = {}
+    error = None
+    try:
+        yield axes
+        for (axis, group, degree), entries in axes.items():
+            ranks = tuple(dist.get_process_group_ranks(_resolve_process_group(group)))
+            size = degree if degree is not None else len(ranks)
+            groups[axis, ranks] = _usage_summary(size, entries, kwargs["unused_params"])
+    except Exception as exc:
+        error = exc
+    graph_module.meta["peer_gradient_names"] = _exchange_usage(groups, error)
+
+
 class FSDPPass(GraphPass):
     """
         FSDP Partitioning Pass (Module-Level, static-input graph)
@@ -456,32 +535,46 @@ class FSDPPass(GraphPass):
             _LOG.info("Skipped: distributed not initialized or world_size=1")
             return graph_module
 
-        model = self._setup_dp_config(pass_config, kwargs)
+        with _usage_plan(graph_module, kwargs) as axes:
+            model = self._setup_dp_config(pass_config, kwargs)
 
-        # Identify DP parameter placeholders. The joint graph's
-        # parameters/buffers are static inputs (leading placeholders, not
-        # get_attr nodes): locate them by position via the state layout the
-        # tracer attached, then keep only those in DP-marked modules. For
-        # FSDP/HSDP a marked param whose leading dim is not divisible by the
-        # shard degree is pad-sharded (like eager fully_shard) so it is still
-        # sharded and gradient-reduced; scalars stay replicated. DDP has no
-        # shard axis so every marked parameter is reduced.
-        state_fqns = getattr(graph_module, "state_fqns", [])
-        num_state_inputs = getattr(graph_module, "num_state_inputs", 0)
-        # Param-vs-buffer flag per leading state input. Absent on graphs
-        # traced before this flag existed; default to all-params so old
-        # traces keep the previous (parameter-only) behaviour.
-        state_is_param = getattr(graph_module, "state_is_param", None)
+            # Identify DP parameter placeholders. The joint graph's
+            # parameters/buffers are static inputs (leading placeholders, not
+            # get_attr nodes): locate them by position via the state layout the
+            # tracer attached, then keep only those in DP-marked modules. For
+            # FSDP/HSDP a marked param whose leading dim is not divisible by the
+            # shard degree is pad-sharded (like eager fully_shard) so it is still
+            # sharded and gradient-reduced; scalars stay replicated. DDP has no
+            # shard axis so every marked parameter is reduced.
+            state_fqns = getattr(graph_module, "state_fqns", [])
+            num_state_inputs = getattr(graph_module, "num_state_inputs", 0)
+            # Param-vs-buffer flag per leading state input. Absent on graphs
+            # traced before this flag existed; default to all-params so old
+            # traces keep the previous (parameter-only) behaviour.
+            state_is_param = getattr(graph_module, "state_is_param", None)
 
-        self._reset_run_state()
-        classification = self._classify_dp_params(
-            graph_module, state_fqns, num_state_inputs, state_is_param, model
-        )
-        param_nodes = classification.sharded_nodes
-        graph_module.fsdp_sharded_param_names = frozenset(
-            node.meta["param_name"] for node in param_nodes
-        )
-        self._validate_initialized_shards(model, graph_module.fsdp_sharded_param_names)
+            self._reset_run_state()
+            classification = self._classify_dp_params(
+                graph_module, state_fqns, num_state_inputs, state_is_param, model
+            )
+            param_nodes = classification.sharded_nodes
+            graph_module.fsdp_sharded_param_names = frozenset(
+                node.meta["param_name"] for node in param_nodes
+            )
+            self._validate_initialized_shards(model, graph_module.fsdp_sharded_param_names)
+            if "unused_params" in kwargs:
+                for index, name in enumerate(state_fqns):
+                    sharded = name in graph_module.fsdp_sharded_param_names
+                    if not sharded and index not in classification.replicated_indices:
+                        continue
+                    spec = self._param_spec(name)
+                    if spec.degree > 1:
+                        axes.setdefault(("primary", spec.group_name, spec.degree), []).append((name, sharded))
+                    if spec.replicate_degree > 1:
+                        replica = ("replica", spec.replicate_group_name, spec.replicate_degree)
+                        axes.setdefault(replica, []).append((name, False))
+                    if name in self._source_gradient_groups:
+                        axes.setdefault(("source", self._source_gradient_groups[name], None), []).append((name, False))
         graph_module.fsdp_padded_params = {
             name: (info.n, info.n_pad) for name, info in self._padded_params.items()
         }
@@ -1193,6 +1286,9 @@ class FSDPPass(GraphPass):
                 continue
 
             reduction_info = self._grad_reduction_info(fqn, spec, i - 1, deferred)
+            # The original spec includes replica reductions deferred until the last microbatch.
+            if spec.degree > 1 or spec.replicate_degree > 1 or fqn in self._source_gradient_groups:
+                graph_module.meta.setdefault("reduced_gradient_names", set()).add(fqn)
             with graph.inserting_before(output_node):
                 new_returned[i] = self._build_grad_reduction_nodes(
                     graph,
@@ -1844,8 +1940,11 @@ class SourceGradientReductionPass(GraphPass):
         if not dist.is_initialized() or dist.get_world_size() == 1:
             _LOG.info("Skipped: distributed not initialized or world_size=1")
             return graph_module
-        reductions = dict(kwargs.get("gradient_reductions", {}))
-        source_groups = dict(kwargs.get("source_gradient_groups", {}))
+        with _usage_plan(graph_module, kwargs) as axes:
+            reductions = dict(kwargs.get("gradient_reductions", {}))
+            source_groups = dict(kwargs.get("source_gradient_groups", {}))
+            for name, group in source_groups.items():
+                axes.setdefault(("source", group, None), []).append((name, False))
         if not reductions and not source_groups:
             return graph_module
         model = self._require_model(kwargs)
@@ -1916,6 +2015,8 @@ class SourceGradientReductionPass(GraphPass):
             scale = reduction.scale if reduction is not None else None
             if scale is None and source_group is None:
                 continue
+            if source_group is not None:
+                graph_module.meta.setdefault("reduced_gradient_names", set()).add(fqn)
             with graph.inserting_before(output_node):
                 new_returned[i] = self._source_gradient_chain(
                     graph, grad_node, fqn, state_idx, scale, source_group

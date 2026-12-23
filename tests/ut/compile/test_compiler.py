@@ -240,6 +240,35 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         torch.testing.assert_close(model.bias.grad, torch.full_like(model.bias, 2 * x.size(0)))
         self.assertIsNone(model.extra.grad)
 
+    def test_unused_gradient_survives_deferred_replica_reduction(self) -> None:
+        """Keep locally unused slots for replica contributions, including an all-zero result."""
+        model = _make_model()
+        model.extra = nn.Parameter(torch.ones(()))
+        model.local = nn.Parameter(torch.ones(()))
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum(), device=torch.device("cpu"))
+        x, _ = _fixed_batch()
+
+        def plan_reductions(gm: torch.fx.GraphModule, **_kwargs: object) -> torch.fx.GraphModule:
+            """Mark only the extra parameter for deferred replica reduction."""
+            gm.meta["peer_gradient_names"] = {"extra"}
+            gm.meta["reduced_gradient_names"] = {"extra", "local"}
+            gm.meta["deferred_replica_gradients"] = {gm.state_fqns.index("extra"): ("replica", "sum")}
+            return gm
+
+        compiler.set_requires_replica_sync(False)
+        with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=plan_reductions):
+            compiler.compile(x=x)
+        compiler.forward_backward(x=x)
+        self.assertIsNone(model.extra.grad)
+        compiler.set_requires_replica_sync(True)
+        for peer_grad in (0., 3.):
+            with self.subTest(peer_grad=peer_grad):
+                model.zero_grad(set_to_none=True)
+                with patch.object(compiler._replica_gradients, "_graph", lambda grad: (grad + peer_grad,)):
+                    compiler.forward_backward(x=x)
+                torch.testing.assert_close(model.extra.grad, torch.tensor(peer_grad))
+                self.assertIsNone(model.local.grad)
+
     def test_unused_gradient_preserves_adamw_semantics(self) -> None:
         """AdamW must skip unused weights and still decay weights with a real zero gradient."""
         model = _make_model()
@@ -416,7 +445,8 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                                  device="cpu", trainer_config=config, mesh_context=context)
         self.assertFalse(override.pass_config.fsdp_enabled)
         x, y = _fixed_batch()
-        with patch.object(compiler, "_register_mesh_group"), \
+        with patch("hyper_parallel.compile.passes.parallel.fsdp_pass._exchange_usage", return_value=set()), \
+                patch.object(compiler, "_register_mesh_group"), \
                 patch("hyper_parallel.compile.compiler.dist") as dist, \
                 patch("hyper_parallel.compile.passes.parallel.fsdp_pass.dist", dist):
             dist.is_initialized.return_value = True
@@ -2928,12 +2958,72 @@ class TestGraphCompilerMicroBatches(unittest.TestCase):
             param_names=[],
             unused_params=set(),
             input_guards=MagicMock(),
+            model_guard=None,
             graph_module=lambda *args: torch.zeros(()),
         )
         run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)}, validate_inputs=False)
         joint.input_guards.validate.assert_not_called()
         run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)})
         joint.input_guards.validate.assert_called_once()
+
+
+class TestModelStateGuard(unittest.TestCase):
+    """Check model constants even when the pipeline skips user input guards."""
+
+    def test_guard_coordinates_key_error(self) -> None:
+        """Preserve the original failure after notifying peers."""
+        compiler = GraphCompiler(nn.Linear(1, 1), lambda m, x: m(x).sum(), PassConfig(fsdp_enabled=False))
+        compiler.compile(x=torch.ones(1, 1))
+        guard = compiler.joint_graph.model_guard
+        guard.sync_device = torch.device("cpu")
+        with patch("torch.distributed.all_reduce") as sync:
+            with self.assertRaisesRegex(KeyError, "missing"):
+                with guard.coordinate():
+                    raise KeyError("missing")
+            sync.assert_called_once()
+            self.assertEqual(sync.call_args.args[0].item(), 1)
+
+    def test_replay_model_state(self) -> None:
+        """Reject changed constants before writing gradients and allow live tensor updates."""
+        model = nn.Sequential(nn.Linear(1, 1, bias=False))
+        layer = model[0]
+        layer.scale = 1.0
+        layer.register_buffer("offset", torch.zeros(1))
+        nn.init.ones_(layer.weight)
+
+        def loss_fn(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+            """Exercise a traced scalar and a live buffer in the same loss."""
+            block = module[0]
+            return (module(x) * (block.scale if block.training else 3) + block.offset).sum()
+
+        compiler = GraphCompiler(model, loss_fn, PassConfig(fsdp_enabled=False))
+        x = torch.ones(1, 1)
+        compiler.forward_backward(x=x)
+        model.zero_grad(set_to_none=True)
+        for value in (2.0, True):
+            layer.scale = value
+            with self.assertRaisesRegex(ValueError, "0.scale"):
+                compiler.forward_backward(x=x)
+            self.assertIsNone(layer.weight.grad)
+        layer.scale = 1.0
+        layer.eval()
+        with self.assertRaisesRegex(ValueError, "0.training"):
+            run_traced_graph(compiler.joint_graph, model, {"x": x}, validate_inputs=False)
+        layer.train()
+        with torch.no_grad():
+            layer.weight.add_(1)
+            layer.offset.add_(1)
+        loss, _ = compiler.forward_backward(x=x)
+        self.assertEqual(loss.item(), 3)
+        self.assertEqual(layer.weight.grad.item(), 1)
+
+        replacement = nn.Linear(1, 1, bias=False)
+        replacement.register_buffer("offset", torch.zeros(1))
+        replacement.scale = 2.0
+        model[0] = replacement
+        with self.assertRaisesRegex(ValueError, "0.scale"):
+            compiler.forward_backward(x=x)
+        self.assertIsNone(replacement.weight.grad)
 
 
 if __name__ == "__main__":

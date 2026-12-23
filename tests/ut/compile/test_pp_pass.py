@@ -1704,10 +1704,15 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
         joint, model, x, y = _tiny_lm_joint_graph(batch=2)
         _run_pp(joint.graph_module, model, 0, cfg)
+        self.assertIsNone(model.lin1)
         inputs = {"x": x.repeat(2, 1), "y": y.repeat(2, 1)}
         outputs = [torch.zeros(())] + [torch.zeros_like(param) for param in model.parameters()]
         with patch.object(joint.graph_module.pp_schedule, "forward", return_value=outputs) as forward:
             run_traced_graph(joint, model, inputs)
+            model.embed.eval()
+            with self.assertRaisesRegex(ValueError, "embed.training"):
+                run_traced_graph(joint, model, inputs)
+            model.embed.train()
             model.embed.weight.requires_grad_(False)
             with self.assertRaisesRegex(ValueError, "Trainable parameter names"):
                 run_traced_graph(joint, model, inputs)

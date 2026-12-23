@@ -51,8 +51,8 @@ sharding and clips gradients locally. [GraphCompiler API] · [GraphTrainer API]
 It temporarily rebinds parameters and buffers and runs `train_fn` with `torch.autograd.grad` inside
 `make_fx`. The graph returns `[loss, grads..., loss_dict values...]` and replays against live state.
 Capture records aliases and frozen parameters, retains FakeTensor examples, and skips inner compilation
-wrappers. It uses zeros for unused slots to fix output arity. Matching eager `grad=None` behavior for
-conditional execution, weight decay, and moment creation remains open. [Joint tracer]
+wrappers. It uses zeros for unused slots to fix output arity. The current [replay contract](../../../hyper_parallel/compile/README.md#layer-2-graph-capture)
+preserves peer contributions and restores `None` for globally unused parameters under fixed usage. [Joint tracer]
 
 Call `compile()` explicitly or let the first `forward_backward()` capture the graph.
 Once the compiler starts passes that can mutate live parameters, it rejects another
@@ -415,7 +415,7 @@ revision that defines the behavior.
 | Area | Changes since December 16 |
 | --- | --- |
 | Pipeline and expert parallelism | [Graph EP can run with PP][Stage EP] when `pp_enabled=True` and the mesh supplies [stage-local expert data-parallel groups][Stage mesh]. Each stage shards its own expert parameters when expert sharding is enabled. |
-| Capture and replay | [Static and dynamic guards][Replay guards] check both tensor identity and shared storage. Replay gives [unused parameters][Unused gradients] a `None` gradient. Parameter usage must stay fixed across steps and agree across ranks in each reduction group. The compiler does not enforce this condition. |
+| Capture and replay | [Static and dynamic guards][Replay guards] check both tensor identity and shared storage. On December 22, 2026, replay returned `None` for [unused parameters][Unused gradients] without checking usage across ranks. See the [current replay contract](../../../hyper_parallel/compile/README.md#layer-2-graph-capture) for group checks and peer contributions. |
 | Packed documents | For [eligible dynamic Indexed inputs][Indexed blocks] with native CSA2 and `CP=1`, DeepSeek V4.1 supplies document-local block starts for supported compression ratios. The [boundary check][Remaining ratios] computes the LCM over the remaining ratios only. |
 | Optimizer swap | With deferred binding, the Trainer [attaches optimizer swap][Swap binding] after it binds the final parameter layouts. |
 | DeepSeek V4.1 example | The [updated Muon demo] sets `n_routed_experts=96` and `max_seq_len=4096`. Both FSDP overlap options remain disabled. |

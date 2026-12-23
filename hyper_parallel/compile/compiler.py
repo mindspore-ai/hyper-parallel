@@ -511,6 +511,10 @@ class GraphCompiler:
         pipeline = PassPipeline.from_config(self.pass_config)
 
         pass_kwargs = self._build_pass_kwargs()
+        # A standalone graph may run on one rank of an otherwise distributed job.
+        if (self.pass_config.fsdp_enabled or self.pass_config.pp_enabled
+                or self._mesh_context is not None or self.source_shard_info):
+            pass_kwargs["unused_params"] = joint_graph.unused_params
         # Backend compilation and capture passes use fake inputs to refresh
         # metadata on regions transformed by earlier passes.
         pass_kwargs["example_inputs"] = joint_graph.example_inputs
@@ -522,7 +526,15 @@ class GraphCompiler:
         self._replica_sync_prepared = pass_kwargs.get("defer_replica_all_reduce", False)
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        # A locally unused parameter contributes zeros but can receive gradients from peers.
+        # Keep its slot through deferred replica sync and optimizer writeback, as in eager fully_shard.
+        meta = joint_graph.graph_module.meta
+        joint_graph.unused_params.difference_update(
+            set(meta.get("reduced_gradient_names", ())).intersection(meta.get("peer_gradient_names", ()))
+        )
 
+        if joint_graph.model_guard is not None and "peer_gradient_names" in meta and dist.is_initialized():
+            joint_graph.model_guard.sync_device = self.device
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph

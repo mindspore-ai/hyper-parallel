@@ -64,7 +64,7 @@ from hyper_parallel.compile.passes.bucketing.bucketing_pass import (
 from hyper_parallel.compile.passes.bucketing.planner import plan_unit_reduce_scatters
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass, FsdpParamSpec, FsdpPlan, SourceGradientReductionPass,
-    _GradReductionInfo, _PaddedParam,
+    _GradReductionInfo, _PaddedParam, _resolve_usage, _usage_summary,
 )
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
@@ -83,9 +83,8 @@ def _patch_dist(
 ) -> Iterator[MagicMock]:
     """Patch ``dist`` inside ``fsdp_pass`` with a stub returning the given values.
 
-    The pass only calls ``dist.is_initialized`` / ``dist.get_world_size`` /
-    ``dist.get_rank`` at pass time (collectives are FX nodes, never executed),
-    so a single MagicMock covers every call.  ``_resolve_process_group`` is
+    The mock covers mesh queries and the compile-time shard usage check.
+    ``_resolve_process_group`` is
     patched as well so ``_shard_live_model_params`` can resolve the FSDP group
     name without a real process group being registered.
     """
@@ -364,6 +363,76 @@ class TestFSDPPassRunGuards(unittest.TestCase):
 
 class TestFSDPPassRunSharding(unittest.TestCase):
     """``FSDPPass.run`` shards the live model and inserts collectives."""
+
+    def test_failed_group_lookup_still_exchanges(self) -> None:
+        """Local group lookup failure must reach the same exchange as successful ranks."""
+        with _patch_dist() as backend, patch(_RESOLVE_PG_PATH, side_effect=KeyError("missing group")):
+            with self.assertRaisesRegex(KeyError, "missing group"):
+                FSDPPass().run(
+                    _linear_joint_graph(), PassConfig(fsdp_degree=2), model=nn.Linear(4, 4), unused_params=set()
+                )
+            backend.all_gather_object.assert_called_once()
+
+    def test_empty_plan_and_degree_mismatch(self) -> None:
+        """Reject missing participants and incorrect degrees on every rank."""
+        group = ("primary", (0, 1))
+        plan = {group: _usage_summary(2, [("weight", True)], set())}
+        for rank in range(2):
+            with self.assertRaisesRegex(ValueError, "parameter schedule"):
+                _resolve_usage([plan, {}], rank)
+            with self.assertRaisesRegex(ValueError, "degree"):
+                _resolve_usage([{group: _usage_summary(3, [], set())}] * 2, rank)
+
+    def test_ordered_usage_digest(self) -> None:
+        """Equal counts with a different parameter order or shard policy must fail."""
+        key = ("primary", (0, 1))
+        entries = [("weight", True), ("bias", False)]
+        local = {key: _usage_summary(2, entries, set())}
+        for peer in (entries[::-1], [("weight", False), ("bias", False)]):
+            with self.assertRaisesRegex(ValueError, "parameter schedule"):
+                _resolve_usage([local, {key: _usage_summary(2, peer, set())}], 0)
+
+    def test_source_contribution_reaches_replica(self) -> None:
+        """Propagate an original contribution through two distinct axes."""
+        plans = []
+        for rank in range(4):
+            source = (0, 1) if rank < 2 else (2, 3)
+            replica = (rank % 2, rank % 2 + 2)
+            mask = _usage_summary(2, [("weight", False)], {"weight"} if rank else set())
+            plans.append({("source", source): mask, ("replica", replica): mask})
+        self.assertEqual(_resolve_usage(plans, 3), {"weight"})
+
+    def test_presence_across_shards_and_replicas(self) -> None:
+        """A whole unused shard group can receive a peer replica contribution."""
+        plans = []
+        for rank in range(4):
+            shard = (0, 1) if rank < 2 else (2, 3)
+            replica = (rank % 2, rank % 2 + 2)
+            groups = {
+                ("primary", shard): (2, [("weight", True), ("extra", True)]),
+                ("replica", replica): (2, [("weight", False), ("extra", False)]),
+            }
+            unused = {"weight", "extra"} if rank < 2 else {"extra"}
+            plans.append({key: _usage_summary(*value, unused) for key, value in groups.items()})
+        self.assertEqual(_resolve_usage(plans, 0), {"weight"})
+        self.assertEqual(_resolve_usage(plans, 3), set())
+
+    def test_inconsistent_shard_usage_fails_before_sharding(self) -> None:
+        """A peer missing one gradient must fail even if all local parameters are used."""
+        model = nn.Linear(4, 4)
+
+        def gather(plans: list, local: dict) -> None:
+            """Simulate the peer leaving its bias unused."""
+            plans[:] = [local, {key: (*value[:3], {"bias": True}) for key, value in local.items()}]
+
+        with _patch_dist(world_size=2) as mock_dist:
+            mock_dist.get_process_group_ranks.return_value = [0, 1]
+            mock_dist.all_gather_object.side_effect = gather
+            with self.assertRaisesRegex(ValueError, "only some ranks.*bias"):
+                FSDPPass().run(
+                    _linear_joint_graph(), PassConfig(fsdp_degree=2), model=model, unused_params=set()
+                )
+        self.assertEqual(model.weight.shape, (4, 4))
 
     def test_run_shards_params_and_inserts_all_gather_and_reduce_scatter(self):
         """Test the happy path: shards params + inserts collectives."""
@@ -682,6 +751,7 @@ class TestFSDPPassRunSharding(unittest.TestCase):
             0: ("dp_replicate", "avg"),
             1: ("dp_replicate", "avg"),
         })
+        self.assertEqual(gm.meta["reduced_gradient_names"], {"weight", "bias"})
         comm_types = [node.meta.get("comm_type") for node in gm.graph.nodes]
         self.assertEqual(comm_types.count("fsdp_reduce_scatter"), 2)
         self.assertEqual(comm_types.count("source_all_reduce"), 1)
@@ -1349,6 +1419,7 @@ class TestSourceGradientReductionPass(unittest.TestCase):
                 source_gradient_groups={"bias": "tp"},
             )
         self.assertIs(result, gm)
+        self.assertEqual(gm.meta["reduced_gradient_names"], {"bias"})
         gm.graph.lint()
         scales = [
             node for node in gm.graph.nodes

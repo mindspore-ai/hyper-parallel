@@ -741,6 +741,8 @@ class PpPass(GraphPass):
         for stage_idx in run_ctx.stage_indices:
             keep_fqns.extend(split.stage_plan[stage_idx])
         self._prune_live_model(run_ctx.model, keep_fqns)
+        # Only this stage's surviving modules can be checked against the trace at replay.
+        graph_module.meta["pp_local_modules"] = frozenset(name for name, _ in run_ctx.model.named_modules())
 
         sched = self._build_schedule(
             stage_graphs,

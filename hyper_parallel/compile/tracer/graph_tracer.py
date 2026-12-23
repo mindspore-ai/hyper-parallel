@@ -60,6 +60,7 @@ import contextlib
 import copy
 import inspect
 import re
+import struct
 import warnings
 from collections.abc import Callable, Generator
 from collections import deque
@@ -68,6 +69,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch._decomp import get_decompositions
 from torch._guards import tracing, TracingContext
@@ -206,6 +208,66 @@ def _non_strict_tracing_context() -> Generator[None, None, None]:
             yield
 
 
+def _module_constants(module: torch.nn.Module) -> dict:
+    """Capture public scalar attributes that make_fx may bake into Python branches."""
+    return {
+        key: (type(value), struct.pack(">d", value) if type(value) is float else value)
+        for key, value in vars(module).items()
+        if not key.startswith("_") and type(value) in (bool, int, float, str, type(None))
+    }
+
+
+class ModelStateGuard:
+    """Guard training mode and direct scalar attributes, independent of batch validation."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.sync_device: torch.device | None = None
+        # Cache paths in parent-first order. Resolve live children on replay so a
+        # replaced module cannot be hidden by a stale reference or pinned by PP.
+        self.paths = []
+        indices = {}
+        for index, (name, module) in enumerate(model.named_modules()):
+            parent, _, child = name.rpartition(".")
+            indices[name] = index
+            self.paths.append((name, indices[parent], child, _module_constants(module)))
+
+    @contextmanager
+    def coordinate(self) -> Generator[None, None, None]:
+        """Report local validation failures before peers enter graph collectives."""
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+        if self.sync_device is not None:
+            failed = torch.tensor(int(error is not None), dtype=torch.int32, device=self.sync_device)
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            if failed.item() and error is None:
+                raise ValueError("Graph replay validation failed on another rank. Check inputs and model state.")
+        if error is not None:
+            raise error
+
+    def validate(self, model: torch.nn.Module, local: frozenset[str] | None) -> None:
+        """Check retained modules before collective replay."""
+        modules = []
+        for name, parent, child, expected in self.paths:
+            if local is not None and name not in local:
+                modules.append(None)
+                continue
+            module = vars(modules[parent])["_modules"].get(child) if name else model
+            if module is None:
+                raise ValueError(f"Graph module {name!r} disappeared after tracing. Rebuild the trainer.")
+            modules.append(module)
+            actual = _module_constants(module)
+            if expected != actual:
+                key = next(k for k in sorted(expected.keys() | actual.keys()) if expected.get(k) != actual.get(k))
+                path = f"{name}.{key}" if name else key
+                raise ValueError(
+                    f"Graph model attribute {path!r} changed after tracing. Restore the traced value "
+                    "or rebuild the trainer. Use a tensor input for changing scalars."
+                )
+
+
 @dataclass
 class JointGraph:
     """
@@ -236,6 +298,7 @@ class JointGraph:
     example_inputs: tuple
     input_guards: InputGuards | None = None
     unused_params: set[str] = field(default_factory=set)
+    model_guard: ModelStateGuard | None = None
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
@@ -559,7 +622,7 @@ def _make_fwd_bwd_fn(
             # dtype here would round the gradient before the reduction cast.
             params = {fqn: model_state[fqn] for fqn, is_param in zip(state_fqns, state_is_param)
                       if is_param and model_state[fqn].requires_grad}
-            grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True)
+            grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True) if params else ()
 
         # Replace None grads with zeros so the output arity is stable.
         processed_grads = []
@@ -654,6 +717,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     """
     # Extract module state (parameters/buffers) into flat tensors threaded
     # through the graph as static inputs (leading placeholders).
+    model_guard = ModelStateGuard(model)
     model_state = extract_module_state(model)
     state_fqns = list(model_state.keys())
     # Which leading state inputs are parameters (vs buffers). FSDP shards
@@ -770,6 +834,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         state_fqns=state_fqns,
         example_inputs=fake_args,
         unused_params=unused_params,
+        model_guard=model_guard,
         input_guards=InputGuards(user_inputs_flat, fake_inputs, fake_mode.shape_env if symbolic else None),
     )
 
@@ -785,9 +850,7 @@ def _validate_trainable_parameters(joint_graph: JointGraph, model: torch.nn.Modu
 
 
 def _restore_unused_gradients(joint_graph: JointGraph, trainable: list[str], grads: list) -> None:
-    """Restore None for unused parameters after all graph reductions finish."""
-    # Keep tensor slots through all graph passes and collectives. Only restore
-    # missing gradients after reductions so optimizers can skip these parameters.
+    """Restore None only for unused parameters outside the compiled gradient reductions."""
     if joint_graph.unused_params:
         for index, name in enumerate(trainable):
             if name in joint_graph.unused_params:
@@ -831,35 +894,40 @@ def run_traced_graph(
         loss names to their graph outputs (empty when ``train_fn`` returned
         a bare loss tensor).
     """
-    model_state = extract_module_state(model)
-    if list(model_state.keys()) != joint_graph.state_fqns:
-        raise ValueError(
-            "model has different parameter/buffer names than during tracing.\n"
-            f"  Traced: {joint_graph.state_fqns}\n"
-            f"  Got:    {list(model_state.keys())}"
-        )
+    guard = joint_graph.model_guard
+    with guard.coordinate() if guard is not None else contextlib.nullcontext():
+        model_state = extract_module_state(model)
+        if list(model_state.keys()) != joint_graph.state_fqns:
+            raise ValueError(
+                "model has different parameter/buffer names than during tracing.\n"
+                f"  Traced: {joint_graph.state_fqns}\n"
+                f"  Got:    {list(model_state.keys())}"
+            )
 
-    trainable = _validate_trainable_parameters(joint_graph, model, model_state)
+        trainable = _validate_trainable_parameters(joint_graph, model, model_state)
 
-    user_flat, user_spec = torch.utils._pytree.tree_flatten(inputs)
-    traced_spec = getattr(joint_graph.graph_module, "user_inputs_spec", None)
-    if traced_spec is not None and user_spec != traced_spec:
-        raise ValueError(
-            "model inputs have a different pytree structure than during "
-            "tracing (keys, nesting, or leaf types changed).\n"
-            f"  Traced spec: {traced_spec}\n"
-            f"  Got spec:    {user_spec}"
-        )
+        if guard is not None:
+            guard.validate(model, joint_graph.graph_module.meta.get("pp_local_modules"))
 
-    state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
+        user_flat, user_spec = torch.utils._pytree.tree_flatten(inputs)
+        traced_spec = getattr(joint_graph.graph_module, "user_inputs_spec", None)
+        if traced_spec is not None and user_spec != traced_spec:
+            raise ValueError(
+                "model inputs have a different pytree structure than during "
+                "tracing (keys, nesting, or leaf types changed).\n"
+                f"  Traced spec: {traced_spec}\n"
+                f"  Got spec:    {user_spec}"
+            )
 
-    # The whole-step PP entry supplies all microbatches here even when it
-    # validates their individual input layouts separately.
-    _reject_state_aliases(model_state, user_flat)
-    if validate_inputs and joint_graph.input_guards is not None:
-        schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
-        guard_inputs = schedule.guard_inputs(user_flat) if schedule is not None else user_flat
-        joint_graph.input_guards.validate(guard_inputs)
+        state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
+
+        # The whole-step PP entry supplies all microbatches here even when it
+        # validates their individual input layouts separately.
+        _reject_state_aliases(model_state, user_flat)
+        if validate_inputs and joint_graph.input_guards is not None:
+            schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
+            guard_inputs = schedule.guard_inputs(user_flat) if schedule is not None else user_flat
+            joint_graph.input_guards.validate(guard_inputs)
 
     flat_inputs = list(state_flat) + list(user_flat)
 

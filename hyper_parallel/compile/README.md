@@ -29,9 +29,14 @@ pass_config = PassConfig(enable_overlap=True)
 - Parameters/buffers are static inputs (placeholders), not `get_attr` nodes
 - `torch.autograd.grad` runs inside the traced function
 - Uses `FakeTensorMode` + `make_fx` for symbolic tracing
-- Unused parameters have `None` gradients after replay. For each parameter, usage must remain fixed across
-  replays and agree across all ranks in its gradient reduction groups. The compiler does not check this
-  condition. Mismatches can discard gradients or cause deferred collectives to hang.
+- The compiler exchanges ordered schedule digests and the names of locally unused parameters
+  once across the default process group. Empty plans and local planning failures participate
+  in the same exchange. Payload size grows with the number of unused parameters.
+  Each shard group must agree on which parameters it shards and their usage. Different
+  pipeline stages may own different parameters.
+- Keep usage fixed across replays. Presence propagates through primary, source and replica
+  reductions. Globally unused parameters replay with `None` so AdamW skips them. A peer
+  contribution keeps the slot live even when the reduced gradient is zero.
 
 ### Layer 3: Pass Pipeline
 
@@ -586,6 +591,17 @@ compile:
 - With Indexed packing and supported native attention, the DSV4.1 adapter
   marks document block counts automatically when `dynamic: true` and CP is 1.
   A fixed token length can coexist with a variable number of blocks.
+- Replay checks each local module's public instance attributes of exact type
+  `bool`, `int`, `float`, `str` or `NoneType`, including `training`. Adding,
+  removing or changing these constants raises before graph execution, even
+  for counters unused by the trace. Restore the original values or rebuild
+  the trainer on all ranks. Pass changing coefficients as tensor inputs.
+  Parameter and buffer values remain live. Private attributes, nested config
+  objects, hooks, globals and closure state are outside this check. Keep them
+  fixed if they affect computation. Distributed graph jobs require all world ranks to compile
+  and replay in lockstep. Each replay scans local module attributes and synchronizes a
+  failure flag before graph execution. This adds a collective and host synchronization
+  per replay. A rank that exits before validation can still strand peers.
 - Model parameters and buffers keep static shapes. Runtime guards reject
   incompatible shapes, metadata and Python constants without recompiling.
 - Static and dynamic graphs check the input structure, tensor metadata,
