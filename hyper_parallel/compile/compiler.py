@@ -412,9 +412,9 @@ class GraphCompiler:
         # still needs a different sync schedule.
         if mesh.cp_size > 1:
             raise ValueError("Graph FSDP mixed precision requires CP=1")
-        if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
+        if not config.requires_grad_sync or config.replicate_params:
             raise ValueError(
-                "Graph FSDP mixed precision does not support PP, deferred gradient sync or replicate_params"
+                "Graph FSDP mixed precision does not support deferred gradient sync or replicate_params"
             )
         return mixed_precision
 
@@ -2041,6 +2041,20 @@ class GraphCompiler:
             # With dense DP disabled, SourceGradientReductionPass consumes
             # these to normalize and sum TP/CP source-layout gradients.
             kwargs.update(self._source_reduction_kwargs())
+
+        kwargs.update(self._pp_pass_kwargs())
+        return kwargs
+
+    def _pp_pass_kwargs(self) -> dict:
+        """Collect pipeline precision, communication and microbatch settings."""
+        kwargs = {}
+        if self.pass_config.pp_enabled and self._mixed_precision is not None:
+            use_main = self._mixed_precision.policy.apply_grad_on_fp32_main_grad
+            kwargs["pp_grad_dtypes"] = {
+                name: torch.float32 if use_main else param.dtype
+                for name, param in self.model.named_parameters(remove_duplicate=False)
+                if param.requires_grad
+            }
 
         # The PP hybrid mesh registered the cross-stage "pp" group; PpPass
         # resolves its stage index from it and runs boundary P2P over it.

@@ -31,6 +31,7 @@ from torch import nn
 from torch.utils.checkpoint import CheckpointPolicy, DefaultDeviceType
 
 from hyper_parallel.compile import GraphCompiler
+from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import (
     PassConfig,
     build_pass_config_from_trainer_config,
@@ -48,12 +49,14 @@ from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass,
     _free_tensor_storage,
 )
+from hyper_parallel.compile.passes.parallel.pp_pass import PpPass
 from hyper_parallel.compile.passes.pipeline import PassPipeline
 from hyper_parallel.compile.tracer.graph_tracer import (
     extract_module_state,
     trace_model_graph,
     run_traced_graph,
 )
+from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed.activation_checkpoint import (
     _apply_activation_checkpointing,
 )
@@ -1308,6 +1311,49 @@ class TestTrainerConfigProjection(unittest.TestCase):
 
 class TestPipelineIntegration(unittest.TestCase):
     """The pipeline selects the AC pass between cleanup and FSDP."""
+
+    def test_mixed_pp_recompute_reduces_retained_storage(self) -> None:
+        """Count unique forward output storage held until backward, excluding live inputs and state."""
+        base = _Model(dim=64, num_blocks=4)
+        x, y = torch.randn(128, 64), torch.randn(128, 64)
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        retained = {}
+        for mode in ("off", "full"):
+            config = PassConfig(ac_mode=mode, pp_enabled=True, pp_degree=2, fsdp_enabled=False, enable_overlap=False)
+            boundary = ()
+            for rank in range(2):
+                model = copy.deepcopy(base)
+                precision = GraphMixedPrecision(model, policy, (model,))
+                gm = trace_model_graph(model, _train_fn, {"x": x, "y": y}, mixed_precision=precision).graph_module
+                if mode == "full":
+                    ActivationCheckpointPass().run(gm, config, model=model)
+                with patch("hyper_parallel.compile.passes.parallel.pp_pass.dist") as dist:
+                    dist.is_initialized.return_value = True
+                    dist.get_world_size.return_value = 2
+                    dist.get_rank.return_value = rank
+                    PpPass().run(gm, config, model=model)
+                schedule = gm.pp_schedule
+                if mode == "full":
+                    replay_layers = {
+                        fqn
+                        for node in _duplicates(schedule.bwd_gm)
+                        for fqn, _ in node.meta.get("nn_module_stack", {}).values()
+                        if fqn.startswith("layers.") and fqn.count(".") == 1
+                    }
+                    self.assertEqual(replay_layers, {f"layers.{2 * rank}", f"layers.{2 * rank + 1}"})
+                state = [model.get_parameter(name).detach() for name in gm.state_fqns]
+                outputs = schedule.fwd_gm(*state, *boundary, x if rank == 0 else y)
+                boundary = outputs[:schedule.num_send]
+                retained[mode, rank] = self._retained_bytes(outputs, (*state, x, y))
+        for rank in range(2):
+            self.assertLess(retained["full", rank], retained["off", rank])
+
+    @staticmethod
+    def _retained_bytes(outputs, inputs) -> int:
+        """Count each output storage once, excluding aliases of live inputs."""
+        live = {tensor.untyped_storage() for tensor in inputs}
+        saved = {tensor.untyped_storage() for tensor in outputs if isinstance(tensor, torch.Tensor)}
+        return sum(storage.nbytes() for storage in saved - live)
 
     def test_pipeline_selection(self):
         """AC sits between canonicalize and FSDP; off keeps it out."""

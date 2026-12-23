@@ -122,6 +122,7 @@ from hyper_parallel.compile.tracer.graph_tracer import (  # pylint: disable=C041
     run_traced_graph,
     trace_model_graph,
 )
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig  # pylint: disable=C0413
 
 _PP_DIST_PATH = "hyper_parallel.compile.passes.parallel.pp_pass.dist"
 _PP_RESOLVE_PG_PATH = (
@@ -633,6 +634,97 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
                 self.assertEqual(gm.pp_schedule.pp_degree, 2)
 
 
+class TestRecomputeStageBoundaries(unittest.TestCase):
+    """Keep routed recompute local and replay downstream forward values during backward."""
+
+    def test_topk_backward_zeros_follow_scatter(self) -> None:
+        """Place input-free gradient buffers with their scatter on each virtual stage."""
+        graph = fx.Graph()
+        indices = [graph.placeholder(f"indices_{stage}") for stage in range(4)]
+        grads = [graph.placeholder(f"grad_{stage}") for stage in range(4)]
+        stages = {node: stage for inputs in (indices, grads) for stage, node in enumerate(inputs)}
+        phases = {node: "fwd" for node in stages}
+        buffers = {}
+        outputs = []
+        for stage in reversed(range(4)):
+            zeros = graph.call_function(torch.ops.aten.zeros.default, ([8, 4],))
+            scatter = graph.call_function(torch.ops.aten.scatter.src, (zeros, -1, indices[stage], grads[stage]))
+            phases[zeros] = phases[scatter] = "bwd"
+            buffers[zeros] = stage
+            outputs.append(scatter)
+        graph.output(tuple(outputs))
+
+        PpPass()._classify_backward_nodes(graph, set(), 4, stages, phases, {})
+
+        for node, expected in buffers.items():
+            self.assertEqual(stages[node], expected, f"{node} stage {stages[node]} != {expected}")
+        PpPass._validate_adjacent_dataflow(fx.GraphModule(nn.Module(), graph), stages, phases)
+
+    def test_recompute_follows_forward_owner(self) -> None:
+        """An upstream activation must not pull a downstream replay to stage zero."""
+        graph = fx.Graph()
+        activation = graph.placeholder("activation")
+        route = graph.call_function(torch.relu, (activation,))
+        replay = graph.call_function(torch.relu, (activation,))
+        replay.meta["ac_recomputed_from"] = route.name
+        stages = {activation: 0, route: 1}
+        phases = {activation: _FWD, route: _FWD, replay: _BWD}
+        PpPass()._classify_backward_nodes(graph, set(), 2, stages, phases, {})
+        self.assertEqual(stages[replay], 1)
+
+    def test_erased_recompute_prefers_module_owner(self) -> None:
+        """A replay retains its module's stage even with only upstream inputs."""
+        graph = fx.Graph()
+        early = graph.placeholder("early")
+        replay = graph.call_function(torch.relu, (early,))
+        replay.meta.update(ac_recomputed_from="erased_relu", nn_module_stack=_stack("layers.2"))
+        stages = {early: 0}
+        phases = {early: _FWD, replay: _BWD}
+        PpPass()._classify_backward_nodes(graph, set(), 2, stages, phases, {"layers.2": 1})
+        self.assertEqual(stages[replay], 1)
+
+    def test_erased_recompute_uses_forward_input_stages(self) -> None:
+        """An erased forward join belongs to the latest input, unlike a backward join."""
+        graph = fx.Graph()
+        early = graph.placeholder("early")
+        late = graph.placeholder("late")
+        replay = graph.call_function(torch.add, (early, late))
+        replay.meta["ac_recomputed_from"] = "erased_join"
+        backward = graph.call_function(torch.add, (early, late))
+        stages = {early: 0, late: 1}
+        phases = {early: _FWD, late: _FWD, replay: _BWD, backward: _BWD}
+        PpPass()._classify_backward_nodes(graph, set(), 2, stages, phases, {})
+        self.assertEqual(stages[replay], 1)
+        self.assertEqual(stages[backward], 0)
+
+    def test_forward_values_return_via_backward(self) -> None:
+        """A downstream tensor and split length travel upstream only during backward."""
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                gm = _mini_llm_joint_graph()
+                outputs = next(node for node in gm.graph.nodes if node.op == "output").args[0]
+                loss, weight_grad = outputs[0], outputs[3]
+                with gm.graph.inserting_before(loss):
+                    route = gm.graph.call_function(torch.cumsum, (loss.args[0], 0))
+                    route.meta["val"] = torch.empty(4, 4)
+                    length = gm.graph.call_function(torch.ops.aten.sym_size.int, (route, 0))
+                    length.meta["val"] = 4
+                with gm.graph.inserting_before(weight_grad):
+                    scaled = gm.graph.call_function(torch.add, (weight_grad.args[0], route), {"alpha": length})
+                    scaled.meta["autograd_backward"] = True
+                weight_grad.args = (scaled, weight_grad.args[1])
+                result, *_ = _run_pp(gm, MiniLLM(), rank)
+                schedule = result.pp_schedule
+                nodes = list(schedule.bwd_gm.graph.nodes)
+                if rank == 0:
+                    scaled = next(node for node in nodes if node.target == torch.add)
+                    self.assertEqual(scaled.args[1].name, "pp_grad_in_0")
+                    self.assertEqual(scaled.kwargs["alpha"].name, "pp_grad_in_1")
+                else:
+                    sent = nodes[-1].args[0][schedule.num_trainable:]
+                    self.assertEqual([arg.name for arg in sent[:2]], [f"pp_fwd_{route.name}", f"pp_fwd_{length.name}"])
+
+
 class TestPpPassStage0(unittest.TestCase):
     """Stage 0 split: slicing, pruning, schedule stub."""
 
@@ -1093,7 +1185,7 @@ class TestPropagateAnchorStages(unittest.TestCase):
         phases = {tokens: "fwd", other: "fwd"}
         split = PpPass()
         split._classify_forward_nodes(graph, set(), {}, 2, stages, phases)
-        split._classify_backward_nodes(graph, set(), 2, stages, phases)
+        split._classify_backward_nodes(graph, set(), 2, stages, phases, {})
 
         for node, expected in ((total, 0), (check, 0), (view, 1)):
             self.assertEqual(stages[node], expected, f"{node} stage {stages[node]} != {expected}")
@@ -1935,6 +2027,34 @@ class TestScheduleGPipe(unittest.TestCase):
             **kwargs,
         )
         return sched
+
+    def test_pp_main_grad_casts_before_accumulation(self) -> None:
+        """BF16 loses the unit increment at 256 unless the first sum is FP32."""
+        model = MiniLLM().bfloat16()
+        config = FSDP2Config(
+            wrapper_class=["Linear"],
+            mix_precision=FSDP2MixedPrecisionConfig(param_dtype="float32", reduce_dtype="bfloat16"),
+        )
+        compiler = GraphCompiler(
+            model, MagicMock(), PassConfig(pp_enabled=True, pp_degree=2, fsdp_enabled=True),
+            device=torch.device("cpu"),
+            trainer_config=SimpleNamespace(fsdp_config=config, optimizer=SimpleNamespace(fp32_main_params=True)),
+        )
+        compiler._mixed_precision = compiler._build_mixed_precision()
+        gm = _mini_llm_joint_graph()
+        with _patch_dist(rank=1):
+            PpPass().run(
+                gm, PassConfig(pp_enabled=True, pp_degree=2, fsdp_enabled=False),
+                model=model, pp_grad_dtypes=compiler._build_pass_kwargs()["pp_grad_dtypes"],
+            )
+        compiler._joint_graph = SimpleNamespace(graph_module=gm, state_fqns=gm.state_fqns)
+        grads = []
+        for value in (256, 1):
+            grads = gm.pp_schedule._accumulate_grads(grads, [torch.full_like(p, value) for p in model.parameters()])
+        compiler._accumulate_grads(grads)
+        for param in model.parameters():
+            self.assertIsNone(param.grad)
+            torch.testing.assert_close(param.main_grad, torch.full_like(param, 257, dtype=torch.float32))
 
     def test_middle_stage_grads_averaged_and_p2p_issued(self):
         """Test microbatch loop: recv -> fwd -> send, grads mean over mb."""
@@ -2780,6 +2900,29 @@ class TestVppSchedule(unittest.TestCase):
         self.assertIsInstance(scheds[1], ScheduleInterleaved1F1B)
         self.assertEqual(scheds[0].stage_indices, [0, 2])
         self.assertEqual(scheds[1].stage_indices, [1, 3])
+
+    def test_vpp_gradient_dtypes_follow_virtual_stage_parameters(self) -> None:
+        """Interleaved backward uses local virtual-stage order for heterogeneous storage."""
+        cfg = PassConfig(
+            fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_chunks=2,
+            pp_microbatch_size=2, pp_schedule="vpp",
+        )
+        dtypes = {
+            name: torch.float32 if name.startswith(("embed", "lin0")) else torch.bfloat16
+            for name, _ in _tiny_lm_stage_model().named_parameters()
+        }
+        models, schedules = _build_pp_stages(
+            lambda: _tiny_lm_joint_graph(batch=2)[0], _tiny_lm_stage_model, cfg,
+            pass_kwargs={"pp_grad_dtypes": dtypes},
+        )
+        _, _, x, y = _tiny_lm_joint_graph(batch=8)
+        results, errors, alive = _run_threaded_1f1b(models, schedules, x, y)
+        self.assertFalse(alive)
+        self.assertFalse(errors)
+        for rank, model in models.items():
+            actual = _stage_grads_by_fqn(model, results[rank][1:])
+            self.assertEqual({name: grad.dtype for name, grad in actual.items()},
+                             {name: dtypes[name] for name, _ in model.named_parameters()})
 
     def test_vpp_grads_match_full_batch_mean(self):
         """Test the four- and one-microbatch regimes against reference grads."""
