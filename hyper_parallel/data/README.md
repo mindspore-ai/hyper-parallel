@@ -804,6 +804,22 @@ dataset:
     max_seq_len: 4096
 ```
 
+Select at most one recovery mode in `dataset.data_config` from the first shuffled run.
+Keep input files, seed, buffer size, DP, worker count and deterministic transforms unchanged.
+Both modes support a single stream or `local_weighted` with unchanged source order and weights.
+Native shuffle cursors lack pending records and cannot be upgraded.
+
+- `shuffle_replay: true` keeps native order. Each worker rebuilds each source by reading the
+  emitted prefix of the saved epoch again. Recovery time grows with the prefix.
+- `shuffle_snapshot: true` uses a different deterministic shuffle order and requires zero workers.
+  Save the input cursor, random state and pending records. This avoids replaying the entire shuffle
+  prefix but increases checkpoint size and copy cost. Seeking within a shard still depends on the source.
+
+For unshuffled single-pass streams with an explicit ordered JSONL file list split evenly by DP,
+a single worker can resume an ordered multi-worker snapshot with one or more files per original worker.
+Keep DP fixed and all original workers active at the save point. The loader restores their individual
+cursors and round-robin order. Other worker-count changes are unsupported.
+
 The minimal template uses the defaults table. For an unshuffled restore scenario, explicitly override
 `data_config.shuffle: false` and review the limitations in Section 9. `blend_strategy` combines sources;
 `stopping_strategy` ends a pass, and repeat decides whether to restart. Disabling `split_by_data_parallel` requires
