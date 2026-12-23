@@ -391,6 +391,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             context=context,
             main_kv_comm=options.main_kv_comm,
             index_k_comm=options.index_k_comm,
+            replicate_indexer=options.replicate_indexer,
             indexer_load_balance=options.indexer_load_balance,
             indexer_balance_block_size=options.indexer_balance_block_size,
             indexer_zigzag_min_length=options.indexer_zigzag_min_length,

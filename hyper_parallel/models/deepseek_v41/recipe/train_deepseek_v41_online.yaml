@@ -82,6 +82,7 @@ model:
     engram_storage_backend: host
 
   build_options:
+    replicate_indexer: false  # Use complete student heads on each rank for CANN with TP > 1.
     use_mega_moe: true
     expert_dispatch_mode: push  # Use pull for GET dispatch.
     use_mega_mhc: true
@@ -113,7 +114,7 @@ training:
   enable_full_determinism: true
 
 accelerator:
-  tp_size: 1  # The fused CSA2 attention path requires TP1.
+  tp_size: 1  # For fused TP, set model.build_options.replicate_indexer to true.
   cp_size: 4
   ep_size: 8
   vp_size: 8
@@ -194,6 +195,7 @@ dataloader:
   _target_: hyper_parallel.data.batching.TokenBatchLoader
   min_buffered_samples: 1
   collate_fn:
+    emit_token_valid_mask: true
     _target_: hyper_parallel.data.batching.build_online_text_collate_fn
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch

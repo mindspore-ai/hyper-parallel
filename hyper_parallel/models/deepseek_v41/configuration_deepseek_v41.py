@@ -106,6 +106,7 @@ class DeepseekV41BuildOptions:
     indexer_load_balance: str = "none"
     indexer_balance_block_size: int | None = None
     indexer_zigzag_min_length: int | None = None
+    replicate_indexer: bool = False
 
 
 def build_config(
