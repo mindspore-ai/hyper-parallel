@@ -25,7 +25,7 @@ for other NPU version combinations.
 ```bash
 pip install --extra-index-url https://download.pytorch.org/whl/cpu \
     --find-links https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/ \
-    './hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl[torch-npu-2.10]'
+    './hyper_parallel-1.2.0-cp312-cp312-manylinux_2_34_aarch64.whl[torch-npu-2.10]'
 ```
 
 ## 2. Build a Wheel from Source
@@ -56,9 +56,10 @@ To package only the Python sources, run the following command on its own.
 uv build --wheel --python .venv-uv/bin/python
 ```
 
-Both builds write to `dist/`. For the same project version, Python ABI, and architecture, the two wheels have the same
-filename. To keep both, move the first wheel before starting the second build. Follow [Install with pip](#1-install-with-pip)
-in the target environment, using the wheel you built.
+On Linux aarch64 and x86_64, `./build.sh` uses uv to run auditwheel and patchelf in isolation and writes
+the checked `manylinux_2_34` wheel to `dist/`. Running `uv build` directly produces a development wheel
+without the native extension. Follow [Install with pip](#1-install-with-pip) in the target environment
+using the appropriate file.
 
 The project supports Python 3.10–3.12, and the `dev` group includes `pybind11`. Each native component has its own SDK,
 framework, and device requirements. Its runtime environment must satisfy the glibc, framework ABI, and SDK constraints

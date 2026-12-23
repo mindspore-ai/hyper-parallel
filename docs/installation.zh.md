@@ -24,7 +24,7 @@ pip install hyper-parallel
 ```bash
 pip install --extra-index-url https://download.pytorch.org/whl/cpu \
     --find-links https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/ \
-    './hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl[torch-npu-2.10]'
+    './hyper_parallel-1.2.0-cp312-cp312-manylinux_2_34_aarch64.whl[torch-npu-2.10]'
 ```
 
 ## 2. 从源码编译 whl 包
@@ -53,8 +53,8 @@ python -I -c 'import hyper_parallel; print(hyper_parallel.__file__)'
 uv build --wheel --python .venv-uv/bin/python
 ```
 
-两种构建方式均将 wheel 写入 `dist/`。项目版本、Python ABI 和架构相同时，两个 wheel 同名。
-如需同时保留两份产物，请在第二次构建前移走第一份。在目标环境中按[使用 pip 安装](#1-使用-pip-安装)安装实际生成的 wheel。
+在 Linux aarch64 和 x86_64 上，`./build.sh` 使用 uv 隔离运行 auditwheel 和 patchelf，将检查后的 `manylinux_2_34` wheel 写入 `dist/`。
+直接运行 `uv build` 生成的纯源码开发包不含原生扩展。请在目标环境中按[使用 pip 安装](#1-使用-pip-安装)安装所需的文件。
 
 项目支持 Python 3.10–3.12，`dev` 组提供 `pybind11`。各原生组件有各自的 SDK、框架和设备要求，
 其运行环境须满足 ELF 记录的 glibc、框架 ABI 及 SDK 约束。
