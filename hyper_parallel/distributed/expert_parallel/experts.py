@@ -381,7 +381,7 @@ def _prepare_ep_dispatch(
 
 
 def _local_expert_indices(
-    indices: torch.Tensor, expert_offset: int, _local_expert_count: int
+    indices: torch.Tensor, expert_offset: int, local_expert_count: int
 ) -> torch.Tensor:
     """Map received expert IDs onto this rank's local expert indices.
 
@@ -389,6 +389,7 @@ def _local_expert_indices(
     receive from and patches this helper to fold global IDs onto the local
     range.
     """
+    del local_expert_count
     return indices - expert_offset
 
 

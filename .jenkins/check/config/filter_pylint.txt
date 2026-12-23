@@ -247,10 +247,6 @@
 # the process group's backend accessor; torch exposes no public getters for them.
 "hyper-parallel/hyper_parallel/distributed/fake_backend.py"              "protected-access"
 
-# experts::_local_expert_indices keeps the underscore-prefixed count formal to mark it
-# intentionally unused in the local-fold helper; the name regex rejects it.
-"hyper-parallel/hyper_parallel/distributed/expert_parallel/experts.py" "invalid-name"
-
 # 29. Qwen3-Omni family gate filters
 # clip_grad: torch exposes no public accessor for a process group's default
 # device; the private c10d helper is the stable seam FSDP itself relies on.
