@@ -57,11 +57,24 @@ class IndexedBoundaryResolver:
             )
             return cu_seq_lens
 
-        token_indices = torch.arange(seq_len, dtype=input_ids.dtype, device=input_ids.device)
+        # A CPU mask already encodes the EOD positions. Keep the original indexing
+        # path for subclasses with custom dispatch and for accelerator inputs.
+        input_type = type(input_ids)
+        use_mask_positions = (
+            self.eod_token_id is not None
+            and input_type is torch.Tensor
+            and input_ids.dtype == torch.int64
+            and input_ids.device.type == "cpu"
+        )
+        token_indices = None if use_mask_positions else torch.arange(
+            seq_len, dtype=input_ids.dtype, device=input_ids.device
+        )
         seq_ends = []
 
         for batch_idx in range(batch_size):
-            if self.eod_token_id is None:
+            if token_indices is None:
+                eod_indices = torch.nonzero(input_ids[batch_idx] == self.eod_token_id, as_tuple=True)[0]
+            elif self.eod_token_id is None:
                 eod_indices = token_indices[:0]
             else:
                 eod_indices = token_indices[input_ids[batch_idx] == self.eod_token_id]
