@@ -20,12 +20,27 @@ import weakref
 from typing import Any
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.components.quantization.functional.base_gmm_func import _GroupedLinearFunction
 from hyper_parallel.components.quantization.functional.base_linear_func import _LinearFunction
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXFP8GroupedLinear
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
+from hyper_parallel.components.quantization.tensor.mxfp8_tensor import MXFP8Tensor
+from hyper_parallel.core.fully_shard.extension import FSDPGatherContext
+
+
+class RejectFP8Fill(TorchDispatchMode):
+    """Emulate devices that cannot fill FP8 tensors, even when the shape is empty."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in (torch.ops.aten.ones.default, torch.ops.aten.new_ones.default, torch.ops.aten.new_zeros.default):
+            dtype = kwargs.get("dtype", args[0].dtype if isinstance(args[0], torch.Tensor) else None)
+            if dtype == torch.float8_e4m3fn:
+                raise AssertionError(f"Unsupported FP8 fill via {func}")
+        return func(*args, **kwargs)
 
 
 class PreparedWeight(torch.autograd.Function):
@@ -110,6 +125,32 @@ class MXFP8MemoryTests(unittest.TestCase):
     def setUp(self) -> None:
         """Do not leak seeded RNG state to other tests."""
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
+
+    def test_empty_and_short_shards_pack_without_fp8_fill(self) -> None:
+        """Feature: MXFP8 sharded weight communication.
+
+        Description: Pack empty and short shards on a backend without FP8 fill kernels.
+        Expectation: Preserve valid data and scale bytes and zero only the padding.
+        """
+        quantizer = MXFP8Quantizer()
+        for rows, capacity in ((0, 64), (64, 128)):
+            with self.subTest(rows=rows), RejectFP8Fill():
+                if rows:
+                    weight = MXFP8Tensor(
+                        (rows, 64), torch.bfloat16, quantizer=quantizer,
+                        row_data=torch.full((rows, 64), 7, dtype=torch.uint8).view(quantizer.quant_dtype),
+                        row_scale=torch.full((rows, 1, 2), 3, dtype=torch.uint8),
+                    )
+                else:
+                    weight = quantizer.quantize_parameter(torch.empty(0, 64, dtype=torch.bfloat16))
+                weight.fsdp_forward_direction = "row"
+                context = FSDPGatherContext((capacity + rows, 64), (capacity, 64), world_size=2)
+                packed, _ = weight.fsdp_pre_all_gather(context)
+                data, scale = packed.split((capacity * 64, capacity * 2))
+                for buffer, value in ((data, 7), (scale, 3)):
+                    expected = torch.zeros_like(buffer.view(capacity, -1))
+                    expected[:rows] = value
+                    torch.testing.assert_close(buffer.view_as(expected), expected)
 
     @staticmethod
     def projection(grouped: bool, needs: tuple[bool, bool] = (True, True),

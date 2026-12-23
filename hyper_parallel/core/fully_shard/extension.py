@@ -64,7 +64,10 @@ def fsdp_pre_all_gather(
         context: Geometry and target computation supplied by FSDP.
 
     Returns:
-        A contiguous flat Tensor and opaque metadata.
+        A contiguous one-dimensional tensor and opaque metadata. When FSDP skips
+        all-gather, it uses this tensor directly and may resize its storage to zero
+        during resharding. The tensor must not share storage with the local weight
+        shard or any other data that must survive resharding.
     """
     result = local_tensor.fsdp_pre_all_gather(context)
     if not isinstance(result, tuple) or len(result) != 2:
