@@ -22,11 +22,21 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from hyper_parallel.data.sample_layout import SampleRef, attach_ref, carry_layout, token_length
 from hyper_parallel.data.batching.packing import (
     FirstFitPackingSelector,
     PackingSelector,
     SamplePacker,
 )
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """Keep the payload, planning cost and optional replay coordinate together."""
+
+    sample: Mapping[str, Any]
+    cost: int
+    replay: tuple[Any, int] | None = None
 
 
 @dataclass
@@ -35,8 +45,7 @@ class BaseCandidateBuffer(ABC):
 
     token_budget: int
     min_buffered_samples: int
-    buffer: list[tuple[Mapping[str, Any], int]] = field(default_factory=list, init=False)
-    buffer_output_indices: list[Any | None] = field(default_factory=list, init=False)
+    buffer: list[Candidate] = field(default_factory=list, init=False)
     buffer_token_count: int = field(default=0, init=False)
     skipped_oversized_samples: int = field(default=0, init=False)
 
@@ -49,21 +58,31 @@ class BaseCandidateBuffer(ABC):
             raise ValueError("min_buffered_samples must be positive")
 
     @abstractmethod
-    def build_buffer_entry(self, model_sample: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
+    def candidate_cost(self, model_sample: Mapping[str, Any]) -> int:
         """Attach the scheduling cost used to select this sample."""
         raise NotImplementedError
 
     def put_item(self, model_sample: Mapping[str, Any], output_index_entry: Any | None = None) -> None:
         """Append one candidate and its optional checkpoint replay index."""
-        buffered_sample = self.build_buffer_entry(model_sample)
+        cost = self.candidate_cost(model_sample)
 
-        if buffered_sample[1] > self.token_budget:
+        if cost > self.token_budget:
             self.skipped_oversized_samples += 1
             return
 
-        self.buffer.append(buffered_sample)
-        self.buffer_output_indices.append(output_index_entry)
-        self.buffer_token_count += buffered_sample[1]
+        self.buffer.append(Candidate(model_sample, cost, output_index_entry))
+        self.buffer_token_count += cost
+
+    def take(self, indices: Sequence[int]) -> list[Mapping[str, Any]]:
+        """Remove selected entries atomically, preserving selector and remainder order."""
+        selected = [self.buffer[index] for index in indices]
+        cost = sum(entry.cost for entry in selected)
+        if cost > self.token_budget:
+            raise ValueError("PackingSelector selected more tokens than the per-row token_budget")
+        used = set(indices)
+        self.buffer = [entry for index, entry in enumerate(self.buffer) if index not in used]
+        self.buffer_token_count -= cost
+        return [entry.sample for entry in selected]
 
     def is_ready_for_micro_batch(self, batch_size: int = 1) -> bool:
         """Wait until the buffer can supply B bounded rows without a partial-batch checkpoint."""
@@ -87,15 +106,14 @@ class BaseCandidateBuffer(ABC):
 class TokenBudgetCandidateBuffer(BaseCandidateBuffer):
     """Select encoded samples in source order within one token budget."""
 
-    def build_buffer_entry(self, model_sample: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
+    def candidate_cost(self, model_sample: Mapping[str, Any]) -> int:
         """Attach the encoded token length to one candidate."""
-        sample_length = int(model_sample["input_ids"].shape[-1])
+        sample_length = token_length(model_sample["input_ids"])
 
         if sample_length <= 0:
             raise ValueError("Dynamic batching samples must contain at least one token")
 
-        buffered_sample = (model_sample, sample_length)
-        return buffered_sample
+        return sample_length
 
     def get_micro_batch(self) -> list[Mapping[str, Any]]:
         """Select fitting candidates and retain the remainder."""
@@ -103,28 +121,13 @@ class TokenBudgetCandidateBuffer(BaseCandidateBuffer):
         if not self.buffer:
             raise ValueError("Dynamic token buffer is empty")
 
-        selected_samples = []
-        remaining_buffer = []
-        remaining_output_indices = []
-        selected_token_count = 0
-
-        for (model_sample, sample_length), output_index_entry in zip(
-                self.buffer,
-                self.buffer_output_indices,
-        ):
-            sample_fits = selected_token_count + sample_length <= self.token_budget
-
-            if sample_fits:
-                selected_samples.append(model_sample)
-                selected_token_count += sample_length
-            else:
-                remaining_buffer.append((model_sample, sample_length))
-                remaining_output_indices.append(output_index_entry)
-
-        self.buffer = remaining_buffer
-        self.buffer_output_indices = remaining_output_indices
-        self.buffer_token_count -= selected_token_count
-        return selected_samples
+        selected = []
+        available = self.token_budget
+        for index, entry in enumerate(self.buffer):
+            if entry.cost <= available:
+                selected.append(index)
+                available -= entry.cost
+        return self.take(selected)
 
 
 @dataclass
@@ -133,11 +136,9 @@ class PackingCandidateBuffer(BaseCandidateBuffer):
 
     packing_selector: PackingSelector
 
-    def build_buffer_entry(self, model_sample: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
+    def candidate_cost(self, model_sample: Mapping[str, Any]) -> int:
         """Attach selector-defined scheduling cost to one candidate."""
-        sample_cost = self.packing_selector.get_sample_cost(model_sample)
-        buffered_sample = (model_sample, sample_cost)
-        return buffered_sample
+        return self.packing_selector.get_sample_cost(model_sample)
 
     def get_micro_batch(self) -> list[Mapping[str, Any]]:
         """Select and remove the next candidate group."""
@@ -145,45 +146,9 @@ class PackingCandidateBuffer(BaseCandidateBuffer):
         if not self.buffer:
             raise ValueError("Packing candidate buffer is empty")
 
-        candidates = []
-
-        for model_sample, _ in self.buffer:
-            candidates.append(model_sample)
-
-        selected_indices = self.packing_selector.select_samples_to_pack(
-            candidates,
-            self.token_budget,
-        )
-        resolved_indices = self._validate_selected_indices(selected_indices)
-
-        # Buffer entries are (model_sample, sample_cost); [1] is the packing token cost.
-        if sum(self.buffer[index][1] for index in resolved_indices) > self.token_budget:
-            raise ValueError("PackingSelector selected more tokens than the per-row token_budget")
-
-        selected_index_set = set(resolved_indices)
-
-        selected_samples = []
-        selected_cost = 0
-
-        for selected_index in resolved_indices:
-            model_sample, sample_cost = self.buffer[selected_index]
-            selected_samples.append(model_sample)
-            selected_cost += sample_cost
-
-        remaining_buffer = []
-        remaining_output_indices = []
-
-        for sample_index, (buffered_sample, output_index) in enumerate(
-                zip(self.buffer, self.buffer_output_indices)
-        ):
-            if sample_index not in selected_index_set:
-                remaining_buffer.append(buffered_sample)
-                remaining_output_indices.append(output_index)
-
-        self.buffer = remaining_buffer
-        self.buffer_output_indices = remaining_output_indices
-        self.buffer_token_count -= selected_cost
-        return selected_samples
+        candidates = [entry.sample for entry in self.buffer]
+        selected = self.packing_selector.select_samples_to_pack(candidates, self.token_budget)
+        return self.take(self._validate_selected_indices(selected))
 
     def _validate_selected_indices(self, selected_indices: Sequence[int]) -> list[int]:
         """Validate selector output before mutating the candidate buffer."""
@@ -236,7 +201,7 @@ def _restore_index_buffer(
         source_dataset: Any,
         saved_buffer: Sequence[Any],
         candidate_buffer: BaseCandidateBuffer,
-) -> list[tuple[Mapping[str, Any], int]]:
+) -> list[Candidate]:
     """Rebuild buffered samples from their output and sample indices."""
     restored_buffer = []
     cached_output_index: Any = object()
@@ -262,8 +227,9 @@ def _restore_index_buffer(
                 f"for output index {output_index!r}"
             ) from exc
 
-        buffer_entry = candidate_buffer.build_buffer_entry(model_sample)
-        restored_buffer.append(buffer_entry)
+        model_sample = attach_ref(model_sample, SampleRef(output_index, resolved_sample_index))
+        cost = candidate_buffer.candidate_cost(model_sample)
+        restored_buffer.append(Candidate(model_sample, cost, output_index_entry))
 
     return restored_buffer
 
@@ -300,8 +266,12 @@ class MappingReplayDataset:
         """Rebuild one source item without advancing the source iterator."""
         resolved_index = operator.index(index)
         source_item = self._read_item(resolved_index)
-
-        return source_item
+        if self.output_index_for_resume:
+            return source_item
+        if isinstance(source_item, Mapping):
+            return attach_ref(source_item, SampleRef(resolved_index))
+        return [attach_ref(item, SampleRef(resolved_index, part))
+                for part, item in enumerate(_normalize_source_samples(source_item))]
 
 
 class IndexReplayCheckpoint:
@@ -327,35 +297,31 @@ class IndexReplayCheckpoint:
         model_samples = _normalize_source_samples(model_samples_item)
 
         for sample_index, model_sample in enumerate(model_samples):
-            candidate_buffer.put_item(model_sample, (output_index, sample_index))
+            selected = attach_ref(model_sample, SampleRef(output_index, sample_index))
+            candidate_buffer.put_item(selected, (output_index, sample_index))
 
     @staticmethod
     def get_buffer_state(candidate_buffer: BaseCandidateBuffer) -> list[Any]:
         """Return replay indices for buffered model samples."""
-        if len(candidate_buffer.buffer) != len(candidate_buffer.buffer_output_indices):
-            raise RuntimeError("Dynamic sample and output-index buffers are inconsistent")
-
-        if any(index is None for index in candidate_buffer.buffer_output_indices):
+        indices = [entry.replay for entry in candidate_buffer.buffer]
+        if any(index is None for index in indices):
             raise RuntimeError("Index-buffer checkpoint requires a replay key for every buffered sample")
-
-        return candidate_buffer.buffer_output_indices
+        return indices
 
     def restore_buffer(
             self,
             saved_buffer: Sequence[Any],
             saved_by_idx: bool,
             candidate_buffer: BaseCandidateBuffer,
-    ) -> tuple[list[tuple[Mapping[str, Any], int]], list[Any]]:
+    ) -> list[Candidate]:
         """Rebuild buffered samples from their replay indices."""
         if not saved_by_idx:
             if saved_buffer:
                 raise ValueError("save_by_idx=True cannot restore a checkpoint containing full samples")
 
-            return [], []
+            return []
 
-        restored_buffer = _restore_index_buffer(self.source_dataset, saved_buffer, candidate_buffer)
-        restored_indices = list(saved_buffer)
-        return restored_buffer, restored_indices
+        return _restore_index_buffer(self.source_dataset, saved_buffer, candidate_buffer)
 
 
 class FullSampleCheckpoint:
@@ -379,27 +345,22 @@ class FullSampleCheckpoint:
     @staticmethod
     def get_buffer_state(candidate_buffer: BaseCandidateBuffer) -> list[Any]:
         """Return full samples already pulled beyond the source cursor."""
-        if len(candidate_buffer.buffer) != len(candidate_buffer.buffer_output_indices):
-            raise RuntimeError("Dynamic sample and output-index buffers are inconsistent")
-
-        return candidate_buffer.buffer
+        return [(dict(entry.sample), entry.cost) for entry in candidate_buffer.buffer]
 
     def restore_buffer(
             self,
             saved_buffer: Sequence[Any],
             saved_by_idx: bool,
             candidate_buffer: BaseCandidateBuffer,
-    ) -> tuple[list[tuple[Mapping[str, Any], int]], list[Any]]:
+    ) -> list[Candidate]:
         """Restore full samples or an earlier index-buffer checkpoint."""
         if saved_by_idx:
             if saved_buffer and self.replay_dataset is None:
                 raise ValueError("An index-buffer checkpoint requires a replayable Dataset")
 
-            restored_buffer = _restore_index_buffer(self.replay_dataset, saved_buffer, candidate_buffer)
-        else:
-            restored_buffer = list(saved_buffer)
-        restored_indices = [None] * len(restored_buffer)
-        return restored_buffer, restored_indices
+            return _restore_index_buffer(self.replay_dataset, saved_buffer, candidate_buffer)
+
+        return [Candidate(sample, cost) for sample, cost in saved_buffer]
 
 
 class _BatchPipeline(ABC):
@@ -524,7 +485,7 @@ class _OmniPackingPipeline(_BatchPipeline):
             if not isinstance(encoded_sample, Mapping):
                 raise TypeError("postencode_sample must return a mapping")
 
-            encoded_samples.append(encoded_sample)
+            encoded_samples.append(carry_layout(selected_sample, encoded_sample))
 
         packed_sample = self.packer.pack_selected_samples(encoded_samples)
 
@@ -537,7 +498,10 @@ class _OmniPackingPipeline(_BatchPipeline):
     def encode_batch(self, batch: Mapping[str, Any]) -> Mapping[str, Any]:
         """Apply the composed final batch encoder."""
         encoded_batch = self.batch_encoder(batch)
-        return encoded_batch
+        # A custom encoder replacing token rows owns the resulting coordinates.
+        if encoded_batch.get("input_ids") is not batch.get("input_ids"):
+            return encoded_batch
+        return carry_layout(batch, encoded_batch)
 
 
 __all__ = [
