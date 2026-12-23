@@ -261,7 +261,7 @@ class CompressedSparseAttention2Module(nn.Module):
             *,
             config: Any = None,
             layer_idx: int = 0,
-            replace_indexer: bool = True,
+            replace_indexer: bool = True, replicate_indexer: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
@@ -299,6 +299,8 @@ class CompressedSparseAttention2Module(nn.Module):
         self.rope_head_dim = module.config.qk_rope_head_dim
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
+        self.replicate_indexer = replicate_indexer
+        self.indexer_gradient_divisor = 1
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 
@@ -546,7 +548,7 @@ class CompressedSparseAttention2Module(nn.Module):
             prepare_attention=prepare_attention,
             index_key=index_key,
             candidate_blocks=candidate_blocks,
-            reduce_sum=self.head_reducer(),
+            reduce_sum=None if self.replicate_indexer else self.head_reducer(),
             query_offset=document.query_offset,
             minimum_key_indices=document.minimum_key_indices,
             query_segments=document.query_segments,
@@ -571,6 +573,30 @@ class CompressedSparseAttention2Module(nn.Module):
             )
         return indexer_output
 
+    @staticmethod
+    def _owner_kl_inputs(indexer_output, compressed_kv, query_segments, main_key_offset):
+        """Align the original owner's student and teacher prefixes without copying either bank."""
+        index_key = indexer_output.index_key
+        if indexer_output.owner_index_key is not None:
+            index_key = indexer_output.owner_index_key
+            owner_start = indexer_output.owner_key_offset
+            offset = owner_start - main_key_offset
+            if offset < 0 or offset + index_key.shape[1] > compressed_kv.shape[1]:
+                raise ValueError("Main KV bank does not cover the original owner's KL prefix")
+            compressed_kv = compressed_kv.narrow(1, offset, index_key.shape[1])
+            main_key_offset = owner_start
+        elif main_key_offset or compressed_kv.shape[1] != index_key.shape[1]:
+            index_key = index_key[:, main_key_offset:main_key_offset+compressed_kv.shape[1]]
+        selected = indexer_output.topk_indices
+        if main_key_offset:
+            selected = torch.where(selected >= 0, selected - main_key_offset, -1)
+            if query_segments is not None:
+                query_segments = tuple(
+                    (start, end, first - main_key_offset, last - main_key_offset, residual)
+                    for start, end, first, last, residual in query_segments
+                )
+        return index_key, compressed_kv, selected, query_segments
+
     def _apply_indexer_loss(
             self,
             indexer_output: Any | None,
@@ -586,27 +612,9 @@ class CompressedSparseAttention2Module(nn.Module):
                 and self.indexer.loss_coeff
                 and compressed_kv is not None
         ):
-            # KL uses the original owner's queries. A view aligns its student K
-            # with the compact teacher bank while preserving global Index K gradients.
-            index_key = indexer_output.index_key
-            if indexer_output.owner_index_key is not None:
-                index_key = indexer_output.owner_index_key
-                owner_start = indexer_output.owner_key_offset
-                offset = owner_start - main_key_offset
-                if offset < 0 or offset + index_key.shape[1] > compressed_kv.shape[1]:
-                    raise ValueError("Main KV bank does not cover the original owner's KL prefix")
-                compressed_kv = compressed_kv.narrow(1, offset, index_key.shape[1])
-                main_key_offset = owner_start
-            elif main_key_offset or compressed_kv.shape[1] != index_key.shape[1]:
-                index_key = index_key[:, main_key_offset:main_key_offset+compressed_kv.shape[1]]
-            selected = indexer_output.topk_indices
-            if main_key_offset:
-                selected = torch.where(selected >= 0, selected - main_key_offset, -1)
-                if query_segments is not None:
-                    query_segments = tuple(
-                        (start, end, first - main_key_offset, last - main_key_offset, residual)
-                        for start, end, first, last, residual in query_segments
-                    )
+            index_key, compressed_kv, selected, query_segments = self._owner_kl_inputs(
+                indexer_output, compressed_kv, query_segments, main_key_offset,
+            )
             indexer_loss = dsa_indexer_kl(
                 indexer_output.index_query,
                 index_key,
@@ -618,12 +626,17 @@ class CompressedSparseAttention2Module(nn.Module):
                 attention_scale=self.scaling,
                 loss_coeff=self.indexer.loss_coeff,
                 query_chunk_size=self.indexer.query_chunk_size,
-                reduce_sum=self.head_reducer(),
+                reduce_sum=None if self.replicate_indexer else self.head_reducer(),
+                teacher_reduce_sum=self.head_reducer() if self.replicate_indexer else None,
                 layout=DsaQueryLayout(
                     compress_ratio=self.compress_ratio, segments=query_segments,
                     candidate_pool=self.candidate_source_layer_idx is not None,
                 ) if query_segments is not None else None,
             )
+            if self.indexer_gradient_divisor > 1:
+                # Split the replicated seed across a TP SUM while retaining the original scalar value.
+                value = indexer_loss.detach()
+                indexer_loss = value + (indexer_loss - value) / self.indexer_gradient_divisor
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
 

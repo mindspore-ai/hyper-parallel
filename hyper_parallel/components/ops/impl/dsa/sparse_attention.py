@@ -521,7 +521,8 @@ def _attention_input_error(
     ratio = layout.compress_ratio
     topk = 0 if topk_indices is None else topk_indices.shape[-1]
     expected = global_sequence_length // max(1, ratio) if global_key_length is None else global_key_length
-    if (layout.head_sharded or layout.candidate_pool or layout.segments is None
+    # Main attention is independent across head shards. The matching sink slice is rank-local.
+    if (layout.candidate_pool or layout.segments is None
             or (topk_indices is not None and topk != min(512, expected))
             or not supports_fused_attention_inputs(x, ratio, window, topk)):
         return "Sparse Flash MLA requires supported BF16 NPU inputs, document segments and ordinary TopK"

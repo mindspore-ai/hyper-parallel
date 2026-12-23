@@ -22,7 +22,8 @@ To retain loaded weights, pass `module=source_attention` instead of `config`. Pa
 CP degree selects the local or parallel module. Configure Indexer, attention and KL
 independently through [OpSelect](../../../../../docs/guide/op_select.md).
 For a Torch reference run set all three keys below to `native`. Omitted keys use `auto`.
-Use reference kernels for tensor parallelism and candidate pools. Load balancing requires TP=1.
+Use the reference path for candidate pools. Load balancing requires TP=1.
+For CANN training with TP, see [Selected-key teacher](#selected-key-teacher).
 
 ## Model configuration
 
@@ -92,6 +93,42 @@ coordinates. The conversion preserves the existing attention TP/fusion constrain
 Model callers bypassing the data pipeline must provide the same flattened inputs
 and global packed metadata themselves.
 
+## Selected-key teacher
+
+To train ordinary causal CSA2 with TP, set `replicate_indexer: true` on the
+module. The layout is fixed at construction even if the operator backend
+changes. Keep `indexer_load_balance: none` with TP greater than one.
+
+```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+  compressed_sparse_teacher: cann
+plan_overrides:
+  - match: "model.layers.*.self_attn"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        replicate_indexer: true
+        main_kv_comm: all_to_all_v
+```
+
+The CANN compressed KL adapter calls `compressed_sparse_teacher` for the
+detached target. Its default `auto` policy keeps the bounded FP32 reference.
+Explicit CANN selection requires BF16 main Q/K, D=512, 512 selected slots
+after padding and the [optional operators](../../../functional/README.md#deepseek-v41-fused-operators).
+Each head normalizes selected compressed keys with its sink. The raw sliding
+window is excluded. For packed inputs the teacher uses one TND plan.
+KLGrad still runs during forward. Checkpoint boundaries are unchanged.
+
+Each TP rank keeps complete Indexer Q and merge-weight projections, so LI
+can select keys locally. The main Q heads and sinks remain sharded. Sum
+detached FP32 mass across TP once per nonempty KL call before normalizing
+each row. The replicated scalar is preserved. Divide the gradient by TP
+only for loss-parallel training that sums replica gradients.
+
 ## Quantized Linear modules
 
 CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`
@@ -135,8 +172,7 @@ Only selected modules need to satisfy the format's shape constraints. Both
 backends require Ascend 950PR/950DT (A5) and their corresponding `torch_npu`
 quantization/matmul operators. MXFP8 dimensions, including TP-local dimensions,
 must be multiples of 32. HiF8 does not use this MX block-alignment restriction.
-The Linear factory rejects PP. CSA2 fusion and Indexer load balancing require
-TP=1 independently of the Linear format.
+The Linear factory rejects PP. Indexer load balancing requires TP=1 independently of the Linear format.
 
 The CSA2 factory converts the selected Linear modules internally after local/CP
 child adaptation, so no child replacement rules are needed. Parameters,
@@ -246,7 +282,10 @@ the source layer's main KV and Index K; Reuse layers own neither. `wgate` exists
 only for compression ratios greater than one. Current V4.1 projections are
 bias-free. No checkpoint parameter names or global tensor shapes are changed.
 
-`H`, `G`, and, where present, `I` must be divisible by `P`. In particular,
+The table assumes the default `replicate_indexer: false`. With replication
+both `indexer.q_b_proj.weight` and `indexer.weights_proj.weight` retain their
+full shape. `H` and `G` must be divisible by `P`. Only a sharded Indexer
+requires `I` to be divisible by `P`. In particular,
 `o_a_proj` keeps each group's full input width `H*d/G`: TP selects whole groups,
 then `o_b_proj` produces a partial hidden output from those local groups. It does
 not split the head dimension or independently split the two output projections.
@@ -270,7 +309,7 @@ For hidden states `[B, S, D]`, the declared ports are:
 
 With TP=1 the TP transformations are absent. SP gathers only the current CP
 rank's token interval; it does not gather the global sequence. The common
-boundary executor owns these transformations. Independently, reference Indexer
+boundary executor owns these transformations. With sharded Indexer heads, reference Indexer
 scores and teacher head statistics need an internal TP SUM before TopK and KL
 normalization. The CP/TP member binds that reduction to the existing TP group;
 an output-only reduction would not provide the same selection or teacher.
@@ -278,9 +317,7 @@ an output-only reduction would not provide the same selection or teacher.
 Raw KV, compressed main KV and Index K each have one head shared by the query
 heads within a TP rank,
 while Q and sinks have local heads. `main_kv_comm` selects how CP distributes the
-main activation bank and does not change any parameter placement. Fusion and
-Indexer task balancing still require TP=1; this table does not extend their
-supported topology.
+main activation bank and does not change any parameter placement. Indexer task balancing requires TP=1.
 
 ## Responsibilities and execution
 
@@ -331,4 +368,4 @@ sequence length; RoPE position IDs may reset within a document and are not used
 as communication addresses. Packed local/global bounds are still validated.
 An optional `cp_batch_plan` is validated and carried by the current call, never
 stored as mutable module state. Index K dispatch, TND selection packing and AG
-de-padding do not change the existing collective submission order or add fused TP.
+de-padding do not change the existing collective submission order.

@@ -85,6 +85,7 @@ Configuration remains family-scoped. The public function determines the variant,
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 sparse attention with compressed KV banks | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 sparse MLA with statistics | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | Sparse MLA with a parameter sink | `omni`, `native` | `native` | `native` |
+| `compressed_sparse_teacher` | `standard` | Detached selected-key mass over local V4.1 main heads | `native` (`cann` opt-in) | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | Indexer KL with a V4.1 compressed teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | Indexer KL with a V3.2 packed sparse teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_dense_teacher` | Indexer KL with a V3.2 packed dense warm-up teacher | `cann`, `native` | `native` | `native` |
@@ -95,7 +96,7 @@ Configuration remains family-scoped. The public function determines the variant,
 
 GQA, MLA, V3.2 dense warm-up and V4.1 vision use `ops.attention`. Packed vision batches make a separate call per image to isolate their tokens. Packed text uses cumulative document ends. Callers retain control of explicitly supplied attention callbacks.
 
-V3.2 and V4.1 share the following three keys. Remove `use_fused_ops` from CSA2. For the former `true` setting use the example below. For `false` set all three to `native`. Omitted keys use `auto`. V4.1 candidate selection stays in the module. Use `native` for TP, candidate pools and unsupported compression ratios.
+V3.2 and V4.1 share the following three keys. Remove `use_fused_ops` from CSA2. For the former `true` setting use the example below. For `false` set all three to `native`. Omitted keys use `auto`. V4.1 candidate selection stays in the module. Use `native` for candidate pools and unsupported compression ratios. With TP, CANN LI and KL require `replicate_indexer: true` on the CSA2 module. The optional [selected-key teacher](../../hyper_parallel/components/modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher) is controlled separately by `ops.compressed_sparse_teacher`.
 
 ```yaml
 ops:

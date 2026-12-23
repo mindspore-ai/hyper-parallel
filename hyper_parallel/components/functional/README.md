@@ -82,6 +82,7 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
 | Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
+| Optional CANN teacher | `sparse_flash_mla`, `sparse_flash_mla_metadata`, `sparse_flash_mla_softmax_l1_norm`, `sparse_flash_mla_softmax_l1_norm_metadata` |
 
 ### Installation
 
@@ -110,6 +111,8 @@ ops:
   dsa_indexer_kl: cann
 ```
 
+To opt into the fused teacher and use complete Indexer heads under TP, see the
+[CSA2 configuration](../modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher).
 Explicit selections require compatible inputs and installed kernels. Use `native`
 for the reference path, including ratio 2 on A2/A3 and candidate-pool configurations.
 
