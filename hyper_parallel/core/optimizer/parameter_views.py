@@ -23,12 +23,70 @@ from torch import nn
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
+from hyper_parallel.core.optimizer.dtensor_compat import (
+    device_meshes_are_compatible, is_dtensor, to_local_if_dtensor,
+)
 from hyper_parallel.core.optimizer.swap_optimizer import is_swap_optimizer
 
 
 if TYPE_CHECKING:
     from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+
+
+def gradient_for_param(
+        optimizer_param: nn.Parameter,
+        gradient: torch.Tensor,
+) -> torch.Tensor:
+    """Validate gradient layout and cast dtype on the gradient's existing device.
+
+    DTensor optimizer parameters keep a DTensor gradient so lazily-created
+    optimizer state inherits its complete global layout. FSDP ``main_grad`` is
+    already detached from autograd, so the DTensor object itself is preserved.
+    Plain parameters retain the detached local-tensor path used by non-FSDP and
+    third-party integrations.
+    """
+    optimizer_is_dtensor = is_dtensor(optimizer_param)
+    gradient_is_dtensor = is_dtensor(gradient)
+    if optimizer_is_dtensor != gradient_is_dtensor:
+        raise TypeError(
+            "Optimizer parameter and gradient must both be DTensors or both be local tensors"
+        )
+
+    optimizer_local = to_local_if_dtensor(optimizer_param)
+    gradient_local = to_local_if_dtensor(gradient)
+    if gradient_local.device != optimizer_local.device:
+        raise ValueError(
+            "Optimizer gradient must already be on its parameter's device: "
+            f"got {gradient_local.device} and {optimizer_local.device}"
+        )
+    if tuple(gradient_local.shape) != tuple(optimizer_local.shape):
+        raise ValueError(
+            "Optimizer gradient local shape must match its parameter shard: "
+            f"got {tuple(gradient_local.shape)} and {tuple(optimizer_local.shape)}"
+        )
+    if optimizer_is_dtensor:
+        if tuple(gradient.shape) != tuple(optimizer_param.shape):
+            raise ValueError(
+                "Optimizer gradient global shape must match its parameter: "
+                f"got {tuple(gradient.shape)} and {tuple(optimizer_param.shape)}"
+            )
+        if not device_meshes_are_compatible(
+                gradient.device_mesh,
+                optimizer_param.device_mesh,
+        ):
+            raise ValueError("Optimizer gradient and parameter must use the same device mesh")
+        if tuple(gradient.placements) != tuple(optimizer_param.placements):
+            raise ValueError("Optimizer gradient and parameter must use the same placements")
+        # FSDP main_grad is already an autograd-detached accumulation buffer.
+        # Keep that DTensor object intact: detach() rebuilds an uneven empty
+        # shard without its logical tensor metadata, which makes a subsequent
+        # zeros_like() infer the optimizer state's global shape as zero.
+        prepared_gradient = gradient
+    else:
+        prepared_gradient = gradient_local.detach()
+    if gradient_local.dtype != optimizer_local.dtype:
+        prepared_gradient = prepared_gradient.to(dtype=optimizer_local.dtype)
+    return prepared_gradient
 
 
 @dataclass(frozen=True)
@@ -123,7 +181,7 @@ class OptimizerParameterViews:
                     if model in seen:
                         raise ValueError(f"Duplicate graph optimizer parameter {name!r}")
                     seen.add(model)
-                    binding = self._make_binding(model, name, layouts, use_dtensor, fp32_main_params)
+                    binding = self.make_binding(model, name, layouts, use_dtensor, fp32_main_params)
                     replacements.append((group, index, binding))
         return replacements
 
@@ -155,7 +213,7 @@ class OptimizerParameterViews:
             raise
 
     @staticmethod
-    def _make_binding(
+    def make_binding(
         model: nn.Parameter, name: str, layouts: Optional[dict], use_dtensor: bool, fp32_main_params: bool,
     ) -> _ParameterBinding:
         """Build the optimizer view and track valid rows for all optimizer families."""

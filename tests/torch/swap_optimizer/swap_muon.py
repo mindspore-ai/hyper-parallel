@@ -415,7 +415,7 @@ def test_swap_muon_hsdp_checkpoint_8p() -> None:
     Description: Run fully-sharded Muon on a (replicate=2, shard=4) mesh, save
         and reload a checkpoint, continue training, and save again.
     Expectation: Every rank exports dense CPU momentum values, reload restores
-        owner state only, and local slots return to host after every checkpoint.
+        all local state, and slots return to host after every checkpoint.
     """
     print("test_swap_muon_hsdp_checkpoint_8p")
     init_dist()
@@ -449,7 +449,7 @@ def test_swap_muon_hsdp_checkpoint_8p() -> None:
     assert all(torch.count_nonzero(to_local_if_dtensor(tensor)) > 0 for tensor in momentum)
 
     slots = tuple(optimizer.adapter.all_slots())
-    assert slots, "owner ranks must retain local momentum slots"
+    assert slots, "all ranks must retain local momentum slots"
     assert all(slot.state == "host" for slot in slots)
     assert all(slot.cpu_tensor is not None for slot in slots)
     assert all(
@@ -464,8 +464,8 @@ def test_swap_muon_hsdp_checkpoint_8p() -> None:
         for param in params
     }
     assert local_param_ids, "HSDP must expose rank-local ownership"
-    assert all(id(param) in local_param_ids for param in optimizer.state), (
-        "checkpoint reload must not retain non-owner momentum state"
+    assert {id(param) for param in optimizer.state} == local_param_ids, (
+        "checkpoint reload must preserve momentum for every local parameter"
     )
     assert {id(slot.tensor) for slot in optimizer.adapter.all_slots()} == {
         id(state["momentum_buffer"]) for state in optimizer.state.values()
@@ -568,19 +568,22 @@ def _step_collective_trace(optimizer):
 def _assert_global_schedule(pipeline):
     """Compare the executed batch plan across ranks after optimizer collectives finish."""
     batches = pipeline.call_args.args[0]
-    signature = [[(unit.schedule_key, unit.logical_nbytes, unit.flushes_broadcast) for unit in batch]
+    signature = [[(unit.schedule_key, unit.logical_nbytes) for unit in batch]
                  for batch in batches]
     local_bytes = sum(slot.storage_nbytes for batch in batches for unit in batch
                       for slot in unit.slots if slot.swappable)
-    empty_owner = any(unit.kind == "hsdp" and not unit.hsdp_assign.owned_params
-                      for batch in batches for unit in batch)
+    for batch in batches:
+        for unit in batch:
+            if unit.kind == "hsdp":
+                assert unit.hsdp_assign.trainable_records == unit.hsdp_assign.all_records
     gathered = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, (signature, local_bytes, empty_owner))
+    dist.all_gather_object(gathered, (signature, local_bytes))
     assert all(item[0] == signature for item in gathered), (
         f"Expected identical logical batches: local={signature}, gathered={gathered}"
     )
     assert len({item[1] for item in gathered}) > 1, f"Expected unequal transfer bytes, got {gathered}"
-    assert any(item[2] for item in gathered), f"Expected an empty owner assignment, got {gathered}"
+    half = len(gathered) // 2
+    assert gathered[:half] == gathered[half:], "Matching model replicas must retain identical local state"
 
 
 def _run_hsdp_logical_schedule(shard_size, packed_swap=False):
@@ -905,7 +908,7 @@ def test_swap_muon_min_numel_uneven_empty_overlap_2p() -> None:
 
 
 def test_swap_muon_hsdp_logical_schedule_4p() -> None:
-    """Check uneven ownership and empty shards on a (replicate=2, shard=2) mesh."""
+    """Check replicated momentum and empty shards on a (replicate=2, shard=2) mesh."""
     _run_hsdp_logical_schedule(2)
 
 
@@ -913,7 +916,7 @@ def test_swap_muon_hsdp_logical_schedule_8p() -> None:
     """Verify global batch signatures, collective parity and checkpoint continuation.
 
     Covers swap_times=1/2/16, no-comm, shard/unshard assignments, uneven and empty
-    local shards, unequal ownership and an assignment with an empty owner rank.
+    local shards, and matching momentum on corresponding replicas.
     """
     _run_hsdp_logical_schedule(4)
 

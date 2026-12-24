@@ -32,6 +32,8 @@ import torch
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.api import HSDPModule
+from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
+from hyper_parallel.core.optimizer.replica_dedup_planner import ReplicaDedupConfig
 from hyper_parallel.integration.torch import (
     DTensorAdapter,
     fully_shard,
@@ -39,6 +41,7 @@ from hyper_parallel.integration.torch import (
     set_model_state_dict,
 )
 from hyper_parallel.integration.torch.dtensor import to_torch_view
+from hyper_parallel.integration.veomni.checkpoint import build_planner_bindings
 from hyper_parallel.integration.veomni.extra_parallel import (
     bind_gradient_divisor,
     native_clipping_view,
@@ -89,7 +92,7 @@ def _copy_parameter(
     tensor: torch.Tensor,
     *,
     full_param_name: str,
-    dtensor_factory: Callable | None = None,
+    dtensor_factory: Optional[Callable] = None,
     parallel_plan: Any = None,
     dtensor_to_cpu: bool = False,
     tensor_is_local_dtensor_shard: bool = False,
@@ -111,17 +114,44 @@ def _copy_parameter(
         adapter.copy_from_full_(tensor)
 
 
+def _replica_config(fsdp_config: Any, muon: bool, dp_replicate_size: int) -> Optional[ReplicaDedupConfig]:
+    """Deduplicate supported Hyper HSDP runs by default, preserving explicit Python overrides."""
+    options = getattr(fsdp_config, "hyper_parallel", None)
+    value = getattr(options, "replica_dedup", None)
+    policy = getattr(fsdp_config, "mixed_precision", None)
+    supported_precision = (
+        policy is not None and policy.enable and policy.param_dtype == "bfloat16" and policy.reduce_dtype == "float32"
+    )
+    if value is None:
+        if options is None or not muon or dp_replicate_size <= 1 or not supported_precision:
+            return None
+        return ReplicaDedupConfig()
+    config = ReplicaDedupConfig(enabled=value) if isinstance(value, bool) else ReplicaDedupConfig.from_value(value)
+    if not config.enabled:
+        return None
+    if not muon:
+        raise ValueError("Replica deduplication requires hyper_fsdp2 and hyper_muon.")
+    if not supported_precision:
+        raise ValueError("Replica deduplication requires BF16 parameters and FP32 gradient reduction.")
+    return config
+
+
 def _build_construction_bindings(
-    *, fsdp: bool = True, muon: bool = True, fsdp_config: Any = None
+    *, fsdp: bool = True, muon: bool = True, fsdp_config: Any = None, dp_replicate_size: int = 1
 ) -> list:
     """Resolve the optional framework APIs and assemble independent bindings."""
     native_optimizer_module = import_module("veomni.optim.optimizer")
+    replica = _replica_config(fsdp_config if fsdp else None, muon, dp_replicate_size)
     bindings = [
-        build_optimizer_binding(native_optimizer_module, hyper_muon=muon)
+        build_optimizer_binding(native_optimizer_module, hyper_muon=muon, replica_dedup=replica)
     ]
     if fsdp or muon:
         checkpoint = import_module("veomni.checkpoint.dcp_checkpointer")
         bindings.append(build_optimizer_state_binding(checkpoint.OptimizerState))
+        if hasattr(checkpoint, "_ExtraParallelSavePlanner") and hasattr(checkpoint, "_ModelStrictLoadPlanner"):
+            bindings.extend(build_planner_bindings(checkpoint))
+        elif replica is not None:
+            raise RuntimeError("VeOmni DCP planners are required for replica deduplication.")
     if not fsdp:
         return bindings
     parallel = import_module("veomni.distributed.torch_parallelize")
@@ -137,14 +167,14 @@ def _build_construction_bindings(
         if options is not None and options.comm_fusion_vit is not None
         else None
     )
-    bindings.append(_build_sharding_binding(parallel, options, vit_policy))
+    bindings.append(_build_sharding_binding(parallel, options, vit_policy, replica is not None))
     bindings.append((parallel.FSDPModule, (parallel.FSDPModule, HSDPModule)))
     bindings.extend(_build_checkpoint_bindings(checkpoint))
     bindings.append(_build_lora_state_binding())
     bindings.append(_build_weight_export_binding())
     bindings.append(_build_forward_method_binding())
     if options is not None:
-        bindings.append(_build_parallelize_binding(parallel, fsdp_config, vit_policy))
+        bindings.append(_build_parallelize_binding(parallel, fsdp_config, vit_policy, replica is not None))
     return bindings
 
 
@@ -179,7 +209,8 @@ class _ViTFusionPolicy:
 
 
 def _build_sharding_binding(
-    parallel: Any, options: Any, vit_policy: Optional[_ViTFusionPolicy] = None
+    parallel: Any, options: Any, vit_policy: Optional[_ViTFusionPolicy] = None,
+    fp32_main_params: bool = False,
 ) -> tuple:
     """Keep VeOmni's root lifetime and translate only Hyper-specific options."""
     original_shard = parallel.fully_shard
@@ -205,6 +236,13 @@ def _build_sharding_binding(
             kwargs["comm_fusion"] = options.comm_fusion
             if vit_policy is not None and module in vit_policy.modules:
                 kwargs["comm_fusion"] = vit_policy.comm_fusion
+        if fp32_main_params:
+            policy = kwargs["mp_policy"]
+            kwargs["mp_policy"] = MixedPrecisionPolicy(
+                param_dtype=policy.param_dtype, reduce_dtype=policy.reduce_dtype,
+                output_dtype=policy.output_dtype, cast_forward_inputs=policy.cast_forward_inputs,
+                apply_grad_on_fp32_main_grad=True,
+            )
         result = fully_shard(module, **kwargs)
         if isinstance(result, HSDPModule) and kwargs.get("mesh") is not None:
             bind_gradient_divisor(result, kwargs["mesh"].size())
@@ -326,7 +364,8 @@ def _build_forward_method_binding() -> tuple:
 
 
 def _build_parallelize_binding(
-    parallel: Any, config: Any, vit_policy: Optional[_ViTFusionPolicy] = None
+    parallel: Any, config: Any, vit_policy: Optional[_ViTFusionPolicy] = None,
+    fp32_main_params: bool = False,
 ) -> tuple:
     """Reuse native wrap discovery and loading, then configure native Hyper handles."""
     original = parallel.parallelize_model_fsdp2
@@ -340,6 +379,11 @@ def _build_parallelize_binding(
         # The original routine's optional manual prefetch is one block deep.
         # Configure Hyper handles once below instead of stacking two policies.
         arguments["kwargs"]["enable_forward_prefetch"] = False
+        if fp32_main_params:
+            # VeOmni upcasts the model before FSDP. Keep buffers (e.g. RoPE) in FP32.
+            for parameter in arguments["model"].parameters():
+                if parameter.is_floating_point():
+                    parameter.data = parameter.data.bfloat16()
         if vit_policy is not None:
             vit_policy.prepare(arguments["model"])
         try:
@@ -402,7 +446,7 @@ class VeOmniAdapter:
     """Own explicit function bindings and restore aliases imported while active."""
 
     def __init__(
-        self, *, fsdp: bool = True, muon: bool = True, fsdp_config: Any = None
+        self, *, fsdp: bool = True, muon: bool = True, fsdp_config: Any = None, dp_replicate_size: int = 1
     ) -> None:
         """Create an inactive adapter without importing VeOmni."""
         self._replacements: list[tuple[Any, Any]] = []
@@ -410,6 +454,7 @@ class VeOmniAdapter:
         self.fsdp = fsdp
         self.muon = muon
         self.fsdp_config = fsdp_config
+        self.dp_replicate_size = dp_replicate_size
 
     @property
     def is_patched(self) -> bool:
@@ -441,7 +486,7 @@ class VeOmniAdapter:
         )
         replacements.extend(
             _build_construction_bindings(
-                fsdp=self.fsdp, muon=self.muon, fsdp_config=self.fsdp_config
+                fsdp=self.fsdp, muon=self.muon, fsdp_config=self.fsdp_config, dp_replicate_size=self.dp_replicate_size
             )
         )
         for original, _ in replacements:
@@ -583,12 +628,16 @@ def apply_hyper_parallel_patch(
             raise RuntimeError(
                 "Remove the existing patch before changing backend selection."
             )
-        if _ADAPTER.is_patched and _ADAPTER.fsdp_config != config:
+        dp_replicate_size = getattr(model_config.accelerator, "dp_replicate_size", 1)
+        if _ADAPTER.is_patched and (
+            _ADAPTER.fsdp_config != config or _ADAPTER.dp_replicate_size != dp_replicate_size
+        ):
             raise RuntimeError(
                 "Remove the existing patch before changing FSDP options."
             )
         _ADAPTER.fsdp, _ADAPTER.muon = fsdp, muon
         _ADAPTER.fsdp_config = config
+        _ADAPTER.dp_replicate_size = dp_replicate_size
         if not (fsdp or muon):
             return _ADAPTER
     return _ADAPTER.patch()

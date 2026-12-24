@@ -249,6 +249,8 @@ def annotate_optimizer_state_dict(trainer: Any, payload: Any) -> Any:
             value: Current node in the nested optimizer-state payload.
         """
         if isinstance(value, dict):
+            if "_hp_replica_state" in value:
+                return
             for key, item in value.items():
                 entry = by_name.get(key) if isinstance(key, str) else None
                 if entry is not None and isinstance(item, dict):

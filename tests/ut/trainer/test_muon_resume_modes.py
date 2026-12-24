@@ -29,6 +29,7 @@ import torch
 from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.optim.lr_scheduler import MultiLRScheduler
+from hyper_parallel.core.optimizer import ReplicaDedupConfig, ShardedOptimizer
 from hyper_parallel.core.distributed_checkpoint import load, save
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
@@ -91,7 +92,7 @@ class TestMuonResumeModes(unittest.TestCase):
 
     @staticmethod
     def _trainer(mode: str, directory: Path, restore: Optional[Path] = None,
-                 *, partial_load_mode: str = "none") -> SimpleNamespace:
+                 *, partial_load_mode: str = "none", sharded: bool = False) -> SimpleNamespace:
         """Construct the callback's runtime surface with real trainable components."""
         model = torch.nn.Linear(4, 4)
         optimizer = ChainedOptimizer(model, {
@@ -103,6 +104,9 @@ class TestMuonResumeModes(unittest.TestCase):
             optimizer.defer_parameter_binding()
             compiler = GraphCompiler(model, _loss, pass_config=PassConfig(fsdp_enabled=False),
                                      dynamic=mode == "dynamic", device=torch.device("cpu"))
+        if sharded:
+            with patch.object(ReplicaDedupConfig, "bucket_size_bytes", return_value=8):
+                optimizer = ShardedOptimizer(optimizer, ReplicaDedupConfig(), False)
         scheduler = MultiLRScheduler(optimizer, "linear", 6, {"lr": 0.01, "lr_warmup_steps": 1})
         checkpoint = CheckpointingConfig(checkpoint_dir=str(directory), save_epochs=0,
                                          restore_from=str(restore) if restore else None,
@@ -210,6 +214,20 @@ class TestMuonResumeModes(unittest.TestCase):
                     self.assertEqual(resumed.state.global_step, 3)
                     for group in resumed.optimizer.param_groups:
                         self.assertEqual(group["step"], expected_step + 1)
+
+    def test_sharded_resume_with_scheduler_and_accumulation(self) -> None:
+        """Load the owner-local template once after graph binding and resume exact optimizer steps."""
+        for mode in ("eager", "automatic"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                baseline = self._trainer(mode, root / "baseline", sharded=True)
+                losses = self._advance(baseline, 4, 2)
+                restored = self._trainer(mode, root / "resume", root / "baseline" / "global_step_2", sharded=True)
+                actual = self._advance(restored, 4, 2)
+                self._assert_same(actual, losses[4:])
+                self._assert_same(restored.optimizer.state_dict(), baseline.optimizer.state_dict())
+                self._assert_same(restored.lr_scheduler.state_dict(), baseline.lr_scheduler.state_dict())
+                self._assert_same(restored.model.state_dict(), baseline.model.state_dict())
 
     def test_resume_matches_uninterrupted_for_eager_and_dynamic_graphs(self) -> None:
         """Feature: Muon continuation in eager and symbolic graph modes.

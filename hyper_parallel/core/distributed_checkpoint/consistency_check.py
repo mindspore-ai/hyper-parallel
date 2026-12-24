@@ -171,10 +171,15 @@ def _group_replicas(entries: _RankedEntries) -> dict[Any, _RankedEntries]:
     return grouped
 
 
-def _validate_replica_layouts(fqn: str, replicas: dict[Any, _RankedEntries]) -> None:
+def _validate_replica_layouts(fqn: str, replicas: dict[Any, _RankedEntries], *, require_complete: bool) -> None:
     """Check that copies of the same shard describe the same local layout."""
     for entries in replicas.values():
         reference_rank, first, _ = entries[0]
+        # Other replicated mesh axes can contribute additional full sets of HSDP copies.
+        copies = (first.tensor_data or {}).get("hsdp_state_copies", 1)
+        if require_complete and copies > 1 and first.tensor_storage_size() and len(entries) % copies:
+            raise ValueError(f"Checkpoint replica count mismatch: {fqn}, offset={first.index.offset}, "
+                             f"expected a multiple of {copies}, got {len(entries)}")
         for rank, item, _ in entries[1:]:
             if first.tensor_data != item.tensor_data:
                 raise ValueError(f"Checkpoint replica layouts differ: {fqn}, offset={item.index.offset}, "
@@ -212,7 +217,7 @@ def validate_consistency_reports(reports: list[ConsistencyReport], *, require_co
         if entries[0][1].type is WriteItemType.TENSOR:
             _validate_tensor_metadata(fqn, entries)
         replicas = _group_replicas(entries)
-        _validate_replica_layouts(fqn, replicas)
+        _validate_replica_layouts(fqn, replicas, require_complete=require_complete)
         _validate_replica_contents(fqn, replicas)
         if entries[0][1].type is WriteItemType.TENSOR:
             _validate_tensor_chunks(

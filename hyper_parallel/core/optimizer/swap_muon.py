@@ -33,8 +33,7 @@ from hyper_parallel.core.optimizer.muon import (
     _ShardBatch,
     _ShardPipelineBuffers,
 )
-from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster
-from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment
+from hyper_parallel.core.optimizer.sharding_category import ShardAssignment
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
     StateSwapAdapter,
     SwapOptimizer as CoreSwapOptimizer,
@@ -62,30 +61,24 @@ class MuonSwapUnit:
         group_index: Index of the owning parameter group, derived from
             ``schedule_key``.
         kind: ``"no_comm"`` for locally orthonormalized params, ``"hsdp"`` for
-            an HSDP shard/replicate assignment. Derived from ``schedule_key``.
+            a shard assignment. Derived from ``schedule_key``.
         params: Parameters this unit updates, in schedule order.
         slots: Swappable momentum-buffer slots for ``params``.
         schedule_key: Rank-independent group, kind, assignment and sub-batch indices.
-        logical_nbytes: Full logical momentum bytes, independent of local ownership.
+        logical_nbytes: Full logical momentum bytes, independent of gradient availability.
         hsdp_assign: The original assignment for ``"hsdp"`` units, else ``None``.
         post_update_params: Parameters whose post-update callbacks run after this
             unit. Only the final unit of the original Muon update boundary owns
             this tuple, in the original parameter order.
-        flushes_broadcast: Whether this unit commits its assignment's parameter
-            broadcast.  Only the last unit of an assignment sets it, so an
-            assignment split into several NS batches still issues the single
-            flush the bare schedule issues.
-        logical_device: Device shared by the logical parameters before
-            rank-local ownership and gradient filtering.
+        logical_device: Device shared by the logical parameters before gradient filtering.
     """
 
     params: List[torch.nn.Parameter]
     slots: List[SwapSlot]
     schedule_key: Tuple[int, str, int, int]
     logical_nbytes: int
-    hsdp_assign: Optional[HSDPGroupAssignment] = None
+    hsdp_assign: Optional[ShardAssignment] = None
     post_update_params: Tuple[torch.nn.Parameter, ...] = ()
-    flushes_broadcast: bool = False
     logical_device: Optional[torch.device] = None
 
     @property
@@ -193,56 +186,11 @@ class MuonSwapAdapter(StateSwapAdapter):
         to_local = getattr(tensor, "to_local", None)
         return to_local() if callable(to_local) else tensor
 
-    def _scheduled_param_ids(self) -> Optional[set[int]]:
-        """Return parameters whose Muon state remains authoritative on this rank.
-
-        ``None`` means the optimizer has no HSDP schedule and therefore all
-        parameters are local. With HSDP metadata present, no-comm parameters,
-        assignment owners and records without an owner retain local state.
-        """
-        schedule = getattr(self.optimizer, "_hsdp_assignment_batches", None)
-        # ``Muon`` initialises this as an empty dict in non-HSDP runs, so an
-        # empty schedule carries no ownership metadata at all: every parameter
-        # is local and pre-existing momentum state must be kept.
-        if not schedule:
-            return None
-        scheduled: set[int] = set()
-        for group_index, group in enumerate(self.optimizer.param_groups):
-            info = schedule.get(group_index)
-            if info is None:
-                scheduled.update(id(param) for param in group["params"])
-                continue
-            scheduled.update(id(param) for param in info.get("no_comm", []))
-            for batch_group in info.get("batch_groups", []):
-                for assignment in batch_group.get("sub_batches", []):
-                    scheduled.update(id(param) for param in assignment.owned_params)
-                    # Frozen records have no owner and are never broadcast, so
-                    # their pre-existing state is not a checkpoint replica.
-                    scheduled.update(
-                        id(record.param) for record in assignment.all_records
-                        if record.index not in assignment.owner_by_index
-                    )
-        return scheduled
-
-    def _params_with_local_state(self, params: Iterable[Any]) -> Iterable[Any]:
-        """Keep checkpoint-restored momentum only when authoritative locally."""
-        scheduled_ids = self._scheduled_param_ids()
-        if scheduled_ids is None:
-            return params
-        return tuple(param for param in params if id(param) in scheduled_ids)
-
     def initial_slots(self) -> Iterable[SwapSlot]:
         """Discover authoritative local momentum state before the first step."""
-        scheduled_ids = self._scheduled_param_ids()
         slots = []
         for group in self.optimizer.param_groups:
             for param in group["params"]:
-                if scheduled_ids is not None and id(param) not in scheduled_ids:
-                    # State may have been primed on every rank before this
-                    # wrapper was created. Drop replicated non-owner entries
-                    # before the swap runtime publishes any slots.
-                    self.optimizer.state.pop(param, None)
-                    continue
                 state = self.optimizer.state.get(param)
                 if not state:
                     continue
@@ -256,13 +204,11 @@ class MuonSwapAdapter(StateSwapAdapter):
     def prepare_step(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         """Advance steps, register momentum slots and build the unit schedule.
 
-        The unit schedule mirrors ``Muon.step()`` exactly: the no-comm params of
-        every group first, then the flattened HSDP assignment schedule, keeping
-        the per-group-then-per-batch nesting so collective order across ranks is
-        unchanged.
+        Process local batches first, then follow Muon's round-robin shard
+        schedule so all ranks issue collectives in the same order.
 
         Returns:
-            Step context holding the ordered units and the step's broadcaster.
+            Step context holding the ordered units.
 
         Raises:
             ValueError: If extra step arguments are passed.
@@ -275,7 +221,7 @@ class MuonSwapAdapter(StateSwapAdapter):
         units: List[MuonSwapUnit] = []
         num_groups = len(self.optimizer.param_groups)
         for group_index in range(num_groups):
-            no_comm_params = self._no_comm_params(group_index)
+            no_comm_params = self.optimizer._hsdp_grouping[group_index][0]
             no_comm_batches = list(self._iter_unshard_batches(no_comm_params))
             for batch_index, params in enumerate(no_comm_batches):
                 post_update_params = no_comm_params if batch_index == len(no_comm_batches) - 1 else ()
@@ -284,43 +230,12 @@ class MuonSwapAdapter(StateSwapAdapter):
                     post_update_params=post_update_params,
                 ))
 
-        linear_batches = [
-            self._hsdp_linear_batches(group_index) for group_index in range(num_groups)
-        ]
-        max_num_batches = max((len(batches) for batches in linear_batches), default=0)
-        for batch_index in range(max_num_batches):
-            for group_index in range(num_groups):
-                group_batches = linear_batches[group_index]
-                if batch_index >= len(group_batches):
-                    continue
-                units.extend(self._make_hsdp_units(group_index, group_batches[batch_index], batch_index))
+        batch_indices = [0] * num_groups
+        for group_index, assignment in self.optimizer._step_assignments():
+            units.extend(self._make_hsdp_units(group_index, assignment, batch_indices[group_index]))
+            batch_indices[group_index] += 1
 
-        return {
-            "units": units,
-            "broadcaster": AsyncReplicateBroadcaster(self.optimizer),
-        }
-
-    def _no_comm_params(self, group_index: int) -> List[torch.nn.Parameter]:
-        """Return the params of ``group_index`` that need no HSDP collective.
-
-        This reads the same private schedule metadata ``Muon.step()`` reads, and
-        falls back to every parameter in the group when no HSDP assignment
-        metadata was built for it -- the same "no HSDP info means all params are
-        no_comm" rule the bare step applies.
-        """
-        info = getattr(self.optimizer, "_hsdp_assignment_batches", {}).get(group_index)
-        if not info:
-            return list(self.optimizer.unshard_params_by_group.get(group_index, []))
-        return list(info.get("no_comm", []))
-
-    def _hsdp_linear_batches(self, group_index: int) -> List[HSDPGroupAssignment]:
-        """Flatten one group's nested HSDP schedule into a linear batch list."""
-        info = getattr(self.optimizer, "_hsdp_assignment_batches", {}).get(group_index)
-        linear_batches: List[HSDPGroupAssignment] = []
-        if info:
-            for batch_group in info.get("batch_groups", []):
-                linear_batches.extend(batch_group.get("sub_batches", []))
-        return linear_batches
+        return {"units": units}
 
     def _iter_unshard_batches(
             self,
@@ -335,11 +250,10 @@ class MuonSwapAdapter(StateSwapAdapter):
             schedule_key: Tuple[int, str, int, int],
             logical_params: Iterable[torch.nn.Parameter],
             params: Iterable[torch.nn.Parameter],
-            hsdp_assign: Optional[HSDPGroupAssignment] = None,
+            hsdp_assign: Optional[ShardAssignment] = None,
             post_update_params: Iterable[torch.nn.Parameter] = (),
-            flushes_broadcast: bool = False,
     ) -> MuonSwapUnit:
-        """Project a logical unit onto local gradient-bearing owners and slots."""
+        """Project a logical unit onto parameters with gradients and their slots."""
         logical_params = list(logical_params)
         logical_nbytes = sum(
             math.prod(param.shape) * self._runtime_local_tensor(param).element_size()
@@ -351,10 +265,6 @@ class MuonSwapAdapter(StateSwapAdapter):
         post_update_params = tuple(
             param for param in post_update_params if param.grad is not None
         )
-        # HSDP assignments contain every logical parameter, but only the local
-        # owner participates in this rank's momentum update.  Register state
-        # only for parameters that are actually present in this atomic unit;
-        # otherwise a non-owner would retain a device/host slot indefinitely.
         for param in params:
             self._ensure_momentum_state(param)
         return MuonSwapUnit(
@@ -364,60 +274,30 @@ class MuonSwapAdapter(StateSwapAdapter):
             logical_nbytes=logical_nbytes,
             hsdp_assign=hsdp_assign,
             post_update_params=post_update_params,
-            flushes_broadcast=flushes_broadcast,
             logical_device=logical_device,
         )
 
     def _make_hsdp_units(
             self,
             group_index: int,
-            hsdp_assign: HSDPGroupAssignment,
+            hsdp_assign: ShardAssignment,
             assignment_index: int,
     ) -> List[MuonSwapUnit]:
-        """Build the units for one HSDP assignment, in assignment order.
-
-        Sharded assignments stay atomic because the shard executor consumes the
-        entire assignment. For unsharded assignments, every rank derives all
-        owners' NS batches before selecting its own local batch.
-        """
+        """Keep shard collectives atomic and reuse native NS boundaries for local matrices."""
+        params = hsdp_assign.trainable_params
         if hsdp_assign.is_shard:
-            return [
-                self._make_unit(
-                    (group_index, _HSDP, assignment_index, 0),
-                    hsdp_assign.all_params, hsdp_assign.owned_params,
-                    hsdp_assign, post_update_params=hsdp_assign.owned_params,
-                    flushes_broadcast=True,
-                )
-            ]
-        params_by_owner: Dict[Tuple[int, ...], List[torch.nn.Parameter]] = {}
-        for record in hsdp_assign.all_records:
-            owner = hsdp_assign.owner_by_index.get(record.index)
-            # Frozen records remain in all_records but have no assigned owner.
-            # () is a valid owner when there are no replicate dimensions.
-            if owner is None:
-                continue
-            params_by_owner.setdefault(owner, []).append(record.param)
-        batches_by_owner = {
-            owner: list(self._iter_unshard_batches(params_by_owner[owner]))
-            for owner in sorted(params_by_owner)
-        }
-        batch_count = max((len(batches) for batches in batches_by_owner.values()), default=1)
-        local_batches = batches_by_owner.get(hsdp_assign.replicate_group_ranks, [])
-        units = []
-        for index in range(batch_count):
-            logical_params = [
-                param for batches in batches_by_owner.values() if index < len(batches)
-                for param in batches[index]
-            ]
-            local_params = local_batches[index] if index < len(local_batches) else []
-            post_update_params = hsdp_assign.owned_params if index == batch_count - 1 else ()
-            units.append(self._make_unit(
-                (group_index, _HSDP, assignment_index, index),
-                logical_params, local_params, hsdp_assign,
-                post_update_params=post_update_params,
-                flushes_broadcast=index == batch_count - 1,
-            ))
-        return units
+            return [self._make_unit(
+                (group_index, _HSDP, assignment_index, 0),
+                hsdp_assign.all_params, params, hsdp_assign, post_update_params=params,
+            )]
+        batches = list(self._iter_unshard_batches(params)) or [[]]
+        return [
+            self._make_unit(
+                (group_index, _HSDP, assignment_index, index), batch, batch, hsdp_assign,
+                post_update_params=params if index == len(batches) - 1 else (),
+            )
+            for index, batch in enumerate(batches)
+        ]
 
     def _ensure_momentum_state(self, param: torch.nn.Parameter) -> None:
         """Create the host-resident momentum slot for one parameter.
@@ -541,7 +421,6 @@ class MuonSwapAdapter(StateSwapAdapter):
 
         pipeline = _MuonCrossPartitionPipeline(
             self,
-            step_context["broadcaster"],
         )
         try:
             self.runtime.run_delayed_pipeline(
@@ -651,19 +530,17 @@ class MuonSwapAdapter(StateSwapAdapter):
 
         Args:
             batch: Resident update units assigned to this swap partition.
-            step_context: Context holding the step broadcaster.
+            step_context: Current swap step context.
         """
-        broadcaster = step_context["broadcaster"]
         if self.optimizer.overlap_shard_comm:
-            self._run_overlap_batch(batch, broadcaster)
+            self._run_overlap_batch(batch)
             return
         for unit in batch:
-            self._run_unit(unit, broadcaster)
+            self._run_unit(unit)
 
     def _run_overlap_batch(
             self,
             batch: List[MuonSwapUnit],
-            broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
         """Run overlap-eligible units through Muon's native shard pipeline.
 
@@ -679,7 +556,7 @@ class MuonSwapAdapter(StateSwapAdapter):
             if key is not None
         }
         if not pipeline_local_keys:
-            self._run_units(batch, broadcaster)
+            self._run_units(batch)
             return
 
         remaining, local_batches = self._extract_local_overlap_batches(
@@ -687,7 +564,7 @@ class MuonSwapAdapter(StateSwapAdapter):
         )
         runs = self._build_overlap_runs(remaining)
         shard_runs, quotas = self._plan_local_overlap(runs, local_batches)
-        self._execute_overlap_runs(runs, shard_runs, local_batches, quotas, broadcaster)
+        self._execute_overlap_runs(runs, shard_runs, local_batches, quotas)
         self._drain_local_batches(local_batches)
 
     def _extract_local_overlap_batches(
@@ -750,19 +627,18 @@ class MuonSwapAdapter(StateSwapAdapter):
             shard_runs: Dict[int, Any],
             local_batches: Dict[Any, Any],
             quotas: Dict[Any, Any],
-            broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
         """Execute serial runs and native Muon shard pipeline runs in order."""
         for run_index, (key, units) in enumerate(runs):
             if key is None:
-                self._run_units(units, broadcaster)
+                self._run_units(units)
                 continue
             planned_batches = shard_runs.get(run_index)
             if planned_batches is None:
                 planned_batches = self._iter_shard_batches(units)
             shard_batches = iter(planned_batches)
             self.optimizer._process_shard_pipeline(
-                shard_batches, key[0], broadcaster, local_batches, quotas,
+                shard_batches, key[0], local_batches, quotas,
             )
 
     def _iter_shard_batches(self, units: Iterable[MuonSwapUnit]) -> Iterator[_ShardBatch]:
@@ -770,7 +646,7 @@ class MuonSwapAdapter(StateSwapAdapter):
 
         ``unit.params`` is the local projection whose active momentum state is
         resident in this swap batch.  Muon's shard collectives, however, are
-        defined over the complete owner assignment, including parameters whose
+        defined over the complete shard assignment, including parameters whose
         gradient is absent on this step.  Keep those two concerns separate so
         batch boundaries and collective payloads stay identical to native Muon.
         """
@@ -780,17 +656,12 @@ class MuonSwapAdapter(StateSwapAdapter):
                 raise RuntimeError("Muon swap shard pipeline unit is missing its group assignment.")
             shard_size = dist.get_world_size(assignment.shard_pgs[0])
             batches = self.optimizer._split_into_memory_safe_batches(
-                assignment.owned_params,
+                assignment.trainable_params,
                 shard_size,
                 shard_size,
             )
-            for batch_index, params in enumerate(batches):
-                yield _ShardBatch(
-                    unit.group_index,
-                    assignment,
-                    params,
-                    batch_index == len(batches) - 1,
-                )
+            for params in batches:
+                yield _ShardBatch(unit.group_index, assignment, params)
 
     def _drain_local_batches(self, local_batches: Dict[Any, Any]) -> None:
         """Run local work left after the shard communication windows."""
@@ -801,11 +672,10 @@ class MuonSwapAdapter(StateSwapAdapter):
     def _run_units(
             self,
             units: Iterable[MuonSwapUnit],
-            broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
         """Run units through the serial swap path in schedule order."""
         for unit in units:
-            self._run_unit(unit, broadcaster)
+            self._run_unit(unit)
 
     def _shard_pipeline_key(self, unit: MuonSwapUnit) -> Any:
         """Return Muon's overlap key for one sharded swap unit."""
@@ -821,7 +691,7 @@ class MuonSwapAdapter(StateSwapAdapter):
         """Return the matching shard run for independent local work."""
         if unit.kind == _HSDP:
             assignment = unit.hsdp_assign
-            if assignment is None or assignment.is_shard or assignment.is_replicated:
+            if assignment is None or assignment.is_shard:
                 return None
         elif unit.kind != _NO_COMM:
             return None
@@ -831,7 +701,7 @@ class MuonSwapAdapter(StateSwapAdapter):
         local_key = unit.group_index, unit.logical_device
         return local_key if local_key in pipeline_local_keys else None
 
-    def _run_unit(self, unit: MuonSwapUnit, broadcaster: AsyncReplicateBroadcaster) -> None:
+    def _run_unit(self, unit: MuonSwapUnit) -> None:
         """Run one atomic update unit with the matching Muon method."""
         kind = unit.kind
         if kind not in (_NO_COMM, _HSDP):
@@ -853,10 +723,6 @@ class MuonSwapAdapter(StateSwapAdapter):
                 self._apply_unshard_update(group, ns_inputs)
         if self.optimizer.post_update_fn is not None and unit.post_update_params:
             self.optimizer._run_post_update_fn(group, unit.post_update_params)
-        # Flush at the global assignment boundary, after owner callbacks, even
-        # when this rank has no local updates in the last logical unit.
-        if unit.flushes_broadcast:
-            broadcaster.flush_group(unit.hsdp_assign)
 
     def _apply_unshard_update(
             self,
@@ -870,14 +736,6 @@ class MuonSwapAdapter(StateSwapAdapter):
         # batches; a unit's params are already one such batch, so the split is a
         # single group and the boundary cannot drift.
         self.optimizer._process_unshard_params(group, ns_inputs)
-
-    def finish_step(self, step_context: Any) -> None:
-        """Wait for every parameter broadcast issued during this step.
-
-        Args:
-            step_context: Context holding the step broadcaster.
-        """
-        step_context["broadcaster"].wait_all()
 
 
 class _MuonCrossPartitionPipeline:
@@ -893,12 +751,10 @@ class _MuonCrossPartitionPipeline:
     def __init__(
             self,
             adapter: MuonSwapAdapter,
-            broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
         """Bind the adapter and initialize an empty native pipeline."""
         self.adapter = adapter
         self.optimizer = adapter.optimizer
-        self.broadcaster = broadcaster
         self._remaining: Dict[int, int] = {}
         self._fed = set()
         self._reported = set()
@@ -928,7 +784,7 @@ class _MuonCrossPartitionPipeline:
             for operation, key, unit, shard_batch in operations:
                 if operation == "serial":
                     self._flush_segment()
-                    self.adapter._run_unit(unit, self.broadcaster)
+                    self.adapter._run_unit(unit)
                     self._complete_operation(batch_index)
                     continue
                 if self._active_key is not None and key != self._active_key:
@@ -1023,7 +879,7 @@ class _MuonCrossPartitionPipeline:
             )
 
         if self._pending is not None:
-            self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
+            self.optimizer._apply_pipeline_batch(self._pending)
 
         with torch.profiler.record_function("muon.pipeline.broadcast"):
             packed = self.optimizer._pack_shard_updates(
@@ -1041,7 +897,7 @@ class _MuonCrossPartitionPipeline:
         """Finish the current key, retaining Muon's serial single-batch behavior."""
         if self._candidate is not None:
             owner, _, unit, _ = self._candidate
-            self.adapter._run_unit(unit, self.broadcaster)
+            self.adapter._run_unit(unit)
             self._complete_operation(owner)
             self._candidate = None
             self._active_key = None
@@ -1051,7 +907,7 @@ class _MuonCrossPartitionPipeline:
             return
 
         self._compute_active()
-        self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
+        self.optimizer._apply_pipeline_batch(self._pending)
         self._active_key = None
         self._active_batch = None
         self._active_inputs = None

@@ -14,6 +14,7 @@
 # ============================================================================
 """Checkpoint metadata structures for distributed checkpoint save and load."""
 from dataclasses import dataclass, field
+from math import prod
 from typing import Any, Optional, Union
 
 
@@ -56,6 +57,37 @@ class ChunkStorageMetadata:
     """
     offsets: tuple
     sizes: tuple
+
+
+@dataclass(frozen=True)
+class FlatChunkInfo:
+    """Local rectangles and the HSDP axis used to place copies of each rectangle.
+
+    The replica axis and effective dedup size describe the current layout only.
+    They are not part of the persisted tensor metadata.
+    """
+
+    chunks: tuple[ChunkStorageMetadata, ...]
+    global_shape: tuple[int, ...]
+    replica_axis_size: int = 1
+    dedup_size: int = 1
+
+    @property
+    def replica_count(self) -> int:
+        """Return the number of HSDP groups holding the same optimizer interval."""
+        if self.dedup_size <= 0 or self.replica_axis_size <= 0 or self.replica_axis_size % self.dedup_size:
+            raise ValueError(f"Invalid replica axis size {self.replica_axis_size} for dedup_size={self.dedup_size}")
+        return self.replica_axis_size // self.dedup_size
+
+    def view(self, tensor: Any, offset: tuple) -> Any:
+        """Locate a rectangle by global offset independent of disk index order."""
+        start = 0
+        for chunk in self.chunks:
+            length = prod(chunk.sizes)
+            if chunk.offsets == offset:
+                return tensor.view(-1).narrow(0, start, length).view(chunk.sizes)
+            start += length
+        raise ValueError(f"No local chunk at global offset {offset}")
 
 
 @dataclass(frozen=True)

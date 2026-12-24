@@ -27,6 +27,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
     ChunkInfo,
     ChunkStorageMetadata,
+    FlatChunkInfo,
 )
 from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardSavePlanner
 from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
@@ -155,6 +156,30 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         self.assertIs(momentum._sharding_spec, layout)
         self.assertEqual(getattr(momentum, CHUNK_INFO).global_shape, (4, 4))
 
+    def test_replica_state_keeps_its_own_chunks_alongside_dense_state(self) -> None:
+        """Matching local shapes must not cause graph annotation to overwrite the Flat projection."""
+        model = nn.Linear(4, 3)
+        layout = SimpleNamespace(placements=(Shard(0),))
+        model.bias._sharding_spec = layout
+        chunk = ChunkStorageMetadata((3,), (3,))
+        setattr(model.bias, CHUNK_INFO, ChunkInfo(chunk, (6,)))
+        callback = self._callback(model, {model.bias: layout})
+        flat = torch.ones(3)
+        projection = FlatChunkInfo((chunk,), (6,))
+        setattr(flat, CHUNK_INFO, projection)
+        dense = torch.zeros(3)
+        payload = {
+            "replica": {"_hp_replica_state": {"version": 1}, "state": {"bias": {"exp_avg": flat}}},
+            "dense": {"state": {"bias": {"exp_avg": dense}}},
+        }
+
+        annotate_optimizer_state_dict(callback.trainer, payload)
+
+        self.assertIs(getattr(flat, CHUNK_INFO), projection)
+        self.assertFalse(hasattr(flat, "_sharding_spec"))
+        self.assertIs(getattr(dense, CHUNK_INFO), getattr(model.bias, CHUNK_INFO))
+        self.assertIs(dense._sharding_spec, layout)
+
     def test_flattened_optimizer_state_is_annotated(self) -> None:
         """Flattened ``state.<FQN>.<slot>`` keys resolve without a full scan."""
         model = nn.Linear(4, 4)
@@ -237,7 +262,7 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         parameter._sharding_spec = layout
         chunk = ChunkInfo(ChunkStorageMetadata(offsets=(9, 0), sizes=(1, 3)), (10, 3), dim0_padding=(5, 8))
         setattr(parameter, CHUNK_INFO, chunk)
-        main = nn.Parameter(parameter.detach().float())
+        main = nn.Parameter(torch.detach(parameter).float())
         payload = {"_mixed_precision_optimizer": {"fp32_from_fp16_params": {"weight": main}}}
         callback = self._callback(model, {parameter: layout})
 

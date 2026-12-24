@@ -16,6 +16,7 @@
 # pylint: disable=wrong-import-position
 import importlib
 import pickle
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ import torch
 
 
 import hyper_parallel.core.distributed_checkpoint.standard_planner as planner_mod
+from hyper_parallel.core.distributed_checkpoint import load, save
 
 importlib.reload(planner_mod)
 
@@ -32,6 +34,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
     ChunkInfo,
     ChunkStorageMetadata,
+    FlatChunkInfo,
     Metadata,
     MetadataIndex,
     TensorProperties,
@@ -79,6 +82,22 @@ class TestStandardPlanner(unittest.TestCase):
         self.assertEqual(report.rank, 1)
         self.assertIn("fqn=weight", report.error)
         self.assertIn("Local tensor shape differs from chunk", report.error)
+
+    def test_flat_save_rejects_ambiguous_or_incomplete_storage(self) -> None:
+        """Identical chunk offsets alias the same view even if the storage length matches."""
+        chunk = ChunkStorageMetadata((1, 0), (1, 3))
+        for chunks, length, error in (
+            ((chunk, chunk), 6, "Duplicate local flat chunk offset"),
+            ((chunk,), 2, "Invalid flat storage length"),
+            ((chunk,), 4, "Invalid flat storage length"),
+        ):
+            with self.subTest(length=length):
+                moment = torch.zeros(length)
+                setattr(moment, CHUNK_INFO, FlatChunkInfo(chunks, (2, 3)))
+                planner = StandardSavePlanner()
+                planner.configure_planner({"exp_avg": moment})
+                with self.assertRaisesRegex(ValueError, f"{error} for exp_avg"):
+                    planner.build_local_plan()
 
     @staticmethod
     def _ragged_tensor(local, local_units=(1, 3)):
@@ -269,6 +288,59 @@ class TestStandardPlanner(unittest.TestCase):
                 self.assertEqual(len(items), 1)
                 self.assertEqual(items[0].storage_offsets, (2, 0))
                 self.assertEqual(items[0].lengths, (2, 3))
+
+    def test_legacy_optimizer_restores_dense_moment_into_flat_shard(self) -> None:
+        """A legacy checkpoint without initialization flags restores the owned range across rows."""
+        dense = torch.arange(15, dtype=torch.float32).reshape(3, 5)
+        local = torch.full((8,), -1.0)
+        chunks = (ChunkStorageMetadata((1, 2), (1, 3)), ChunkStorageMetadata((2, 0), (1, 5)))
+        setattr(local, CHUNK_INFO, FlatChunkInfo(chunks, (3, 5)))
+        target = {
+            "_hp_replica_state": {"version": 1, "initialized": {"weight": False}},
+            "state": {"weight": {"exp_avg": local, "step": torch.tensor(0)}},
+        }
+        legacy = {"state": {"weight": {"exp_avg": dense, "step": torch.tensor(17)}}}
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("torch.distributed.barrier"),
+        ):
+            save({"optimizer": legacy}, checkpoint_id=folder, no_dist=True)
+            load({"optimizer": target}, checkpoint_id=folder, no_dist=True)
+
+        self.assertEqual(target["_hp_replica_state"], {})
+        self.assertEqual(target["state"]["weight"]["step"].item(), 17)
+        torch.testing.assert_close(local, dense.flatten()[7:], rtol=0, atol=0)
+
+    def test_replica_load_requires_step_even_for_legacy_checkpoints(self) -> None:
+        """A missing step must not silently reset the optimizer's bias correction."""
+        nested = {"optimizer": {"_hp_replica_state": {"version": 1}, "state.weight.step": torch.tensor(0)}}
+        flat = {"optimizer._hp_replica_state.version": 1, "optimizer.state.weight.step": torch.tensor(0)}
+        for flatten, state in ((True, nested), (False, flat)):
+            with self.subTest(flatten=flatten):
+                planner = StandardLoadPlanner()
+                planner.configure_planner(state, Metadata({}), flatten_state_dict=flatten)
+                with self.assertRaisesRegex(RuntimeError, r"Missing key.*optimizer\.state\.weight\.step"):
+                    planner.build_local_plan()
+
+    def test_versioned_checkpoint_requires_initialization_flags(self) -> None:
+        """A broken manifest must not be mistaken for a legacy checkpoint without a manifest."""
+        manifest = {"version": 1, "initialized": {"weight": False}}
+        metadata = Metadata({"optimizer._hp_replica_state.version": BytesStorageMetadata()})
+        planner = StandardLoadPlanner()
+        planner.configure_planner({"optimizer": {"_hp_replica_state": manifest}}, metadata)
+        with self.assertRaisesRegex(RuntimeError, r"Missing key.*_hp_replica_state\.initialized\.weight"):
+            planner.build_local_plan()
+
+    def test_replica_load_rejects_partial_optimizer_restore(self) -> None:
+        """Partial load must fail before the planner mutates the initialization flags."""
+        manifest = {"version": 1, "initialized": {"weight": False}}
+        planner = StandardLoadPlanner(allow_partial_load=True)
+        with self.assertRaisesRegex(ValueError, "requires complete optimizer state"):
+            planner.configure_planner({"optimizer": {"_hp_replica_state": manifest}}, Metadata({}))
+        self.assertEqual(manifest, {"version": 1, "initialized": {"weight": False}})
 
     def test_default_missing_key_policy_preserves_partial_and_optional_fields(self):
         """Keep the core planner's partial-load option and optional optimizer fields."""

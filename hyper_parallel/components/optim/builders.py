@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 class AdamW:
     """Build a core AdamW optimizer from YAML configuration."""
 
+    supports_replica_dedup = True
+
     def __init__(
             self,
             adamw_config: dict,
@@ -115,6 +117,7 @@ class AdamW:
 class Muon:
     """Build a mixed Muon and AdamW optimizer from YAML configuration."""
 
+    supports_replica_dedup = True
     _DEFAULT_ADAMW_NAME_KEYWORDS = _DEFAULT_ADAMW_NAME_KEYWORDS
 
     def __init__(

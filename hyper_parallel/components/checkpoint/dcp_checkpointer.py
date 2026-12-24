@@ -32,7 +32,8 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel import SkipDTensorDispatch
-from hyper_parallel.components.optim.mixed_precision_optimizer import MixedPrecisionOptimizer
+from hyper_parallel.core.optimizer import ShardedOptimizer
+from hyper_parallel.core.optimizer.optimizer import MixedPrecisionOptimizer
 from hyper_parallel.models.build_options import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -299,6 +300,9 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         Whether every leaf with trainable parameters carries per-parameter state.
         Empty or fully frozen leaves need no state allocation and are ignored.
     """
+    if isinstance(optimizer, ShardedOptimizer) or isinstance(getattr(optimizer, "dense", None), ShardedOptimizer):
+        # Owner-local templates allocate only requested slots without a priming step.
+        return True
     leaf_optimizers = _leaf_optimizers(optimizer)
     if all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers):
         return True

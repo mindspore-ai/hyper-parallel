@@ -32,7 +32,6 @@ from hyper_parallel.high_availability.recovery_session import MetadataMirrorErro
 from hyper_parallel.high_availability.recovery_state import ModelOptimizerState, TrainState
 from hyper_parallel.high_availability.replica_transport import DeviceMetadataBank
 from hyper_parallel.core.optimizer.adamw import AdamW
-from hyper_parallel.core.optimizer.muon import Muon
 from tests.ut.high_availability.test_recovery_state import StatefulValue
 
 
@@ -775,38 +774,6 @@ class TestGroupRegistry(unittest.TestCase):
         self.assertFalse(is_recovery_enabled())
         self.assertFalse(is_recovery_reboot())
         self.assertFalse(is_recovery_bootstrapping())
-
-    def test_muon_subgroups_rebuild_without_reboot_world_rendezvous(self):
-        """Feature: Local Muon subgroup construction.
-
-        Description: Build and rebuild optimizer subgroups using the recorded parent-group order.
-        Expectation: Reuse local subgroup handles without collecting all world ranks.
-        """
-        registry = GroupRegistry()
-        registry.reboot = True
-        with patch("hyper_parallel.high_availability.group_registry.dist") as distributed, \
-                patch("hyper_parallel.core.optimizer.optimizer.dist", distributed):
-            distributed.get_backend.return_value = "hccl"
-            distributed.get_world_size.return_value = 8
-            distributed.group.WORLD = SimpleNamespace(bound_device_id=None)
-            distributed.get_rank.return_value = 0
-            distributed.new_group.side_effect = lambda **kwargs: object()
-            with registry:
-                parent = distributed.new_group(ranks=[0, 2, 4, 6], backend="hccl")
-                distributed.new_group(ranks=[1, 3, 5, 7], backend="hccl")
-                distributed.get_process_group_ranks.return_value = [0, 2, 4, 6]
-                optimizer = object.__new__(Muon)
-                optimizer._split_sub_pg_cache = {}
-                subgroup = optimizer._get_or_create_sub_pg(parent, 2)
-                self.assertIs(optimizer._get_or_create_sub_pg(parent, 2), subgroup)
-            self.assertIs(optimizer._get_or_create_sub_pg(parent, 2), subgroup)
-            self.assertEqual([descriptor.ranks for descriptor in registry.groups[2:]],
-                             [(0, 2), (4, 6), (1, 3), (5, 7)])
-            distributed.all_gather_into_tensor.assert_not_called()
-            registry.rebuild()
-            calls = distributed.reinit_process_group.call_args_list
-            self.assertEqual(len(calls), 3)
-            self.assertIs(calls[-1].kwargs["group"], subgroup)
 
     def test_member_groups_reinitialized_in_creation_order(self):
         """Feature: Ordered member-group reconstruction.

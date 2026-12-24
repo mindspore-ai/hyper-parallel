@@ -45,6 +45,7 @@ class TestDryRunPatchHelpers(unittest.TestCase):
         )
 
     def test_scalar_patches_force_single_process_duties(self):
+        """The simulated rank owns the index cache and gathers only its own object."""
         self.assertTrue(
             runtime_patches._dry_run_is_index_cache_owner(3))  # pylint: disable=protected-access
         marker = object()
@@ -52,8 +53,14 @@ class TestDryRunPatchHelpers(unittest.TestCase):
             runtime_patches._dry_run_all_gather_object(marker, 8, True),  # pylint: disable=protected-access
             [marker],
         )
-        self.assertIsNone(
-            runtime_patches._dry_run_auto_deduce_replica_count(object()))  # pylint: disable=protected-access
+
+
+class _PatchModule(types.ModuleType):
+    """Declare the dynamic attributes used to check alias replacement and restoration."""
+
+    __name__: str
+    target: object
+    alias: object
 
 
 class TestPatcher(unittest.TestCase):
@@ -67,9 +74,9 @@ class TestPatcher(unittest.TestCase):
         def replacement():
             return "replacement"
 
-        module_a = types.ModuleType("hyper_parallel._patcher_test_a")
+        module_a = _PatchModule("hyper_parallel._patcher_test_a")
         module_a.target = original
-        module_b = types.ModuleType("hyper_parallel._patcher_test_b")
+        module_b = _PatchModule("hyper_parallel._patcher_test_b")
         module_b.alias = original
         modules = {
             module_a.__name__: module_a,
@@ -94,10 +101,10 @@ class TestPatcher(unittest.TestCase):
         def replacement():
             return "replacement"
 
-        module_a = types.ModuleType("hyper_parallel._patcher_late_a")
+        module_a = _PatchModule("hyper_parallel._patcher_late_a")
         module_a.target = original
-        module_b = types.ModuleType("hyper_parallel._patcher_late_b")
-        late = types.ModuleType("hyper_parallel._patcher_late_c")
+        module_b = _PatchModule("hyper_parallel._patcher_late_b")
+        late = _PatchModule("hyper_parallel._patcher_late_c")
         modules = {
             module_a.__name__: module_a,
             module_b.__name__: module_b,

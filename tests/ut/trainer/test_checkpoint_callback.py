@@ -42,11 +42,9 @@ from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
-from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment, ParamRecord, build_owner_by_size
 from hyper_parallel.data.text.build_tokenizer import AutoTokenizer
 from hyper_parallel.trainer.callbacks.checkpoint_callback import (
     CheckpointerCallback,
-    _cleanup_muon_checkpoint_state,
 )
 from hyper_parallel.high_availability.group_registry import GroupRegistry
 from hyper_parallel.trainer.state import TrainerState
@@ -1177,22 +1175,13 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
 
 
 def _replica_muon(optimizer_type=Muon):
-    """Provide one authoritative and one checkpoint-only momentum copy."""
+    """Provide two locally owned momentum buffers."""
     owner = torch.nn.Parameter(torch.ones(2, 2))
     replica = torch.nn.Parameter(torch.ones(2, 2))
     optimizer = optimizer_type([owner, replica])
-    records = [ParamRecord(0, owner), ParamRecord(1, replica)]
-    assignment = HSDPGroupAssignment(
-        owned_records=records[:1], all_records=records,
-        owner_by_index={0: (0,), 1: (1,)},
-        replicate_group_ranks=(0,), replicate_sizes=(2,),
-    )
-    optimizer._hsdp_assignment_batches = {
-        0: {"batch_groups": [{"sub_batches": [assignment]}]},
-    }
     optimizer.state[owner]["momentum_buffer"] = torch.ones_like(owner)
     optimizer.state[replica]["momentum_buffer"] = torch.full_like(replica, 2)
-    return optimizer, owner, replica, assignment
+    return optimizer, owner, replica
 
 
 def _callback(optimizer):
@@ -1207,17 +1196,20 @@ def _callback(optimizer):
 
 
 class TestMuonCheckpointState(unittest.TestCase):
-    """Snapshotting separates writer state from live Muon replica cleanup."""
+    """Snapshotting preserves both live Muon momentum buffers."""
 
-    def test_save_releases_copies_after_snapshotting_without_waiting(self) -> None:
-        """A staged payload survives cleanup and subsequent owner updates."""
+    def test_save_preserves_local_state_without_waiting(self) -> None:
+        """Feature: Local Muon state lifetime.
+        Description: Save synchronously and asynchronously, then mutate live momentum.
+        Expectation: A staged payload survives cleanup and subsequent owner updates.
+        """
         for save_async in (False, True):
             with self.subTest(save_async=save_async):
-                self._check_snapshot_cleanup(save_async)
+                self._check_snapshot_state(save_async)
 
-    def _check_snapshot_cleanup(self, save_async: bool) -> None:
+    def _check_snapshot_state(self, save_async: bool) -> None:
         """Give each save mode its own writer state and callbacks."""
-        optimizer, owner, replica, _ = _replica_muon()
+        optimizer, owner, replica = _replica_muon()
         callback = _callback(optimizer)
         callback._is_async = save_async
         staged, payload_ref = [], []
@@ -1233,7 +1225,7 @@ class TestMuonCheckpointState(unittest.TestCase):
         momentum = optimizer.state[owner]["momentum_buffer"]
         callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIsNone(payload_ref[0]())
-        self.assertNotIn(replica, optimizer.state)
+        self.assertIn(replica, optimizer.state)
         self.assertIs(optimizer.state[owner]["momentum_buffer"], momentum)
         callback.checkpointer.maybe_wait_for_async_save.assert_not_called()
         momentum.add_(10)
@@ -1245,22 +1237,25 @@ class TestMuonCheckpointState(unittest.TestCase):
 
     def test_failed_save_keeps_live_replica_state(self) -> None:
         """No successful snapshot handoff occurs when save raises."""
-        optimizer, _, replica, _ = _replica_muon()
+        optimizer, _, replica = _replica_muon()
         callback = _callback(optimizer)
         callback.checkpointer.save.side_effect = OSError("save failed")
         with self.assertRaisesRegex(OSError, "save failed"):
             callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIn(replica, optimizer.state)
 
-    def test_restore_cleans_after_apply_and_uses_external_dense_target(self) -> None:
-        """All restore consumers finish before ordinary or external dense cleanup."""
+    def test_restore_preserves_local_state_and_uses_external_dense_target(self) -> None:
+        """Feature: Local Muon state lifetime.
+        Description: Load with and without an external state provider.
+        Expectation: All restore consumers see the same local buffers.
+        """
         for external_state in (False, True):
             with self.subTest(external_state=external_state):
-                self._check_restore_cleanup(external_state)
+                self._check_restore_state(external_state)
 
-    def _check_restore_cleanup(self, external_state: bool) -> None:
+    def _check_restore_state(self, external_state: bool) -> None:
         """Give each restore mode its own optimizer and consumers."""
-        optimizer, owner, replica, _ = _replica_muon()
+        optimizer, owner, replica = _replica_muon()
         outer = SimpleNamespace(chained_optimizers=[optimizer]) if external_state else optimizer
         callback = _callback(outer)
         callback._resolve_restore_path = lambda: "ckpt"
@@ -1272,63 +1267,20 @@ class TestMuonCheckpointState(unittest.TestCase):
         with patch(f"{_CALLBACK_MODULE}.empty_cache"):
             callback._load_checkpoint()
         self.assertIn(owner, optimizer.state)
-        self.assertNotIn(replica, optimizer.state)
+        self.assertIn(replica, optimizer.state)
 
-    def test_external_save_cleans_the_actual_dense_target(self) -> None:
-        """An opaque host coordinator exposes its ordinary dense Muon explicitly."""
-        optimizer, owner, replica, _ = _replica_muon()
+    def test_external_save_preserves_the_actual_dense_target(self) -> None:
+        """Feature: Local Muon state lifetime.
+        Description: Save through an external state provider.
+        Expectation: An opaque host coordinator exposes its ordinary dense Muon explicitly.
+        """
+        optimizer, owner, replica = _replica_muon()
         callback = _callback(SimpleNamespace(state_dict=optimizer.state_dict, chained_optimizers=[optimizer]))
         external = _FakeExternalState()
         callback.trainer.model._hp_external_state = external
         callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIn(owner, optimizer.state)
-        self.assertNotIn(replica, optimizer.state)
-
-    def test_frozen_parameter_without_an_owner_keeps_restored_momentum(self) -> None:
-        """An absent assignment is not evidence that a frozen state is a replica."""
-        optimizer, frozen, replica, assignment = _replica_muon()
-        frozen.requires_grad_(False)
-        assignment.owner_by_index = build_owner_by_size(assignment.all_records, assignment.replicate_sizes)
-        assignment.replicate_group_ranks = (1,)
-        self.assertNotIn(0, assignment.owner_by_index)
-        self.assertFalse(assignment.is_owned(assignment.all_records[1]))
-        momentum = optimizer.state[frozen]["momentum_buffer"]
-        _cleanup_muon_checkpoint_state(optimizer)
-        self.assertIs(optimizer.state[frozen]["momentum_buffer"], momentum)
-        self.assertNotIn(replica, optimizer.state)
-
-    def test_subclasses_and_unknown_wrappers_keep_their_lifecycle(self) -> None:
-        """Only exact native Muon leaves are cleaned by this helper."""
-        class ExtendedMuon(Muon):
-            """Custom state lifetimes are outside ordinary Muon cleanup."""
-
-        for optimizer_type in (Muon, ExtendedMuon):
-            optimizer, _, replica, _ = _replica_muon(optimizer_type)
-            target = SimpleNamespace(optimizer=optimizer) if optimizer_type is Muon else optimizer
-            _cleanup_muon_checkpoint_state(target)
-            self.assertIn(replica, optimizer.state)
-
-    def test_mixed_precision_chain_preserves_owner_and_adam_state(self) -> None:
-        """Reuse existing wrapper traversal without touching Adam or owner values."""
-        optimizer, owner, replica, _ = _replica_muon()
-        model = torch.nn.Module()
-        model.register_parameter("owner", owner)
-        model.register_parameter("replica", replica)
-        bias = torch.nn.Parameter(torch.ones(1))
-        model.register_parameter("bias", bias)
-        adam = torch.optim.AdamW([bias])
-        adam.state[bias]["exp_avg"] = torch.ones(1)
-        momentum = optimizer.state[owner]["momentum_buffer"]
-        exp_avg = adam.state[bias]["exp_avg"]
-        chain = ChainedOptimizer(model, {"muon": optimizer, "adamw": adam})
-        assignments = optimizer._hsdp_assignment_batches
-        wrapped = Float16OptimizerWithFloat16Params(chain, model)
-        optimizer._hsdp_assignment_batches = assignments
-        _cleanup_muon_checkpoint_state(wrapped)
-        self.assertIs(optimizer.state[owner]["momentum_buffer"], momentum)
-        self.assertNotIn(replica, optimizer.state)
-        self.assertIs(adam.state[bias]["exp_avg"], exp_avg)
-
+        self.assertIn(replica, optimizer.state)
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,7 +79,7 @@ class ReplicaTopology:
             if len(complete) < 2:
                 raise ValueError(f"rank {rank} has no complete device replica for model and optimizer state; "
                                  f"worker recovery cannot be enabled (model replicas={peers}). "
-                                 "Check Muon hsdp_replica_count and its actual state-owner assignments.")
+                                 "Check model shard layouts and optimizer state ownership.")
             groups.add(complete)
         if len({len(group) for group in groups}) != 1:
             raise ValueError("MindIO recovery requires uniform replica counts across these device domains")
@@ -101,21 +101,14 @@ class ReplicaTopology:
         candidates = model_replica_candidates(state, rank, world)
         if len(candidates) < 2:
             raise ValueError(f"rank {rank} has no equivalent device replica; worker recovery cannot be enabled")
-        ownership = {peer: state.replica_ownership(peer) for peer in candidates}
-        if ownership.get(rank) != state.optimizer_ownership:
-            raise ValueError("local Muon owner inference differs from its actual optimizer assignment")
-        members = tuple(peer for peer in candidates if ownership[peer] == state.optimizer_ownership)
-        if len(members) < 2:
-            raise ValueError(f"rank {rank} has no complete device replica for model and optimizer state; "
-                             "check Muon hsdp_replica_count and its actual state-owner assignments")
         if not reboot:
             own = {"candidates": candidates, "schema": state.schema,
                    "optimizer_ownership": state.optimizer_ownership}
             profiles = [None] * world
             dist.all_gather_object(profiles, own)
-            if cls.from_profiles(profiles).members(rank) != members:
+            if cls.from_profiles(profiles).members(rank) != candidates:
                 raise ValueError("derived optimizer replicas disagree with original workers")
-        return cls((members,))
+        return cls((candidates,))
 
     def members(self, rank: int) -> tuple[int, ...]:
         """Return the complete equivalent device-replica domain for this rank."""

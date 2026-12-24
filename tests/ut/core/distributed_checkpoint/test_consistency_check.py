@@ -28,7 +28,7 @@ from hyper_parallel.core.distributed_checkpoint.consistency_check import (
     ConsistencyReport, validate_consistency_reports,
 )
 from hyper_parallel.core.distributed_checkpoint.metadata import (
-    CHUNK_INFO, ChunkInfo, ChunkStorageMetadata, Metadata, TensorProperties, TensorStorageMetadata,
+    CHUNK_INFO, ChunkInfo, ChunkStorageMetadata, FlatChunkInfo, Metadata, TensorProperties, TensorStorageMetadata,
 )
 from hyper_parallel.core.distributed_checkpoint import standard_planner as planner_module
 
@@ -54,6 +54,21 @@ class TestCheckpointConsistency(unittest.TestCase):
         enum_patch = patch.object(api, "FileType", staging.FileType)
         enum_patch.start()
         self.addCleanup(enum_patch.stop)
+
+    def test_optimizer_copies_follow_effective_dedup_size(self) -> None:
+        """Check HSDP copies independently of additional replica axes and disk chunk coverage."""
+        value = torch.ones(3)
+        chunks = (ChunkStorageMetadata((0,), (3,)),)
+        setattr(value, CHUNK_INFO, FlatChunkInfo(chunks, (3,), replica_axis_size=8, dedup_size=4))
+        staged = build_staged_state_dict({"optimizer.moment": value})
+        reports = [_report(staged, rank) for rank in range(4)]
+        validate_consistency_reports(reports[:2])
+        validate_consistency_reports(reports)
+        validate_consistency_reports(reports[:1], require_complete=False)
+        with self.assertRaisesRegex(ValueError, "replica count mismatch.*optimizer.moment.*multiple of 2"):
+            validate_consistency_reports(reports[:1])
+        with self.assertRaisesRegex(ValueError, "dedup_size=3"):
+            _ = FlatChunkInfo(chunks, (3,), replica_axis_size=8, dedup_size=3).replica_count
 
     def test_replicas_compare_each_weight_moment_and_counter_independently(self):
         """Reject divergence in each replicated weight, moment, and step independently."""
