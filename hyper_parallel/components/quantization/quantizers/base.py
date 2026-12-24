@@ -49,9 +49,11 @@ def empty_parameter(
     """
     names = tensor_type.fsdp_payload_names
     shapes = tensor_type.physical_shapes(tuple(source.shape))
-    buffers = [torch.ones(shape, dtype=data_dtype if index % 2 == 0 else scale_dtype, device=source.device)
-               for index, shape in enumerate(shapes)]
-    payloads = dict(zip(names, buffers))
+    payloads = {}
+    for index, (name, shape) in enumerate(zip(names, shapes)):
+        # Avoid FP8 fill kernels on empty shards while retaining the unit scale for HiFloat8.
+        allocate = source.new_empty if 0 in shape else source.new_ones
+        payloads[name] = allocate(shape, dtype=data_dtype if index % 2 == 0 else scale_dtype)
     if len(names) == 2:
         payloads.update(col_data=payloads["row_data"], col_scale=payloads["row_scale"])
     return tensor_type(source.shape, source.dtype, quantizer=quantizer, **payloads)

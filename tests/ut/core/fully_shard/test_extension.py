@@ -119,6 +119,27 @@ class TestFSDPExtension(unittest.TestCase):
                 self.assertIsNone(param._extension_gather_metadata)
                 param.to_unsharded.assert_called_once()
 
+    def test_single_rank_uses_current_extension_buffer(self) -> None:
+        """Feature: Single-rank extension unshard.
+
+        Description: Release the previous buffer and change payload size across phases.
+        Expectation: Each unshard uses the current pre-hook buffer directly.
+        """
+        param = object.__new__(HSDPParamV2)
+        param.shard_world_size = 1
+        param.uses_fsdp_extension = True
+        param.unsharded_param_buffers = []
+        param.allgather_comm_ctx = AllGatherCommCtx()
+        source = extension_tensor(torch.ones(2))
+        param.sharded_param = SimpleNamespace(_local_tensor=source)
+        for phase, size in (("forward", 2), ("backward", 4), ("forward", 2)):
+            param._extension_gather_context = FSDPGatherContext((2,), (2,), phase)
+            packed = torch.arange(size, dtype=torch.uint8)
+            source.fsdp_pre_all_gather.return_value = (packed, None)
+            param.unshard()
+            self.assertIs(param.unsharded_param_buffers[0], packed)
+            packed.untyped_storage().resize_(0)
+
     def test_post_shape_matches_original_parameter(self) -> None:
         """The FSDP caller checks logical shape without knowing payload geometry."""
         param = object.__new__(HSDPParamV2)
