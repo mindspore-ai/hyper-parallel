@@ -32,17 +32,20 @@ from tests.common.port_utils import allocate_port
 
 def torchrun_case(
     file_name: str,
-    case_name: str,
+    case_name: str | tuple[str, ...],
     master_port: Optional[int] = None,
     num_proc: int = 8,
 ) -> None:
     """Spawn *num_proc* workers via ``python -m torch.distributed.run``.
 
-    Uses :data:`sys.executable` so conda/env interpreters work when ``torchrun``
-    is not on ``PATH``.
+    Pass a tuple of test names to run related cases from one file in the same
+    workers. Pytest collects each test and its parametrizations independently.
     """
     env = os.environ.copy()
     abs_file = os.path.abspath(file_name)
+    case_names = (case_name,) if isinstance(case_name, str) else case_name
+    if not case_names:
+        raise ValueError("At least one test name is required")
     max_attempts = 3
     for attempt in range(max_attempts):
         if master_port is None or attempt > 0:
@@ -52,7 +55,7 @@ def torchrun_case(
             "-m",
             "torch.distributed.run",
             f"--nproc-per-node={num_proc}",
-            f"--log-dir=./logs/{file_name}/{case_name}",
+            f"--log-dir=./logs/{file_name}/{'+'.join(case_names)}",
             # Keep rank logs and return worker tracebacks with failed CI output.
             "-t",
             "3",
@@ -61,7 +64,7 @@ def torchrun_case(
             "-m",
             "pytest",
             "-s",
-            f"{abs_file}::{case_name}",
+            *(f"{abs_file}::{name}" for name in case_names),
         ]
         # Native runtime logs can contain bytes outside UTF-8; keep their diagnostics
         # without turning a successful worker exit into a decoding failure.

@@ -63,6 +63,10 @@ swiglu    standard     native
 |  | `fp32_affine` | FP32 归一化与仿射缩放 | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard` | 拼接 Gate/Up 输入的 SwiGLU | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | 独立 Gate/Up 输入、FP32 裁剪 | `torch_npu` | `native` | `native` |
+| `situ` | `standard` | SiTU，独立的 gate 和 up 投影 | `ascendc`, `native` | `native` | `native` |
+|  | `packed` | SiTU，gate 在前的拼接投影 | `ascendc`, `native` | `native` | `native` |
+| `block_attention_residuals` | `standard` | 块残差的深度注意力混合 | `ascendc`, `native` | `native` | `native` |
+| `gated_residual` | `standard` | 门控残差混合与可选注入权重 | `ascendc`, `native` | `native` | `native` |
 | `rope` | `half` | 半分布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | 相邻对布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | 单 Tensor 相邻对旋转，避免重复计算 | `torch_npu`, `native` | `native` | `native` |
@@ -81,9 +85,9 @@ swiglu    standard     native
 |  | `gqa` | 分组查询注意力 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla` | 投影后状态的多头潜在注意力 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla_with_stats` | Packed 因果 MLA，可返回 teacher softmax 统计量 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
-| `gdn` | `zero_state` | Gated DeltaNet 局部零状态计算 | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `kda` | `zero_state` | Kimi Delta Attention 局部零状态计算 | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `causal_conv1d` | `standard` | GDN/KDA 的局部因果短卷积与 SiLU | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `gdn` | `zero_state` | Gated DeltaNet 局部零状态计算 | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `kda` | `zero_state` | Kimi Delta Attention 局部零状态计算 | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `causal_conv1d` | `standard` | GDN/KDA 的局部因果短卷积与 SiLU | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
 | `dsa_indexer` | `compressed_causal_topk` | V4.1 压缩索引 | `cann`, `native` | `native` | `native` |
 |  | `packed_causal_topk` | V3.2 packed 文档内索引 | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
@@ -95,7 +99,7 @@ swiglu    standard     native
 
 `moe_token_permute` 和 `moe_token_unpermute` 是两个独立算子族，均使用 `standard` variant，可分别配置后端。原 `ops.moe_token_reorder` 配置需拆为这两个键；原公共接口 `moe_token_reorder` / `moe_token_restore` 分别改为 `moe_token_permute` / `moe_token_unpermute`。两者共享槽位映射契约，可以混用 native 与 torch_npu 后端。
 
-## 注意力配置迁移
+## 算子配置迁移
 
 GQA、MLA、V3.2 dense warm-up 以及 V4.1 视觉注意力共用 `ops.attention`。视觉 packed 输入按图调用，避免跨图访问，每张图会单独发起一次计算。文本 packed 输入传累积文档终点。显式传入的自定义 attention 回调仍由调用方管理。
 
@@ -108,7 +112,11 @@ ops:
   dsa_indexer_kl: cann
 ```
 
-把 GDN/KDA 模块的 `backend`、`conv_backend` 移到顶层的 `ops.gdn` / `ops.kda` 和 `ops.causal_conv1d`。原 `eager` 对应 `native`，原 `triton` 对应 `triton_ascend`，`ascendc` 保持原名。跨 rank 递推需要在模块上另设 `state_backend: triton` 或 `state_backend: ascendc`。纯 Ulysses 和单卡无需此项。CP 负责交换卷积历史、按文档边界裁剪前缀并传回梯度。GLM5.3 Flash 和 Qwen3.8 Flash Next 使用 `model.config.use_linear_attention_module: true` 启用模块替换。
+从 `hyper_parallel.components.ops` 导入 `situ`、`situ_packed`、`block_attention_residuals` 和 `gated_residual`。删除调用处的 `backend` 参数。两种 SiTU 布局共用 `ops.situ`。将模型的 `attention_residual_backend`（`attn_res_backend`）和 `gated_residual_backend`（`gated_res_backend`）分别迁移到 `ops.block_attention_residuals` 和 `ops.gated_residual`。旧值 `eager` 或 `torch` 对应 `native`，`ascendc` 或 `cann` 对应 `ascendc`。省略配置时 NPU 优先尝试 AscendC。
+
+SiTU 依赖 ops-nn，两个残差算子依赖 ops-transformer，训练需同时安装前反向算子。块注意力残差的 AscendC 反向算子要求 `T >= 64`、`H >= 2048`。门控残差的融合计算需要 FP16 或 BF16。残差流为 FP32 时，仅混合分支按 autocast 或下投影权重的精度计算，输出恢复为 FP32。全 FP32 计算请显式选择 `native`。详见[依赖与接口说明](../../hyper_parallel/components/functional/README.md#cann-dependencies-and-errors)。
+
+把 GDN/KDA 模块的 `backend`、`conv_backend` 移到顶层的 `ops.gdn` / `ops.kda` 和 `ops.causal_conv1d`。原 `eager` 对应 `native`，原 `triton` 对应 `triton_ascend`，`ascendc` 保持原名。跨 rank 递推需要在模块上另设 `state_backend: triton` 或 `state_backend: ascendc`。纯 Ulysses 和单卡无需此项。CP 负责交换卷积历史、按文档边界裁剪前缀并传回梯度。Qwen4 Exp 直接构建 GDN 模块。
 
 Attention 公共入口与模块目录使用一致的完整名称：`grouped_query_attention`、`multi_latent_attention`（含 `multi_latent_attention_with_stats`）和 `deepseek_sparse_attention_*`。稀疏注意力配置键为 `deepseek_sparse_attention`，实现位于 [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py)，原 `dsa_sparse_attention` 配置和入口、`gqa_attention` 和 `mla_attention*` 入口需迁移到对应的新名称。
 
@@ -117,7 +125,7 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
 - NPU 上的 `torch_npu`、`cann` 和 `omni` 需要对应的可选扩展和算子符号。`cann` 按变体使用 `cann_ops_transformer`、`torch_npu` 或两者。mHC post 的 CANN/Omni 路径使用 FP16 或 BF16 的子层输出与残差，以及 FP32 的混合系数；FP32 状态需显式配置 `mhc_post: native`，`auto` 不按 dtype 跳过融合实现。`megagate` 需要独立的 HyperMulticore 原生组件，并要求非空的批量输入和 `sqrtsoftplus` 路由打分。[安装指南](../installation.zh.md) · [mHC post 实现](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE 路由实现](../../hyper_parallel/components/ops/impl/moe_router.py)
 - Omni 需要同时安装 `omni_training_custom_ops` Python 扩展和匹配的训练算子库，并在启动 Python 前加载训练算子 vendor 的环境。仅能 import Python 包不代表 ACLNN 动态库正确。mHC post 的每个 stream 隐藏宽度范围为 `[384, 24576]`。[Omni 构建与安装](../../hyper_parallel/components/modules/README.md#install-custom-operators)
-- `triton_ascend` 需要 FLA 0.6.0 和 Triton-Ascend 3.6.0 或更高版本。短卷积使用 FLA 的 `causal_conv1d`。GDN 和 KDA 在本地执行和跨卡状态更新中都会调用 FLA 内核。`ascendc` 则需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
+- `triton_ascend` 需要 FLA 0.6.0 和 Triton-Ascend 3.6.0 或更高版本。短卷积使用 FLA 的 `causal_conv1d`。GDN 和 KDA 在本地执行和跨卡状态更新中都会调用 FLA 内核。这三个族的 `ascendc` 需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - 融合 GDN 要求 chunk size 64、Q/K/V head dim 128、BF16 Q/K/V/beta 和 FP32 gate。融合 KDA 要求 chunk size 64、head dim 128、BF16 Q/K/V 和 `-5 <= lower_bound < 0`；Triton 路径还要求 BF16 gate/beta，AscendC 路径要求 Q/K/V head 数相同。融合短卷积要求非空输入和 dilation 1；AscendC 还要求 kernel width 2/3/4、通道数为 16 的倍数及匹配的 FP16/BF16 输入、权重和可选 bias。[GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [短卷积](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
 - DeepSeek 稀疏算子的融合限制需按 variant 判断。`compressed_banks/cann` 要求 BF16、D512 和 window 128，TopK 需满足后端的形状约束；A2/A3 在带 compressed TopK 时要求压缩比 4，不支持压缩比 2。`absorbed_with_stats/cann` 优先使用 torch-npu 的 `npu_sparse_flash_attention_grad`，旧版本才依赖扩展的反向接口。两个 packed teacher KL 的 CANN 路径保留融合反向，并用分块 FP32 log-softmax 计算标量损失，避免概率截断；这部分重算有额外计算成本。[稀疏注意力](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL 实现](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
@@ -251,10 +259,10 @@ IDE 补全、参数提示、跳转和文档直接来自公共函数源码及 `op
 
 ## Qwen 门控残差与池化稀疏训练
 
-GR 复用公共 `GatedResidual` 模块及其 `gated_residual_backend` 配置。`pooled_indexer`、
+GR 复用公共 `GatedResidual` 模块，使用 `ops.gated_residual` 配置。`pooled_indexer`、
 `block_sparse_attention` / `block_sparse_mla`、`pooled_indexer_kl` 分别负责池化选路、主 attention 和 student KL。
 GLM 的共享 D512 KV 使用 `block_sparse_mla`；QSA 的独立 K/V 使用 `block_sparse_attention`。两者均保留 `native` 参考。
-这些新增族的 `auto` 默认选择 `native`，安装配套官方算子后可显式选择 `cann`。
+上述四个池化稀疏算子族的 `auto` 默认选择 `native`，安装配套官方算子后可显式选择 `cann`。
 
 混合模型配置显式选择 GR、KDA/GDN 与 mHC 的融合后端；单独配置 sparse attention 不会自动切换这些模块。
 融合路径的浮点结果不要求逐 bit 一致，正式使用前仍需按目标模型、形状和并行组合验收。

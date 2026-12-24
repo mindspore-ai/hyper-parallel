@@ -161,17 +161,17 @@ to both main and Index K banks without changing the collective or its dtype.
 
 ## SiTU and block attention residuals
 
-These shared functions support `backend="eager"` (default, Torch reference with FP32
-intermediates) and `backend="ascendc"` (standalone CANN operators). SiTU uses
-ops-nn; block attention residuals use ops-transformer.
+Import the public functions from `hyper_parallel.components.ops`. Configure
+`ops.situ` for both SiTU layouts and `ops.block_attention_residuals` for depth
+attention. On NPU, `auto` tries `ascendc` before `native`. CPU and CUDA use
+`native`. To keep the former eager behavior, explicitly select `native`.
 
 ```python
-from hyper_parallel.components.functional import situ_packed, block_attention_residuals
+from hyper_parallel.components.ops import block_attention_residuals, ops, situ_packed
 
-activated = situ_packed(packed_gate_up, beta=4.0, linear_beta=25.0, backend="ascendc")
-residual = block_attention_residuals(
-    prefix, history, query_weight, rms_weight, norm_eps=1e-5, backend="ascendc",
-)
+ops.set_backends({"situ": "ascendc", "block_attention_residuals": "ascendc"})
+activated = situ_packed(packed_gate_up, beta=4.0, linear_beta=25.0)
+residual = block_attention_residuals(prefix, history, query_weight, rms_weight, norm_eps=1e-5)
 ```
 
 `situ(gate, up, ...)` accepts separate projections of the same shape, dtype and device;
@@ -183,13 +183,13 @@ in both backends, following the ops-nn contract.
 Block attention residuals take `prefix: [T,H]`, `history: [T,N,H]`,
 `projection: [H]` or `[1,H]`, and `norm_weight: [H]`. The model supplies `norm_eps`,
 learned parameters and block/history scheduling. The wrapper promotes mixed input
-dtypes differentiably and reshapes `[H]` queries to `[1,H]` for native backward.
+dtypes differentiably and reshapes `[H]` queries to `[1,H]` for AscendC backward.
 Both fused functions support first-order gradients; empty inputs/history retain
 connected gradients through tensor operations without launching a native kernel.
 
-### Eager reference math
+### Native reference math
 
-The eager functions implement the SiTU and block attention-residual formulas in Torch.
+The native functions implement the SiTU and block attention-residual formulas in Torch.
 Their model reference is Moonshot AI's published
 [Kimi K3 text implementation](https://huggingface.co/moonshotai/Kimi-K3/blob/f831ab66814297da540d832a5235f8e904f29d06/modeling_kimi_linear.py):
 `SituAndMul.forward` for SiTU and `_apply_attn_res` for block attention residuals.
@@ -219,37 +219,32 @@ Install both the native operators and the matching standalone Python extension:
 Follow the installation instructions in [ops-nn](https://gitcode.com/cann/ops-nn)
 and [ops-transformer](https://gitcode.com/cann/ops-transformer), building for the
 target CANN version and SoC. Load CANN and both custom-operator environments before
-training. Keep the canonical Python package names above. The revisions below compile
+training. The gated residual loader also supports the `cann_ops_transformer_custom` package.
+The Python extensions may compile
 the PyTorch/C++ bridge on first use, so a compiler, Ninja and CANN headers are required;
 use a separate `TORCH_EXTENSIONS_DIR` when changing toolchains.
 
-The wrappers load these optional packages only when a nonempty fused path is selected
-and check that both training entry points are callable. Import or dynamic-library
-loading failures raise an informative `ImportError` with the original cause preserved.
-
-- Missing Python package or API: install the matching extension with both forward and backward.
-- Missing libraries or undefined symbols: check PyTorch/torch-npu/CANN compatibility,
-  `ASCEND_CUSTOM_OPP_PATH` and `LD_LIBRARY_PATH` for both native packages.
-- Native input, compilation and execution errors propagate unchanged. The dispatcher
-  and upstream entry points validate their device, shape and dtype contracts; the
-  wrapper does not duplicate those checks or silently select eager.
+OpSelect loads each optional package when resolving its AscendC implementation.
+In `auto` mode a missing package or required callable lets the selector try
+`native`. Explicit `ascendc` requests fail if the implementation is unavailable.
+Library load errors and kernel failures propagate to the caller. Check the
+PyTorch, torch-npu and CANN versions, `ASCEND_CUSTOM_OPP_PATH` and
+`LD_LIBRARY_PATH` if symbols are missing.
 
 ### Gated Residual backend
 
-`gated_residual` exposes the Qwen4-Exp grouped RMSNorm, low-rank input mixer and
-optional block-injection gate as one functional call. The `GatedResidual` module
-family owns the parameters and selects the backend from
-`config.gated_residual_backend` (`gated_res_backend` is an alias; `eager` is the
-default and `ascendc` enables fusion). The AscendC
-path uses the differentiable Python wrapper in ops-transformer, which dispatches
-both `TextGatedResidual` and its `TextGatedResidualGrad` kernel. It accepts NPU
-FP16/BF16 inputs; missing packages or native kernels raise instead of falling
-back to eager. `backend="torch"` and `backend="cann"` are aliases for the two
-backend choices.
+`hyper_parallel.components.ops.gated_residual` combines grouped RMSNorm, a
+low-rank mixer and an optional injection gate. The `GatedResidual` module
+owns the parameters. Set `ops.gated_residual` in the training recipe.
+On NPU, `auto` tries the differentiable `TextGatedResidual` wrapper before
+`native`. The fused mixer uses FP16 or BF16. An FP32 residual bypass stays
+in FP32 and the mixer outputs are cast back to FP32. Use `native` when
+the mixer also needs FP32.
 
 ## Linear attention backends
 
 The public `gdn`, `kda` and `causal_conv1d` functions live in `hyper_parallel.components.ops`.
+On NPU, `auto` tries `ascendc`, `triton_ascend` and `native` in that order.
 They run local zero-state math. The CP module owns recurrent state exchange and convolution history.
 
 ### Triton / FLA

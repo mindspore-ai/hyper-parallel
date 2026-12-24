@@ -18,6 +18,7 @@
 import inspect
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,11 +43,14 @@ from hyper_parallel.distributed.tensor_parallel.param_role import (
     ParamRole,
     ParameterClassifier,
 )
+from hyper_parallel.models.kimi_k3.components.latent_moe import KimiLatentMoEModule
 from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.trainer.config import entries_to_plan_overrides
 from hyper_parallel.trainer.config.parser import parse_training_args
 from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
 from tests.common.mark_utils import arg_mark
+from tests.common.op_module_precision import ModulePrecisionCase, _experts, check_module_case
+from tests.common.op_precision_basic import _situ
 
 _WRAPPER_NAMES = (
     "kimi_delta_attention_ulysses_cp_wrapper",
@@ -63,6 +67,25 @@ _MESH_FAMILY = frozenset({"mesh", "tp_mesh", "cp_mesh", "ep_mesh"})
 
 class TestKimiK3AdapterRegistration(unittest.TestCase):
     """Pin model-family discovery and KDA-specific parameter roles."""
+
+    def test_routed_experts_use_separate_situ_projections(self):
+        """Check the K3 gate, expert weights and route gradients against per-expert SiTU."""
+        config = SimpleNamespace(
+            hidden_size=16, num_experts=8, num_experts_per_token=2, hidden_act="situ",
+            routed_expert_hidden_size=8, latent_moe_use_norm=True, moe_intermediate_size=16,
+            activation_situ_beta=4.0, activation_situ_linear_beta=25.0, moe_router_activation_func="sigmoid",
+            num_expert_group=1, topk_group=1, moe_renormalize=True, routed_scaling_factor=1.0,
+            num_shared_experts=2, rms_norm_eps=1e-6, quantile_balance_num_bins=128,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(73)
+            experts = KimiLatentMoEModule(config=config).experts
+            args = (torch.randn(3, 8, requires_grad=True), torch.tensor([[2, 0], [0, 2], [2, 0]]),
+                    torch.rand(3, 2, requires_grad=True))
+        reference = partial(_experts, activation=partial(_situ, beta=4.0, linear_beta=25.0))
+        case = ModulePrecisionCase("kimi_experts", experts, reference, args, (("situ", "standard"),),
+                                   torch.float32, ("gate_up_proj", "down_proj"))
+        check_module_case(case)
 
     def test_k3_aliases_keep_kda_without_retired_linear_adapter(self):
         """K3 keeps its KDA provider after the standalone KimiLinear adapter is removed."""

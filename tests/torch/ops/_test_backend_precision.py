@@ -39,7 +39,6 @@ _OPTIONAL_PACKAGES = {
     "omni": ("omni_training_custom_ops",),
     "megagate": ("hyper_multicore",),
     "triton_ascend": ("triton.backends.ascend", "fla"),
-    "ascendc": ("fla_npu",),
 }
 
 
@@ -80,6 +79,8 @@ def _require_implementation(family, variant, backend, device_type):
     spec = builtin_registry._families[family][variant]  # pylint: disable=protected-access
     implementation = builtin_registry._implementations[(spec, backend, device_type)]  # pylint: disable=protected-access
     try:
+        if backend == "ascendc" and family in ("gdn", "kda", "causal_conv1d"):
+            require_package("fla_npu")
         for package in _OPTIONAL_PACKAGES.get(backend, ()):
             require_package(package)
         implementation.load()

@@ -46,6 +46,7 @@ from hyper_parallel.components.modules.module_family import get_family_build_inf
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsModule,
 )
+from hyper_parallel.components.ops.factory import ops
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
@@ -175,18 +176,16 @@ class TestDirectModel(unittest.TestCase):
     def test_auto_residual_preserves_eager_cpu_results(self) -> None:
         """Automatic dispatch must follow the input device even when an NPU is available."""
         config = tiny_config().text_config
+        self.addCleanup(ops.set_backends, ops.get_backends())
         for combine in (True, False):
-            config.gated_residual_backend = "auto"
+            ops.set_backends({"gated_residual": "auto"})
             auto = build_residual(config, use_combine=combine)
-            self.assertEqual(config.gated_residual_backend, "auto")
-            eager_config = deepcopy(config)
-            eager_config.gated_residual_backend = "eager"
-            eager = build_residual(eager_config, use_combine=combine)
+            eager = hf.Qwen4ExpTextGatedResidual(config, use_combine=combine)
             eager.load_state_dict(auto.state_dict(), strict=True)
             inputs = torch.randn(2, 8, config.hidden_size * config.hc_count, requires_grad=True)
             expected = eager(inputs)
-            with patch("hyper_parallel.models.qwen4_exp.components.decoder.gated_residual", side_effect=AssertionError):
-                actual = auto(inputs)
+            actual = auto(inputs)
+            self.assertEqual(ops.used_backends(), (("gated_residual", "standard", "native"),))
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             if combine:
                 self.assertIs(actual[1], inputs)
@@ -376,6 +375,7 @@ class TestDirectModel(unittest.TestCase):
         """Keep media, positions and unshifted labels global before CP slices the fused embeddings."""
         config = load_training_config(Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml")
         self.assertFalse(config.plan_overrides)
+        self.assertEqual(config.ops["gated_residual"], "auto")
         self.assertGreater(config.training.epochs * config.training.max_steps, 0)
         target = config.dataloader.get_batch
         self.assertTrue(issubclass(target.callable, OmniParallelBatch))
@@ -421,7 +421,6 @@ class TestDirectModel(unittest.TestCase):
         self.assertEqual(first.mtp_weight, 0.1)
         self.assertFalse(first.config.text_config.use_cache)
         self.assertTrue(first.config.text_config.sparse_attention)
-        self.assertEqual(first.config.text_config.gated_residual_backend, "auto")
         layers = first.model.language_model.layers
         self.assertIsInstance(layers[0].linear_attn, GatedDeltaNetModule)
         self.assertIsInstance(layers[0].mlp.experts, GroupedExpertsModule)

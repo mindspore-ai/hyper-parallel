@@ -226,7 +226,7 @@ class _Qwen4ExpLMHead(Qwen4ExpCheckpointMixin):
             **kwargs: Decoder overrides, optional draft weight and Transformers construction arguments.
         """
         text = config.get_text_config()
-        for name in ("gated_residual_backend", "sparse_attention", "indexer_loss_coeff"):
+        for name in ("sparse_attention", "indexer_loss_coeff"):
             if name in kwargs:
                 setattr(text, name, kwargs.pop(name))
         if "mtp_loss_weight" in kwargs:
@@ -247,8 +247,6 @@ class Qwen4ExpForCausalLM(_Qwen4ExpLMHead, hf.Qwen4ExpForCausalLM):
         Qwen4ExpPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
         if not hasattr(config, "sparse_attention"):
             config.sparse_attention = True
-        if not hasattr(config, "gated_residual_backend"):
-            config.gated_residual_backend = "auto"
         self.model = Qwen4ExpTextModel(config, context=context)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)

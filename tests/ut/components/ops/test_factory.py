@@ -63,6 +63,17 @@ class _CheckpointedActivation(nn.Module):
 class TestBuiltinFamilyFiles(unittest.TestCase):
     """Audit operator-family contracts in flat modules and domain packages."""
 
+    def test_npu_ascendc_priority(self) -> None:
+        """Pin fallback order independently of installed optional packages."""
+        for family in ("situ", "block_attention_residuals", "gated_residual", "causal_conv1d", "gdn", "kda"):
+            linear = family in ("causal_conv1d", "gdn", "kda")
+            expected = ("ascendc", "triton_ascend", "native") if linear else ("ascendc", "native")
+            for spec in builtin_registry._families[family].values():
+                with self.subTest(family=family, variant=spec.variant):
+                    self.assertEqual(builtin_registry._auto[spec, "npu"], expected)
+                    for device in ("cpu", "cuda"):
+                        self.assertEqual(builtin_registry._auto[spec, device], ("native",))
+
     def test_each_module_declares_its_own_family(self) -> None:
         """Every family file declares variants for its matching configuration key."""
         modules = [module for module in walk_packages(impl.__path__, f"{impl.__name__}.")

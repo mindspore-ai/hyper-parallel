@@ -29,26 +29,19 @@ _WORKER = str(Path(__file__).with_name("_test_module_precision.py"))
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
 def test_module_backend_precision(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compare real module outputs, gradients, recomputation, checkpoints and updates."""
+    """Share kernel initialization across explicit, automatic and functional dispatch."""
     if importlib.util.find_spec("hyper_multicore") is not None:
         activate_multicore_environment(monkeypatch)
-    torchrun_case(file_name=_WORKER, case_name="test_module_backend_precision", num_proc=1)
+    cases = ("test_module_backend_precision", "test_module_auto_precision", "test_functional_backend_precision")
+    torchrun_case(file_name=_WORKER, case_name=cases, num_proc=1)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
 def test_module_position_precision() -> None:
-    """Compare GQA/MLA position adapters with explicitly selected fused RoPE."""
-    torchrun_case(file_name=_WORKER, case_name="test_module_position_precision", num_proc=1)
-
-
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
-          card_mark="onecard", essential_mark="essential")
-def test_module_auto_precision(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check actual module backend hits when ops configuration is omitted."""
-    if importlib.util.find_spec("hyper_multicore") is not None:
-        activate_multicore_environment(monkeypatch)
-    torchrun_case(file_name=_WORKER, case_name="test_module_auto_precision", num_proc=1)
+    """Check GQA/MLA position adapters and RoPE rounding against the FP32 oracle."""
+    cases = ("test_module_position_precision", "test_rope_bf16_fp32_diagnostic")
+    torchrun_case(file_name=_WORKER, case_name=cases, num_proc=1)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
@@ -63,19 +56,3 @@ def test_packed_dsa_backends() -> None:
 def test_module_native_precision() -> None:
     """Validate module native execution against independent formulas on Ascend."""
     torchrun_case(file_name=_WORKER, case_name="test_module_native_precision", num_proc=1)
-
-
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
-          card_mark="onecard", essential_mark="essential")
-def test_functional_backend_precision(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate functional helpers against the real selected kernels."""
-    if importlib.util.find_spec("hyper_multicore") is not None:
-        activate_multicore_environment(monkeypatch)
-    torchrun_case(file_name=_WORKER, case_name="test_functional_backend_precision", num_proc=1)
-
-
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
-          card_mark="onecard", essential_mark="essential")
-def test_rope_bf16_fp32_diagnostic() -> None:
-    """Diagnose fused and native BF16 rounding against an independent FP32 oracle."""
-    torchrun_case(file_name=_WORKER, case_name="test_rope_bf16_fp32_diagnostic", num_proc=1)

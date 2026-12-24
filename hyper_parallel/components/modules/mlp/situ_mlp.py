@@ -20,11 +20,11 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.functional.activation_situ import situ
+from hyper_parallel.components.ops import situ_packed
 
 
 class SiTUActivation(nn.Module):
-    """Evaluate the public FP32 SiTU equation on a gate-first packed activation."""
+    """Evaluate SiTU on a gate-first packed activation."""
 
     def __init__(self, beta: float = 1.0, linear_beta: float | None = None) -> None:
         """Declare gate and optional up-projection saturation scales."""
@@ -34,9 +34,8 @@ class SiTUActivation(nn.Module):
         self.beta, self.linear_beta = beta, linear_beta
 
     def forward(self, packed: torch.Tensor) -> torch.Tensor:
-        """Preserve the source activation's slicing and FP32 evaluation boundaries."""
-        width = packed.shape[-1] // 2
-        return situ(packed[..., :width], packed[..., width:], beta=self.beta, linear_beta=self.linear_beta)
+        """Apply the selected activation directly to the packed projections."""
+        return situ_packed(packed, beta=self.beta, linear_beta=self.linear_beta)
 
 
 class SiTUMLPModule(nn.Module):

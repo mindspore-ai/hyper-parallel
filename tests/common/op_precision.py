@@ -226,6 +226,14 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
         (case.family, case.variant, backend, case.precision_dtype), {},
     )
 
+    # SiTuGlu's tanh rounding near zero affects the product and dUp.
+    # Bound the small-input absolute errors well below the normal FP32 budgets.
+    if (case.family == "situ" and case.name == "small" and case.precision_dtype == torch.float32
+            and backend == "ascendc" and str(device).partition(":")[0] == "npu"):
+        limits = (Tolerance(1e-11, 1e-4, 2e-4), limits[1])
+        up_path = "args.1" if case.variant == "standard" else "args.0"
+        gradient_limits = {up_path: Tolerance(1e-7, 1e-3, 2e-4)}
+
     def compare(
         value: torch.Tensor, target: torch.Tensor, label: str, backward: bool = False,
         tolerance: Tolerance | None = None,
