@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
 from hyper_parallel.auto_parallel.hyper_offload.execution.warmup.tracker import ActivationTracker
@@ -29,11 +31,40 @@ class TestActivationTracker(unittest.TestCase):
     """ActivationTracker: storage identity and lifecycle."""
 
     def setUp(self) -> None:
+        """Give each case an independent activation inventory."""
         self.tracker = ActivationTracker()
 
     def test_initial_state(self) -> None:
         self.assertEqual(len(self.tracker._activation_sids), 0)  # pylint: disable=protected-access
         self.assertEqual(len(self.tracker._storage_sizes), 0)
+
+    def test_async_collective_view_keeps_its_wait_semantics(self) -> None:
+        """A collective wrapper has no data storage and must not become a shadow."""
+        payload = torch.arange(6.0)
+        with patch("torch.distributed._functional_collectives.wait_tensor", side_effect=lambda value: value) as wait:
+            pending = AsyncCollectiveTensor(payload)
+            view = pending.reshape(2, 3)
+            self.tracker.register_op_activations([pending], [view])
+
+            self.assertIsNone(self.tracker._ensure_id(view))  # pylint: disable=protected-access
+            self.assertEqual(self.tracker.storage_sizes, {})
+            self.assertIsInstance(view, AsyncCollectiveTensor)
+            wait.assert_not_called()
+
+            result = view + 1
+            wait.assert_called_once_with(view.elem)
+            torch.testing.assert_close(result, payload.reshape(2, 3) + 1)
+
+    def test_async_collective_does_not_hide_payload_storage(self) -> None:
+        """Skipping wrapper storage must still permit ordinary payload tracking."""
+        payload = torch.empty(2, 3, device="meta")
+        pending = AsyncCollectiveTensor(payload)
+        self.tracker.register_op_activations([], [payload, pending])
+
+        payload_sid = self.tracker.get_activation_sid(payload)
+        self.assertIsNotNone(payload_sid)
+        self.assertIsNone(self.tracker.get_activation_sid(pending))
+        self.assertEqual(len(self.tracker.storage_sizes), 1)
 
     def test_get_activation_sid_returns_none_for_unknown_tensor(self) -> None:
         t = torch.randn(4, 4)
@@ -134,7 +165,8 @@ class TestActivationTracker(unittest.TestCase):
 
             device = torch.device("cpu")
 
-            def untyped_storage(self):
+            def untyped_storage(self) -> None:
+                """Model a tensor whose storage is inaccessible."""
                 raise RuntimeError("no storage")
 
         t = _NoStorageTensor()
@@ -181,6 +213,7 @@ class TestActivationTracker(unittest.TestCase):
             device = torch.device("meta")
 
             def untyped_storage(self) -> None:
+                """Model a failed storage lookup on a non-CPU object."""
                 raise RuntimeError("no storage")
 
         t = _RaisesOnStorage()

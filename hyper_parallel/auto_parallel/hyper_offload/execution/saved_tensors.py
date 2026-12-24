@@ -354,7 +354,10 @@ class SavedTensorReplay:
     def _compile_releases(self, schedule: Any, recorder: SavedTensorRecorder) -> None:
         """Anchor source releases to saves before the planned restore."""
         save_ops = [slot.op_id for slot in recorder.slots]
-        actions = [action for phase in (schedule.pre, schedule.post) for group in phase.values() for action in group]
+        actions = []
+        for phase in (schedule.pre, schedule.post):
+            for group in phase.values():
+                actions.extend(group)
         for sid in self.selected:
             restore_op = next(action.op_id for action in actions
                               if action.storage_id == sid and action.kind == Action.COPY_H2D)

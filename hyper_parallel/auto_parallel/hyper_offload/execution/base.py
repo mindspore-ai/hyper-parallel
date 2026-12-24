@@ -139,8 +139,8 @@ class BaseExecutor(ABC):
         """Bind residency management and initialize operator tracing state."""
         self._dispatch_lock = RLock()
         self._thread_state = local()
-        self.execution_lane: Callable[[], tuple | None] = lambda: None
-        self.graph_opaque: Callable[[], bool] = lambda: False
+        self.execution_lane: Callable[[], tuple | None] = self._default_execution_lane
+        self.graph_opaque: Callable[[], bool] = self._default_graph_opaque
         self.sequence_counter = -1
         self._input_leases: Counter[int] = Counter()
         self._retirement_queue: deque[int] = deque()
@@ -158,6 +158,16 @@ class BaseExecutor(ABC):
         self._last_flat_inputs = None
         # Cached by apply_shadows for use in autograd boundaries.
         self._last_output_bindings: dict[int, int] | None = None
+
+    @staticmethod
+    def _default_execution_lane() -> tuple | None:
+        """Return no lane until a graph-aware executor installs its callback."""
+        return None
+
+    @staticmethod
+    def _default_graph_opaque() -> bool:
+        """Report no opaque graph region until a graph-aware executor installs its callback."""
+        return False
 
     @property
     def op_idx(self) -> int:
