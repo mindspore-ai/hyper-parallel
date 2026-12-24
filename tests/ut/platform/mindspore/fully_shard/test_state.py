@@ -404,6 +404,51 @@ class TestStateParamBookkeeping(MindSporeFullyShardUnitTest):
         all_reduce_grad.assert_not_called()
         self.assertEqual(len(MindSporeHSDPStateV2.pre_all_reduce_groups), 1)
 
+    def test_unsharded_replica_reducer_runs_once_per_microbatch(self) -> None:
+        """Bypass both regular all-reduces for local and materialized gradients."""
+        for direct in (True, False):
+            state = _make_state()
+            state._queue_direct_compat_all_reduce = MagicMock()
+            state._queue_compat_all_reduce = MagicMock()
+            state._run_overlap_post_backward_steps = MagicMock()
+            param = SimpleNamespace(
+                shard_size=1, dp_size=8, enable_fsdp_shard=True, is_sharded=False,
+                sharded_param=SimpleNamespace(requires_grad=True, grad=None,
+                                              _hsdp_replica_reducer=SimpleNamespace(microbatches=2)),
+                unsharded_accumulated_grad=None, gradient_scaling_factor=None,
+                reduce_dtype=ms.float32, orig_dtype=ms.float16,
+                accumulate_unsharded_grad_if_needed=MagicMock(), apply_reduced_grad=MagicMock(),
+            )
+            state.hsdp_params = [param]
+            for micro in range(2):
+                state.requires_all_reduce = micro == 1
+                value = ms.Tensor(np.full((3, 2), micro + 1, dtype=np.float16))
+                if direct:
+                    param.sharded_param.grad = SimpleNamespace(to_local=lambda x=value: x)
+                else:
+                    param._unsharded_param = param.unsharded_param = SimpleNamespace(grad=value)
+                    param.unsharded_grad_data = value
+                state.post_backward()
+                actual, dtype = param.apply_reduced_grad.call_args.args
+                self.assertEqual(actual.dtype, ms.float32)
+                self.assertEqual(dtype, ms.float16)
+                np.testing.assert_array_equal(actual.asnumpy(), value.asnumpy())
+            self.assertEqual(param.apply_reduced_grad.call_count, 2)
+            state._queue_direct_compat_all_reduce.assert_not_called()
+            state._queue_compat_all_reduce.assert_not_called()
+            state._run_overlap_post_backward_steps.assert_not_called()
+
+    def test_unsharded_replica_reducer_rejects_unsupported_scaling(self) -> None:
+        """A single-microbatch reducer may not silently drop deferred gradients."""
+        state = _make_state()
+        param = SimpleNamespace(shard_size=1, sharded_param=SimpleNamespace(_hsdp_replica_reducer=object()))
+        state.requires_all_reduce = False
+        with self.assertRaisesRegex(RuntimeError, "deferred"):
+            state._apply_unsharded_replica_reducer(param)
+        state.reduce_op_type = ops.ReduceOp.AVG
+        with self.assertRaisesRegex(RuntimeError, "SUM"):
+            state._apply_unsharded_replica_reducer(param)
+
     @patch("hyper_parallel.platform.mindspore.fully_shard.state.dist.all_reduce")
     def test_post_backward_reduces_direct_dtensor_compat_sharded_grad(self, mock_all_reduce):
         """Pure-TP DTENSOR_COMPAT params should reduce grads stored on sharded_param.grad."""

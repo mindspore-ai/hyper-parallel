@@ -20,6 +20,7 @@ import importlib
 from typing import Any, Iterator, Tuple
 import unittest
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -268,6 +269,28 @@ class TestCheckpointExcludeWrapper(unittest.TestCase):
     def tearDown(self) -> None:
         """Keep this test's PyNative autodiff state away from later tests."""
         _pynative_executor.clear_res()
+
+    def test_exclusion_swap_requires_compatible_cache_options(self) -> None:
+        """Reject swapping early-backward caches and unused pinned pools."""
+        with self.assertRaisesRegex(ValueError, "preserve_inputs"):
+            CheckpointExcludeWrapper(ops.relu, preserve_inputs=True, swap=True)
+        with self.assertRaisesRegex(ValueError, "swap=True"):
+            CheckpointExcludeWrapper(ops.relu, pinned_pool=object())
+
+    def test_exclusion_swap_registers_only_distinct_private_storage(self) -> None:
+        """Ignore input aliases and repeated outputs while forwarding the pinned pool."""
+        source = Tensor(np.ones(8, dtype=np.float32))
+        result = source + 1
+        pool = object()
+        with patch.object(checkpoint_exclude_wrapper_module, "swap_tensor_wrapper") as register:
+            checkpoint_exclude_wrapper_module._register_excluded_tensors(
+                [source, result], (result, source), (source,), {}, pool
+            )
+        register.assert_called_once()
+        tensors = register.call_args.args[0]
+        self.assertEqual(len(tensors), 1)
+        self.assertIs(register.call_args.kwargs["pinned_pool"], pool)
+        np.testing.assert_array_equal(tensors[0].asnumpy(), result.asnumpy())
 
     def test_saved_tensor_hooks_detach_only_when_packing(self):
         """The pack hook detaches while the unpack hook restores its result unchanged."""

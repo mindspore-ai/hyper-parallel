@@ -16,6 +16,7 @@
 # pylint: disable=W0212
 
 import functools
+import math
 import threading
 import warnings
 
@@ -73,6 +74,58 @@ def _return_cpu_pinned_buf(buf):
     if buf is None:
         return
     _CPU_PINNED_POOL[str(buf.dtype)].append(buf)
+
+
+class PinnedMemoryPool:
+    """Bounded, model-owned cache of full CPU buffers for explicit tensor swap.
+
+    Each checked-out buffer belongs to one activation until its reload. Reuse
+    waits on the previous H2D event on the new copy stream. No CPU-side wait
+    is needed. The limit bounds cached host storage. Active transfers may
+    still allocate temporary buffers when the cache has no matching entry.
+
+    Args:
+        max_memory_gb: Maximum cached pinned memory in decimal GB (10**9
+            bytes). Buffers are allocated lazily. Defaults to 20 GB.
+    """
+
+    def __init__(self, max_memory_gb: float = 20) -> None:
+        if (isinstance(max_memory_gb, bool) or not isinstance(max_memory_gb, (int, float))
+                or not math.isfinite(max_memory_gb) or max_memory_gb < 1e-9):
+            raise ValueError("max_memory_gb must be finite and at least one byte")
+        self._max_bytes = int(max_memory_gb * 1_000_000_000)
+        self._free = {}
+        self._cached_bytes = 0
+        self._lock = threading.Lock()
+
+    @property
+    def cached_bytes(self) -> int:
+        """Return the total storage bytes retained for reuse."""
+        with self._lock:
+            return self._cached_bytes
+
+    def get(self, shape: tuple, dtype: Any, device: Any) -> Optional[Any]:
+        """Take an exact match for a D2H copy, or return None for normal allocation."""
+        key = (tuple(shape), dtype, str(device))
+        with self._lock:
+            bucket = self._free.get(key)
+            if not bucket:
+                return None
+            buf, ready, nbytes = bucket.pop()
+            self._cached_bytes -= nbytes
+            if not bucket:
+                del self._free[key]
+        ready.wait(platform.get_current_stream())
+        return buf
+
+    def _put(self, buf, device, ready):
+        """Return one buffer together with the event guarding its last DMA read."""
+        key = (tuple(buf.shape), buf.dtype, str(device))
+        nbytes = buf.untyped_storage().size()
+        with self._lock:
+            if self._cached_bytes + nbytes <= self._max_bytes:
+                self._free.setdefault(key, []).append((buf, ready, nbytes))
+                self._cached_bytes += nbytes
 
 
 def _collect_device_storage_ptrs(tensors: Any) -> Set[int]:
@@ -282,7 +335,8 @@ class Storage:
     ``for batch in storage.values(): ...``.
     """
 
-    def __init__(self):
+    def __init__(self, pinned_pool: Optional[PinnedMemoryPool] = None) -> None:
+        self._pinned_pool = pinned_pool
         self._data: Dict[Any, List[Any]] = defaultdict(list)
 
     def __getitem__(self, key: Any) -> List[Any]:
@@ -359,11 +413,16 @@ class Storage:
             for item in storage_list:
                 platform.tree_map(_resize, item)
 
-    def wait_load(self):
-        """wait load for all tensors in swap storage"""
+    def wait_load(self, load_event: Optional[Any] = None) -> None:
+        """Finish reloads and return eligible buffers with their copy-stream event."""
         def _wait_load(x):
             if isinstance(x, SwapTensor):
+                recycle = (self._pinned_pool is not None and load_event is not None
+                           and x.state == SwapTensor.STATE_H2D and self._pool_eligible(x))
                 x.wait_load()
+                if recycle and x.state == SwapTensor.STATE_DEVICE:
+                    self._pinned_pool._put(x.val_cpu, x.val.device, load_event)
+                    x.val_cpu = None
             return x
 
         for storage_list in self.values():
@@ -382,11 +441,18 @@ class Storage:
             for item in storage_list:
                 platform.tree_map(_wait_offload, item)
 
-    def launch_offload(self):
-        """launch async offload for all tensors in swap storage"""
-        def _async_offload(x):
+    @staticmethod
+    def _pool_eligible(x):
+        return (not x._group_managed and not x._duplicate_swap and not x._keep_on_device
+                and not x.is_slice_tensor and x.val.is_contiguous() and x.val.storage_offset() == 0)
 
+    def launch_offload(self) -> None:
+        """Launch D2H copies, reusing only exact, complete storage buffers."""
+        def _async_offload(x):
             if isinstance(x, SwapTensor):
+                if (self._pinned_pool is not None and x.state == SwapTensor.STATE_DEVICE
+                        and x.val_cpu is None and self._pool_eligible(x)):
+                    x.val_cpu = self._pinned_pool.get(x.val.shape, x.val.dtype, x.val.device)
                 x.async_offload()
             return x
 
@@ -657,7 +723,6 @@ class SwapGroup:
         stream_context = platform.get_stream_context()
         with platform.no_grad(), stream_context(compute_stream):
             self._load_event.wait(compute_stream)
-            self._load_event = None
             # Restore group-managed tensors: alias into the contiguous device buffer.
             if self._group_device_buf is not None:
                 prev_key = None
@@ -673,7 +738,8 @@ class SwapGroup:
                         st.val.set_(group_storage, element_offset, st.val.shape, st.val.stride())
                     st._state = SwapTensor.STATE_DEVICE
             for storage in self._storages:
-                storage.wait_load()
+                storage.wait_load(self._load_event)
+            self._load_event = None
         self._storages.clear()
         # Return CPU pinned buffers to the pool.  By the time wait_load
         # returns, _load_event has fired on the compute stream, which

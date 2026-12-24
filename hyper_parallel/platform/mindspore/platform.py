@@ -16,6 +16,7 @@
 from datetime import timedelta
 from typing import Any, Optional, Union
 import dataclasses
+import os
 from collections import OrderedDict
 
 import numpy as np
@@ -823,7 +824,11 @@ class MindSporePlatform(Platform):
             return device_handle.device_context.cpu.device_count()
         if device_type == "gpu":
             return device_handle.device_context.gpu.device_count()
-        return device_handle.device_context.ascend.device_count()
+        count = device_handle.device_context.ascend.device_count()
+        # Dryrun has a virtual Ascend device but no physical devices to enumerate.
+        if count == 0 and os.environ.get("MS_SIMULATION_LEVEL") == "1":
+            return 1
+        return count
 
     @staticmethod
     def get_rng_state(device=None, device_handle=None):
@@ -1424,6 +1429,20 @@ class MindSporePlatform(Platform):
         )
 
     @staticmethod
+    def wait_async_collective(tensor: Tensor) -> Tensor:
+        """Order subsequent work on the current stream after a lazy collective.
+
+        Args:
+            tensor: A lazy collective result or an already materialized tensor.
+
+        Returns:
+            The underlying tensor after inserting the stream dependency once.
+        """
+        if isinstance(tensor, AsyncCollectiveTensor):
+            return tensor._wait_and_unwrap()  # pylint: disable=protected-access
+        return tensor
+
+    @staticmethod
     def differentiable_all_to_all_single_async(input_tensor, input_splits, output_splits, group):
         """Launch an asynchronous, differentiable all-to-all-single.
 
@@ -1792,7 +1811,8 @@ class MindSporePlatform(Platform):
 
     @staticmethod
     def checkpoint_exclude_wrapper(
-        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None
+        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None,
+        swap: bool = False, pinned_pool: Optional[Any] = None,
     ) -> Any:
         """Wrap a Cell or callable whose activations should not be recomputed.
 
@@ -1801,6 +1821,8 @@ class MindSporePlatform(Platform):
             preserve_inputs: Retain saved inputs for backward without outer replay.
             exclude_single_op: True for local kernels, False for the entire region.
                 None defaults to False for Cells and True for other callables.
+            swap: Register eligible outputs and saved intermediates in the active layer swap group.
+            pinned_pool: Optional shared pool for the excluded tensors.
 
         Returns:
             The platform-specific checkpoint exclusion wrapper.
@@ -1810,7 +1832,8 @@ class MindSporePlatform(Platform):
             checkpoint_exclude_wrapper,
         )
         return checkpoint_exclude_wrapper(
-            module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op
+            module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op,
+            swap=swap, pinned_pool=pinned_pool,
         )
 
     @staticmethod
@@ -1820,10 +1843,11 @@ class MindSporePlatform(Platform):
         return swap_wrapper(module, policy_fn=policy_fn, group_swap=group_swap)
 
     @staticmethod
-    def swap_tensor_wrapper(target, tag=None, group_swap=False):
+    def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                            *, pinned_pool: Optional[Any] = None) -> Any:
         # pylint: disable=C0415
         from hyper_parallel.platform.mindspore.activation_checkpoint.activation_swap import swap_tensor_wrapper
-        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap)
+        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap, pinned_pool=pinned_pool)
 
     @staticmethod
     def get_class_activation_wrapper():

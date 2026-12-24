@@ -25,7 +25,10 @@ from mindspore.common._grad_function import _Function
 from hyper_parallel.core.activation_checkpoint.recompute_state import get_recompute_state
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.shard.local_op_context import LOCAL_OP_EXECUTOR
-from hyper_parallel.platform.mindspore.activation_checkpoint.activation_swap import ActivationWrapper
+from hyper_parallel.platform.mindspore.activation_checkpoint.activation_swap import (
+    ActivationWrapper,
+    swap_tensor_wrapper,
+)
 
 
 _InputPath = Tuple[Tuple[str, Any], ...]
@@ -120,6 +123,7 @@ class _PackState:
 
     inputs: Tuple[_InputInfo, ...]
     bindings: List[_InputBinding]
+    swap_candidates: Optional[List[Any]] = None
 
 
 _ACTIVE_PACK_STATE: ContextVar[Any] = ContextVar(
@@ -316,6 +320,8 @@ def _pack_saved_tensor(tensor: Any) -> Any:
             handle = _RecomputedInputHandle(recipe)
             pack_state.bindings.append(_InputBinding(input_info.path, handle))
             return handle
+        if pack_state.swap_candidates is not None and getattr(tensor, "param_info", None) is None:
+            pack_state.swap_candidates.append(tensor)
     return tensor.detach()
 
 
@@ -490,12 +496,37 @@ def _apply_recompute_boundary(output: Any, input_bindings: List[_InputBinding]) 
     return output
 
 
+def _register_excluded_tensors(
+    candidates: List[Any], output: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any], pinned_pool: Any,
+) -> None:
+    """Register complete, non-input buffers once, without retaining their autograd graph."""
+    blocked = set()
+    for _, value in _collect_tensor_inputs(args, kwargs):
+        meta = _tensor_metadata(_canonical_input_tensor(value))
+        if meta is not None:
+            blocked.add(meta.storage_ptr)
+    candidates.extend(value for _, value in _collect_tensor_inputs((output,), {}))
+    eligible = []
+    for value in candidates:
+        local = _canonical_input_tensor(value)
+        if isinstance(value, ms.Parameter) or getattr(local, "param_info", None) is not None:
+            continue
+        meta = _tensor_metadata(local)
+        if (meta is None or meta.storage_ptr in blocked or meta.storage_offset or not meta.is_contiguous
+                or meta.numel * meta.itemsize != meta.storage_nbytes):
+            continue
+        blocked.add(meta.storage_ptr)
+        eligible.append(local.detach())
+    if eligible:
+        swap_tensor_wrapper(eligible, tag="checkpoint_exclude", pinned_pool=pinned_pool)
+
+
 class CheckpointExcludeWrapper(ActivationWrapper):
     """Exclude a callable region from checkpoint recomputation."""
 
     def __init__(
         self, module: Callable[..., Any], *, preserve_inputs: bool = False,
-        exclude_single_op: Optional[bool] = None,
+        exclude_single_op: Optional[bool] = None, swap: bool = False, pinned_pool: Optional[Any] = None,
     ) -> None:
         """Initialize a checkpoint exclusion wrapper for a MindSpore Cell or function."""
         if not callable(module):
@@ -504,7 +535,13 @@ class CheckpointExcludeWrapper(ActivationWrapper):
             raise ValueError("preserve_inputs must be a bool")
         if exclude_single_op is not None and not isinstance(exclude_single_op, bool):
             raise ValueError("exclude_single_op must be a bool or None")
+        if not isinstance(swap, bool) or (swap and preserve_inputs):
+            raise ValueError("swap must be a bool and cannot be used with early backward preserve_inputs")
+        if pinned_pool is not None and not swap:
+            raise ValueError("pinned_pool requires swap=True")
         super().__init__(module, track_overlaps=False)
+        self.swap = swap
+        self.pinned_pool = pinned_pool
         self.preserve_inputs = preserve_inputs
         self.exclude_single_op = not isinstance(module, ms.nn.Cell) if exclude_single_op is None else exclude_single_op
 
@@ -536,18 +573,22 @@ class CheckpointExcludeWrapper(ActivationWrapper):
         # Early side-loss backward must not replay the surrounding live trunk.
         input_infos = () if self.preserve_inputs else _capture_recompute_inputs(args, kwargs)
         input_bindings = []
-        pack_token = _ACTIVE_PACK_STATE.set(_PackState(input_infos, input_bindings))
+        candidates = [] if self.swap else None
+        pack_token = _ACTIVE_PACK_STATE.set(_PackState(input_infos, input_bindings, candidates))
         try:
             with _saved_tensors_context():
                 output = function(*args, **kwargs)
         finally:
             _ACTIVE_PACK_STATE.reset(pack_token)
+        if candidates is not None:
+            _register_excluded_tensors(candidates, output, args, kwargs, self.pinned_pool)
         cache.save(id(self), _ExcludeCacheEntry(output, input_bindings))
         return _apply_recompute_boundary(output, input_bindings)
 
 
 def checkpoint_exclude_wrapper(
-    module: Callable[..., Any], *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None
+    module: Callable[..., Any], *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None,
+    swap: bool = False, pinned_pool: Optional[Any] = None,
 ) -> CheckpointExcludeWrapper:
     """Wrap a MindSpore Cell or function so its region is not recomputed.
 
@@ -560,6 +601,8 @@ def checkpoint_exclude_wrapper(
             or the entire callable region when False. None defaults to False for
             Cells and True for other callables. Plain Tensor calls retain the
             callable region because they do not enter DTensor dispatch.
+        swap: Register eligible cached tensors with the surrounding layer swap schedule.
+        pinned_pool: Optional pool shared across excluded calls for host buffer reuse.
 
     Returns:
         A wrapper that saves the callable's autograd tensors and reuses its
@@ -576,4 +619,7 @@ def checkpoint_exclude_wrapper(
         backward-compatibility layer may deliberately preserve version counters,
         so not every in-place write can be detected from ``Tensor._version``.
     """
-    return CheckpointExcludeWrapper(module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op)
+    return CheckpointExcludeWrapper(
+        module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op,
+        swap=swap, pinned_pool=pinned_pool,
+    )

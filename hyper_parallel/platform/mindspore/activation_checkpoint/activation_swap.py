@@ -446,12 +446,14 @@ def swap_wrapper(
     return SwapWrapper(module, policy_fn, group_swap)
 
 
-def swap_tensor_wrapper(target, tag: Optional[str] = None, group_swap: bool = False):
+def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                        *, pinned_pool: Optional[Any] = None) -> Any:
     """Register selected tensors into the current swap group.
 
     This helper is intended to be used inside a forward path that already
     participates in the existing swap scheduling managed by ``SwapManager``.
     It preserves the input structure and returns the original tensors.
+    A shared ``pinned_pool`` optionally reuses exact-size host buffers across reloads.
     """
     # pylint: disable=C0415
     from hyper_parallel.core.activation_checkpoint.swap import Storage, SwapManager, SwapTensor
@@ -465,7 +467,7 @@ def swap_tensor_wrapper(target, tag: Optional[str] = None, group_swap: bool = Fa
     if swap_manager.is_last_group(group_name):
         return target
 
-    storage = Storage()
+    storage = Storage(pinned_pool=pinned_pool)
     count_idx = 0
 
     def _apply(x):

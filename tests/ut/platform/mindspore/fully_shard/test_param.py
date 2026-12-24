@@ -50,6 +50,9 @@ def _new_hsdp_param_v2() -> MindSporeHSDPParamV2:
     """Build a bare :class:`MindSporeHSDPParamV2` with fields ``__init__`` normally sets."""
     obj = object.__new__(MindSporeHSDPParamV2)
     obj.all_gather_outputs = []
+    obj._unpacked_buffer = None
+    obj._unpack_alloc_stream = None
+    obj._gather_alloc_stream = None
     obj.gradient_scaling_factor = None
     obj.mp_policy = MixedPrecisionPolicy()
     return obj
@@ -339,6 +342,52 @@ class TestMindSporeParam(unittest.TestCase):
         self.assertIs(gathered, output)
         self.assertIsNone(handle)
 
+    def test_local_replica_waits_for_publication_at_consumption(self) -> None:
+        """Prefetch must not block, but the first local copy must see fresh weights."""
+        events = []
+        param = _new_hsdp_param_v2()
+        param.sharded_state = ShardedState.SHARDED
+        param.is_sharded = False
+        param.prefetch_handle = None
+        publication = SimpleNamespace(ensure_ready=lambda p: events.append(p.name))
+        param.sharded_param = SimpleNamespace(name="publish", _hsdp_replica_publication=publication)
+        param._get_unsharded_param_data = lambda async_op: (events.append("copy"), None)
+        param.init_unsharded_param = lambda: events.append("init")
+        param.to_unsharded = lambda: None
+        param.unshard(async_op=True)
+        self.assertEqual(events, [])
+        param.wait_for_unshard()
+        self.assertEqual(events, ["publish", "copy", "init"])
+
+    def test_replica_publication_failure_prevents_partial_local_read(self) -> None:
+        """A failed second chunk must leave the local copy pending until publication succeeds."""
+        param = _new_hsdp_param_v2()
+        param.sharded_state = ShardedState.SHARDED
+        param.is_sharded = False
+        param.prefetch_handle = None
+        publication = MagicMock()
+        publication.ensure_ready.side_effect = [RuntimeError("second chunk unavailable"), None]
+        param.sharded_param = SimpleNamespace(_hsdp_replica_publication=publication)
+        param._get_unsharded_param_data = MagicMock(return_value=(None, None))
+        param.init_unsharded_param = MagicMock()
+        param.to_unsharded = MagicMock()
+
+        param.unshard(async_op=True)
+        pending = param.prefetch_handle
+        with self.assertRaisesRegex(RuntimeError, "second chunk unavailable"):
+            param.wait_for_unshard()
+        param._get_unsharded_param_data.assert_not_called()
+        param.init_unsharded_param.assert_not_called()
+        param.to_unsharded.assert_not_called()
+        self.assertIs(param.prefetch_handle, pending)
+
+        param.wait_for_unshard()
+        self.assertEqual(publication.ensure_ready.call_count, 2)
+        param._get_unsharded_param_data.assert_called_once_with(async_op=False)
+        param.init_unsharded_param.assert_called_once_with()
+        param.to_unsharded.assert_called_once_with()
+        self.assertIsNone(param.prefetch_handle)
+
     def test_no_comm_async_unshard_defers_materialization_until_wait(self):
         """A local prefetch should only record pending work until it is consumed."""
         hsdp_param = _new_hsdp_param_v2()
@@ -496,6 +545,97 @@ class TestMindSporeParam(unittest.TestCase):
         np.testing.assert_allclose(mock_from_local.call_args.args[0].asnumpy(), np.arange(16, dtype=np.float32).reshape(4, 4))
         self.assertEqual(mock_from_local.call_args.args[1:], ("orig-mesh", (Shard(0),)))
         self.assertEqual(unsharded_param, "wrapped-dtensor")
+
+    @staticmethod
+    def _nonzero_param(shape, dim, world_size, dtype=ms.float32):
+        param = _new_hsdp_param_v2()
+        param.mesh_info = object.__new__(FSDPMeshInfo)
+        param.mesh_info.shard_mesh_size = world_size
+        param.is_sharded = True
+        param.hsdp_placement = Shard(dim)
+        param._orig_size = shape
+        param._orig_param_is_dtensor = False
+        local = list(shape)
+        local[dim] //= world_size
+        param.sharded_param = SimpleNamespace(
+            _local_tensor=ms.mint.empty(tuple(local), dtype=dtype), name="weight", requires_grad=True
+        )
+        param.all_gather_outputs = [ms.mint.empty((int(np.prod(shape)),), dtype=dtype)]
+        param._unsharded_param = None
+        return param
+
+    def test_nonzero_shard_uses_releasable_gather_storage(self) -> None:
+        """Unpack without cat, release scratch immediately, and refill saved views on the next gather."""
+        for shape, dim, world_size, dtype in (
+                ((3, 4, 2), 1, 2, ms.float32),
+                ((3, 4, 8), 2, 4, ms.bfloat16),
+                ((2, 3, 4, 6), 3, 3, ms.float16)):
+            param = self._nonzero_param(shape, dim, world_size, dtype)
+            packed = param.all_gather_outputs[0]
+            local_size = param._sharded_local_tensor.untyped_storage().size()
+            for step in range(2):
+                param.alloc_all_gather_outputs()
+                expected = (np.arange(np.prod(shape)) % 64 + step * 64).astype(np.float32).reshape(shape)
+                source = np.concatenate(np.split(expected, world_size, axis=dim), axis=0)
+                copy_without_bumping_version(packed, ms.Tensor(source.flatten()).astype(dtype))
+                with patch.object(ms.mint, "cat", side_effect=AssertionError("unexpected cat")):
+                    view = param._get_unsharded_param_from_all_gather_output()
+                self.assertEqual(packed.untyped_storage().size(), 0)
+                if step == 0:
+                    saved_view = view.view(-1)
+                    version = saved_view._version
+                self.assertEqual(saved_view._version, version)
+                np.testing.assert_array_equal(view.astype(ms.float32).asnumpy(), expected)
+                np.testing.assert_array_equal(saved_view.astype(ms.float32).asnumpy(), expected.flatten())
+                param.free_unsharded_param()
+                self.assertEqual(saved_view.untyped_storage().size(), 0)
+                self.assertEqual(param._sharded_local_tensor.untyped_storage().size(), local_size)
+
+    def test_nonzero_shard_unit_prefix_uses_gather_view(self) -> None:
+        """One prefix row has no rank/row permutation to perform."""
+        param = self._nonzero_param((1, 8, 2), 1, 2)
+        packed = param.all_gather_outputs[0]
+        out = param._get_unsharded_param_from_all_gather_output()
+        self.assertEqual(out.untyped_storage().data_ptr(), packed.untyped_storage().data_ptr())
+        self.assertIsNone(param._unpacked_buffer)
+        param.free_unsharded_param()
+        self.assertEqual(out.untyped_storage().size(), 0)
+
+    def test_backward_sees_refilled_nonzero_shard(self) -> None:
+        """Reshard and refill the stable weight between forward and gradient computation."""
+        shape = (3, 4, 2)
+        param = self._nonzero_param(shape, 1, 2)
+        expected = np.arange(24, dtype=np.float32).reshape(shape)
+        source = ms.Tensor(np.concatenate(np.split(expected, 2, axis=1), axis=0).flatten())
+
+        def reload():
+            param.alloc_all_gather_outputs()
+            copy_without_bumping_version(param.all_gather_outputs[0], source)
+            param.init_unsharded_param()
+
+        reload()
+        weight = param.unsharded_param
+
+        def forward(inputs):
+            loss = (inputs * weight).sum()
+            param.free_unsharded_param()
+            reload()
+            return loss
+
+        grad = ms.grad(forward)(ms.Tensor(np.ones(shape, dtype=np.float32)))
+        self.assertIs(weight, param.unsharded_param)
+        np.testing.assert_array_equal(grad.asnumpy(), expected)
+
+    def test_release_waits_for_consumer_stream(self) -> None:
+        """The allocation stream must observe the copy before recycling packed storage."""
+        owner = MagicMock()
+        consumer = MagicMock()
+        tensor = ms.Tensor(np.ones(8, dtype=np.float32))
+        owner.wait_stream.side_effect = lambda _: self.assertGreater(tensor.untyped_storage().size(), 0)
+        with patch.object(ms.runtime, "current_stream", return_value=consumer):
+            MindSporeHSDPParamV2._release_buffer(tensor, owner)
+        owner.wait_stream.assert_called_once_with(consumer)
+        self.assertEqual(tensor.untyped_storage().size(), 0)
 
     def test_get_unsharded_param_from_all_gather_output_requires_single_output(self):
         """Per-param all-gather reconstruction expects one fused output buffer."""
@@ -680,6 +820,39 @@ class TestMindSporeParam(unittest.TestCase):
         hsdp_param._assert_in_states.assert_called_once_with(ShardedState.SHARDED)
         source.to.assert_called_once_with("npu", non_blocking=True)
         offloaded.to.assert_called_once_with(ms.float16)
+
+    def test_replica_storage_waits_for_prefetch(self) -> None:
+        """A second unshard must reuse the prefetched input until the collective finishes."""
+        events = []
+        provider = SimpleNamespace(
+            materialize=lambda _: events.append("materialize"),
+            release=lambda _: events.append("release"),
+        )
+        param = _new_hsdp_param_v2()
+        param.sharded_param = SimpleNamespace(_hsdp_shard_provider=provider)
+        param.sharded_state = ShardedState.SHARDED
+        param.prefetch_handle = None
+        param.offload_to_cpu = False
+        param.is_sharded = True
+        param.mesh_info = MagicMock(spec=FSDPMeshInfo)
+        param.mesh_info.shard_mesh_size = 2
+        param.mesh_info.shard_process_group = "inner"
+        param._sharded_param_data = MagicMock(device="npu:0", dtype="float16")
+        param.param_dtype = None
+        param.reset_sharded_param = lambda: events.append("reset")
+        param.all_gather_outputs = [MagicMock()]
+        param.alloc_all_gather_outputs = lambda: None
+        param.init_unsharded_param = lambda: events.append("init")
+        param.to_unsharded = lambda: None
+        handle = SimpleNamespace(wait=lambda: events.append("wait"))
+        with patch("hyper_parallel.platform.mindspore.fully_shard.param.dist.all_gather_into_tensor",
+                   return_value=handle) as gather:
+            param.unshard(async_op=True)
+            param.unshard(async_op=True)
+            gather.assert_called_once()
+            self.assertEqual(events, ["materialize", "reset"])
+            param.wait_for_unshard()
+        self.assertEqual(events, ["materialize", "reset", "wait", "release", "init"])
 
     def test_state_transition_helpers_wait_and_delegate_once(self):
         """unshard/wait/shard should update prefetch state through existing helpers."""
@@ -869,6 +1042,30 @@ class TestMindSporeParam(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "valid unsharded all-reduce group"):
             MindSporeHSDPParamV2.all_reduce_grad(hsdp_param, grad=grad)
+
+    def test_replica_reducer_retains_the_gradient_only_on_the_owner(self) -> None:
+        """An optimizer-owned local gradient must bypass storage-layout rewrapping."""
+        for owner in (False, True):
+            param = _new_hsdp_param_v2()
+            param.mp_policy = MixedPrecisionPolicy(reduce_dtype=ms.float32, apply_grad_on_fp32_main_grad=True)
+            param.sharded_size = (2, 2)
+            grad = ms.Tensor(np.arange(4, dtype=np.float32))
+            reducer = MagicMock(side_effect=lambda tensor: tensor if owner else None)
+            param.sharded_param = SimpleNamespace(grad=None, _hsdp_replica_reducer=reducer)
+            param.offload_to_cpu = False
+            param.unsharded_accumulated_grad = None
+            param._unsharded_param = SimpleNamespace(grad=grad)
+            param.to_sharded_dtensor = MagicMock()
+            self.assertFalse(param.apply_reduced_grad(grad, ms.bfloat16))
+            reducer.assert_called_once()
+            param.to_sharded_dtensor.assert_not_called()
+            self.assertIsNone(param._unsharded_param.grad)
+            if owner:
+                self.assertEqual(param.sharded_param.main_grad.shape, (2, 2))
+                with self.assertRaisesRegex(RuntimeError, "fresh"):
+                    param.apply_reduced_grad(grad, ms.bfloat16)
+            else:
+                self.assertIsNone(param.sharded_param.main_grad)
 
     def test_apply_reduced_grad_assigns_new_sharded_dtensor_grad(self):
         """Reduced grads should be reshaped, cast, wrapped, and assigned when no grad exists."""
