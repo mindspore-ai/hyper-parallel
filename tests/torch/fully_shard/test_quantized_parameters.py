@@ -29,3 +29,14 @@ def test_persistent_quantized_weights() -> None:
     """
     torchrun_case(str(Path(__file__).with_name("_test_quantized_parameters.py")),
                   "test_persistent_weights", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_w4a8_native_gather() -> None:
+    """Feature: Native W4A8 scale transport and NZ reconstruction.
+
+    Description: Compare gathered and directly packed expert operands on two NPUs.
+    Expectation: Forward and input-gradient GMM outputs and scale layouts agree exactly.
+    """
+    torchrun_case(str(Path(__file__).with_name("_test_quantized_parameters.py")),
+                  "test_w4a8_native_gather", num_proc=2)

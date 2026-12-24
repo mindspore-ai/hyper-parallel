@@ -47,6 +47,7 @@ from hyper_parallel.components.quantization.functional.w4a8_gmm_func import W4A8
 from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.activation_memory import checkpoint_wrapper
+from hyper_parallel.core.fully_shard.extension import FSDPGatherContext
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -207,3 +208,62 @@ def test_persistent_weights(
         recompute: Replay forward through activation checkpointing.
     """
     _train_and_resume(fsdp_mesh, recipe, experts, fp32_main_params, dtype, reshard_after_forward, recompute)
+
+
+@pytest.mark.parametrize("experts", [1, 3, 4])
+def test_w4a8_native_gather(fsdp_mesh: DeviceMesh, experts: int) -> None:
+    """Compare actual HCCL reshard and rebuild against unsharded native GMM in both directions.
+
+    Args:
+        fsdp_mesh: Two-rank HCCL mesh.
+        experts: Empty, padded or evenly divided expert shards.
+    """
+    world = fsdp_mesh.size()
+    width = (experts + world - 1) // world
+    start = dist.get_rank() * width
+    generator = torch.Generator().manual_seed(719)
+    weight = torch.randn(experts, 128, 256, generator=generator, dtype=torch.bfloat16).to("npu")
+    strategy = W4A8GroupedLinear()
+    quantizer = strategy.quantizer
+    direct = quantizer.quantize(weight, role="weight", rowwise=True, colwise=True)
+    shard = quantizer.quantize_parameter(weight[start:start + width])
+    shard.fsdp_full_recompute = True
+    offsets = torch.arange(1, experts + 1, dtype=torch.int64, device="npu") * 16
+    full = None
+    saved_row = None
+    for phase in ("forward", "backward"):
+        context = FSDPGatherContext(tuple(weight.shape), (width, 128, 256), phase, True, world)
+        packet, metadata = shard.fsdp_pre_all_gather(context)
+        gathered = torch.empty(packet.numel() * world, dtype=packet.dtype, device=packet.device)
+        dist.all_gather_into_tensor(gathered, packet)
+        previous = full
+        full = shard.fsdp_post_all_gather(gathered, metadata, out=previous)
+        if previous is not None:
+            assert previous is full, f"Expected stable parameter {id(previous)}, got {id(full)}"
+            assert full.row_data is not saved_row, f"Reused released NZ operand {id(saved_row)}"
+        directions = (("row", "NT", 256),) if phase == "forward" else (("row", "NT", 256), ("col", "NN", 128))
+        for direction, layout, features in directions:
+            actual_scale = getattr(full, f"{direction}_scale")
+            reference_scale = getattr(direct, f"{direction}_scale")
+            torch.testing.assert_close(actual_scale, reference_scale, rtol=0, atol=0, check_stride=True)
+            inputs = torch.randn(experts * 16, features, generator=generator, dtype=torch.bfloat16).to("npu")
+            activation = quantizer.quantize(inputs, rowwise=True)
+            kwargs = {
+                "layout": layout,
+                "group_list": offsets,
+                "group_type": 0,
+                "group_list_type": 0,
+                "output_dtype": torch.bfloat16,
+            }
+            expected = strategy.grouped_matmul(activation, direct, **kwargs)
+            actual = strategy.grouped_matmul(activation, full, **kwargs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        saved_row = full.row_data
+        size = saved_row.untyped_storage().nbytes()
+        full.fsdp_free_unsharded()
+        assert full.row_data is None and full.col_data is None, f"Expected released NZ weights in {phase}"
+        remaining = saved_row.untyped_storage().nbytes()
+        assert remaining == size > 0, f"Expected live saved NZ storage of {size} bytes, got {remaining}"
+        for buffer in full._fsdp_gather_buffers:
+            allocated = buffer.untyped_storage().nbytes()
+            assert allocated == 0, f"Expected zero bytes after releasing the ND buffer, got {allocated}"

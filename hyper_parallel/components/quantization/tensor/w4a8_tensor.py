@@ -123,28 +123,24 @@ class W4A8Tensor(W4A8TensorStorage, QuantizedTensor):
             (experts, (rows + MX_SCALE_TILE - 1) // MX_SCALE_TILE, cols, MX_SCALE_SLOTS),
         )
 
+    @staticmethod
+    def _payload_for_transport(name: str, value: torch.Tensor) -> torch.Tensor:
+        """Carry native scale tiles in the quantizer's physical order."""
+        return value.transpose(1, 2) if name in ("row_scale", "col_scale") else value
+
     def _gathered_payloads(self, payloads: dict, out: Optional["W4A8Tensor"]) -> dict:
         """Restore the device layout after gathering ordinary packed bytes."""
+        del out
         for name in ("row_data", "col_data"):
-            if name not in payloads:
-                continue
-            converted = self.quantizer.npu_ops.weight_to_nz(payloads[name])
-            if out is not None and getattr(out, name) is not None:
-                existing = getattr(out, name)
-                existing.untyped_storage().resize_(converted.untyped_storage().nbytes())
-                # Saved backward operands retain these exact NZ storage objects.
-                with torch.autograd._unsafe_preserve_version_counter(existing):  # pylint: disable=protected-access
-                    existing.copy_(converted)
-                converted = existing
-            payloads[name] = converted
+            if name in payloads:
+                payloads[name] = self.quantizer.npu_ops.weight_to_nz(payloads[name])
+        for name in ("row_scale", "col_scale"):
+            if name in payloads:
+                scale = payloads[name]
+                experts, tiles, channels, slots = scale.shape
+                # Restore the kernel's transposed scale strides on the unpack buffer itself.
+                payloads[name] = scale.view(experts, channels, tiles, slots).transpose(1, 2)
         return payloads
-
-    def fsdp_free_unsharded(self) -> None:
-        """Release format-conversion storage alongside the FSDP communication buffers."""
-        for data in (self.row_data, self.col_data):
-            if data is not None:
-                data.untyped_storage().resize_(0)
-        super().fsdp_free_unsharded()
 
     def __new__(
         cls,
