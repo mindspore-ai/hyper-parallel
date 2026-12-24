@@ -86,10 +86,7 @@ from hyper_parallel.components.modules.attention.gated_delta_net.gated_delta_net
     GatedDeltaNetModule,
     GatedDeltaNetRMSNorm,
 )
-from hyper_parallel.components.modules.attention.gated_grouped_query_attention.gated_grouped_query_attention import (
-    GatedGroupedQueryAttentionModule,
-)
-from hyper_parallel.components.modules.moe.router import GateModule
+from hyper_parallel.components.modules.module_family import use_model_initialization
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig,
     GroupedExpertsModule,
@@ -220,6 +217,8 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):  # pylint: disable=invalid-name
             ),
             context=context,
         )
+        # The model initializes both expert projections. The router still needs its default.
+        use_model_initialization(self.experts)
         self.shared_expert = _SharedExpertMLP(config, config.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
 
@@ -422,16 +421,6 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):  # pylint: disable=inv
         return hidden_states
 
 
-# Family modules whose post-materialization reset would overwrite _init_weights.
-_HP_OWNED_INITIALIZATION = (
-    GatedDeltaNetModule,
-    GatedGroupedQueryAttentionModule,
-    GroupedExpertsModule,
-    GateModule,
-    OffsetRMSNormModule,
-)
-
-
 class Qwen3_5MoePreTrainedModel(PreTrainedModel):  # pylint: disable=invalid-name
     """Base class holding Qwen3.5-MoE checkpoint metadata for the HP construction."""
 
@@ -473,22 +462,6 @@ class Qwen3_5MoePreTrainedModel(PreTrainedModel):  # pylint: disable=invalid-nam
             # std; the family default applies Megatron depth scaling instead.
             nn.init.normal_(module.gate_up_proj, mean=0.0, std=self.config.initializer_range)
             nn.init.normal_(module.down_proj, mean=0.0, std=self.config.initializer_range)
-        elif isinstance(module, Qwen3_5MoeSparseMoeBlock):
-            module.gate.reset_parameters()
-
-    def initialize_weights(self) -> None:
-        """Keep this model's initialization authoritative over family resets.
-
-        The builder re-runs ``reset_parameters()`` on every family module flagged
-        ``_hp_reset_after_materialization`` right after this call, which would
-        replace the released initialization with PyTorch defaults. Modules whose
-        initialization is owned by ``_init_weights`` therefore opt out of that
-        second pass; every other family module keeps its own contract.
-        """
-        super().initialize_weights()
-        for module in self.modules():
-            if isinstance(module, _HP_OWNED_INITIALIZATION):
-                module._hp_reset_after_materialization = False  # pylint: disable=protected-access
 
 
 class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):  # pylint: disable=invalid-name

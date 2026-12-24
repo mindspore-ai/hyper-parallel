@@ -42,6 +42,7 @@ from hyper_parallel.components.modules.attention.qwen_sparse_attention.qwen_spar
 )
 from hyper_parallel.components.modules.common.gated_residual import GatedResidualModule
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule
+from hyper_parallel.components.modules.module_family import use_model_initialization
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsModule,
 )
@@ -75,7 +76,7 @@ class DecoderInitialization:
         if isinstance(module, hf.Qwen4ExpTextRMSNormGated):
             init.ones_(module.weight)
             return
-        if isinstance(module, OffsetRMSNormModule):
+        if isinstance(module, OffsetRMSNormModule) or getattr(module, "_qwen4_ple_conv", False):
             init.zeros_(module.weight)
             return
         if isinstance(module, GatedDeltaNetModule):
@@ -88,8 +89,6 @@ class DecoderInitialization:
             init.normal_(module.down_proj, std=self.config.initializer_range)
         else:
             super()._init_weights(module)  # pylint: disable=no-member
-            return
-        module._hp_reset_after_materialization = False  # pylint: disable=protected-access
 
 
 class _SequenceHistory:
@@ -336,6 +335,8 @@ class Qwen4ExpTextPLELayer(_SequenceHistory, hf.Qwen4ExpTextPLELayer):
     def __init__(self, config: hf.Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int) -> None:
         """Replace the PLE norms with stream-aware normalization."""
         super().__init__(config, layer_idx, ple_layer_index)
+        # HF may skip this parameterless parent. Only the PLE convolution starts at zero.
+        self.conv1d._qwen4_ple_conv = True  # pylint: disable=protected-access
         for name in ("norm_key", "norm_query", "norm_conv"):
             setattr(self, name, _StreamNorm(self.hc_count * self.hidden_size, self.hidden_size, config.rms_norm_eps))
 
@@ -395,10 +396,12 @@ class Qwen4ExpTextDecoderLayer(hf.Qwen4ExpTextDecoderLayer):
         self.layer_type = config.layer_types[layer_idx]
         if self.layer_type == "linear_attention":
             self.linear_attn = build_gated_delta_net(config, layer_idx, context=context)
+            use_model_initialization(self.linear_attn)
         else:
             attention = _SparseAttention if getattr(config, "sparse_attention", False) else Qwen4ExpTextAttention
             self.self_attn = attention(config, layer_idx)
         self.mlp = Qwen4ExpTextSparseMoeBlock(config, context)
+        use_model_initialization(self.mlp.experts)
         self.ple = None
         if layer_idx + 1 in config.ple_layer_ids:
             self.ple = Qwen4ExpTextPLELayer(config, layer_idx, config.ple_layer_ids.index(layer_idx + 1))

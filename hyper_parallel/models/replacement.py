@@ -757,7 +757,7 @@ def _prepare_replacement_target(
         target.module_fqns[0],
         has_weight_transforms=bool(transforms),
     )
-    if requires_reset:
+    if requires_reset and not hasattr(replacement, "_hp_reset_after_materialization"):
         replacement._hp_reset_after_materialization = True  # pylint: disable=protected-access
     if transforms and weights_mapping is None:
         raise ValueError(

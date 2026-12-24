@@ -20,6 +20,8 @@ loss, materialization and sharding entry points are plain functions the build
 pipeline calls directly and are imported eagerly.
 """
 
+from __future__ import annotations
+
 from typing import Any
 
 import torch
@@ -29,6 +31,7 @@ from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
+from hyper_parallel.models.qwen3_5.components.initialization import hf_initialization_context
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -101,6 +104,7 @@ MODEL_SPEC = ModelAdapterSpec(
     fsdp_plan=_vlm_fsdp_plan,
     architecture="Qwen3_5ForConditionalGeneration",
     model_type="qwen3_5",
+    initialization_context=hf_initialization_context,
     materialization=register_hf_rotary_buffers,
     loss=load_chunk_loss,
     encoder_parallel=load_encoder_parallel,
@@ -115,6 +119,7 @@ QWEN3_5_TEXT_SPEC = ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3_5ForCausalLM",
     model_type="qwen3_5_text",
+    initialization_context=hf_initialization_context,
     checkpoint_export=export_text_checkpoint,
     materialization=register_hf_rotary_buffers,
     loss=load_chunk_loss,

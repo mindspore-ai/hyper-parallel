@@ -980,6 +980,53 @@ class TestGlmFlash(unittest.TestCase):
         torch.testing.assert_close(gate, torch.ones_like(gate))
         torch.testing.assert_close(indexer.index_kpool_compress_ape, torch.zeros_like(indexer.index_kpool_compress_ape))
 
+    def test_post_init_preserves_adopted_experts(self) -> None:
+        """Feature: Adoption of already initialized GLM5-Next experts.
+        Description: Wrap the main and prediction experts before an outer HF initialization pass.
+        Expectation: Existing expert parameters retain their identities and values.
+        """
+        text = self.config.text_config
+        text.mtp_weight = 0.1
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+        layers = model.model.language_model.layers
+        expected = []
+        for layer in (layers[1], layers[text.num_hidden_layers]):
+            source = layer.mlp.experts
+            layer.mlp = Glm5NextTrainingMoE(layer.mlp, text.num_hidden_layers)
+            for name in ("gate_up_proj", "down_proj"):
+                parameter = getattr(layer.mlp.experts, name)
+                self.assertIs(parameter, getattr(source, name))
+                expected.append((parameter, parameter.detach().clone()))
+        model.post_init()
+        for parameter, value in expected:
+            torch.testing.assert_close(parameter, value, rtol=0, atol=0)
+
+    def test_adopted_experts_use_model_initialization(self) -> None:
+        """Feature: GLM5-Next initialization after expert adoption.
+        Description: Materialize the main and prediction layers with a non-default standard deviation.
+        Expectation: Both projections retain the model's distribution without a component reset.
+        """
+        text = self.config.text_config
+        text.use_grouped_experts = True
+        text.mtp_weight = 0.1
+        text.initializer_range = 0.017
+        with torch.device("meta"):
+            model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+        model.to_empty(device="cpu")
+        with patch.object(GroupedExpertsModule, "reset_parameters") as reset:
+            _initialize_model_weights(model)
+        reset.assert_not_called()
+        layers = model.model.language_model.layers
+        for layer in (layers[1], layers[text.num_hidden_layers]):
+            experts = layer.mlp.experts
+            self.assertIsInstance(experts, GroupedExpertsModule)
+            for weight in (experts.gate_up_proj, experts.down_proj):
+                self.assertAlmostEqual(weight.detach().float().std().item(), text.initializer_range, delta=0.001)
+            indexer = layer.self_attn.indexer
+            self.assertEqual(indexer.index_kpool_compress_ape.count_nonzero().item(), 0)
+            gate = indexer.index_kpool_compress_gate
+            torch.testing.assert_close(gate, torch.ones_like(gate))
+
     def test_mtp_matches_independent_loss(self) -> None:
         """Feature: MTP loss.
         Description: Verify the second target, shared head, gradient paths and HF tuple protocol.

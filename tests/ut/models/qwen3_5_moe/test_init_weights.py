@@ -17,6 +17,7 @@
 import inspect
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
@@ -117,6 +118,24 @@ class TestInitWeightsBinding(unittest.TestCase):
 
 class TestInitWeightsAfterMaterialization(_MaterializedModelCase):
     """The to_empty → _initialize_model_weights path must keep our values."""
+
+    def test_router_survives_rematerialization(self) -> None:
+        """Feature: Native Qwen3.5-MoE initialization.
+        Description: Allocate fresh storage after a prior model initialization and poison the router weights.
+        Expectation: The Gate family still initializes every router.
+        """
+        self.model.to_empty(device="cpu")
+        with torch.no_grad():
+            for layer in self.model.model.layers:
+                layer.mlp.gate.weight.fill_(float("nan"))
+        experts = self.model.model.layers[0].mlp.experts
+        with patch.object(experts, "reset_parameters", wraps=experts.reset_parameters) as reset:
+            _initialize_model_weights(self.model)
+        reset.assert_not_called()
+        for layer in self.model.model.layers:
+            weight = layer.mlp.gate.weight
+            self.assertTrue(torch.isfinite(weight).all())
+            self.assertGreater(weight.std().item(), 0.0)
 
 
 class TestInitWeightsFromMetaBuild(_MaterializedModelCase):

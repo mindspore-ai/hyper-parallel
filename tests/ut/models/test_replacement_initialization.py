@@ -135,7 +135,7 @@ class _NativeInitModel(nn.Module):
         return self.projection(inputs)
 
     def initialize_weights(self) -> None:
-        """Initialize model weights before replacement-specific reset."""
+        """Apply the final model policy to the materialized storage."""
         self.native_calls += 1
         for parameter in self.parameters():
             nn.init.constant_(parameter, 1.0)
@@ -162,7 +162,7 @@ class TestReplacementInitialization(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_empty_transforms_enable_materialized_reset(self) -> None:
         """Feature: Replacement initialization.
-        Description: Use an inherited custom reset after native initialization even with no checkpoint transforms.
+        Description: Use an inherited custom reset before native initialization even with no checkpoint transforms.
         Expectation: Empty transforms enable materialized reset.
         """
         with torch.device("meta"):
@@ -180,7 +180,7 @@ class TestReplacementInitialization(unittest.TestCase):
         _initialize_model_weights(model)
         self.assertEqual(model.native_calls, 1)
         self.assertEqual(replacement.reset_calls, 1)
-        torch.testing.assert_close(replacement.weight, torch.full((2, 3), 2.0))
+        torch.testing.assert_close(replacement.weight, torch.ones(2, 3))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_inherited_transforms_satisfy_custom_reset_contract(self) -> None:
@@ -188,7 +188,7 @@ class TestReplacementInitialization(unittest.TestCase):
         Description: Accept a parent conversion declaration with either an inherited or overridden reset.
         Expectation: Inherited transforms satisfy custom reset contract.
         """
-        for factory, expected in ((_InheritedTransformsLinear, 2.0), (_ResetWithInheritedTransformsLinear, 3.0)):
+        for factory in (_InheritedTransformsLinear, _ResetWithInheritedTransformsLinear):
             with self.subTest(factory=factory.__name__):
                 self.assertNotIn("make_transforms", vars(factory))
                 with torch.device("meta"):
@@ -199,7 +199,7 @@ class TestReplacementInitialization(unittest.TestCase):
                 model.to_empty(device="cpu")
                 _initialize_model_weights(model)
                 self.assertEqual(model.projection.reset_calls, 1)
-                torch.testing.assert_close(model.projection.weight, torch.full((2, 3), expected))
+                torch.testing.assert_close(model.projection.weight, torch.ones(2, 3))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_adopted_children_keep_native_initialization(self) -> None:

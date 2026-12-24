@@ -34,7 +34,7 @@ __all__ = [
     "FamilyBuildInfo", "FamilyBoundary", "register_module_family", "get_module_family",
     "get_family_selector_specs", "resolve_module_family_target", "resolve_family", "build_family",
     "get_family_build_info", "collect_family_modules", "validate_family_context",
-    "FamilyShardingContext", "normalize_family_selectors",
+    "FamilyShardingContext", "normalize_family_selectors", "use_model_initialization",
 ]
 
 
@@ -577,6 +577,29 @@ def _validate_initialization_contract(module: nn.Module) -> bool:
     return callable(make_transforms) and callable(reset_parameters)
 
 
+def use_model_initialization(module: nn.Module) -> None:
+    """Leave a family member's deferred reset to the model on every materialization.
+
+    Call after construction, before the first initialization. The model must
+    initialize all parameters normally covered by this member's reset. This
+    declaration neither writes parameters nor marks them as already loaded.
+
+    Args:
+        module: Family member with a complete model-owned initialization rule.
+    """
+    module._hp_reset_after_materialization = False  # pylint: disable=protected-access
+
+
+def _inherit_initialization_contract(source: nn.Module, target: nn.Module) -> None:
+    """Carry both deferred defaults and explicit model ownership across a family change."""
+    enabled = getattr(source, "_hp_reset_after_materialization", None)
+    if enabled is None:
+        return
+    if enabled and not _validate_initialization_contract(target):
+        raise TypeError("family promotion cannot discard deferred parameter initialization")
+    target._hp_reset_after_materialization = enabled  # pylint: disable=protected-access
+
+
 def _build_family_member(
     request: FamilyRequest,
     member: ResolvedFamily,
@@ -602,6 +625,10 @@ def _build_family_member(
     result._hp_family_build_info = info  # pylint: disable=protected-access
     if module is None and requires_reset:
         result._hp_reset_after_materialization = True  # pylint: disable=protected-access
+    if module is not None:
+        source_info = get_family_build_info(module)
+        if source_info is not None and source_info.resolved.family.baseline is member.family.baseline:
+            _inherit_initialization_contract(module, result)
     return result
 
 

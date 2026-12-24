@@ -57,6 +57,7 @@ from hyper_parallel.distributed.encoder_parallel.transport import EncoderParalle
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText, qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
 from hyper_parallel.models.module_build import model_weight_mapping
 from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpTextParallelBatch
 from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
@@ -596,6 +597,40 @@ class TestDirectModel(unittest.TestCase):
                     torch.testing.assert_close(
                         gradient, parameter.grad, atol=3e-6, rtol=3e-4
                     )
+
+    @torch.no_grad()
+    def test_repeated_meta_initialization_with_mtp(self) -> None:
+        """Feature: Repeated initialization of Qwen4-Exp with a prediction layer.
+        Description: Poison two consecutive allocations and replay the same CPU seed.
+        Expectation: Only PLE starts with a zero convolution and all parameters reproduce.
+        """
+        config = tiny_config()
+        config.hp_mtp_loss_weight = 0.1
+        with torch.device("meta"):
+            model = Qwen4ExpForConditionalGeneration(config)
+        first = None
+        for _ in range(2):
+            model.to_empty(device="cpu")
+            for parameter in model.parameters():
+                parameter.fill_(torch.nan)
+            torch.manual_seed(37)
+            with patch.object(GatedDeltaNetModule, "reset_parameters") as gdn_reset, \
+                    patch.object(GroupedExpertsModule, "reset_parameters") as expert_reset:
+                _initialize_model_weights(model)
+            gdn_reset.assert_not_called()
+            expert_reset.assert_not_called()
+            layers = model.model.language_model.layers
+            ple = layers[config.text_config.ple_layer_ids[0] - 1].ple
+            self.assertEqual(ple.conv1d.weight.count_nonzero().item(), 0)
+            gdn = layers[0].linear_attn
+            self.assertGreater(gdn.conv1d.weight.count_nonzero().item(), 0)
+            torch.testing.assert_close(gdn.dt_bias, torch.ones_like(gdn.dt_bias))
+            weights = {name: p.clone() for name, p in model.named_parameters()}
+            for name, weight in weights.items():
+                self.assertTrue(torch.isfinite(weight).all(), name)
+            if first is not None:
+                torch.testing.assert_close(weights, first, rtol=0, atol=0)
+            first = weights
 
     def test_mtp_matches_independent_draft(self) -> None:
         """Retain the HF draft equation and gradient through the explicit streams."""

@@ -36,3 +36,13 @@ def test_family_cp_fsdp_dcp_npu() -> None:
     """
     torchrun_case(__file__.replace("test_module_family", "_test_module_family"),
                   "test_family_cp_fsdp_dcp_npu", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen35_initialization_npu() -> None:
+    """Feature: Initialization after CP and FSDP selection.
+    Description: Build native Dense and HF MoE Qwen3.5 models with CP2 and FSDP2.
+    Expectation: Each shard receives the model's initialization policy.
+    """
+    torchrun_case(__file__.replace("test_module_family_mechanisms", "_test_qwen35_initialization"),
+                  "test_qwen35_initialization_npu", num_proc=2)
