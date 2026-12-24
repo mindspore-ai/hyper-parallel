@@ -30,13 +30,14 @@ from torch.utils._pytree import register_dataclass
 from hyper_parallel.components import ops
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, get_forward_aux_loss_scale
 from hyper_parallel.components.ops import (
     deepseek_sparse_attention_absorbed, dsa_indexer_kl_dense, dsa_indexer_kl_packed,
     dsa_indexer_packed, multi_latent_attention_with_stats,
 )
 from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
 
@@ -353,13 +354,14 @@ def _deepseek_v32_dense_attention(
             query_rope.flatten(0, 1), key_rope.flatten(0, 1), maximum, total,
             dense=True,
         )
-        loss = dsa_indexer_kl_dense(
+        objective = getattr(module, "_dense_objective", dsa_indexer_kl_dense)
+        loss = objective(
             index_query, index_key, weights, teacher_query, teacher_key, maximum, total,
             teacher_qrope, teacher_krope, query_lengths, key_lengths,
             scale=module.scaling, loss_coeff=aux_loss_coefficient,
             student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
         )
-        output = aux_loss_auto_scale(output, loss)
+        output = module._publish_aux_loss(output, loss)
     return output
 
 
@@ -703,8 +705,6 @@ class DeepseekSparseAttentionModule(nn.Module):
         if not isinstance(exclude_indexer_recompute, bool):
             raise ValueError("exclude_indexer_recompute must be a bool")
         self.exclude_indexer_recompute = exclude_indexer_recompute
-        if exclude_indexer_recompute:
-            self._enable_indexer_exclusion()
         self._dense_warmup_override = dense_warmup
         plan_config = CPBatchPlanConfig(
             kv_cp_size, 0, ratios=(1,), windows=(), mode=indexer_load_balance,
@@ -719,6 +719,22 @@ class DeepseekSparseAttentionModule(nn.Module):
             self._reuse_local_member(module)
         else:
             self._initialize_layers(config, module, layer_idx)
+        self.dsa_layerwise_indexer_backward = getattr(self.config, "dsa_layerwise_indexer_backward", False)
+        if not isinstance(self.dsa_layerwise_indexer_backward, bool):
+            raise TypeError("dsa_layerwise_indexer_backward must be boolean")
+        self.requires_non_reentrant_checkpoint = self.dsa_layerwise_indexer_backward
+        if self.dsa_layerwise_indexer_backward:
+            if self._retain_indexer_projections:
+                raise ValueError("Layerwise Indexer backward cannot consume shared projections with served loss")
+            # Reuse the existing TopK boundary. The dense objective already covers the student statistics.
+            for name, fn in (
+                ("_index_projection", self._project_index_states),
+                ("_sparse_objective", dsa_indexer_kl_packed),
+                ("_dense_objective", dsa_indexer_kl_dense),
+            ):
+                object.__setattr__(self, name, checkpoint_exclude_wrapper(fn, preserve_inputs=True))
+        if exclude_indexer_recompute or self.dsa_layerwise_indexer_backward:
+            self._enable_indexer_exclusion()
         if module is not None:
             self.train(module.training)
 
@@ -893,12 +909,24 @@ class DeepseekSparseAttentionModule(nn.Module):
             query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, *softmax_stats,
             dense=False,
         )
-        aux_loss = dsa_indexer_kl_packed(
+        objective = getattr(self, "_sparse_objective", dsa_indexer_kl_packed)
+        aux_loss = objective(
             *index_states, query_tnd, key_tnd,
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
             actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
         )
-        return aux_loss_auto_scale(attn_output, aux_loss)
+        return self._publish_aux_loss(attn_output, aux_loss)
+
+    def _publish_aux_loss(self, output: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
+        """Accumulate this layer's independent gradient before the next layer."""
+        if not self.dsa_layerwise_indexer_backward:
+            return aux_loss_auto_scale(output, loss)
+        if torch.is_grad_enabled() and not is_recomputing():
+            # The decoder owns these gradients and reduces them in its normal backward hook.
+            scale = get_forward_aux_loss_scale()
+            with torch.profiler.record_function("dsa_indexer_group_backward"):
+                torch.autograd.backward(loss, torch.ones_like(loss) * scale.to(loss))
+        return output
 
     def use_dense_attention(self) -> bool:
         """Read the current training stage unless an explicit override pins it."""
@@ -928,9 +956,10 @@ class DeepseekSparseAttentionModule(nn.Module):
         query_rope, key_rope = _apply_attention_rope(
             query_rope, key_rope, position_embeddings, interleaved=self.rotary_interleaved,
         )
-        index_states = self._project_index_states(
-            hidden_states, q_resid, position_embeddings, defer_query=defer_index_query,
-        ) if self.indexer is not None else ()
+        index_states = ()
+        if self.indexer is not None:
+            projection = getattr(self, "_index_projection", self._project_index_states)
+            index_states = projection(hidden_states, q_resid, position_embeddings, defer_query=defer_index_query)
         return q_resid, index_states, (query, latent_kv, query_rope, key_rope)
 
     def prepare_attention(
@@ -986,7 +1015,8 @@ class DeepseekSparseAttentionModule(nn.Module):
         """Keep only detached results within each HyperParallel checkpoint invocation."""
         # Exclusion wrappers are stateless callables outside the model's module tree.
         object.__setattr__(self, "_owner_topk", checkpoint_exclude_wrapper(self._owner_topk))
-        object.__setattr__(self, "compute_student_lse", checkpoint_exclude_wrapper(self.compute_student_lse))
+        if not self.dsa_layerwise_indexer_backward:
+            object.__setattr__(self, "compute_student_lse", checkpoint_exclude_wrapper(self.compute_student_lse))
 
     @staticmethod
     @torch.no_grad()
