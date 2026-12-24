@@ -71,7 +71,7 @@ def maybe_shard_meta_parameters(
     strategy = getattr(distributed_setup, "strategy_config", None)
     if mesh is None or strategy is None or not strategy.requires_grad_sync or strategy.replicate_params:
         return
-    if max(strategy.dp_shard_size, strategy.edp_shard_size) <= 1:
+    if max(strategy.dp_shard_size, strategy.edp_shard_size, mesh.dp_replicate_size) <= 1:
         return
     shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_layouts)
 
@@ -105,9 +105,7 @@ def shard_meta_parameters(
             raise ValueError(f"No FSDP unit owns {name} during graph shard initialization")
         axis = mesh.mesh_dim_names[-1]
         degree = mesh.size(-1)
-        if degree <= 1:
-            continue
-        if not parameter.is_contiguous():
+        if degree > 1 and not parameter.is_contiguous():
             raise ValueError(f"Graph shard initialization needs contiguous parameter {name}")
         if id(mesh) not in mesh_infos:
             mesh_infos[id(mesh)] = (FSDPMeshInfo(mesh=mesh, shard_mesh_dim=0) if mesh.ndim == 1
@@ -116,7 +114,9 @@ def shard_meta_parameters(
         shard = GraphInitShard(tuple(parameter.shape), parameter.stride(), degree, mesh.get_local_rank(axis),
                                tuple(mesh[axis].rank_list), init_layout)
         shards[name] = shard
-        parameter.data = parameter.new_empty((shard.rows_per_rank, *shard.shape[1:]))
+        # Replicas also need eager's DTensor RNG offsets, but already own the full storage.
+        if degree > 1:
+            parameter.data = parameter.new_empty((shard.rows_per_rank, *shard.shape[1:]))
     if shards:
         model._graph_init_shards = shards  # pylint: disable=protected-access
 
@@ -124,10 +124,11 @@ def shard_meta_parameters(
 @contextmanager
 def shard_initialization_context(model: nn.Module) -> Iterator[None]:
     """Initialize through eager DTensor views of the physical graph shards."""
+    plans = model._graph_init_shards  # pylint: disable=protected-access
     local_views = {}
     bindings = []
     try:
-        for name, shard in model._graph_init_shards.items():  # pylint: disable=protected-access
+        for name, shard in plans.items():
             parameter = model.get_parameter(name)
             rows = max(0, min(shard.rows_per_rank, shard.shape[0] - shard.rank * shard.rows_per_rank))
             local = parameter.detach()[:rows]
@@ -144,3 +145,7 @@ def shard_initialization_context(model: nn.Module) -> Iterator[None]:
     finally:
         for module, attribute, parameter in bindings:
             setattr(module, attribute, parameter)
+        # Tracing and checkpointing only consume plans for physically sharded parameters.
+        model._graph_init_shards = {  # pylint: disable=protected-access
+            name: shard for name, shard in plans.items() if shard.degree > 1
+        }

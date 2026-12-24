@@ -40,7 +40,7 @@ class TestGraphShardInit(unittest.TestCase):
     """Validate shape, padding and fake logical metadata without device storage."""
 
     def test_pre_shard_initialization_filters_model_paths_and_topology(self) -> None:
-        """Keep the original materialization path unless FSDP can pre-shard."""
+        """Plan initialization only for managed sharded or replicated meshes."""
         model = nn.Linear(2, 2, device="meta")
         mesh = MeshContext(dp_shard_size=2)
         setup = DistributedSetup(mesh_context=mesh, strategy_config=FSDP2Config(dp_shard_size=2))
@@ -78,6 +78,48 @@ class TestGraphShardInit(unittest.TestCase):
             maybe_shard_meta_parameters(model, **build)
             manager.assert_called_once_with(setup.strategy_config, mesh)
             shard.assert_called_once_with(model, manager.return_value, None)
+
+            manager.reset_mock()
+            shard.reset_mock()
+            replica_mesh = MeshContext(cp_size=2, dp_replicate_size=2)
+            replica_setup = DistributedSetup(mesh_context=replica_mesh, strategy_config=FSDP2Config())
+            maybe_shard_meta_parameters(model, **(build | {"mesh": replica_mesh, "distributed_setup": replica_setup}))
+            manager.assert_called_once_with(replica_setup.strategy_config, replica_mesh)
+            shard.assert_called_once_with(model, manager.return_value, None)
+
+    def test_mixed_degrees_initialize_replicas_without_tracing_them_as_shards(self) -> None:
+        """Use eager initialization layouts for both replicated dense and sharded expert parameters."""
+        model = nn.Module()
+        model.dense = nn.Linear(4, 4, bias=False, device="meta")
+        model.expert = nn.Linear(4, 6, bias=False, device="meta")
+        manager = Mock()
+        meshes = {}
+        for parameter, degree in ((model.dense.weight, 1), (model.expert.weight, 2)):
+            mesh = MagicMock(mesh_dim_names=("replicate", "shard"), ndim=2)
+            mesh.size.return_value = degree
+            mesh.get_local_rank.return_value = 0
+            mesh["shard"].rank_list = tuple(range(degree))
+            meshes[parameter] = mesh
+        manager.parameter_mesh_bindings.return_value = meshes
+        layouts = [SimpleNamespace(tensor_shape=shape) for shape in ((4, 4), (6, 4))]
+        with patch("hyper_parallel.compile.graph_shard_init.HSDPMeshInfo"), \
+             patch("hyper_parallel.compile.graph_shard_init._eager_init_layout", side_effect=layouts):
+            shard_meta_parameters(model, manager, {})
+        model.to_empty(device="cpu")
+        model.alias = model.dense.weight
+        dense = model.dense.weight
+        with patch("hyper_parallel.compile.graph_shard_init.DTensor.from_local_with_layout",
+                   side_effect=lambda local, _layout, *, shape: local) as wrap:
+            with shard_initialization_context(model):
+                self.assertIsNot(model.dense.weight, dense)
+                self.assertIs(model.alias, model.dense.weight)
+                nn.init.ones_(model.dense.weight)
+        self.assertEqual([call.args[1] for call in wrap.call_args_list], layouts)
+        self.assertIs(model.alias, dense)
+        self.assertIs(model.dense.weight, dense)
+        torch.testing.assert_close(dense, torch.ones(4, 4))
+        self.assertEqual(model.expert.weight.shape, (3, 4))
+        self.assertEqual(set(model._graph_init_shards), {"expert.weight"})
 
     def test_fully_sharded_embedding_init_keeps_the_logical_trace_shape(self) -> None:
         """Capture a padded full embedding but only initialize local rows."""
