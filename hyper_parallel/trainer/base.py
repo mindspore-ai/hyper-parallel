@@ -219,6 +219,23 @@ def _add_model_extra_metrics(
                 loss_dict[name] = value.detach().float()
 
 
+def _read_step_losses(rows: list[tuple[torch.Tensor, dict]]) -> tuple[float, dict]:
+    """Read detached scalar outputs together, preserving Python's original summation order."""
+    totals = defaultdict(float)
+    loss = 0.0
+    flat = [v.detach().reshape(()) for main, metrics in rows for v in (main, *metrics.values())]
+    # Mixed devices and non-floating metrics need their original scalar conversion.
+    if all(v.is_floating_point() and v.device == flat[0].device for v in flat):
+        values = iter(torch.stack(flat).tolist())
+    else:
+        values = (v.item() for v in flat)
+    for _, metrics in rows:
+        loss += next(values)
+        for name in metrics:
+            totals[name] += next(values)
+    return loss, totals
+
+
 class BaseTrainer(Stateful, ABC):
     """
     Base trainer class for distributed model training.
@@ -1385,6 +1402,8 @@ class BaseTrainer(Stateful, ABC):
         compiler = getattr(self, "graph_compiler", None)
         if compiler is not None:
             compiler.set_requires_replica_sync(replica_sync, new_step=micro_step == 0)
+            if compiler.pass_config.defer_shard_reduction:
+                compiler.set_microbatch(micro_step, num_micro_steps)
 
     def configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int) -> None:
         """Configure FSDP gradient synchronization for an external training loop.
@@ -1615,6 +1634,8 @@ class BaseTrainer(Stateful, ABC):
             total_loss, total_loss_dict = self.pipeline_forward_backward(batches, num_micro_steps)
         else:
             # forward and backward pass with gradient_accumulationsteps
+            compiler = getattr(self, "graph_compiler", None)
+            deferred_losses = [] if compiler is not None and compiler.pass_config.defer_shard_reduction else None
             for micro_step, micro_batch in enumerate(micro_batches):
                 self.model_reshard(micro_step, num_micro_steps)
                 self._configure_fsdp_gradient_sync(micro_step, num_micro_steps)
@@ -1626,9 +1647,14 @@ class BaseTrainer(Stateful, ABC):
                 loss, loss_dict = self.forward_backward_step(micro_batch)
                 self.on_micro_step_end(loss_dict)
 
+                if deferred_losses is not None:
+                    deferred_losses.append((loss, loss_dict))
+                    continue
                 total_loss += loss.item()
                 for k, v in loss_dict.items():
                     total_loss_dict[k] += v.item()
+            if deferred_losses:
+                total_loss, total_loss_dict = _read_step_losses(deferred_losses)
 
         total_loss, grad_norm = self.prepare_optimizer_step(total_loss, total_loss_dict)
         self.step_optimizers_and_schedulers()
