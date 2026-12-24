@@ -115,7 +115,8 @@ class LayoutCacheKey:
     """Immutable layout cache key."""
     __slots__ = ('_tuple', '_hash')
 
-    def __init__(self, layout_ids: List[str]):
+    def __init__(self, layout_ids: List[str]) -> None:
+        """Cache the immutable layout identifiers and their hash."""
         self._tuple = tuple(layout_ids)
         self._hash = hash(self._tuple)
 
@@ -138,15 +139,18 @@ class LayoutCacheKey:
         # string object, so this is not the bottleneck a full integer key would target.
         return cls([_stringify_cache_value(value) for value in cache_values])
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
+        """Compare the identifiers in their original argument order."""
         if not isinstance(other, LayoutCacheKey):
             return False
         return self._tuple == other._tuple
 
-    def __hash__(self):
+    def __hash__(self) -> int:
+        """Return the precomputed hash."""
         return self._hash
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """Show the layout identifiers in diagnostics."""
         return f"LayoutCacheKey({self._tuple})"
 
 
@@ -160,7 +164,8 @@ class LayoutCacheManager:
     """
     _instance = None
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """Create the per-operator cache and arrange cleanup on exit."""
         self.layout_cache: Dict[str, Dict[LayoutCacheKey, Any]] = {}
         atexit.register(self.clear_cache)
 
@@ -223,7 +228,8 @@ class OpDispatcher:
     _INPLACE_BYPASS_OPS = frozenset(
         {"InplaceAddExt", "InplaceSubExt", "InplaceMul", "InplaceDiv"})
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """Load the operator layout rules and dispatch categories."""
         self.yaml_dir = _DISTRIBUTED_OPS_YAML_DIR
 
         self.layout_infer_ops = self.safe_load_yaml_from_dir()
@@ -544,6 +550,11 @@ class OpDispatcher:
             Operators without layout implementations should be registered properly.
         """
         def gather(value: object) -> object:
+            """Gather DTensors nested in a sequence of arguments.
+
+            Args:
+                value: An argument or a nested list or tuple of arguments.
+            """
             if isinstance(value, DTensor):
                 return value.full_tensor()
             if isinstance(value, tuple):
@@ -794,14 +805,14 @@ class OpDispatcher:
         op_impl = op_call if op_impl is None else op_impl
         py_output = op_impl(*local_args, **local_kwargs)
         output = distribute_op.wrap_output(py_output, infer_result[0])
-        return OpDispatcher._restore_inplace_dtensor_result(op_name, args, output)
+        if op_name in {"add_", "sub_", "log_"}:
+            return OpDispatcher._restore_inplace_dtensor_result(args, output)
+        return output
 
     @staticmethod
-    def _restore_inplace_dtensor_result(op_name: str, args: tuple, output: Any) -> Any:
+    def _restore_inplace_dtensor_result(args: tuple, output: Any) -> Any:
         """Return the original DTensor wrapper after a local in-place operation."""
-        if op_name in {"add_", "sub_"} and args and isinstance(args[0], DTensor):
-            return args[0]
-        return output
+        return args[0] if args and isinstance(args[0], DTensor) else output
 
     @staticmethod
     def _lookup_or_infer_layout(func, func_name, cache_key, cache_values, distribute_op, cache_manager):
@@ -855,8 +866,8 @@ class OpDispatcher:
             if should_bypass:
                 self._validate_inplace_partial_inputs(op_name, args, kwargs)
                 result = op_call(*self._unwrap_args(args), **self._unwrap_kwargs(kwargs))
-                if op_name in self._INPLACE_BYPASS_OPS and args and isinstance(args[0], DTensor):
-                    result = args[0]
+                if op_name in self._INPLACE_BYPASS_OPS:
+                    result = self._restore_inplace_dtensor_result(args, result)
                 return result
 
             if op_name in self._random_ops:

@@ -24,6 +24,7 @@ from typing import Any
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
+from hyper_parallel.models.qwen3_5.components.initialization import hf_initialization_context
 from hyper_parallel.models.qwen3_5.components.materialization import register_rotary_materialization
 from hyper_parallel.models.qwen3_5.components.replacements import load_replacements
 from hyper_parallel.models.qwen3_5.components.sharding import build_parameter_sharding_rules
@@ -79,6 +80,7 @@ MODEL_SPEC = ModelAdapterSpec(
     architecture="Qwen3_5ForConditionalGeneration",
     model_type="qwen3_5",
     materialization=register_rotary_materialization,
+    initialization_context=hf_initialization_context,
     fsdp_execution_order=get_fsdp_execution_order,
     fsdp_excluded_subtrees=get_fsdp_excluded_subtrees,
     loss=load_vlm_loss,
@@ -97,6 +99,7 @@ QWEN3_5_TEXT_SPEC = ModelAdapterSpec(
     model_type="qwen3_5_text",
     checkpoint_export=export_text_checkpoint,
     materialization=register_rotary_materialization,
+    initialization_context=hf_initialization_context,
     loss=load_text_loss,
     validation=load_text_validation,
     replacements=load_replacements,

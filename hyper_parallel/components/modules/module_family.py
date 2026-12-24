@@ -577,6 +577,16 @@ def _validate_initialization_contract(module: nn.Module) -> bool:
     return callable(make_transforms) and callable(reset_parameters)
 
 
+def _inherit_initialization_contract(source: nn.Module, target: nn.Module) -> None:
+    """Carry both deferred defaults and explicit model ownership across a family change."""
+    enabled = getattr(source, "_hp_reset_after_materialization", None)
+    if enabled is None:
+        return
+    if enabled and not _validate_initialization_contract(target):
+        raise TypeError("family promotion cannot discard deferred parameter initialization")
+    target._hp_reset_after_materialization = enabled  # pylint: disable=protected-access
+
+
 def _build_family_member(
     request: FamilyRequest,
     member: ResolvedFamily,
@@ -602,6 +612,10 @@ def _build_family_member(
     result._hp_family_build_info = info  # pylint: disable=protected-access
     if module is None and requires_reset:
         result._hp_reset_after_materialization = True  # pylint: disable=protected-access
+    if module is not None:
+        source_info = get_family_build_info(module)
+        if source_info is not None and source_info.resolved.family.baseline is member.family.baseline:
+            _inherit_initialization_contract(module, result)
     return result
 
 
