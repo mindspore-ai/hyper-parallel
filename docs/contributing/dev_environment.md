@@ -94,6 +94,6 @@ The project provides AI agent skills in `.agent/skills/`:
 
 | Skill | Purpose |
 |-------|---------|
-| `autogit` | Automate the GitCode fork workflow: commit, PR, status, and squash |
+| `autogithub` | Automate the GitHub fork workflow: commit, PR, status, and squash |
 | `code-review` | Review distributed correctness, stream synchronization, and memory safety |
 | `dist-op-dev` | Distributed operator development workflow |

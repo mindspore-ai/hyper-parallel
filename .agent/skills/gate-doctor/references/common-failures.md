@@ -42,24 +42,15 @@ entry here before editing.
 
 **Fix**
 
-1. Compare the PR body against `.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`
-   in the active repo. Every `**Section**` header must be present.
-2. For each missing/empty section the bot named, write a substantive
-   paragraph. **Empty placeholder text counts as missing.**
-3. For self-checklist items the bot named, tick the box with `[x]`. If the
-   user has not actually completed the item (e.g. "设计" without an actual
-   Maintainer review), explicitly call that out in chat and ask the user
-   before ticking.
-4. If "Pull Request未关联issue" appears, append `Fixes #<n>` to the body.
-   Ask the user for the issue number — never invent one.
-5. Push the updated body via
-
-   ```bash
-   python3 .agent/skills/autogit/scripts/autogit.py update <pr> \
-       --title "<unchanged>" --body "$(cat /tmp/new_body.md)"
-   ```
-
-6. Re-trigger: `gate_doctor.py check-pr <pr>`.
+1. Check the English PR title and description against the
+   [upstream template](../../autogithub/references/orchestration.md#language-and-templates).
+   Preserve the selected sections, reviewer context and pairing line.
+2. Complete the fields named by the bot with actual evidence. Keep checklist
+   items unchecked if the work has not happened. Never infer test results from a file list.
+3. Verify any issue in the target repository and the intended closure before using
+   `Fixes #N`. With no linked issue, say so and report a remaining checker requirement.
+4. For an authorized edit, follow the [metadata update workflow](../../autogithub/references/orchestration.md#existing-pull-request).
+   Confirm the updated GitHub body before requesting `/check-pr`.
 
 ---
 

@@ -20,7 +20,7 @@ Before reviewing: load `.agent/rules/code-style.md` (blocking) and
 |---|---|
 | `/code-review` (no args) | Ask: PR number/URL vs local `branch` |
 | `/code-review branch` [`detailed`] | Diff vs `upstream/master` |
-| `/code-review #N` or GitCode URL [`detailed`] | PR via API (`GITCODE_TOKEN`) or local fallback |
+| `/code-review #N` or GitHub URL [`detailed`] | Verify the base, head repository and SHA with `gh pr view` or the GitHub API |
 
 ```bash
 git branch --show-current
@@ -44,7 +44,7 @@ git log upstream/master..HEAD --oneline
 5. **Pylint (PR stage):**
 
    ```bash
-   python3 .agent/skills/autogit/scripts/autogit.py pylint-review
+   python3 .agent/skills/autogithub/scripts/autogithub.py pylint-review
    ```
 
    Paste into Code Quality. Suppress via `.jenkins/check/config/filter_pylint.txt`, not inline `# pylint: disable=`.
