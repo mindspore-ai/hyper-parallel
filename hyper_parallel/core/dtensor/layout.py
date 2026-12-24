@@ -678,7 +678,7 @@ class Layout:
 
     @property
     def alias_placements(self):
-        """Return alias_tensor_map when it contains multi-axis tuples, otherwise placements.
+        """Prefer multi-axis aliases unless the layout requires explicit shard geometry.
 
         alias_tensor_map preserves multi-axis ordering information
         (e.g., (("dp", "tp"), "None") vs (("tp", "dp"), "None"))
@@ -696,6 +696,9 @@ class Layout:
         if self._alias_tensor_map is not None and any(
             isinstance(item, tuple) for item in self._alias_tensor_map
         ):
+            # Axis names lose ceil-chunk geometry. StridedShard already records TP-before-FSDP order.
+            if self.has_uneven_shard:
+                return self._placements
             return self._alias_tensor_map
         return self._placements
 
