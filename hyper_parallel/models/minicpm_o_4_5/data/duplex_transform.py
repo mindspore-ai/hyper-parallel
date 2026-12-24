@@ -30,6 +30,9 @@ MiniCPM-o produces audio tokens at 10 Hz (one per 100 ms). This transform:
 * assigns each assistant token a timestamp inside its turn's
   ``[reply_decision_frame, assistant_start_sample, assistant_end_sample]``
   window and maps it to a 100 ms audio-token step;
+* emits one duplex decision token per step (listen by default, speak at each
+  ``reply_decision_frame``, turn-eos at each ``assistant_end_sample``) ahead
+  of that step's text tokens, weighted 0.2 / 0.5 / 0.5;
 * resamples the 80 ms ``yield_labels`` onto the 100 ms audio-token clock
   (a step is positive when any covered frame is a yield frame and masked when
   all covered frames are ``-1``).
@@ -61,6 +64,12 @@ DEFAULT_ASSISTANT_HEADER = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 DEFAULT_EOS_SUFFIX = "<|im_end|>"
 FRAME_SECONDS = 0.08
 AUDIO_TOKEN_SECONDS = 0.1
+LISTEN_TOKEN_ID = 151705
+SPEAK_TOKEN_ID = 151706
+TURN_EOS_TOKEN_ID = 151717
+LISTEN_TOKEN_WEIGHT = 0.2
+SPEAK_TOKEN_WEIGHT = 0.5
+TURN_EOS_TOKEN_WEIGHT = 0.5
 
 
 class MiniCPMODuplexTransform(OmniDataTransform):
@@ -73,6 +82,9 @@ class MiniCPMODuplexTransform(OmniDataTransform):
             system_prompts: Mapping[str, str] | None = None,
             assistant_header: str = DEFAULT_ASSISTANT_HEADER,
             eos_suffix: str = DEFAULT_EOS_SUFFIX,
+            listen_token_id: int = LISTEN_TOKEN_ID,
+            speak_token_id: int = SPEAK_TOKEN_ID,
+            turn_eos_token_id: int = TURN_EOS_TOKEN_ID,
     ) -> None:
         """Store the processor, text template, and audio channel configuration."""
         OmniDataTransform.__init__(
@@ -92,6 +104,9 @@ class MiniCPMODuplexTransform(OmniDataTransform):
         )
         self.assistant_header = assistant_header
         self.eos_suffix = eos_suffix
+        self.listen_token_id = int(listen_token_id)
+        self.speak_token_id = int(speak_token_id)
+        self.turn_eos_token_id = int(turn_eos_token_id)
 
     # ------------------------------------------------------------------
     # Validation and audio decoding
@@ -284,21 +299,56 @@ class MiniCPMODuplexTransform(OmniDataTransform):
         events.sort(key=lambda item: (item[0], item[1]))
         return events
 
+    def _decision_steps(
+            self, turns: Any, sample_rate: int, audio_tokens: int,
+    ) -> tuple[set[int], set[int]]:
+        """Derive the speak and turn-eos audio-token steps from the turn timeline."""
+        speak_steps: set[int] = set()
+        eos_steps: set[int] = set()
+        last_step = audio_tokens - 1
+        for turn in turns or []:
+            if not isinstance(turn, Mapping):
+                continue
+            decision_frame = turn.get("reply_decision_frame")
+            if decision_frame is not None:
+                step = int(float(decision_frame) * FRAME_SECONDS / AUDIO_TOKEN_SECONDS)
+                speak_steps.add(min(max(step, 0), last_step))
+            end_sample = turn.get("assistant_end_sample")
+            if end_sample is not None:
+                step = int(float(end_sample) / sample_rate / AUDIO_TOKEN_SECONDS)
+                eos_steps.add(min(max(step, 0), last_step))
+        return speak_steps, eos_steps
+
     def _output_timeline(
             self, turns: Any, sample_rate: int, audio_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Convert timestamped assistant tokens into per-audio-token step targets."""
+        """Emit one decision token per step ahead of that step's assistant text tokens."""
+        speak_steps, eos_steps = self._decision_steps(turns, sample_rate, audio_tokens)
         events = self._collect_events(turns, sample_rate)
+        text_events: list[list[tuple[int, bool]]] = [[] for _ in range(audio_tokens)]
+        for token_time, _, token_id, supervised in events:
+            step = min(max(int(token_time / AUDIO_TOKEN_SECONDS), 0), audio_tokens - 1)
+            text_events[step].append((int(token_id), bool(supervised)))
         ids: list[int] = []
         labels: list[int] = []
         steps: list[int] = []
         frame_weights: list[float] = []
-        for token_time, _, token_id, supervised in events:
-            step = int(token_time / AUDIO_TOKEN_SECONDS)
-            steps.append(min(max(step, 0), audio_tokens - 1))
-            ids.append(token_id)
-            labels.append(token_id if supervised else -100)
-            frame_weights.append(1.0 if supervised else 0.0)
+        for step in range(audio_tokens):
+            if step in speak_steps:
+                decision_id, decision_weight = self.speak_token_id, SPEAK_TOKEN_WEIGHT
+            elif step in eos_steps:
+                decision_id, decision_weight = self.turn_eos_token_id, TURN_EOS_TOKEN_WEIGHT
+            else:
+                decision_id, decision_weight = self.listen_token_id, LISTEN_TOKEN_WEIGHT
+            steps.append(step)
+            ids.append(decision_id)
+            labels.append(decision_id)
+            frame_weights.append(decision_weight)
+            for token_id, supervised in text_events[step]:
+                steps.append(step)
+                ids.append(token_id)
+                labels.append(token_id if supervised else -100)
+                frame_weights.append(1.0 if supervised else 0.0)
         return (
             torch.tensor(ids, dtype=torch.long),
             torch.tensor(labels, dtype=torch.long),
@@ -361,6 +411,9 @@ def build_minicpm_o_duplex_transform(
         system_prompts: Mapping[str, str] | None = None,
         assistant_header: str = DEFAULT_ASSISTANT_HEADER,
         eos_suffix: str = DEFAULT_EOS_SUFFIX,
+        listen_token_id: int = LISTEN_TOKEN_ID,
+        speak_token_id: int = SPEAK_TOKEN_ID,
+        turn_eos_token_id: int = TURN_EOS_TOKEN_ID,
 ) -> MiniCPMODuplexTransform:
     """Build the EmiliaDuplex full-duplex audio transform."""
     if processor is None:
@@ -369,10 +422,13 @@ def build_minicpm_o_duplex_transform(
         max_seq_len=max_seq_len, processor=processor, training_mode=training_mode,
         audio_channel=audio_channel, sample_rate=sample_rate, system_prompt=system_prompt,
         system_prompts=system_prompts, assistant_header=assistant_header, eos_suffix=eos_suffix,
+        listen_token_id=listen_token_id, speak_token_id=speak_token_id,
+        turn_eos_token_id=turn_eos_token_id,
     )
 
 
 __all__ = [
-    "DEFAULT_ASSISTANT_HEADER", "DEFAULT_SYSTEM_PROMPTS", "MiniCPMODuplexTransform",
-    "build_minicpm_o_duplex_transform",
+    "DEFAULT_ASSISTANT_HEADER", "DEFAULT_SYSTEM_PROMPTS", "LISTEN_TOKEN_ID",
+    "LISTEN_TOKEN_WEIGHT", "MiniCPMODuplexTransform", "SPEAK_TOKEN_ID", "SPEAK_TOKEN_WEIGHT",
+    "TURN_EOS_TOKEN_ID", "TURN_EOS_TOKEN_WEIGHT", "build_minicpm_o_duplex_transform",
 ]

@@ -84,6 +84,42 @@ class MiniCPMODuplexCollator:
             attention_mask.bool(), position_ids, torch.zeros_like(position_ids),
         )
         return text_ids, text_labels, attention_mask, position_ids
+ 
+    @staticmethod
+    def _frame_labels(
+            output_labels: torch.Tensor, output_steps: torch.Tensor, output_lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Group the flat per-step output labels into the frame supervision matrix.
+
+        The duplex loss family is aggregated by the Trainer through
+        ``frame_tokens`` (counted from ``frame_labels != IGNORE``), matching
+        the duplex-copy supervision family. Each audio-token step contributes
+        one frame row holding its decision token label plus that step's text
+        labels; padding uses IGNORE so it never counts.
+        """
+        batch_size = output_labels.shape[0]
+        per_sample: list[list[list[int]]] = []
+        max_frames = 1
+        max_tokens = 1
+        for b in range(batch_size):
+            o_len = int(output_lengths[b].item())
+            steps = output_steps[b, :o_len].tolist()
+            labels = output_labels[b, :o_len].tolist()
+            groups: list[list[int]] = []
+            prev_step = None
+            for step, label in zip(steps, labels):
+                if step != prev_step:
+                    groups.append([])
+                    prev_step = step
+                groups[-1].append(label)
+            per_sample.append(groups)
+            max_frames = max(max_frames, len(groups))
+            max_tokens = max(max_tokens, max((len(g) for g in groups), default=1))
+        matrix = torch.full((batch_size, max_frames, max_tokens), -100, dtype=torch.long)
+        for b, groups in enumerate(per_sample):
+            for f, group in enumerate(groups):
+                matrix[b, f, :len(group)] = torch.tensor(group, dtype=torch.long)
+        return matrix
 
     def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Build one micro-batch of MiniCPM-o full-duplex inputs."""
@@ -116,11 +152,13 @@ class MiniCPMODuplexCollator:
         )
         text_ids, text_labels, attention_mask, position_ids = self._flat_text_fields(model_samples)
         audio_features = _pad_audio_features([sample["audio_features"] for sample in model_samples])
+        frame_labels = self._frame_labels(output_labels, output_steps, output_lengths)
         batch: dict[str, Any] = {
             "input_ids": text_ids,
             "labels": text_labels,
             "attention_mask": attention_mask,
             "position_ids": position_ids,
+            "frame_labels": frame_labels,
             "duplex_prompt_ids": prompt_ids,
             "duplex_prompt_lengths": prompt_lengths,
             "duplex_output_ids": output_ids,

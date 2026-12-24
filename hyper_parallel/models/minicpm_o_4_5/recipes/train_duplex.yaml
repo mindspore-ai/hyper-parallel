@@ -6,14 +6,14 @@
 
 model:
   _target_: hyper_parallel.models._transformers.HyperAutoModelForMultimodalLM.from_pretrained
-  pretrained_model_name_or_path: /path/to/MiniCPM-o-4_5
+  pretrained_model_name_or_path: /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
   torch_dtype: bfloat16
-  attn_implementation: sdpa
+  attn_implementation: sdpa_gqa
   local_files_only: true
   trust_remote_code: true
   init_tts: false
   init_audio: true
-  init_vision: true
+  init_vision: false
   config_overrides:
     duplex_text_loss_weight: 1.0
     duplex_yield_loss_weight: 0.1
@@ -21,13 +21,14 @@ model:
     duplex_streaming: true
     duplex_chunk_size: 128
     duplex_bptt: 4
+    duplex_interleaved_backward: true
   validate_placement: false
 
 model_init_dtype: float32
 
 training:
   epochs: 1
-  max_steps: 16
+  max_steps: 100
   eval_iters: 0
   global_batch_size: 8
   micro_batch_size: 1
@@ -51,7 +52,13 @@ fsdp_config:
   enable_offload: false
   reshard_after_forward: true
   reshard_after_backward: true
-  comm_fusion: true
+  forward_prefetch_depth: 0
+  backward_prefetch_depth: 0
+  comm_fusion: false
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
 
 mixed_precision:
   enabled: false
@@ -71,12 +78,12 @@ compile:
 dataset:
   training_mode: sft
   _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_dataset.build_emilia_duplex_parquet_dataset
-  data_path: /path/to/EmiliaDuplex/data/qa/p000
+  data_path: /disk0/z30015122/dataset/EmiliaDuplex_qa/data/qa/p000
   data_config:
     max_seq_len: 2048
   model_assets:
     _target_: hyper_parallel.data.omni.build_auto_processor
-    pretrained_model_name_or_path: /path/to/MiniCPM-o-4_5
+    pretrained_model_name_or_path: /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
     local_files_only: true
   data_transform:
     _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_transform.build_minicpm_o_duplex_transform
@@ -106,6 +113,15 @@ lr_scheduler:
     lr_warmup_steps: 1
     min_lr: 0.0
 
+memory:
+  enable: true
+  start_step: 1
+  end_step: 3
+  save_path: /disk0/z30015122/output/minicpm_duplex/memory_snapshot
+  dump_ranks: [5]
+  stacks: python
+  mem_info: true
+
 checkpoint:
   save_ckpt: false
   checkpoint_dir: ./outputs/minicpm_o_4_5_duplex/checkpoints
@@ -118,10 +134,6 @@ checkpoint:
   restore_from: null
   restore_optimizer: true
   restore_train_state: true
-
-debug:
-  check_nan_inf: false
-  check_dataset: null
 
 profiler:
   enable: false

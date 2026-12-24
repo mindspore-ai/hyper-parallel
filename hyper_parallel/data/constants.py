@@ -93,7 +93,9 @@ OMNI_CONCAT_FIELDS = {
     "pixel_values_videos",
     "video_grid_thw",
 }
-OMNI_LOSS_INPUT_FIELDS = {"labels", "shift_labels", "loss_mask", "stream_loss_mask", "logical_batch_size"}
+OMNI_LOSS_INPUT_FIELDS = {
+    "labels", "shift_labels", "loss_mask", "stream_loss_mask", "logical_batch_size", "frame_labels",
+}
 OMNI_INTERNAL_FIELDS = {
     "loss_mask", "stream_loss_mask", "cu_seq_lens", "packing_length", "token_valid_mask", "logical_batch_size",
 }

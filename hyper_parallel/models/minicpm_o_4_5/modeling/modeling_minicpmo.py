@@ -52,6 +52,7 @@ from typing import Union
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torch.nn.utils.parametrize as P
 from torch import nn
@@ -93,13 +94,18 @@ from transformers import TextIteratorStreamer
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache
 from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import DynamicLayer
 from transformers.cache_utils import EncoderDecoderCache
 from transformers.cache_utils import StaticCache
 from transformers.generation.logits_process import TopKLogitsWarper
 from transformers.generation.logits_process import TopPLogitsWarper
 from transformers.integrations import is_deepspeed_zero3_enabled
+from transformers.integrations.sdpa_attention import repeat_kv
+from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+from transformers.masking_utils import sdpa_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.modeling_outputs import ModelOutput
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.whisper.configuration_whisper import WhisperConfig
 from transformers.models.whisper.modeling_whisper import WhisperEncoder
 
@@ -124,6 +130,186 @@ from .utils import TTSStreamingGenerator
 logger = logging.getLogger(__name__)
 
 
+def sdpa_gqa_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    dropout: float = 0.0,
+    scaling: float | None = None,
+    is_causal: bool | None = None,
+    **kwargs,
+) -> Tuple[torch.Tensor, None]:
+    """SDPA attention that keeps grouped-query attention fused with a mask.
+
+    ``transformers``' sdpa kernel only enables the fused GQA path when
+    ``attention_mask`` is ``None``; with a mask it materializes
+    ``repeat_kv(key/value)`` first. On the 32/8 head layout of the LLM this
+    creates a 4x-KV-size, no-grad intermediate per layer per duplex chunk that
+    dominated the streaming memory profile (about 24 GiB live at the OOM
+    point). On Ascend NPU and on the CPU math backend the fused kernel with an
+    explicit mask is bit-identical to the repeat_kv result, so this variant
+    converts the mask to the SDPA bool convention and passes ``enable_gqa``.
+
+    Args:
+        module: Attention module owning the projection weights.
+        query: ``[batch, heads_q, seq_q, head_dim]`` queries.
+        key: ``[batch, heads_kv, seq_kv, head_dim]`` keys.
+        value: ``[batch, heads_kv, seq_kv, head_dim]`` values.
+        attention_mask: Additive float (0 keep / -inf masked) or bool
+            (True attend) mask, or ``None`` for plain causal/full attention.
+        dropout: Attention dropout probability.
+        scaling: Optional softmax scale override.
+        is_causal: Optional causal-flag override (unused when a mask is given).
+        **kwargs: Ignored extra arguments from the attention interface.
+
+    Returns:
+        Attention output ``[batch, seq_q, heads_q, head_dim]`` and ``None``
+        (no attention weights for the fused kernel).
+    """
+    if kwargs.get("output_attentions", False):
+        logger.warning_once(
+            "`sdpa_gqa` attention does not support `output_attentions=True`."
+            " Please set your attention to `eager` if you want any of these features."
+        )
+    sdpa_kwargs = {}
+    num_key_value_groups = getattr(module, "num_key_value_groups", 1)
+    fused_gqa = num_key_value_groups != 1 and key.shape[-3] != query.shape[-3]
+    if attention_mask is not None and attention_mask.dtype != torch.bool:
+        # SDPA on NPU only accepts bool or query-dtype masks. HF additive masks
+        # are 0 = keep / -inf = masked, so logical_not(bool) is True = attend.
+        attention_mask = torch.logical_not(attention_mask.bool()).to(query.device)
+    if fused_gqa:
+        sdpa_kwargs["enable_gqa"] = True
+    elif num_key_value_groups != 1:
+        key = repeat_kv(key, num_key_value_groups)
+        value = repeat_kv(value, num_key_value_groups)
+    is_causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
+    is_causal = query.shape[2] > 1 and attention_mask is None and is_causal
+    if torch.jit.is_tracing() and isinstance(is_causal, torch.Tensor):
+        is_causal = is_causal.item()
+    attn_output = nn.functional.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=attention_mask,
+        dropout_p=dropout,
+        scale=scaling,
+        is_causal=is_causal,
+        **sdpa_kwargs,
+    )
+    attn_output = attn_output.transpose(1, 2).contiguous()
+    return attn_output, None
+
+
+# Registered process-wide before any model is built; recipes select it via
+# ``attn_implementation: sdpa_gqa``. The stock "sdpa" entries stay untouched.
+# The mask registry must contain the key as well: ``create_causal_mask`` skips
+# mask creation entirely for implementations missing from its mapping (the
+# custom-attention contract), which would leave the streaming chunks with a
+# top-left-aligned ``is_causal`` instead of the explicit bottom-right mask.
+ALL_ATTENTION_FUNCTIONS.register("sdpa_gqa", sdpa_gqa_attention_forward)
+ALL_MASK_ATTENTION_FUNCTIONS.register("sdpa_gqa", sdpa_mask)
+
+
+def _align_num_chunks(num_chunks, device):
+    """All-reduce the per-rank duplex chunk count to the data-parallel maximum."""
+    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
+        return num_chunks
+    chunk_tensor = torch.tensor([num_chunks], dtype=torch.int64, device=device)
+    dist.all_reduce(chunk_tensor, op=dist.ReduceOp.MAX)
+    return int(chunk_tensor.item())
+
+
+def _pad_duplex_samples(samples, chunk_size, extra_chunks):
+    """Append zero-weight dummy chunks to the last sample for rank alignment."""
+    if extra_chunks <= 0 or not samples:
+        return samples
+    padded = [dict(sample) for sample in samples]
+    last = padded[-1]
+    embeds = last["embeds"]
+    device = embeds.device
+    pad_len = extra_chunks * chunk_size
+    pad_embeds = torch.zeros((pad_len, embeds.shape[-1]), dtype=embeds.dtype, device=device)
+    last["embeds"] = torch.cat([embeds, pad_embeds], dim=0)
+    last["labels"] = torch.cat(
+        [last["labels"], torch.full((pad_len,), -100, dtype=last["labels"].dtype, device=device)], dim=0,
+    )
+    last["weights"] = torch.cat(
+        [last["weights"], torch.zeros(pad_len, dtype=last["weights"].dtype, device=device)], dim=0,
+    )
+    return padded
+
+
+class _RecomputeSafeCache(DynamicCache):
+    """KV-cache view whose update() replays stored entries during SAC recomputation.
+
+    Activation checkpointing re-runs the wrapped forward to rebuild saved
+    activations. ``DynamicCache.update`` appends in place, so a re-run would
+    append the chunk's K/V a second time and silently corrupt attention
+    gradients. Each update instead stores the past-plus-current entry in a
+    side table keyed by layer index; a replay returns the stored entry
+    unchanged, and the base layers are never mutated.
+    """
+
+    def __init__(self, *args, **kwargs):
+        DynamicCache.__init__(self, *args, **kwargs)
+        self._recompute_entries: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _layer_states(self, layer_idx):
+        layers = getattr(self, "layers", [])
+        if 0 <= layer_idx < len(layers):
+            keys = getattr(layers[layer_idx], "keys", None)
+            values = getattr(layers[layer_idx], "values", None)
+            if keys is not None and values is not None:
+                return keys, values
+        return None
+
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+        """Return the stored layer entries when recomputing; otherwise update normally."""
+        del args, kwargs
+        idx = int(layer_idx)
+        stored = self._recompute_entries.get(idx)
+        if stored is not None:
+            return stored
+        base = self._layer_states(idx)
+        if base is None:
+            entry = (key_states, value_states)
+        else:
+            entry = (torch.cat([base[0], key_states], dim=-2),
+                     torch.cat([base[1], value_states], dim=-2))
+        self._recompute_entries[idx] = entry
+        return entry
+
+    def promote(self):
+        """Merge side-table entries into a fresh cache for the next chunk.
+
+        Layers alias the stored tensors directly instead of re-copying them
+        through ``DynamicCache(ddp_cache_data=...)``: the re-copy doubles the
+        live KV footprint of every 128-token chunk and OOMs long sequences.
+        """
+        if not self._recompute_entries:
+            return self
+        top = max(self._recompute_entries)
+        layers = []
+        for idx in range(top + 1):
+            entry = self._recompute_entries.get(idx)
+            if entry is None:
+                entry = self._layer_states(idx)
+            if entry is None:
+                continue
+            layer = DynamicLayer()
+            layer.keys, layer.values = entry
+            layer.is_initialized = True
+            layers.append(layer)
+        if not layers:
+            return self
+        cache = _RecomputeSafeCache()
+        cache.layers = layers
+        return cache
+
+
 class _ChunkSnapshotCache:
     """Streaming KV-cache holder with truncated-BPTT snapshot detachment.
 
@@ -134,26 +320,40 @@ class _ChunkSnapshotCache:
     """
 
     def __init__(self):
-        self.cache = DynamicCache()
+        self.cache = _RecomputeSafeCache()
 
     def get(self):
         """Return the live cache for the next model call."""
         return self.cache
 
     def set(self, cache):
-        """Store the cache returned by the model."""
-        self.cache = cache
+        """Promote the chunk's updated entries into the next chunk's base."""
+        if isinstance(cache, _RecomputeSafeCache):
+            self.cache = cache.promote()
+        else:
+            self.cache = cache
 
     def detach(self):
-        """Keep cache values while cutting their autograd history."""
+        """Keep cache values while cutting their autograd history.
+
+        Detached tensors share storage with the window's cache, so the fresh
+        layers alias them instead of re-copying the full prefix per boundary.
+        """
         layers = []
         for layer in getattr(self.cache, "layers", []):
             keys = getattr(layer, "keys", None)
             values = getattr(layer, "values", None)
             if keys is None or values is None:
                 continue
-            layers.append((keys.detach(), values.detach()))
-        self.cache = DynamicCache(ddp_cache_data=layers) if layers else DynamicCache()
+            new_layer = DynamicLayer()
+            new_layer.keys = keys.detach()
+            new_layer.values = values.detach()
+            new_layer.is_initialized = True
+            layers.append(new_layer)
+        cache = _RecomputeSafeCache()
+        if layers:
+            cache.layers = layers
+        self.cache = cache
 
 
 class MiniCPMOPreTrainedModel(Qwen3PreTrainedModel):
@@ -889,6 +1089,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         "duplex_prompt_ids", "duplex_prompt_lengths", "duplex_output_ids",
         "duplex_output_labels", "duplex_output_steps", "duplex_output_lengths",
         "duplex_yield_labels", "duplex_yield_mask", "duplex_frame_weights",
+        "frame_labels",
     )
 
     def forward(self, data=None, **kwargs):
@@ -1032,18 +1233,37 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             return self._forward_duplex_stream(samples, device)
         return self._forward_duplex_full(samples, device)
 
-    def _duplex_final_loss(self, text_loss, yield_loss, extra_metrics=None):
-        """Combine the supervised families with configurable weights."""
+    def _duplex_final_loss(self, text_loss, yield_loss, extra_metrics=None, graph_anchor=None):
+        """Combine the supervised objectives into the frame loss family.
+
+        The loss is returned as the named ``frame_loss`` family so the Trainer
+        aggregates gradients by ``frame_tokens`` (counted from the batch's
+        ``frame_labels``), matching the duplex-copy supervision family. The
+        text CE and yield BCE components are also exposed as log-only metrics.
+
+        Args:
+            text_loss: Weighted-mean text cross entropy of the batch.
+            yield_loss: Mean listen/speak yield BCE of the batch.
+            extra_metrics: Optional extra log-only metric tensors to merge.
+            graph_anchor: Optional zero-valued leaf tensor that keeps
+                ``total_loss`` autograd-connected when the component values are
+                already detached (interleaved-window backward). The Trainer's
+                ``loss.backward()`` then contributes no gradients because every
+                gradient was accumulated by the backwards issued inside the
+                model forward.
+        """
         text_weight = float(getattr(self.config, "duplex_text_loss_weight", 1.0))
         yield_weight = float(getattr(self.config, "duplex_yield_loss_weight", 0.1))
         total_loss = text_weight * text_loss + yield_weight * yield_loss
+        if graph_anchor is not None:
+            total_loss = total_loss + graph_anchor
         metrics = {
             "duplex_text_loss": text_loss.detach().float(),
             "duplex_yield_loss": yield_loss.detach().float(),
         }
         if extra_metrics:
             metrics.update(extra_metrics)
-        return ModelOutput(loss=total_loss, extra_metrics=metrics)
+        return ModelOutput(loss={"frame_loss": total_loss}, extra_metrics=metrics)
 
     def _forward_duplex_full(self, samples, device):
         """Single-pass padded forward retained for non-streaming comparisons."""
@@ -1127,6 +1347,20 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             float(getattr(self.config, "duplex_yield_pos_weight", 20.0)),
             dtype=torch.float32, device=device,
         )
+        local_chunks = sum(-(-int(sample["embeds"].shape[0]) // chunk_size) for sample in samples)
+        aligned_chunks = _align_num_chunks(local_chunks, device)
+        samples = _pad_duplex_samples(samples, chunk_size, aligned_chunks - local_chunks)
+        if bool(getattr(self.config, "duplex_interleaved_backward", False)):
+            root_reshard_flip = self._duplex_set_root_reshard_after_backward(False)
+            try:
+                return self._forward_duplex_stream_interleaved(
+                    samples, device, chunk_size, bptt, pos_weight,
+                )
+            finally:
+                for scheduler, previous_value in root_reshard_flip:
+                    state = getattr(scheduler, "hsdp_state", None)
+                    if state is not None:
+                        state.reshard_after_backward = previous_value
         text_weighted_windows = []
         text_window_weights = []
         yield_sum = None
@@ -1159,6 +1393,12 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
                 )
                 hidden = outputs.last_hidden_state
                 cache.set(outputs.past_key_values)
+                # Zero-valued terms keep this chunk's forward inside the backward
+                # graph even when it carries no supervised positions, so every
+                # data-parallel rank issues the same reduce-scatter count.
+                chunk_zero = hidden.sum() * 0.0
+                window_sum = chunk_zero if window_sum is None else window_sum + chunk_zero
+                yield_sum = chunk_zero if yield_sum is None else yield_sum + chunk_zero
                 if prev_hidden is None:
                     pred_hidden = hidden[:, :-1]
                     chunk_targets = labels[start + 1:end]
@@ -1176,7 +1416,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
                         )
                         selected = chunk_weights[valid].float()
                         chunk_sum = (per_token * selected).sum()
-                        window_sum = chunk_sum if window_sum is None else window_sum + chunk_sum
+                        window_sum = window_sum + chunk_sum
                         window_weight += float(selected.sum().item())
                 pos_in_chunk = (positions >= start) & (positions < end)
                 if bool(pos_in_chunk.any()):
@@ -1190,29 +1430,275 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
                             yield_logits.float(), target_in_chunk[mask_in_chunk].float(),
                             pos_weight=pos_weight, reduction="sum",
                         )
-                        yield_sum = chunk_yield if yield_sum is None else yield_sum + chunk_yield
+                        yield_sum = yield_sum + chunk_yield
                         yield_count += int(mask_in_chunk.sum().item())
                 prev_hidden = hidden[:, -1:]
                 boundary = (start // chunk_size + 1) % bptt == 0 or end == total_len
                 if boundary:
-                    if window_sum is not None and window_weight > 0:
-                        window_mean = window_sum / window_weight
-                        text_weighted_windows.append(window_mean * window_weight)
-                        text_window_weights.append(window_weight)
+                    text_weighted_windows.append(window_sum)
+                    text_window_weights.append(window_weight)
                     window_sum = None
                     window_weight = 0.0
                     if end < total_len:
                         cache.detach()
                         prev_hidden = prev_hidden.detach()
-        if text_window_weights:
-            text_loss = torch.stack(text_weighted_windows).sum() / sum(text_window_weights)
+        if text_weighted_windows:
+            window_total = torch.stack(text_weighted_windows).sum()
+            weight_total = sum(text_window_weights)
+            if weight_total > 0:
+                text_loss = window_total / weight_total
+            else:
+                text_loss = window_total * 0.0
         else:
             text_loss = samples[0]["embeds"].sum() * 0.0
         if yield_count > 0:
             yield_loss = yield_sum / yield_count
         else:
-            yield_loss = samples[0]["embeds"].sum() * 0.0
+            yield_loss = yield_sum if yield_sum is not None else samples[0]["embeds"].sum() * 0.0
         return self._duplex_final_loss(text_loss, yield_loss)
+
+    def _duplex_log_mem(self, device, message, *args):
+        """Log NPU allocator stats for interleaved-window memory diagnostics.
+
+        No-op on non-NPU devices (CPU unit tests); on Ascend this surfaces the
+        per-window allocated/reserved/peak curve of the interleaved backward
+        directly in the training log.
+
+        Args:
+            device: The device the duplex stream runs on.
+            message: Log format string.
+            *args: Positional format arguments.
+        """
+        if device.type != "npu":
+            return
+        logger.info(
+            "duplex interleave %s: allocated=%.2f GiB reserved=%.2f GiB peak=%.2f GiB",
+            message % args if args else message,
+            torch.npu.memory_allocated() / 2**30,
+            torch.npu.memory_reserved() / 2**30,
+            torch.npu.max_memory_allocated() / 2**30,
+        )
+
+    def _duplex_set_root_reshard_after_backward(self, enabled):
+        """Flip post-backward resharding on the root HSDP unit only.
+
+        The interleaved duplex forward runs window backwards inside one
+        trainer forward. Non-root units re-gather through their own
+        pre-forward hooks on every chunk call, so the default lifecycle
+        (free after each backward) keeps them streaming. The ROOT unit is
+        different: its pre-forward all-gather fires only at the outermost
+        model call (once per trainer step), yet its ``llm.model.norm``
+        weight is consumed inside every chunk — a window backward that
+        reshards the root would leave the next chunk multiplying the local
+        shard against the full hidden states (512 vs 4096 under 8-way
+        sharding). Holding only the root's buffers (a few GiB of
+        embed/norm fp32) bridges the windows; the trainer's micro-batch
+        contract (``fsdp.model_reshard``) toggles the same flag the same
+        way on intermediate micro steps.
+
+        Args:
+            enabled: Target ``reshard_after_backward`` value for the root unit.
+
+        Returns:
+            List of ``(scheduler, previous_value)`` pairs to restore after.
+        """
+        flipped = []
+        for module in self.modules():
+            scheduler = getattr(module, "hsdp_scheduler", None)
+            if scheduler is None or not bool(getattr(scheduler, "_is_root", False)):
+                continue
+            state = getattr(scheduler, "hsdp_state", None)
+            if state is None:
+                continue
+            previous = bool(getattr(state, "reshard_after_backward", True))
+            state.reshard_after_backward = enabled
+            flipped.append((scheduler, previous))
+        logger.debug(
+            "duplex interleaved backward: root reshard_after_backward=%s (%d root unit)",
+            enabled, len(flipped),
+        )
+        return flipped
+
+    def _forward_duplex_stream_interleaved(self, samples, device, chunk_size, bptt, pos_weight):
+        """Streaming duplex forward that backwards each BPTT window as it closes.
+
+        The single-graph path keeps every window's KV cat chain, checkpoint
+        state and chunk graphs alive until one step-end backward, so the KV
+        retention grows quadratically with the chunk count (13.81 GiB live at
+        the no-offload step-2 OOM snapshot). This variant backwards each
+        window's exact share of the loss at its boundary and frees that
+        window's graph before the next window is built; only the detached KV
+        base of the running cache survives between windows (linear retention).
+
+        Exactness: both normalization denominators are pure data (the batch's
+        supervised weight mass and yield-position count), so they are computed
+        from the collate batch before the chunk loop and each window
+        contributes ``text_weight * window_ce / weight_total + yield_weight *
+        window_yield / yield_count_total``; summed over windows this equals
+        the single-graph loss up to float association. The shared
+        audio-encoder/embedding subgraph behind ``sample["embeds"]`` cannot be
+        released per window (every chunk slices it), so chunks consume
+        detached leaf views; harvested leaf gradients flow into the shared
+        graph through one final ``torch.autograd.backward`` — the classic
+        two-stage backward for a shared encoder with a chunked decoder.
+
+        The returned ``frame_loss`` carries the true numeric value but is
+        graph-connected only through a zero-valued leaf, so the Trainer's own
+        ``loss.backward()`` contributes nothing: every gradient is already
+        accumulated by the per-window and final encoder backwards above.
+        """
+        # lizard forgive
+        text_weight = float(getattr(self.config, "duplex_text_loss_weight", 1.0))
+        yield_weight = float(getattr(self.config, "duplex_yield_loss_weight", 0.1))
+        # Data-derived denominators replicating the single-graph reductions:
+        # position 0 is never a target (the first chunk predicts labels[1:])
+        # and padding carries -100 labels / zero weights, so both are excluded
+        # by the same predicates the chunk loop applies.
+        weight_total = 0.0
+        yield_count_total = 0
+        for sample in samples:
+            labels = sample["labels"]
+            weights = sample["weights"]
+            positions = sample["audio_positions"]
+            targets = sample["audio_targets"]
+            masks = sample["audio_mask"]
+            total_len = int(sample["embeds"].shape[0])
+            text_valid = labels[1:].ne(-100) & (weights[1:] > 0)
+            weight_total += float(weights[1:][text_valid].sum().item())
+            yield_valid = masks & targets.ge(0) & positions.ge(0) & positions.lt(total_len)
+            yield_count_total += int(yield_valid.sum().item())
+        run_text = None
+        run_yield = None
+        shared_graphs = []
+        window_idx = 0
+        self._duplex_log_mem(
+            device, "entry samples=%d lens=%s",
+            len(samples), [int(s["embeds"].shape[0]) for s in samples],
+        )
+        for sample in samples:
+            embeds = sample["embeds"]
+            labels = sample["labels"]
+            weights = sample["weights"]
+            positions = sample["audio_positions"]
+            targets = sample["audio_targets"]
+            masks = sample["audio_mask"]
+            total_len = embeds.shape[0]
+            use_leaves = bool(embeds.requires_grad)
+            grad_acc = torch.zeros_like(embeds) if use_leaves else None
+            cache = _ChunkSnapshotCache()
+            prev_hidden = None
+            window_sum = None
+            window_yield_sum = None
+            window_leaves = []
+            for start in range(0, total_len, chunk_size):
+                end = min(start + chunk_size, total_len)
+                if use_leaves:
+                    leaf = embeds[start:end].detach().requires_grad_(True)
+                    window_leaves.append((start, leaf))
+                    chunk_embeds = leaf.unsqueeze(0)
+                else:
+                    chunk_embeds = embeds[start:end].unsqueeze(0)
+                attention_mask = torch.ones((1, end), dtype=torch.long, device=device)
+                position_ids = torch.arange(start, end, dtype=torch.long, device=device).unsqueeze(0)
+                outputs = self.llm.model(
+                    input_ids=None,
+                    inputs_embeds=chunk_embeds,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=cache.get(),
+                    use_cache=True,
+                    return_dict=True,
+                )
+                hidden = outputs.last_hidden_state
+                cache.set(outputs.past_key_values)
+                # Zero-valued terms keep this chunk's forward inside the window
+                # graph even when it carries no supervised positions, so every
+                # rank issues the same reduce-scatter count per window backward.
+                chunk_zero = hidden.sum() * 0.0
+                window_sum = chunk_zero if window_sum is None else window_sum + chunk_zero
+                window_yield_sum = (
+                    chunk_zero if window_yield_sum is None else window_yield_sum + chunk_zero
+                )
+                if prev_hidden is None:
+                    pred_hidden = hidden[:, :-1]
+                    chunk_targets = labels[start + 1:end]
+                    chunk_weights = weights[start + 1:end]
+                else:
+                    pred_hidden = torch.cat([prev_hidden, hidden[:, :-1]], dim=1)
+                    chunk_targets = labels[start:end]
+                    chunk_weights = weights[start:end]
+                if pred_hidden.shape[1] > 0:
+                    valid = chunk_targets.ne(-100) & (chunk_weights > 0)
+                    if bool(valid.any()):
+                        logits = self.llm.lm_head(pred_hidden[0][valid])
+                        per_token = nn.functional.cross_entropy(
+                            logits.float(), chunk_targets[valid], reduction="none",
+                        )
+                        selected = chunk_weights[valid].float()
+                        window_sum = window_sum + (per_token * selected).sum()
+                pos_in_chunk = (positions >= start) & (positions < end)
+                if bool(pos_in_chunk.any()):
+                    local_positions = positions[pos_in_chunk] - start
+                    hidden_for_yield = hidden[0, local_positions]
+                    target_in_chunk = targets[pos_in_chunk]
+                    mask_in_chunk = masks[pos_in_chunk] & target_in_chunk.ge(0)
+                    if bool(mask_in_chunk.any()):
+                        yield_logits = self._duplex_yield_logits(hidden_for_yield[mask_in_chunk])
+                        chunk_yield = nn.functional.binary_cross_entropy_with_logits(
+                            yield_logits.float(), target_in_chunk[mask_in_chunk].float(),
+                            pos_weight=pos_weight, reduction="sum",
+                        )
+                        window_yield_sum = window_yield_sum + chunk_yield
+                prev_hidden = hidden[:, -1:]
+                boundary = (start // chunk_size + 1) % bptt == 0 or end == total_len
+                if not boundary:
+                    continue
+                text_term = window_sum / weight_total if weight_total > 0 else window_sum * 0.0
+                yield_term = (
+                    window_yield_sum / yield_count_total if yield_count_total > 0
+                    else window_yield_sum * 0.0
+                )
+                run_text = (
+                    text_term.detach() if run_text is None else run_text + text_term.detach()
+                )
+                run_yield = (
+                    yield_term.detach() if run_yield is None else run_yield + yield_term.detach()
+                )
+                contrib = text_weight * text_term + yield_weight * yield_term
+                self._duplex_log_mem(
+                    device, "pre-bwd window=%d chunks=%d-%d", window_idx,
+                    start // chunk_size, max(end, start + 1) // chunk_size - 1,
+                )
+                contrib.backward()
+                self._duplex_log_mem(device, "post-bwd window=%d", window_idx)
+                window_idx += 1
+                if use_leaves:
+                    for leaf_start, leaf in window_leaves:
+                        if leaf.grad is not None:
+                            grad_acc[leaf_start:leaf_start + leaf.shape[0]].add_(leaf.grad)
+                    window_leaves = []
+                window_sum = None
+                window_yield_sum = None
+                if end < total_len:
+                    cache.detach()
+                    prev_hidden = prev_hidden.detach()
+            if use_leaves:
+                shared_graphs.append((embeds, grad_acc))
+        if shared_graphs:
+            # One engine run covers the shared audio-encoder/embedding subgraph:
+            # every sample's embeds flows into the same producers, so per-sample
+            # backwards would free the shared graph for the second sample. The
+            # call is unconditional across ranks for uniform collective counts.
+            self._duplex_log_mem(device, "pre-stage2 graphs=%d", len(shared_graphs))
+            torch.autograd.backward(
+                [embeds for embeds, _ in shared_graphs],
+                [acc for _, acc in shared_graphs],
+            )
+            self._duplex_log_mem(device, "post-stage2")
+        text_loss = run_text if run_text is not None else samples[0]["embeds"].sum() * 0.0
+        yield_loss = run_yield if run_yield is not None else samples[0]["embeds"].sum() * 0.0
+        graph_anchor = torch.zeros((), dtype=torch.float32, device=device, requires_grad=True)
+        return self._duplex_final_loss(text_loss, yield_loss, graph_anchor=graph_anchor)
 
     def _duplex_yield_logits(self, hidden_states):
         """Score ``<|listen|>`` against ``<|speak|>`` without materializing vocab logits."""
