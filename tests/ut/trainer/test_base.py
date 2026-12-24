@@ -37,6 +37,17 @@ base_module = importlib.import_module("hyper_parallel.trainer.base")
 class TestBaseTrainerCallbacks(unittest.TestCase):
     """Checkpoint callback identity is shared by dispatch and recovery integration."""
 
+    def test_step_loss_readout_preserves_python_sum_order(self) -> None:
+        """Retain small contributions between large cancelling float32 terms and handle varying metric keys."""
+        rows = [
+            (torch.tensor(2.0 ** 30), {"a": torch.tensor(1.25)}),
+            (torch.tensor([1.0]), {"b": torch.tensor(4.)}),
+            (torch.tensor(-(2.0 ** 30)), {"a": torch.tensor([-2.0])}),
+        ]
+        loss, metrics = base_module._read_step_losses(rows)
+        self.assertEqual(loss, 1.0)
+        self.assertEqual(dict(metrics), {"a": -0.75, "b": 4.0})
+
     def test_fp32_graph_resume_defers_optimizer_binding(self) -> None:
         """Feature: FP32 master weights can resume after graph compilation.
 

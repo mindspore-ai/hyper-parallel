@@ -157,6 +157,7 @@ class CompileConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    gradient_accumulation: Optional[dict[str, Any]] = None
 
     def selects_graph_compiler(self) -> bool:
         """Return whether this config selects the graph-compiler trainer path."""

@@ -18,6 +18,8 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -60,6 +62,7 @@ from hyper_parallel.trainer.config import (
     TrainerConfig,
     TrainingConfig,
 )
+from hyper_parallel.trainer.config.parser import load_training_config
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
@@ -659,6 +662,51 @@ class TestGraphModeIntegration(unittest.TestCase):
 
             apply_model_infrastructure(model, activation_checkpoint=checkpoint)
             apply_checkpoint.assert_called_once_with(model, checkpoint, False)
+
+    def test_gradient_accumulation_yaml(self) -> None:
+        """Eager and graph share FSDP timing, independent of graph optimization settings."""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "train.yaml"
+            path.write_text(
+                "model: {_target_: torch.nn.Identity}\n"
+                "optimizer: {_target_: torch.optim.SGD, lr: 0.01}\n"
+                "fsdp_config: {dp_shard_size: 2}\n"
+                "training: {global_batch_size: 8, micro_batch_size: 1}\n"
+                "compile: {enabled: true, use_joint_graph: true}\n",
+                encoding="utf-8",
+            )
+            config = load_training_config(path)
+            self.assertFalse(build_pass_config_from_trainer_config(config, dp_size=4).defer_shard_reduction)
+            delay = ["--fsdp_config.requires_grad_sync=false"]
+            config = load_training_config(path, delay)
+            policy = build_pass_config_from_trainer_config(config, dp_size=4)
+            self.assertTrue(policy.defer_shard_reduction)
+            self.assertTrue(policy.fsdp_reshard_after_backward)
+            self.assertFalse(build_pass_config_from_trainer_config(config, dp_size=8).defer_shard_reduction)
+            config = load_training_config(path, delay + [
+                "--fsdp_config.reshard_after_forward=false",
+                "--fsdp_config.reshard_after_backward=false",
+            ])
+            policy = build_pass_config_from_trainer_config(config, dp_size=4)
+            self.assertTrue(policy.defer_shard_reduction)
+            self.assertFalse(policy.fsdp_reshard_after_forward)
+            self.assertFalse(policy.fsdp_reshard_after_backward)
+
+    def test_gradient_accumulation_options(self) -> None:
+        """Only deferred FSDP steps may use graph-specific optimizations."""
+        options = {"fuse_wgrad_accumulation": True, "accumulation_dtype": "float32"}
+        config = SimpleNamespace(
+            fsdp_config=FSDP2Config(dp_shard_size=2), compile=CompileConfig(gradient_accumulation=options)
+        )
+        with self.assertRaisesRegex(ValueError, "deferred FSDP"):
+            build_pass_config_from_trainer_config(config)
+        config.fsdp_config = FSDP2Config(dp_shard_size=2, requires_grad_sync=False)
+        self.assertEqual(build_pass_config_from_trainer_config(config).gradient_accumulation, options)
+        config.compile = CompileConfig(gradient_accumulation={})
+        for expert_degree in (1, 2):
+            with self.subTest(edp_shard_size=expert_degree):
+                config.fsdp_config = FSDP2Config(edp_shard_size=expert_degree, requires_grad_sync=False)
+                self.assertFalse(build_pass_config_from_trainer_config(config).defer_shard_reduction)
 
     def test_build_pass_config_projects_parallel_topology(self):
         """Trainer topology and inferred FSDP intent are copied to PassConfig."""

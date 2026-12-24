@@ -37,7 +37,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_loop,
     recovery_train_step,
 )
-from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.base import BaseTrainer, _read_step_losses
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
 
@@ -323,6 +323,8 @@ class TextTrainer:
             batches = (self.base.get_batch(data_iterator) for _ in range(num_micro_steps))
             total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
         else:
+            compiler = getattr(self.base, "graph_compiler", None)
+            deferred_losses = [] if compiler is not None and compiler.pass_config.defer_shard_reduction else None
             for micro_step in range(num_micro_steps):
                 self.base.model_reshard(micro_step, num_micro_steps)
                 self.base.configure_fsdp_gradient_sync(
@@ -334,9 +336,14 @@ class TextTrainer:
                     data_iterator,
                 )
 
+                if deferred_losses is not None:
+                    deferred_losses.append((loss, loss_dict))
+                    continue
                 total_loss += loss.item()
                 for loss_name, loss_value in loss_dict.items():
                     total_loss_dict[loss_name] += loss_value.item()
+            if deferred_losses:
+                total_loss, total_loss_dict = _read_step_losses(deferred_losses)
 
         total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
         self.base.step_optimizers_and_schedulers()
