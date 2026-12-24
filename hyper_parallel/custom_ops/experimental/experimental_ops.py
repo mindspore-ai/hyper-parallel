@@ -625,6 +625,43 @@ def npu_sparse_flash_mla_grad(
     )
 
 
+def npu_index_pool_dense_kl_loss_grad(
+    query: Tensor, key: Tensor, weights: Tensor, teacher_query: Tensor, teacher_key: Tensor,
+    softmax_max: Tensor, softmax_sum: Tensor, *, pool_size: int, scale: float,
+    documents: Sequence[int] = (), query_block: int = 16, pool_block: int = 512,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Compute the sum of pooled KL and its three Indexer gradients on a local rank.
+
+    Args:
+        query: Local Indexer queries in BSND or packed TND layout, with 8 to 64 heads aligned to 8.
+        key: Complete pooled Indexer keys in the corresponding layout, with one key head.
+        weights: Scaled per-head Indexer score weights, shaped as query without the last axis.
+        teacher_query: Local main-Attention queries in the corresponding layout.
+        teacher_key: Main-Attention key prefix before pooling, with one head or the same head count as teacher_query.
+        softmax_max: Main-Attention maxima in [B, H, Q, 1] or [H, Q, 1] order.
+        softmax_sum: Main-Attention shifted exponential sums in the same order.
+        pool_size: Number of raw tokens per complete pool.
+        scale: Main-Attention softmax scale.
+        documents: Flattened (raw key start, raw key end, local query end) spans for TND.
+            The local queries are the suffix of the raw key prefix. BSND uses an empty sequence.
+        query_block: Maximum local query rows per block.
+        pool_block: Maximum candidate pools per block, up to 2048.
+
+    Returns:
+        FP32 (loss sum, d_query, d_pooled_key, d_weights).
+    """
+    return _platform.custom_ops.npu_index_pool_dense_kl_loss_grad(
+        query, key, weights, teacher_query, teacher_key, softmax_max, softmax_sum,
+        documents, pool_size, scale, query_block, pool_block,
+    )
+
+
+def npu_pool_key_indexer(query: Tensor, key: Tensor, weights: Tensor, tail_count: int,
+                         topk: int, pool_size: int) -> Tensor:
+    """Run local BF16/FP16 BSND PoolKeyIndexer V2 with a uniform per-batch tail count."""
+    return _platform.custom_ops.npu_pool_key_indexer(query, key, weights, tail_count, topk, pool_size)
+
+
 def npu_sparse_lightning_indexer_kl_loss_grad(
         query,
         key,

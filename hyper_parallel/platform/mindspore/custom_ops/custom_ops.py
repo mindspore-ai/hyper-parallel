@@ -56,6 +56,9 @@ def _chunk_kda_optional_stage_outputs(outputs):
 class MindSporeCustomOps:
     """Delegates custom operator calls to DFunction-based implementations."""
 
+    npu_pool_key_indexer = staticmethod(_custom_op_impl.npu_pool_key_indexer)
+    npu_index_pool_dense_kl_loss_grad = staticmethod(_custom_op_impl.npu_index_pool_dense_kl_loss_grad)
+
     @staticmethod
     def npu_flash_attention_varlen_v4(*args, **kwargs):
         """TND varlen FlashAttention via aclnn V4 (differentiable)."""
