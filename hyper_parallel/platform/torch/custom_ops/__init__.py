@@ -94,6 +94,16 @@ class TorchCustomOps:
         )
 
     @staticmethod
+    def npu_index_pool_dense_kl_loss_grad(*args: Any, **kwargs: Any) -> Any:
+        """Report that the pooled Dense KL binding requires MindSpore."""
+        raise NotImplementedError("npu_index_pool_dense_kl_loss_grad requires the MindSpore backend.")
+
+    @staticmethod
+    def npu_pool_key_indexer(*args: Any, **kwargs: Any) -> Any:
+        """Report that this local vendor binding is only registered on MindSpore."""
+        raise NotImplementedError("npu_pool_key_indexer requires the MindSpore backend.")
+
+    @staticmethod
     def npu_lightning_indexer(*args, **kwargs):
         """NPU lightning indexer operator; not supported on PyTorch."""
         raise NotImplementedError(
