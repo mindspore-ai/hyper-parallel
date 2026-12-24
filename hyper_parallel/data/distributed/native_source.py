@@ -21,18 +21,40 @@ import logging
 import math
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Union
 
 from hyper_parallel.data.parallel.batch_sampler import (
     get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress,
 )
 from hyper_parallel.data.distributed.balance_logging import format_balance_stats, logger as balance_logger
+from hyper_parallel.data.distributed.balancing_algorithm import LPTBalancingAlgorithm
 from hyper_parallel.data.distributed.batch_sampler import _ReaderPlanInput
 from hyper_parallel.data.distributed.schema import DistributedPackingPlan, SampleKey, SampleMetadata
 from hyper_parallel.data.distributed.transport import DataPlaneTransport, PreparedPayloadExchange
 
 _PlanControl = Union[DistributedPackingPlan, tuple[DistributedPackingPlan, ...], None]
+
+
+def _retain_readers(plan: DistributedPackingPlan, constructors: tuple[int, ...]) -> DistributedPackingPlan:
+    """Keep one occurrence per distinct reader without changing round membership or costs."""
+    slots = {rank: index for index, rank in enumerate(constructors)}
+    order = [None] * len(slots)
+    displaced = []
+    for index, batch in enumerate(plan.local_batches):
+        owner = slots[batch[0].sample_keys[0].reader_rank]
+        if order[owner] is None:
+            order[owner] = index
+        else:
+            displaced.append(index)
+    remaining = iter(displaced)
+    positions = [next(remaining) if index is None else index for index in order]
+    return replace(
+        plan,
+        local_batches=tuple(plan.local_batches[index] for index in positions),
+        rank_costs=tuple(plan.rank_costs[index] for index in positions),
+        validate=False,
+    )
 
 
 @dataclass
@@ -52,7 +74,7 @@ class NativeWindowSource:
                  metadata_reader: Any, direct_sample_loader: Any, metadata_mode: bool, planner: Any,
                  data_constructor: Any, initial_epoch: int, initial_consumed_samples: int,
                  broadcast_plan: bool, log_balance: bool, accumulation_steps: int,
-                 balance_window_size: int) -> None:
+                 balance_window_size: int, exchange_window_bytes: int = 0) -> None:
         """Capture CPU-only components before any dataset workers are started."""
         self._topology = topology
         self._dataset_reader_ranks = frozenset(dataset_reader_ranks)
@@ -66,6 +88,8 @@ class NativeWindowSource:
         self._log_balance = log_balance
         self._accumulation_steps = accumulation_steps
         self._balance_window_size = balance_window_size
+        self._exchange_window_bytes = exchange_window_bytes
+        self._window_payloads = {}
         self._epoch = initial_epoch
         self._initial_consumed_samples = initial_consumed_samples
         self._step = 0
@@ -128,6 +152,7 @@ class NativeWindowSource:
         self._stopped = False
         self._pending_local_keys.clear()
         self._window_plans.clear()
+        self._window_payloads.clear()
         self._balance_logs = []
 
     def _prepare_batch(self) -> Any:
@@ -238,6 +263,9 @@ class NativeWindowSource:
         elif self._dataset_reader is not None or self._metadata_reader is not None or state.get("global_rank") is None:
             raise ValueError("Distributed DataLoader checkpoint has no native sampler cursor.")
         self._restore_component_states(state, sampler, epoch)
+        self._window_plans.clear()
+        self._window_payloads.clear()
+        self._pending_local_keys.clear()
         self._epoch = epoch
         self._step = step
         self._stopped = stopped
@@ -356,6 +384,8 @@ class NativeWindowSource:
             received_payloads = self._direct_sample_loader.fetch_samples(
                 plan.local_sample_keys(self._topology.data_rank)
             )
+        elif self._exchange_window_bytes:
+            received_payloads = self._take_window_payload(plan)
         else:
             prepared_exchange = self._prepare_outgoing(plan, self._pending_local_keys)
             received_payloads = self._data_plane.exchange_prepared(prepared_exchange)
@@ -363,6 +393,22 @@ class NativeWindowSource:
             if not self._topology.is_constructor:
                 return None
         return self._construct_received_payloads(plan, received_payloads)
+
+    def _take_window_payload(self, plan: DistributedPackingPlan) -> dict[SampleKey, Any]:
+        """Route a frozen window once, retaining the reader's original per-round commit protocol."""
+        if not self._window_payloads:
+            plans = (plan, *self._window_plans)
+            routes = tuple(tuple(batch[0].sample_keys[0] for batch in item.local_batches) for item in plans)
+            local = {key for row in routes for key in row if key.reader_rank == self.global_rank}
+            self._window_payloads = self._data_plane.exchange_window(
+                routes, self._topology.constructor_ranks, dict(self._dataset_reader.selected_payloads(local)),
+                self._exchange_window_bytes,
+            )
+        key, = plan.local_sample_keys(self._topology.data_rank)
+        payload = self._window_payloads.pop(key)
+        if not self._window_plans and self._window_payloads:
+            raise ValueError("Found unused samples after the final window round.")
+        return {key: payload}
 
     def _construct_received_payloads(
             self,
@@ -444,8 +490,20 @@ class NativeWindowSource:
         samples = tuple(metadata_by_key[key] for keys in reference_bins for key in keys)
         plan = self._planner.plan if window_micro_batch_num == 1 else self._planner.plan_window
         plans = plan(samples, reference_bins=reference_bins, step=self._step)
+        if isinstance(plans, tuple) and self._can_retain_readers():
+            plans = tuple(_retain_readers(item, self._topology.constructor_ranks) for item in plans)
         self._capture_balance_log(samples, reference_bins, plans)
         return plans
+
+    def _can_retain_readers(self) -> bool:
+        """A custom objective may depend on the target DP rank."""
+        if not self._exchange_window_bytes or not self._planner.last_balance_decision["accepted"]:
+            return False
+        algorithm = self._planner.balancing_algorithm
+        return (
+            isinstance(algorithm, LPTBalancingAlgorithm) and self._planner.objective == "makespan"
+            and type(algorithm).objective is LPTBalancingAlgorithm.objective
+        )
 
     def _capture_balance_log(
             self, samples: tuple[SampleMetadata, ...], reference_bins: tuple[tuple[SampleKey, ...], ...],

@@ -24,6 +24,40 @@ native BatchSampler
   -> commit consumed progress -> Trainer
 ```
 
+## Coalescing native online records
+
+For one intact record per slot, set the same options on every rank.
+
+```yaml
+dataloader:
+  load_balance:
+    balance_window_size: 4
+    exchange_window_bytes: 16777216
+```
+
+The byte target defaults to zero, preserving per-round exchange. A positive
+value requires the native online sampler, local batch size one and no splitting
+or repacking. For an accepted built-in LPT makespan plan the loader keeps one
+record per distinct reader in each round. This preserves each round's sample
+set and maximum cost, but can change rank-local RNG assignment. Custom
+objectives keep their placement. Local records bypass the codec, so consumers
+should treat dataset outputs as immutable. Fully local windows skip payload
+collectives. Use deterministic callbacks and identical options across ranks.
+
+The target counts encoded remote bytes across all participants per bulk
+all-to-all. A round larger than the target travels alone. This bounds
+coalescing, not peak host memory. The reader buffers one window and the
+exchange stages remote frames on the host. Optimizer and epoch boundaries
+still clip windows and checkpoints retain the existing delivery semantics.
+
+With precomputed metadata, leave the byte target at zero. An indexable
+metadata provider may expose `get_metadata_batch(indices)` to read all
+selected metadata in one call. Return a `SampleMetadata` per occurrence in
+the requested order, including repeated indices. Only destination ranks read
+the actual sample data.
+
+## Model-parallel broadcast
+
 Model-parallel batch broadcast uses only tensor collectives. Each peer declares
 an identical `model_batch_spec` locally: container structure, tensor dtypes,
 fixed dimensions and static values never travel over the network. A small int64
