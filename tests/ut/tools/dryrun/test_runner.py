@@ -749,8 +749,8 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
         cfg = _config()
-        cfg.hyper_offload.enable = True
-        with self.assertRaisesRegex(NotImplementedError, "hyper_offload"):
+        cfg.auto_offload.enable = True
+        with self.assertRaisesRegex(NotImplementedError, "auto_offload"):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
         cfg = _config()

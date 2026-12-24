@@ -29,7 +29,7 @@ from hyper_parallel.components.ops.catalog import builtin_registry
 
 from hyper_parallel.trainer.config.monitor import MonitorConfig
 from hyper_parallel.trainer.config.data import DataLoaderConfig, DatasetConfig
-from hyper_parallel.auto_parallel.hyper_offload.api.config import HyperOffloadConfig
+from hyper_parallel.auto_parallel.auto_offload.api.config import AutoOffloadConfig
 from hyper_parallel.trainer.config.optimization import (
     MixedPrecisionConfig,
     OptimizerConfig,
@@ -73,7 +73,7 @@ class TrainerConfig:
         default_factory=MixedPrecisionConfig
     )
     activation_checkpoint: Optional[ActivationCheckpointConfig] = None
-    hyper_offload: HyperOffloadConfig = field(default_factory=HyperOffloadConfig)
+    auto_offload: AutoOffloadConfig = field(default_factory=AutoOffloadConfig)
     compile: CompileConfig = field(default_factory=CompileConfig)
 
     # data
@@ -98,16 +98,16 @@ class TrainerConfig:
     ops: dict[str, str] = field(default_factory=dict)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
 
-    def _validate_hyper_offload(self) -> None:
+    def _validate_auto_offload(self) -> None:
         """Validate offload combinations with compilation, PP, and activation swapping."""
-        if not self.hyper_offload.enable:
+        if not self.auto_offload.enable:
             return
         if self.compile.enabled or self.accelerator.pp_size > 1:
-            raise ValueError("hyper_offload requires eager training without pipeline parallelism")
+            raise ValueError("auto_offload requires eager training without pipeline parallelism")
         checkpoint = self.activation_checkpoint
         if (checkpoint is not None and checkpoint.mode in ("selective", "hybrid")
                 and checkpoint.selective is not None and checkpoint.selective.swap_regions):
-            raise ValueError("hyper_offload cannot be combined with activation swapping")
+            raise ValueError("auto_offload cannot be combined with activation swapping")
 
     def _validate_pipeline(self) -> None:
         """Validate pipeline schedules, topology, and checkpoint export."""
@@ -233,7 +233,7 @@ class TrainerConfig:
                 "compile.enabled=true is not supported with activation_checkpoint.mode="
                 f"{self.activation_checkpoint.mode}"
             )
-        self._validate_hyper_offload()
+        self._validate_auto_offload()
         self._validate_pipeline()
         reduce_dtype = self.fsdp_config.mix_precision.reduce_dtype
         if self.optimizer.fp32_main_params and reduce_dtype != "float32":

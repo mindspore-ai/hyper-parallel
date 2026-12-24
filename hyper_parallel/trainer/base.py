@@ -51,7 +51,7 @@ from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
 from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
-from hyper_parallel.auto_parallel.hyper_offload import OffloadSession
+from hyper_parallel.auto_parallel.auto_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.trainer.config import (
@@ -815,11 +815,11 @@ class BaseTrainer(Stateful, ABC):
         else:
             self.model_fwd_context = nullcontext()
         self.model_bwd_context = nullcontext()
-        offload = self.config.hyper_offload
-        self.hyper_offload_context = nullcontext()
+        offload = self.config.auto_offload
+        self.auto_offload_context = nullcontext()
         if offload.enable:
-            self.hyper_offload_context = OffloadSession(offload)
-            logger.info("HyperOffload enabled: peak planner with communication masking; %s", offload)
+            self.auto_offload_context = OffloadSession(offload)
+            logger.info("AutoOffload enabled: peak planner with communication masking; %s", offload)
         self.graph_compiler: Optional[GraphCompiler] = None
 
     def _build_graph_compiler(self) -> None:
@@ -1195,7 +1195,7 @@ class BaseTrainer(Stateful, ABC):
             if channel_loss_callback is not None
             else nullcontext()
         )
-        offload_context = getattr(self, "hyper_offload_context", nullcontext())
+        offload_context = getattr(self, "auto_offload_context", nullcontext())
         with offload_context, micro_step_context, aux_loss_scale_context():
             micro_batch, labels = self._prepare_micro_batch(
                 micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
@@ -1306,7 +1306,7 @@ class BaseTrainer(Stateful, ABC):
                 "loss contexts (the whole optimizer step runs inside one graph "
                 "call); disable channel loss or run eager pipeline parallelism"
             )
-        offload_context = getattr(self, "hyper_offload_context", nullcontext())
+        offload_context = getattr(self, "auto_offload_context", nullcontext())
         prepared: list[dict[str, Any]] = []
         with offload_context, aux_loss_scale_context():
             for _ in range(count):
@@ -1667,7 +1667,7 @@ class BaseTrainer(Stateful, ABC):
     @recovery_train_loop
     def train(self) -> None:
         """Run the configured training loop."""
-        offload_context = getattr(self, "hyper_offload_context", None)
+        offload_context = getattr(self, "auto_offload_context", None)
         try:
             config: TrainerConfig = self.config
             self.on_train_begin()
@@ -1727,7 +1727,7 @@ class BaseTrainer(Stateful, ABC):
                     offload_context.close()
                 # Preserve the causal training error if session cleanup fails.
                 except BaseException:  # pylint: disable=broad-exception-caught
-                    logger.exception("Failed to close the HyperOffload session after training error.")
+                    logger.exception("Failed to close the AutoOffload session after training error.")
             raise
 
         if isinstance(offload_context, OffloadSession):

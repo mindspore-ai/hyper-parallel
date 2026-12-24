@@ -125,8 +125,8 @@ class HyperModelsDryRunRunner:
                 None,
         ) not in (False, None, "off", "none"):
             raise NotImplementedError("LLM Dry-run does not support FSDP activation checkpointing")
-        if getattr(getattr(self.config, "hyper_offload", None), "enable", False):
-            raise NotImplementedError("LLM Dry-run does not support hyper_offload")
+        if getattr(getattr(self.config, "auto_offload", None), "enable", False):
+            raise NotImplementedError("LLM Dry-run does not support auto_offload")
         if self.config.peft is not None:
             raise NotImplementedError("LLM Dry-run does not support PEFT model mutation")
         if self.config.compile.enabled:

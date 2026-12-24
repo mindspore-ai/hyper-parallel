@@ -588,7 +588,7 @@ if __name__ == "__main__":
         type=float,
         default=None,
         help="The host link's sustained copy bandwidth in GiB/s, for -ao, as "
-        "hyper_offload's profile_transfer_bandwidth measures it; the device's "
+        "auto_offload's profile_transfer_bandwidth measures it; the device's "
         "placeholder when omitted",
     )
     parser.add_argument(

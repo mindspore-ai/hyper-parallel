@@ -36,7 +36,7 @@ class HostLink:
     Attributes:
         gib_per_s: The sustained copy bandwidth between the device and
             pinned host memory, in GiB/s, with one copy stream carrying both
-            directions, as hyper_offload and the trainer's input swap run it.
+            directions, as auto_offload and the trainer's input swap run it.
         sustained_tflops: The device's sustained dense throughput at the
             training precision, in TFLOP/s, which turns a copy's seconds into
             the performance estimate's units where no calibration states
@@ -215,7 +215,7 @@ class Type:
 # inside the Demo 2 step on 8 October, four nodes, 4 GiB each way at layer 0's
 # points cost the step 22.5 ms, 2.8 ms a GiB moved, where that job's slowest die
 # copied 8.61 GiB/s alone (nd_golden/offload/probe_4node_1008.txt). The other links are
-# placeholders: 16 GiB/s is hyper_offload's own default before it profiles the
+# placeholders: 16 GiB/s is auto_offload's own default before it profiles the
 # link. The throughputs are about half of each device's dense BF16 or FP16
 # peak, which a calibration replaces (HostLink.ms_per_unit).
 # Device_A2 = Machine(devices_per_node=8, inter_node_bw=10, intra_node_bw=50)

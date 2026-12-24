@@ -250,7 +250,7 @@ and shapes without a trace-time size hint. Reload uses runtime shape.
 FX schedules `ao::` copies and waits according to liveness. The pass requires Torch's private
 offload ops, pinned host memory, and target device support. It rejects PP and recomputation
 in the same graph. The budget counts selected bytes. Peak pinned host bytes are measured separately.
-`hyper_offload` remains eager-only. [CpuOffloadPass] · [Activation offload scope #1115]
+`auto_offload` remains eager-only. [CpuOffloadPass] · [Activation offload scope #1115]
 
 ## Communication scheduling and backend lowering
 

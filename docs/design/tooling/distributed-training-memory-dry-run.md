@@ -148,7 +148,7 @@ Use `source_expert_loads` to supply a specific routing distribution in explicit 
 and fragmentation, persistent communication pools, runtime allocations, private workspaces,
 and kernel micro-timing. Replay approximates value-dependent shapes. The runner requires PyTorch 2.7
 or later and supports full, selective, hybrid, and disabled activation checkpoint modes.
-It rejects PP, FSDP-native activation checkpointing, HyperOffload, PEFT, and Torch compilation.
+It rejects PP, FSDP-native activation checkpointing, AutoOffload, PEFT, and Torch compilation.
 
 The eight-device reconciliation test checks that the dry-run peak divided by the device
 trace peak falls in `[0.90, 1.05]`. It compares call sites and frequencies for allocations
