@@ -1,5 +1,7 @@
 # 模型 FSDP 包装与预取映射
 
+[English](fsdp_plan.md) | **简体中文**
+
 在模型的 `ModelAdapterSpec` 中注册 `fsdp_plan`。函数接收最终模型，按第一次前向调用的顺序返回一组 `FSDPUnitSpec`。每个单元对应一个实际调用的模块。Builder 先包最深的子模块，再包 root，最后按计划设置预取。列表顺序不会改变模型的 forward。
 
 ## 读图方法
@@ -84,7 +86,7 @@ Trainer 先构建和包装模型，再绑定损失。使用 `ChunkedCausalLMLoss
 | Qwen3 | A D | A 与 D 各自跨层 |
 | Qwen3-MoE | A R E 或 A D | 48 层示例见上图 |
 | Qwen3.5、Qwen3.5 Text、Qwen3.8 配方 | A D | linear_attn 与 self_attn 均按 A 处理 |
-| Qwen3.5-MoE、Text、Qwen3.6-MoE 配方 | A S R E 或 A D | 文本 Embedding 在视觉分支之前，视觉 Block 独立预取 |
+| Qwen3.5-MoE、Text、Qwen3.6-MoE 配方 | A S R E 或 A D | 文本 Embedding 在视觉分支之前，视觉 Block 独立预取，视觉 `patch_embed` 和 `merger` 留在 root |
 | Qwen3.8 Flash Next（qwen4_exp_text） | 可选 PLE，随后 A S R E | PLE 按实际位置入队，末端 hyper_connection_mixer 整体包装 |
 | Qwen3-Omni | A R E，有共享专家时按 A S R E | 视觉、音频、各语言栈分组，patch_embed 与 merger 单独包装 |
 | Qwen3-VL-MoE | A R E | 视觉 Block 与文本 Attention 分组 |

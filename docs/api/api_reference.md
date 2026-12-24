@@ -53,6 +53,10 @@ class HSDPModule
 
 HSDPModule encapsulates core HSDP parameter sharding logic, including parameter unshard/reshard and gradient synchronization.
 
+#### Model wrapping and prefetching
+
+`ModelAdapterSpec.fsdp_plan` defines the child units, their execution order, and cross-layer prefetch targets. See [FSDP wrapping and prefetching by model](fsdp_plan.md).
+
 #### Selective communication fusion
 
 In an eager Trainer recipe, `comm_fusion_modules` enables fusion for existing FSDP wrapping units.
