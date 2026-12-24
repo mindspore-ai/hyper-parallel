@@ -359,6 +359,35 @@ class TestMindSporeParam(unittest.TestCase):
         param.wait_for_unshard()
         self.assertEqual(events, ["publish", "copy", "init"])
 
+    def test_replica_publication_failure_prevents_partial_local_read(self) -> None:
+        """A failed second chunk must leave the local copy pending until publication succeeds."""
+        param = _new_hsdp_param_v2()
+        param.sharded_state = ShardedState.SHARDED
+        param.is_sharded = False
+        param.prefetch_handle = None
+        publication = MagicMock()
+        publication.ensure_ready.side_effect = [RuntimeError("second chunk unavailable"), None]
+        param.sharded_param = SimpleNamespace(_hsdp_replica_publication=publication)
+        param._get_unsharded_param_data = MagicMock(return_value=(None, None))
+        param.init_unsharded_param = MagicMock()
+        param.to_unsharded = MagicMock()
+
+        param.unshard(async_op=True)
+        pending = param.prefetch_handle
+        with self.assertRaisesRegex(RuntimeError, "second chunk unavailable"):
+            param.wait_for_unshard()
+        param._get_unsharded_param_data.assert_not_called()
+        param.init_unsharded_param.assert_not_called()
+        param.to_unsharded.assert_not_called()
+        self.assertIs(param.prefetch_handle, pending)
+
+        param.wait_for_unshard()
+        self.assertEqual(publication.ensure_ready.call_count, 2)
+        param._get_unsharded_param_data.assert_called_once_with(async_op=False)
+        param.init_unsharded_param.assert_called_once_with()
+        param.to_unsharded.assert_called_once_with()
+        self.assertIsNone(param.prefetch_handle)
+
     def test_no_comm_async_unshard_defers_materialization_until_wait(self):
         """A local prefetch should only record pending work until it is consumed."""
         hsdp_param = _new_hsdp_param_v2()
