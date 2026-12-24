@@ -1308,6 +1308,11 @@ class HSDPParamV2:
                     f"output_buffer dtype mismatch: expected {self._grad.dtype}, got {output_buffer.dtype}"
                 )
             self.reduce_scatter_comm_ctx.reduce_scatter_output = output_buffer
+        elif type(self._grad) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+            # Inherit the local device without a host query. Subclasses may override new_empty.
+            self.reduce_scatter_comm_ctx.reduce_scatter_output = self._grad.new_empty(
+                (output_numel,), dtype=self._grad.dtype
+            )
         else:
             self.reduce_scatter_comm_ctx.reduce_scatter_output = torch.empty(
                 output_numel,
