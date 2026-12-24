@@ -24,6 +24,9 @@ AutoModels objects and never imports trainer config (05 §15.2.6).
 
 import fnmatch
 import logging
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from types import MethodType
 from typing import Any, Dict, Literal, Optional, Union
 
 import torch
@@ -383,8 +386,25 @@ def _to_empty_preserving_nonpersistent_buffers(model: nn.Module, device: torch.d
         module._buffers[name] = buffer.to(device=current.device)  # pylint: disable=W0212
 
 
-def _initialize_model_weights(model: nn.Module) -> None:
-    """Initialize materialized state through the model's native contract."""
+def _reset_module_tree(module: nn.Module, visited: set[int], *, only_deferred: bool = False) -> None:
+    """Visit children before their owner, optionally limiting resets to deferred components."""
+    if id(module) in visited:
+        return
+    visited.add(id(module))
+    for child in module.children():
+        _reset_module_tree(child, visited, only_deferred=only_deferred)
+    # Activation wrappers forward reset_parameters to the child already visited.
+    if isinstance(module, ActivationWrapper):
+        return
+    if only_deferred and not getattr(module, "_hp_reset_after_materialization", False):
+        return
+    reset_parameters = getattr(module, "reset_parameters", None)
+    if callable(reset_parameters):
+        reset_parameters()
+
+
+def _clear_initialization_flags(model: nn.Module) -> None:
+    """Enable a fresh model policy while retaining externally initialized parameter guards."""
     for module in model.modules():
         module._is_hf_initialized = False  # pylint: disable=W0212
     external = get_model_external_state(model)
@@ -393,30 +413,25 @@ def _initialize_model_weights(model: nn.Module) -> None:
         if id(tensor) not in external_ids:
             tensor._is_hf_initialized = False  # pylint: disable=W0212
 
+
+@torch.no_grad()
+def _initialize_model_weights(model: nn.Module) -> None:
+    """Apply component defaults before the native model policy, which owns final values."""
+    _clear_initialization_flags(model)
     initialize_weights = getattr(model, "initialize_weights", None)
-    native_initialization = callable(initialize_weights)
+    if not callable(initialize_weights):
+        initialize_weights = getattr(model, "init_weights", None)
     if callable(initialize_weights):
-        initialize_weights()
+        _reset_module_tree(model, set(), only_deferred=True)
+        # Defaults must not convince HF that its model-specific initialization already ran.
+        _clear_initialization_flags(model)
+        adapter = resolve_model_adapter(model)
+        context = getattr(adapter, "initialization_context", None)
+        with context(model) if context is not None else nullcontext():
+            initialize_weights()
     else:
-        init_weights = getattr(model, "init_weights", None)
-        native_initialization = callable(init_weights)
-        if callable(init_weights):
-            init_weights()
-        else:
-            for module in model.modules():
-                reset_parameters = getattr(module, "reset_parameters", None)
-                if callable(reset_parameters):
-                    reset_parameters()
-    if native_initialization:
-        for module in model.modules():
-            if isinstance(module, ActivationWrapper):
-                continue
-            if not getattr(module, "_hp_reset_after_materialization", False):
-                continue
-            reset_parameters = getattr(module, "reset_parameters", None)
-            if callable(reset_parameters):
-                reset_parameters()
-    logger.info("Initialized model state with model-native random initialization")
+        _reset_module_tree(model, set())
+    logger.info("Initialized model state with component defaults followed by the model policy")
 
 
 def _apply_model_method_replacements(model: nn.Module, distributed_setup: Any, low_precision_config: Any) -> None:
@@ -722,6 +737,21 @@ def _tie_model_weights_before_parallelism(model: nn.Module) -> None:
             )
 
 
+@contextmanager
+def _preserve_initialization_identity(model: nn.Module) -> Iterator[None]:
+    """Keep HF's source-class initialization policy until wrapped weights are initialized."""
+    with ExitStack() as restore:
+        for module in model.modules():
+            predicate = getattr(type(module), "is_custom_code", None)
+            if not isinstance(predicate, MethodType) or "is_custom_code" in vars(module):
+                continue
+            # HF would classify the dynamic FSDP subclass as custom code and skip
+            # parent-owned initialization, e.g. a MoE block initializing its router.
+            module.is_custom_code = predicate
+            restore.callback(delattr, module, "is_custom_code")
+        yield
+
+
 def _apply_fsdp2_with_external(
     model: nn.Module,
     fsdp2_manager: Optional[FSDP2Manager],
@@ -889,12 +919,13 @@ def apply_model_infrastructure(
             model, mesh, distributed_setup, source_shard_info, is_meta_device=is_meta_device,
             load_base_model=load_base_model, validate_placement=validate_placement, external=external,
         )
-    model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
-
-    model = _materialize_and_load_model(
-        model, is_meta_device=is_meta_device, device=device,
-        load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
-    )
+    preserve_identity = is_meta_device and not load_base_model and fsdp2_manager is not None
+    with _preserve_initialization_identity(model) if preserve_identity else nullcontext():
+        model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
+        model = _materialize_and_load_model(
+            model, is_meta_device=is_meta_device, device=device,
+            load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
+        )
 
     _finalize_materialized_model(model, model_init_dtype, external)
 
