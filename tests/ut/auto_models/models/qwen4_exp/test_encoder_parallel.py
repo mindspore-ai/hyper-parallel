@@ -33,38 +33,42 @@ import pytest
 import torch
 from torch import nn
 
-pytest.importorskip("transformers.models.qwen4_exp", reason="Requires the optional Qwen4 Exp HF architecture")
+try:
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpVisionAttention,
+        Qwen4ExpVisionModel,
+    )
+    from transformers.vision_utils import (
+        get_vision_attention_seqlens,
+        get_vision_interpolation_indices_and_weights,
+        get_vision_position_ids,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in ("transformers", "transformers.models.qwen4_exp"):
+        raise
+    pytest.skip("Requires the optional Qwen4 Exp HF architecture", allow_module_level=True)
 
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpVisionAttention,
-    Qwen4ExpVisionModel,
-)
-from transformers.vision_utils import (
-    get_vision_attention_seqlens,
-    get_vision_interpolation_indices_and_weights,
-    get_vision_position_ids,
-)
-
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import vision_attention
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
 from hyper_parallel.data.parallel import DataLoaderParallelContext, TPBatchBroadcaster
 from hyper_parallel.distributed.encoder_parallel.attention import (
     encoder_attention_checkpoint_contexts,
 )
+from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment, EncoderWorkItem
-from hyper_parallel.distributed.encoder_parallel.planning import build_destinations
+from hyper_parallel.distributed.encoder_parallel.planning import build_destinations, build_segments
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
+from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpParallelBatch
 from hyper_parallel.models.qwen4_exp.components.encoder_parallel import (
     Qwen4ExpEncoderParallelAttention,
     Qwen4ExpVisionBridge,
     fuse_vision_features,
     get_encoder_parallel_spec,
     replace_vision_attention,
-    vision_attention_consistency,
 )
 from hyper_parallel.models.replacement import (
     ModuleReplacementSpec,
@@ -75,18 +79,18 @@ from hyper_parallel.models.registry import get_model_adapter
 
 # Small config: patch=2, temporal=1, merge=2, heads=4 -> head_dim=8.
 # ``num_position_embeddings`` must be a perfect square (side = 8).
-_VISION = dict(
-    depth=2,
-    hidden_size=32,
-    intermediate_size=64,
-    num_heads=4,
-    in_channels=3,
-    patch_size=2,
-    temporal_patch_size=1,
-    spatial_merge_size=2,
-    out_hidden_size=16,
-    num_position_embeddings=64,
-)
+_VISION = {
+    "depth": 2,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 4,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "out_hidden_size": 16,
+    "num_position_embeddings": 64,
+}
 
 # NPU numerics thresholds (task book chapter 7): fused attention vs SDPA.
 _NUMPY_RTOL = 1e-3
@@ -101,7 +105,7 @@ _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 def vision_config(**overrides):
     """Build a small Qwen4ExpVisionConfig, applying overrides on top."""
-    return Qwen4ExpVisionConfig(**{**_VISION, **overrides})
+    return Qwen4ExpVisionConfig.from_dict({**_VISION, **overrides})
 
 
 def facade(config):
@@ -257,15 +261,20 @@ class Qwen4ExpEncoderParallelBase(unittest.TestCase):
 class TestVisionExecutionOptions(Qwen4ExpEncoderParallelBase):
     """Exercise the public planner and native visual modules on CPU."""
 
-    def test_partial_replacement(self):
-        """Reject partial replacement but allow both complete modes."""
+    def test_partial_replacement(self) -> None:
+        """Distinguish a partially replaced vision tower from either complete mode."""
         config = vision_config()
         native = facade(config)
         candidate = install_replacement(facade(config))
-        self.assertIsNone(vision_attention_consistency(native, None))
-        self.assertIsNone(vision_attention_consistency(candidate, None))
+
+        def native_blocks(model):
+            return [i for i, block in enumerate(model.model.visual.blocks)
+                    if not isinstance(block.attn, Qwen4ExpEncoderParallelAttention)]
+
+        self.assertEqual(native_blocks(native), list(range(config.depth)))
+        self.assertEqual(native_blocks(candidate), [])
         candidate.model.visual.blocks[1].attn = native.model.visual.blocks[1].attn
-        self.assertEqual(vision_attention_consistency(candidate, None)["remaining"], ["model.visual.blocks.1.attn"])
+        self.assertEqual(native_blocks(candidate), [1])
 
     def test_local_fusion(self):
         """Keep only local rows and preserve zero-gradient dependencies on an empty rank."""
@@ -449,14 +458,15 @@ class TestEmptyShardGradients(Qwen4ExpEncoderParallelBase):
         config = vision_config()
         model = facade(config)
         bridge = Qwen4ExpVisionBridge(model)
-        segment = EncoderSegment(item=None, local_start=0, local_valid_length=0,
-                                 local_padded_length=2, packed_offset=0)
-        self._clear(model)
-        hidden = bridge.encode_local({}, (segment,))
-        feature = bridge.project(hidden, None)
-        self.assertEqual(tuple(feature.shape), (1, config.out_hidden_size))
-        (feature.sum() + hidden.sum() * 0.0).backward()
-        self.assertEqual(self._missing(model), [])
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                segments = build_segments((), 0, 2, packed=packed)
+                self._clear(model)
+                hidden = bridge.encode_local({}, segments)
+                feature = bridge.project(hidden, None)
+                self.assertEqual(tuple(feature.shape), (1, config.out_hidden_size))
+                (feature.sum() + hidden.sum() * 0.0).backward()
+                self.assertEqual(self._missing(model), [])
 
     def test_fully_padded_shard_keeps_zero_position_gradient(self):
         """Feature: padded shard.
@@ -593,19 +603,32 @@ class TestParseImagesNegatives(Qwen4ExpEncoderParallelBase):
         self._expect(batch, ValueError, ("expected_rank=2",), "3d pixels")
 
 
-class TestGlobalDecoderInput(Qwen4ExpEncoderParallelBase):
-    """Exercise both planning entry points with global Qwen4 decoder tokens."""
+class TestLocalDecoderInput(Qwen4ExpEncoderParallelBase):
+    """Both planning entry points receive local IDs and global image coordinates."""
+
+    @staticmethod
+    def _loader(runtime):
+        mesh = runtime.mesh_context
+        context = DataLoaderParallelContext(cp_rank=mesh.cp_rank, cp_world_size=mesh.cp_size,
+                                            tp_rank=mesh.tp_rank, tp_world_size=mesh.tp_size)
+        loader = Qwen4ExpParallelBatch(mesh_context=SimpleNamespace(sequence_parallel=mesh.sequence_parallel),
+                                       dataloader_context=context, device="cpu")
+        loader.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+        return loader
 
     def test_image_crosses_decoder_shards(self) -> None:
-        """An image at [7, 9) spans both CP ranks and only the two adjacent SP shards."""
+        """Derive an image at [7, 9) even though each CP rank sees just one placeholder."""
         config = vision_config()
         runtime = single_card_runtime(install_replacement(facade(config)))
+        runtime.bridge.image_token_id = 500
         batch = make_batch(config, [(1, 2, 4)], sequence_length=16)
-        batch["image_token_starts"] = torch.tensor([7])
+        batch.pop("image_token_starts")
+        batch["input_ids"] = torch.arange(16).reshape(1, -1)
+        batch["input_ids"][:, 7:9] = 500
+        batch["labels"] = batch["input_ids"].clone()
         mesh = runtime.mesh_context
         mesh.cp_size = 2
         broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
-        transport = EncoderParallelBatchTransport(runtime=runtime)
         for tp_size, owners in ((1, (0, 1)), (2, (1, 2))):
             with self.subTest(tp_size=tp_size):
                 mesh.tp_size = tp_size
@@ -613,28 +636,69 @@ class TestGlobalDecoderInput(Qwen4ExpEncoderParallelBase):
                 layouts = {}
                 for rank in range(2 * tp_size):
                     mesh.cp_rank, mesh.tp_rank = divmod(rank, tp_size)
-                    items, layout = runtime.preflight_batch(batch)
+                    loader = self._loader(runtime)
+                    local = loader.cp_sharder.shard(loader._normalize_source_batch(batch))
+                    torch.testing.assert_close(local["input_ids"], batch["input_ids"].chunk(2, 1)[mesh.cp_rank])
+                    items, layout = runtime.preflight_batch(local)
+                    self.assertEqual(items[0].decoder_token_start, 7)
                     self.assertEqual((layout.cp_local_length, layout.global_sequence_length), (8, 16))
                     layouts[rank] = layout
                     with patch.object(runtime, "finalize_plan", return_value=SimpleNamespace(active=False)) as plan:
-                        transport(batch, broadcaster)
+                        loader.batch_transport(local, broadcaster)
                     plan.assert_called_once_with(items, layout)
                 self.assertEqual(build_destinations(items, layouts), {0: owners})
 
+    def test_invalid_input_ids_reported_before_transport(self) -> None:
+        """Reject malformed global IDs through the collective source error boundary."""
+        runtime = single_card_runtime(install_replacement(facade(vision_config())))
+        loader = self._loader(runtime)
+        for ids in (None, [1], torch.ones(8), torch.ones(1, 1, 8), torch.empty(1, 0)):
+            with self.subTest(ids=ids), patch.object(runtime, "finalize_plan") as plan:
+                with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: .*input_ids"):
+                    loader(iter([{"input_ids": ids, "labels": torch.ones(1, 8)}]))
+                plan.assert_not_called()
+
+    def test_reserved_or_missing_ids_rejected(self) -> None:
+        """Only the model adapter may supply the global ID side channel."""
+        runtime = single_card_runtime(install_replacement(facade(vision_config())))
+        loader = self._loader(runtime)
+        ids = torch.arange(8).unsqueeze(0)
+        for source in ({"labels": ids}, {"input_ids": ids, "labels": ids, "vlm_global_input_ids": ids}):
+            with self.subTest(fields=list(source)), patch.object(runtime, "finalize_plan") as plan:
+                with self.assertRaisesRegex(ValueError, "invalid encoder CPU input"):
+                    loader(iter([source]))
+                plan.assert_not_called()
+
+    def test_text_preflight_restores_global_ids(self) -> None:
+        """The runtime-input adapter also plans local lengths when transport is absent."""
+        runtime = single_card_runtime(install_replacement(facade(vision_config())))
+        runtime.mesh_context.cp_size = 2
+        runtime.mesh_context.cp_rank = 1
+        loader = self._loader(runtime)
+        loader.batch_transport = None
+        loader.runtime_input_adapter = EncoderParallelInputAdapter(runtime=runtime, inner=None)
+        ids = torch.arange(16).unsqueeze(0)
+        inputs, targets = loader(iter([{"input_ids": ids, "labels": ids}]))
+        layout = inputs["encoder_parallel_plan"].decoder_layout
+        self.assertEqual((layout.global_start, layout.global_stop), (8, 16))
+        self.assertNotIn("vlm_global_input_ids", inputs)
+        torch.testing.assert_close(inputs["input_ids"], ids)
+        torch.testing.assert_close(targets["labels"], ids)
+
     def test_invalid_length_rejected_before_planning(self) -> None:
-        """CP and SP divisibility errors must reach the CPU source error boundary."""
+        """Check CP and SP alignment before distributed planning."""
         runtime = single_card_runtime(install_replacement(facade(vision_config())))
         mesh = runtime.mesh_context
         mesh.cp_size = mesh.tp_size = 2
         mesh.sequence_parallel = True
+        loader = self._loader(runtime)
         broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
-        for length, reason in ((15, "global sequence length 15"), (14, "cp_local_length=7")):
-            batch = {"input_ids": torch.zeros(1, length, dtype=torch.long)}
+        for length in (15, 14):
+            ids = torch.zeros(1, length, dtype=torch.long)
             with self.subTest(length=length), patch.object(runtime, "finalize_plan") as plan:
-                with self.assertRaisesRegex(ValueError, reason):
-                    runtime.preflight_batch(batch)
-                with self.assertRaisesRegex(ValueError, f"invalid encoder CPU input: .*{reason}"):
-                    EncoderParallelBatchTransport(runtime=runtime)(batch, broadcaster)
+                local = loader.cp_sharder.shard(loader._normalize_source_batch({"input_ids": ids, "labels": ids}))
+                with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: .*divisible"):
+                    loader.batch_transport(local, broadcaster)
                 plan.assert_not_called()
 
 
@@ -750,15 +814,9 @@ class TestFusedAttentionSmoke(Qwen4ExpEncoderParallelBase):
     def test_fused_attention_smoke(self):
         """Random BNSD q/k/v through the fused kernel vs SDPA (input BNSD,
         output BSND, so compare after transposing back)."""
-        module = nn.Module()
         q = torch.randn(1, 4, 16, 8, device="npu", dtype=torch.float32)
         k, v = torch.randn_like(q), torch.randn_like(q)
-        out, _ = npu_fusion_attention_forward(
-            module, q, k, v, attention_mask=None,
-            dropout=0.0, scaling=8 ** -0.5,
-            is_causal=False, sparse_mode=0, pre_tokens=2147483647,
-            next_tokens=2147483647,
-        )
+        out = vision_attention(q, k, v)
         reference = torch.nn.functional.scaled_dot_product_attention(
             q, k, v, is_causal=False, scale=8 ** -0.5)
         diff = (out.float().transpose(1, 2) - reference.float()).abs()

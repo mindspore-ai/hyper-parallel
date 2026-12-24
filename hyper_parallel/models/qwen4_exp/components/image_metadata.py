@@ -69,7 +69,7 @@ def derive_image_token_starts(
 
     pixels = batch.get("pixel_values")
     grid = batch.get("image_grid_thw")
-    input_ids = batch.get("input_ids")
+    input_ids = batch.get("vlm_global_input_ids", batch.get("input_ids"))
 
     if pixels is None and grid is None:
         return None
@@ -92,6 +92,11 @@ def derive_image_token_starts(
     if merge < 1:
         raise ValueError(f"spatial_merge_size must be positive; actual={merge}")
 
+    return _validated_starts(input_ids, grid, int(token_id), merge)
+
+
+def _validated_starts(input_ids: torch.Tensor, grid: Any, token_id: int, merge: int) -> torch.Tensor:
+    """Match each contiguous placeholder run with one grid row."""
     grid = torch.as_tensor(grid, dtype=torch.long)
     if grid.ndim != 2 or grid.shape[1] != 3:
         raise ValueError(f"expected image_grid_thw of shape [images, 3], got {grid.shape}")

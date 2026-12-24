@@ -220,6 +220,19 @@ class TestEncoderTransport(unittest.TestCase):
                         transport(batch, broadcaster)
         runtime.finalize_plan.assert_not_called()
 
+    def test_source_error_discards_unserializable_fields(self) -> None:
+        """Send only the error metadata even if parsing raises an exception without a message."""
+        runtime = self._runtime()
+        transport = EncoderParallelBatchTransport(runtime=runtime)
+        broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
+        batch = dict(self.batch, extra=lambda: None)
+        with patch.object(self.bridge, "parse_images", side_effect=NotImplementedError()), \
+                patch.object(broadcaster, "broadcast", wraps=broadcaster.broadcast) as broadcast:
+            with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: NotImplementedError"):
+                transport(batch, broadcaster)
+        self.assertTrue(set(batch).isdisjoint(broadcast.call_args.args[0]))
+        runtime.finalize_plan.assert_not_called()
+
     def test_inactive_batch_has_no_patch_allocation(self) -> None:
         """Feature: inactive visual input transport.
 

@@ -24,13 +24,13 @@ from torch import nn
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpPreTrainedModel,
     Qwen4ExpTextConfig,
-    Qwen4ExpTextGatedResidual,
-    Qwen4ExpTextRMSNorm,
     Qwen4ExpTextRotaryEmbedding,
 )
 
-from .decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
-from .sequence import local_slice, sequence_context
+from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm
+
+from .decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer, build_residual
+from .sequence import head_input, local_slice, sequence_context
 
 
 @dataclass
@@ -48,6 +48,7 @@ class Qwen4ExpMultiTokenPrediction(DecoderInitialization, Qwen4ExpPreTrainedMode
     def __init__(self, config: Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
         """Construct the draft layer and its independently parameterized residual mixer."""
         self.cp = sequence_context(context)
+        self.sp = None
         draft = deepcopy(config)
         draft.num_hidden_layers = 1
         draft.layer_types = ["indexed_attention"]
@@ -56,12 +57,12 @@ class Qwen4ExpMultiTokenPrediction(DecoderInitialization, Qwen4ExpPreTrainedMode
         draft._experts_implementation = "eager"  # pylint: disable=protected-access
         super().__init__(draft)
         width = config.hidden_size
-        self.pre_fc_norm_hidden = Qwen4ExpTextRMSNorm(config.hc_count * width, eps=config.rms_norm_eps)
-        self.pre_fc_norm_embedding = Qwen4ExpTextRMSNorm(width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = OffsetRMSNorm(hidden_size=config.hc_count * width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = OffsetRMSNorm(hidden_size=width, eps=config.rms_norm_eps)
         self.fc_embedding = nn.Linear(width, width, bias=False)
         self.fc_hidden = nn.Linear(width, width, bias=False)
         self.layers = nn.ModuleList([Qwen4ExpTextDecoderLayer(draft, 0, context=context)])
-        self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(draft, use_combine=False)
+        self.hyper_connection_mixer = build_residual(draft, use_combine=False)
         self.rotary_emb = Qwen4ExpTextRotaryEmbedding(draft)
         self.post_init()
 
@@ -82,10 +83,12 @@ class Qwen4ExpMultiTokenPrediction(DecoderInitialization, Qwen4ExpPreTrainedMode
         """
         if self.cp is not None:
             next_embeddings = local_slice(next_embeddings, self.cp)
+        if self.sp is not None:
+            next_embeddings = local_slice(next_embeddings, self.sp)
         streams = self.pre_fc_norm_hidden(hidden_states).unflatten(-1, (-1, self.config.hidden_size))
         next_embeddings = self.fc_embedding(self.pre_fc_norm_embedding(next_embeddings))
         hidden_states = (self.fc_hidden(streams) + next_embeddings.unsqueeze(-2)).flatten(-2)
         rope = self.rotary_emb(hidden_states, position_ids)
         hidden_states = self.layers[0](hidden_states, position_embeddings=rope, attention_mask=attention_mask)
         output = self.hyper_connection_mixer(hidden_states)
-        return output if self.cp is None else self.cp.gather_sequence(output)[0]
+        return head_input(output, self.cp, self.sp)

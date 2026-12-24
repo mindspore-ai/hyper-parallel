@@ -40,6 +40,13 @@ _WORKER = str(_HERE / "_test_qwen4_exp_encoder_parallel.py")
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1",
           card_mark="allcards", essential_mark="essential")
+def test_qwen4_exp_cp2_transport():
+    """Check global token restoration and cross-shard image fusion with the real transport."""
+    torchrun_case(_WORKER, "test_qwen4_exp_cp2_transport", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
 def test_qwen4_exp_cp2_packed_sharded():
     """Validate packed vision, sharded projection and local fusion on two cards."""
     torchrun_case(_WORKER, "test_qwen4_exp_cp2_packed_sharded", num_proc=2)

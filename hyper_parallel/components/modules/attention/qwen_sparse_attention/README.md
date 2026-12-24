@@ -7,8 +7,8 @@ QSA 使用 GQA 主注意力与输出 gate；indexer 对原始 K 求均值，再�
 
 `QwenSparseAttention` 是模块族入口，支持从 `config` 构造或复用 HF `module` 的参数。
 `cp_size=1` 选择 local 成员，`cp_size>1` 选择 local-Q/global-KV 的 AllGather 成员。
-模型的默认替换由 `qwen3_8_flash_next_spec.py` 提供。
-完整 Trainer 示例见[模型配置](../../../../models/qwen3_8_flash_next/README.md)。
+Qwen4 Exp 在解码器中直接构造稀疏注意力模块。
+完整 Trainer 示例见[模型配置](../../../../models/qwen4_exp/README.md)。
 
 ```yaml
 ops:

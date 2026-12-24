@@ -39,8 +39,11 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.fully_shard.api import fully_shard
+from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
+from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
+from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpParallelBatch
 from hyper_parallel.models.qwen4_exp.components.encoder_parallel import (
     fuse_vision_features,
     get_encoder_parallel_spec,
@@ -53,18 +56,18 @@ from hyper_parallel.models.replacement import (
     compile_module_replacements,
 )
 
-_VISION = dict(
-    depth=2,
-    hidden_size=32,
-    intermediate_size=64,
-    num_heads=4,
-    in_channels=3,
-    patch_size=2,
-    temporal_patch_size=1,
-    spatial_merge_size=2,
-    out_hidden_size=16,
-    num_position_embeddings=64,
-)
+_VISION = {
+    "depth": 2,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 4,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "out_hidden_size": 16,
+    "num_position_embeddings": 64,
+}
 
 _RTOL = 1e-3
 _ATOL = 1e-4
@@ -74,7 +77,7 @@ _GRAD_ATOL = 1e-5
 
 def vision_config(**overrides):
     """Small Qwen4ExpVisionConfig with optional overrides."""
-    return Qwen4ExpVisionConfig(**{**_VISION, **overrides})
+    return Qwen4ExpVisionConfig.from_dict({**_VISION, **overrides})
 
 
 def patch_width(config):
@@ -95,8 +98,8 @@ def out_rows_of(config, grids):
     return [h * w // merge_area for _, h, w in grids]
 
 
-def local_batch(config, grids, *, seed=0, sequence_length=None, tp_size=1):
-    """Global image bundle; every rank builds the same tensors."""
+def local_batch(config, grids, *, seed=0, sequence_length=None):
+    """Use local decoder IDs and explicit global image spans on every rank."""
     merge_area = config.spatial_merge_size ** 2
     rows_per_image = [t * h * w for t, h, w in grids]
     out_rows = [rows // merge_area for rows in rows_per_image]
@@ -107,7 +110,7 @@ def local_batch(config, grids, *, seed=0, sequence_length=None, tp_size=1):
     if sequence_length is None:
         raise ValueError("multi-card batches must pass an explicit sequence_length")
     return {
-        "input_ids": torch.zeros(1, sequence_length * int(os.environ["WORLD_SIZE"]) // tp_size, dtype=torch.long),
+        "input_ids": torch.zeros(1, sequence_length, dtype=torch.long),
         "pixel_values": make_pixels(config, grids, seed=seed),
         "image_grid_thw": torch.tensor(grids, dtype=torch.long),
         "image_token_starts": torch.tensor(starts, dtype=torch.long),
@@ -119,7 +122,7 @@ def setup(cp, tp):
     rank = int(os.environ["RANK"])
     world = cp * tp
     assert int(os.environ["WORLD_SIZE"]) == world, "case card count must equal cp*tp"
-    torch.npu.set_device(rank)
+    torch_npu.npu.set_device(rank)
     dist.init_process_group("hccl")
     mesh = init_device_mesh("npu", (1, cp, tp), mesh_dim_names=("dp", "cp", "tp"),
                             rank_list=tuple(range(world)), init_backend=True)
@@ -139,10 +142,10 @@ def build_model(config):
     torch.manual_seed(0)
     native = nn.Module()
     native.model = nn.Module()
-    native.model.visual = Qwen4ExpVisionModel._from_config(config)
+    native.model.visual = Qwen4ExpVisionModel(config)
     model = nn.Module()
     model.model = nn.Module()
-    model.model.visual = Qwen4ExpVisionModel._from_config(config)
+    model.model.visual = Qwen4ExpVisionModel(config)
     rule = ModuleReplacementSpec(
         match=("model.visual.blocks.*.attn",),
         factory=replace_vision_attention,
@@ -176,7 +179,7 @@ def native_features_by_id(native, config, batch, *, with_grad=False):
         with torch.no_grad():
             output = native.model.visual(batch["pixel_values"], batch["image_grid_thw"])
     features = list(torch.split(output.pooler_output, sizes))
-    return {item_id: feature for item_id, feature in enumerate(features)}
+    return dict(enumerate(features))
 
 
 def assert_close(candidate, reference, *, rtol, atol, label, case, rank, item,
@@ -190,7 +193,7 @@ def assert_close(candidate, reference, *, rtol, atol, label, case, rank, item,
     max_rel = ((diff / reference.abs().clamp_min(1e-12)).max().item())
     scale = reference.abs().max().item()
     print(
-        f"[evidence] case={case} rank={rank} item={item} sequence_length={sequence_length} "
+        f"[evidence] case={case} label={label} rank={rank} item={item} sequence_length={sequence_length} "
         f"max_abs={max_abs:.3e} max_rel={max_rel:.3e} ref_scale={scale:.3e} "
         f"rtol={rtol:g} atol={atol:g} baseline={baseline} kernel_path={kernel_path}",
     )
@@ -207,6 +210,37 @@ def assert_close(candidate, reference, *, rtol, atol, label, case, rank, item,
     print(f"[negative-control] case={case} perturb=1e-6 detected={detected}")
     assert detected, "comparator failed to detect a 1e-6 perturbation"
     torch.testing.assert_close(candidate, reference, rtol=rtol, atol=atol)
+
+
+def test_qwen4_exp_cp2_transport():
+    """Route a single image across the CP cut and compare both local halves with native ViT."""
+    rank, context = setup(2, 1)
+    config = vision_config()
+    native, model = build_model(config)
+    model.model.config = SimpleNamespace(image_token_id=500)
+    runtime = runtime_for(model, context, encoder_cp_size=2)
+    loader = Qwen4ExpParallelBatch(
+        mesh_context=context, device="npu",
+        dataloader_context=DataLoaderParallelContext(distributed_enabled=True, cp_rank=rank, cp_world_size=2),
+    )
+    loader.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+    ids = torch.tensor([[10, 11, 500, 500, 500, 500, 12, 13]])
+    source = {"input_ids": ids, "labels": ids.clone(), "pixel_values": make_pixels(config, [(1, 4, 4)], seed=9),
+              "image_grid_thw": torch.tensor([[1, 4, 4]])}
+    inputs, _ = loader(iter([source]))
+    torch.testing.assert_close(inputs["input_ids"].cpu(), ids)
+    assert "vlm_global_input_ids" not in inputs and "pixel_values" not in inputs
+    plan = inputs["encoder_parallel_plan"]
+    patches = inputs["encoder_parallel_inputs"]
+    assert plan.decoder_layout.cp_local_length == 4 and patches.patches.shape[0] == 8
+    records, anchor = plan.encode_and_route(patches)
+    reference = native_features_by_id(native, config, {k: v.to("npu") for k, v in source.items()})[0]
+    expected = reference.new_zeros(1, 8, reference.shape[-1])
+    expected[:, 2:6] = reference
+    local = expected.chunk(2, dim=1)[rank]
+    actual = fuse_vision_features(torch.zeros_like(local), plan.decoder_layout.global_start, records, anchor)
+    torch.testing.assert_close(actual, local, rtol=_RTOL, atol=_ATOL)
+    dist.destroy_process_group()
 
 
 def test_qwen4_exp_cp2_parity():
@@ -247,7 +281,7 @@ def test_qwen4_exp_cp2_parity():
         union.update(entries)
     assert union == {0, 1}, f"features did not cover both images: {union}"
     assert {frozenset(entries) for entries in received} == {
-        frozenset(expected_by_rank[r]) for r in expected_by_rank}, (
+        frozenset(items) for items in expected_by_rank.values()}, (
         f"T3.1 route mismatch: received={received}")
     print(f"[route] case=T3.1 rank={rank} received={sorted(by_id)} "
               f"destinations={ {k: sorted(v) for k, v in plan.destinations.items()} } "
@@ -332,7 +366,7 @@ def test_qwen4_exp_empty_bucket():
     config = vision_config()
     grids = [(1, 2, 4)]
     sequence_length = 2  # global 4; span [0,2) only intersects decoder cp_rank 0
-    batch = local_batch(config, grids, seed=3, sequence_length=sequence_length, tp_size=tp)
+    batch = local_batch(config, grids, seed=3, sequence_length=sequence_length)
     batch = {name: value.to("npu") if torch.is_tensor(value) else value
              for name, value in batch.items()}
     batch["pixel_values"] = batch["pixel_values"].clone().requires_grad_()
@@ -355,7 +389,7 @@ def test_qwen4_exp_empty_bucket():
                      label="empty bucket feature", case="T3.3", rank=rank, item=0,
                      baseline="pooler_output", sequence_length=sequence_length)
     else:
-        assert records == [], f"empty bucket rank must not receive records: {records}"
+        assert len(records) == 0, f"empty bucket rank must not receive records: {records}"
         print(f"[evidence] case=T3.3 rank={rank} item=none sequence_length={sequence_length} "
                   f"records={len(records)} anchor_finite={bool(torch.isfinite(anchor).all())} "
                   f"visual_grads_missing=0 baseline=empty bucket")
@@ -365,9 +399,7 @@ def test_qwen4_exp_empty_bucket():
     if records:
         loss = loss + sum(feature.sum() for _, feature in records)
     loss.backward()
-    for name, param in model.model.visual.named_parameters():
-        if param.grad is None:
-            raise AssertionError(f"visual parameter missing grad on rank {rank}: {name}")
+    _check_visual_gradients(model, rank)
     if rank == 1:
         assert batch["pixel_values"].grad is not None
     print(f"[route] case=T3.3 rank={rank} received={sorted(by_id)} "
@@ -416,20 +448,25 @@ def test_qwen4_exp_cp3_padding():
                      label="cp3 pad", case="T3.2-variant", rank=rank, item=0,
                      sequence_length=sequence_length)
     else:
-        assert records == []
+        assert len(records) == 0
 
     loss = anchor
     if records:
         loss = loss + sum(feature.sum() for _, feature in records)
     loss.backward()
-    for name, param in model.model.visual.named_parameters():
-        if param.grad is None:
-            raise AssertionError(f"visual parameter missing grad on rank {rank}: {name}")
+    _check_visual_gradients(model, rank)
     # A fully padded rank owns no patch rows, so its packed buffer has no
     # autograd edge to pixel_values; ranks with valid rows must have one.
     if segments[0].local_valid_length > 0:
         assert batch["pixel_values"].grad is not None
     dist.destroy_process_group()
+
+
+def _check_visual_gradients(model, rank):
+    """Require visual parameter gradients even on ranks with no valid patches."""
+    for name, param in model.model.visual.named_parameters():
+        if param.grad is None:
+            raise AssertionError(f"visual parameter missing grad on rank {rank}: {name}")
 
 
 class _LanguageLayer(nn.Module):
@@ -450,7 +487,7 @@ class _Facade(nn.Module):
     def __init__(self, config, depth=2):
         super().__init__()
         self.model = nn.Module()
-        self.model.visual = Qwen4ExpVisionModel._from_config(config)
+        self.model.visual = Qwen4ExpVisionModel(config)
         self.model.language_model = nn.Module()
         self.model.language_model.layers = nn.ModuleList(
             _LanguageLayer(config.out_hidden_size) for _ in range(depth))
@@ -475,31 +512,14 @@ def test_qwen4_exp_fsdp_units():
     config = vision_config()
     model = _Facade(config).to("npu")
     spec = get_model_adapter("qwen4_exp")
-    expected = {"model.visual.patch_embed", "model.visual.merger"}
-    expected.update(f"model.visual.blocks.{i}" for i in range(config.depth))
-    # The qwen4_exp adapter declares no FSDP units of its own: under encoder
-    # parallel the tower must stay replicated, so sharding it is the caller's
-    # decision. When the adapter does declare a policy, it has to match the
-    # tower layout, otherwise this case fails instead of silently drifting.
-    if spec.fsdp_wrap_modules is None:
-        units = tuple(sorted(expected))
-        policy = "default"
-        assert spec.fsdp_excluded_subtrees is None, (
-            "excluded subtrees without declared wrap modules would strand the visual tower"
-        )
-    else:
-        units = tuple(spec.fsdp_wrap_modules(model))
-        policy = "adapter"
-        assert "model.visual" not in units, "visual root must stay an excluded subtree"
-        assert set(units) == expected, f"unexpected units: {set(units) ^ expected}"
-        assert spec.fsdp_excluded_subtrees(model) == ("model.visual",)
-        ordered = spec.fsdp_execution_order(model, units)
-        assert ordered[:len(units)] == tuple(units), "vision units must lead the order"
+    units = tuple(unit.fqn for unit in spec.fsdp_plan(model) if unit.fqn.startswith("model.visual."))
+    blocks = tuple(f"model.visual.blocks.{i}" for i in range(config.depth))
+    assert units == ("model.visual.patch_embed", *blocks, "model.visual.merger"), units
 
     for fqn in units:
         fully_shard(model.get_submodule(fqn), mesh=mesh)
-    for index in range(len(model.model.language_model.layers)):
-        fully_shard(model.model.language_model.layers[index], mesh=mesh)
+    for layer in model.model.language_model.layers:
+        fully_shard(layer, mesh=mesh)
 
     pixels = make_pixels(config, [(1, 4, 4)], seed=9).to("npu").requires_grad_()
     grid = torch.tensor([[1, 4, 4]], dtype=torch.long).to("npu")
@@ -513,7 +533,7 @@ def test_qwen4_exp_fsdp_units():
     print(f"[evidence] case=T4.3 rank={rank} item=fsdp_units "
               f"world/cp/tp=2/1/1 dtype=float32 device=npu:{rank} "
               f"sequence_length=64 grids=[(1,4,4)] "
-              f"max_abs=na max_rel=na threshold=structure_case policy={policy} "
+              f"max_abs=na max_rel=na threshold=structure_case policy=adapter "
               f"units={sorted(units)}")
     dist.destroy_process_group()
 

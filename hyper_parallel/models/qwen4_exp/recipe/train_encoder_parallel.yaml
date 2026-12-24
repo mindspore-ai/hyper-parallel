@@ -1,9 +1,33 @@
 # Four Ascend ranks. Use a local Qwen4 Exp config, processor and unpacked conversations.
 model:
-  _target_: hyper_parallel.models.qwen4_exp.modeling_qwen4_exp.build_model
-  config_path: &assets /path/to/qwen4_exp
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_config
+  config:
+    _target_: transformers.AutoConfig.from_pretrained
+    pretrained_model_name_or_path: &assets /path/to/qwen4_exp
+    local_files_only: true
+    architectures: [Qwen4ExpForConditionalGeneration]
+    text_config:
+      use_cache: false
   mtp_loss_weight: 0.1
+  gated_residual_backend: auto
+  sparse_attention: true
+  indexer_loss_coeff: 0.0  # HF has no indexer KL objective.
 model_init_dtype: float32
+
+ops:
+  attention: auto
+  rope: auto
+  rms_norm: auto
+  swiglu: auto
+  grouped_matmul: auto
+  grouped_swiglu: auto
+  moe_token_permute: auto
+  moe_token_unpermute: auto
+  gdn: ascendc
+  causal_conv1d: ascendc
+  pooled_indexer: cann
+  block_sparse_attention: cann
+  pooled_indexer_kl: cann
 
 training:
   backend: hccl

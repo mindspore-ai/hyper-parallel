@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import Any
 
 from torch import Tensor
+from transformers.activations import ACT2FN
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
 from hyper_parallel.components.modules.attention.gated_delta_net import (
@@ -38,6 +39,19 @@ from hyper_parallel.components.modules.module_family import (
     get_module_family,
     register_module_family,
 )
+from hyper_parallel.components.ops import rms_norm_fp32_affine
+from hyper_parallel.components.ops.factory import ops
+
+
+class _GatedNorm(hf.Qwen4ExpTextRMSNormGated):
+    """Normalize in FP32 and preserve HF rounding before the learned scale."""
+
+    def forward(self, hidden_states: Tensor, gate: Tensor) -> Tensor:
+        """Keep the configured gate instead of assuming SiLU."""
+        values = hidden_states.float()
+        normalized = rms_norm_fp32_affine(values, values.new_ones(values.shape[-1]), self.variance_epsilon)
+        scaled = self.weight * normalized.to(hidden_states.dtype)
+        return (scaled * ACT2FN[self.activation](gate.float())).to(hidden_states.dtype)
 
 
 class _Qwen4DeltaRuleMixin:
@@ -45,7 +59,9 @@ class _Qwen4DeltaRuleMixin:
 
     def _initialize_parameters(self, config: hf.Qwen4ExpTextConfig) -> None:
         """Borrow the HF parameter owners, including the configured output gate, exactly once."""
-        self._adopt_source(hf.Qwen4ExpTextGatedDeltaNet(config, self.layer_idx))
+        source = hf.Qwen4ExpTextGatedDeltaNet(config, self.layer_idx)
+        source.norm = _GatedNorm(source.head_v_dim, source.layer_norm_epsilon, source.norm.activation)
+        self._adopt_source(source)
 
     def run_local_core(self, operands: tuple, info: PackedSequenceInfo | None) -> Tensor:
         """Normalize Q/K in FP32 after head exchange, keeping communication in the input dtype.
@@ -54,6 +70,8 @@ class _Qwen4DeltaRuleMixin:
             operands: Query, key, value, decay and beta for this rank's heads.
             info: Sequence boundaries for packed input, if present.
         """
+        if operands[0].device.type == "npu" and self.gdn_backend != "native":
+            return super().run_local_core(operands, info)
         query, key, *rest = operands
         output = super().run_local_core((query.float(), key.float(), *rest), info)
         return output.to(query.dtype)
@@ -65,15 +83,18 @@ class Qwen4ExpTextGatedDeltaNet(_Qwen4DeltaRuleMixin, GatedDeltaNetModule):
     def __init__(self, *, config: hf.Qwen4ExpTextConfig, layer_idx: int) -> None:
         """Build grouped projections directly from the text configuration."""
         self.layer_idx = layer_idx
+        self.gdn_backend = ops.get_backends().get("gdn", "auto")
         super().__init__(config=config)
 
 
 class Qwen4ExpCPGatedDeltaNet(_Qwen4DeltaRuleMixin, CPGatedDeltaNetModule):
     """Qwen4 Exp recurrence on a full sequence of local heads."""
 
-    def __init__(self, *, config: hf.Qwen4ExpTextConfig, layer_idx: int, ulysses_degree: int | None = None) -> None:
+    def __init__(self, *, config: hf.Qwen4ExpTextConfig, layer_idx: int,
+                 ulysses_degree: int | None = None) -> None:
         """Use pure Ulysses by default, before projections and communication resources are created."""
         self.layer_idx = layer_idx
+        self.gdn_backend = ops.get_backends().get("gdn", "auto")
         super().__init__(config=config, ulysses_degree=ulysses_degree)
 
 

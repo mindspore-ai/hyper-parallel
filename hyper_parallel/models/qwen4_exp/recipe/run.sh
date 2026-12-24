@@ -30,7 +30,7 @@ model_dir="${QWEN4_EXP_MODEL_DIR:-${MODEL_DIR:-}}"
 data_path="${QWEN4_EXP_DATA:-${DATA:-}}"
 overrides=()
 if [[ -n "$model_dir" ]]; then
-    overrides+=(--model.config_path="$model_dir"
+    overrides+=(--model.config.pretrained_model_name_or_path="$model_dir"
                 --dataset.model_assets.pretrained_model_name_or_path="$model_dir")
 fi
 if [[ -n "$data_path" ]]; then

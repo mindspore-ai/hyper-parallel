@@ -19,6 +19,44 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from hyper_parallel.components.ops import rope, vision_attention
+
+
+def vision_rope(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor,
+                sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep axial rotation in FP32, including the multiply before rounding."""
+    cosine, sine = (x.float()[None, :, None, :] for x in (cos, sin))
+    return (rope(query.float()[None], cosine, sine)[0].to(query.dtype),
+            rope(key.float()[None], cosine, sine)[0].to(key.dtype))
+
+
+class Qwen4ExpVisionAttention(hf.Qwen4ExpVisionAttention):
+    """Keep each image or video frame in its own attention segment."""
+
+    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
+                position_embeddings: tuple | None = None, max_seqlen: int | None = None,
+                **kwargs: object) -> torch.Tensor:
+        """Apply visual RoPE and attend without cross-frame keys."""
+        del max_seqlen, kwargs  # Frame lengths come from the packed boundaries.
+        if position_embeddings is None:
+            raise ValueError("Qwen4 Exp vision attention requires rotary position embeddings")
+        length = hidden_states.shape[0]
+        query, key, value = self.qkv(hidden_states).reshape(length, 3, self.num_heads, -1).unbind(1)
+        query, key = vision_rope(query, key, *position_embeddings)
+        lengths = cu_seqlens.diff().tolist()
+        chunks = [x.transpose(0, 1).unsqueeze(0).split(lengths, dim=2) for x in (query, key, value)]
+        output = torch.cat([vision_attention(*frame) for frame in zip(*chunks)], dim=1)
+        return self.proj(output.reshape(length, -1))
+
+
+class Qwen4ExpVisionBlock(hf.Qwen4ExpVisionBlock):
+    """Use the shared attention backend while preserving the FSDP block boundary."""
+
+    def __init__(self, config: hf.Qwen4ExpVisionConfig) -> None:
+        """Install the packed vision attention implementation."""
+        super().__init__(config)
+        self.attn = Qwen4ExpVisionAttention(config=config)
+
 
 class Qwen4ExpVisionPatchProjection(nn.Conv3d):
     """Evaluate one full-patch convolution per sample as a matrix multiplication.

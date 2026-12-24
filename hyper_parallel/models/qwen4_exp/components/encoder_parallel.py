@@ -31,16 +31,12 @@ from typing import Any, Mapping, Sequence
 import torch
 from torch import nn
 from torch.nn import functional
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpVisionAttention,
-    apply_rotary_pos_emb_vision,
-)
 from transformers.vision_utils import (
     get_vision_interpolation_indices_and_weights,
     get_vision_position_ids,
 )
 
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import vision_attention
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
 from hyper_parallel.distributed.encoder_parallel.attention import (
@@ -58,6 +54,7 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
 from hyper_parallel.models.replacement import module_replacement
 
 from .image_metadata import derive_image_token_starts
+from .vision import Qwen4ExpVisionAttention, vision_rope
 
 _IMAGE_FIELDS = ("pixel_values", "image_grid_thw", "image_token_starts")
 _SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "sdpa")
@@ -139,7 +136,6 @@ class Qwen4ExpVisionBridge:
 
     # Drop only the payload. HF still needs image_grid_thw for global multimodal positions.
     input_fields = ("pixel_values",)
-    global_decoder_input = True
     payload_field = "pixel_values"
 
     def __init__(self, model: nn.Module) -> None:
@@ -227,6 +223,8 @@ class Qwen4ExpVisionBridge:
             NotImplementedError: If the batch carries video frames or tokens.
             ValueError: If any field shape, grid row count, or decoder span is inconsistent.
         """
+        if "_qwen_decoder_error" in batch:
+            raise ValueError(batch["_qwen_decoder_error"])
         for name in ("pixel_values_videos", "video_grid_thw"):
             if batch.get(name) is not None:
                 raise NotImplementedError(
@@ -315,7 +313,8 @@ class Qwen4ExpVisionBridge:
         """Call the FSDP-wrapped position table once per rank, including empty buckets."""
         indices, weights = [], []
         for segment in segments:
-            length = segment.local_valid_length
+            # Empty buckets use a one-row dummy to keep the tower in the backward graph.
+            length = 0 if segment.is_dummy else segment.local_valid_length
             if length:
                 grid = torch.tensor([segment.item.metadata["grid_thw"]], dtype=torch.long, device=reference.device)
                 index, weight = get_vision_interpolation_indices_and_weights(
@@ -491,7 +490,7 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
                 position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-                max_seqlen: int | None = None, **kwargs) -> torch.Tensor:
+                max_seqlen: int | None = None, **kwargs: Any) -> torch.Tensor:
         """Use native packed attention outside an active encoder execution.
 
         Args:
@@ -516,7 +515,7 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
                 f"module_fqn={self.module_fqn}"
             )
         cosine, sine = position_embeddings
-        query, key = apply_rotary_pos_emb_vision(query, key, cosine, sine)
+        query, key = vision_rope(query, key, cosine, sine)
         context.validate_runtime_head_counts(
             module_fqn=self.module_fqn, query_heads=query.shape[1],
             key_heads=key.shape[1], value_heads=value.shape[1],
@@ -532,7 +531,7 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
             v = ulysses_seq_to_head(value[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
             global_length = segment.local_padded_length * context.cp_mesh.size()
             key_length = global_length if segment.is_dummy else segment.item.sequence_length
-            attended = _segmented_attention(self, q, k, v, key_length=key_length)
+            attended = _segmented_attention(q, k, v, key_length=key_length)
             outputs.append(ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh))
         return self.proj(torch.cat(outputs, dim=0).reshape(count, -1))
 
@@ -546,7 +545,7 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
         start = 0
         for length in context.packed_sequence_lengths:
             stop = start + length
-            outputs.append(_segmented_attention(self, q[start:stop], k[start:stop], v[start:stop]))
+            outputs.append(_segmented_attention(q[start:stop], k[start:stop], v[start:stop]))
             start = stop
         rows = torch.cat(outputs, dim=0)
         if start < q.shape[0]:
@@ -555,12 +554,11 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
         return self.proj(local.reshape(query.shape[0], -1))
 
 
-def _segmented_attention(module: Qwen4ExpVisionAttention, query: torch.Tensor, key: torch.Tensor,
+def _segmented_attention(query: torch.Tensor, key: torch.Tensor,
                          value: torch.Tensor, key_length: int | None = None) -> torch.Tensor:
     """Attend one image without materializing its padding mask.
 
     Args:
-        module: Owning vision attention module.
         query: Query rows in sequence/head/dimension order, including padding.
         key: Key rows in the same order.
         value: Value rows in the same order.
@@ -576,24 +574,7 @@ def _segmented_attention(module: Qwen4ExpVisionAttention, query: torch.Tensor, k
     query = query.transpose(0, 1).contiguous().view(1, heads, query.shape[0], head_dim)
     key = key.transpose(0, 1).contiguous().view(1, heads, key.shape[0], head_dim)
     value = value.transpose(0, 1).contiguous().view(1, heads, value.shape[0], head_dim)
-    if query.device.type == "npu":
-        return _npu_vision_attention(module, query, key, value).squeeze(0)
-    output = functional.scaled_dot_product_attention(  # pylint: disable=not-callable
-        query, key, value, is_causal=False, scale=module.scaling,
-    )
-    return output.squeeze(0).transpose(0, 1)
-
-
-def _npu_vision_attention(module: Qwen4ExpVisionAttention, query: torch.Tensor, key: torch.Tensor,
-                          value: torch.Tensor) -> torch.Tensor:
-    """Run bidirectional fused attention on canonical BNSD tensors."""
-    output, _ = npu_fusion_attention_forward(
-        module, query, key, value, attention_mask=None,
-        dropout=0.0, scaling=query.shape[-1] ** -0.5,
-        is_causal=False, sparse_mode=0,
-        pre_tokens=2147483647, next_tokens=2147483647,
-    )
-    return output
+    return vision_attention(query, key, value).squeeze(0)
 
 
 @module_replacement
@@ -602,16 +583,6 @@ def replace_vision_attention(*, module: Qwen4ExpVisionAttention,
     """Install the visual attention replacement independent of runtime mode."""
     del context
     return Qwen4ExpEncoderParallelAttention.from_source(module, module_fqn=module_fqn)
-
-
-def vision_attention_consistency(model: nn.Module, _context: Any) -> dict[str, Any] | None:
-    """Catch mixed native and parallel vision blocks before distributed execution."""
-    replaced, native = [], []
-    for name, module in model.named_modules():
-        if name.startswith("model.visual.blocks.") and name.endswith(".attn"):
-            target = replaced if isinstance(module, Qwen4ExpEncoderParallelAttention) else native
-            target.append(name)
-    return {"encoder_parallel": replaced, "remaining": native} if replaced and native else None
 
 
 def get_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
@@ -631,5 +602,4 @@ __all__ = [
     "fuse_vision_features",
     "get_encoder_parallel_spec",
     "replace_vision_attention",
-    "vision_attention_consistency",
 ]

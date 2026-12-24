@@ -27,11 +27,14 @@ pin the M1 additions (adjust doc §8 M1 门禁):
   directly.
 """
 
+import importlib.util
 import subprocess
 import sys
 
 import pytest
 
+from hyper_parallel.models import registry
+from hyper_parallel.models._transformers import config_resolver
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import (
     MODEL_ADAPTER_REGISTRY,
@@ -74,8 +77,10 @@ def test_models_import_boundary_subprocess():
 
 @pytest.mark.parametrize("identity,architecture,model_type,directory", [
     ("qwen3_moe", "Qwen3MoeForCausalLM", "qwen3_moe", "qwen3_moe"),
-    ("Qwen4ExpForCausalLM", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
-    ("qwen4_exp_text", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
+    ("Qwen4ExpForCausalLM", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen4_exp"),
+    ("qwen4_exp_text", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen4_exp"),
+    ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForConditionalGeneration", "qwen4_exp", "qwen4_exp"),
+    ("qwen4_exp", "Qwen4ExpForConditionalGeneration", "qwen4_exp", "qwen4_exp"),
     ("WanTransformer3DModel", "WanTransformer3DModel", "wan", "wan2_1"),
     ("wan", "WanTransformer3DModel", "wan", "wan2_1"),
     ("Glm5NextForConditionalGeneration", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_next"),
@@ -116,11 +121,8 @@ def test_transformers_registry_facade_is_removed():
     directly — HF config resolution and family discovery no longer share
     one registry module (05 stage-5 item 4).
     """
-    import importlib.util
     assert importlib.util.find_spec(
         "hyper_parallel.models._transformers.registry"
     ) is None, "case: facade_removed"
-    from hyper_parallel.models._transformers import config_resolver
-    from hyper_parallel.models import registry as new
-    assert config_resolver._resolve_custom_model_cls is new._resolve_custom_model_cls, \
+    assert config_resolver._resolve_custom_model_cls is registry._resolve_custom_model_cls, \
         "case: resolver"

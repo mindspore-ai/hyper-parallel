@@ -16,6 +16,7 @@
 
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -31,6 +32,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+@patch.dict("os.environ", {"QWEN4_TEST_DEVICE": "cpu", "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"})
 def test_qwen4_direct_cpu() -> None:
     """Feature: Compare CP2, EP2 and combined outputs and gradients against the dense model.
     Description: Exercise the stated contract with independent inputs or reference outputs.
@@ -41,17 +43,8 @@ def test_qwen4_direct_cpu() -> None:
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_qwen4_direct_npu() -> None:
-    """Feature: Exercise the same direct component tree with HCCL and NPU expert kernels.
-    Description: Exercise the stated contract with independent inputs or reference outputs.
+    """Feature: Validate image-text and text-only CP/EP execution on NPU.
+    Description: Share one HCCL launch across both model heads and all input modes.
     Expectation: All numerical and structural assertions pass.
     """
     torchrun_case(__file__.replace("test_qwen4_direct", "_test_qwen4_direct"), "test_qwen4_direct_npu", num_proc=2)
-
-
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_qwen4_direct_npu_text() -> None:
-    """Feature: Check text CP/EP separately so vision backend failures remain distinguishable.
-    Description: Exercise the stated contract with independent inputs or reference outputs.
-    Expectation: All numerical and structural assertions pass.
-    """
-    torchrun_case(__file__.replace("test_qwen4_direct", "_test_qwen4_direct"), "test_qwen4_direct_npu_text", num_proc=2)

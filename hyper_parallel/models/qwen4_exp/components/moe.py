@@ -35,6 +35,15 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsConfig,
     GroupedExpertsModule,
 )
+from hyper_parallel.components.ops import swiglu
+
+
+class _SharedExpert(hf.Qwen4ExpTextMLP):
+    """Keep separate HF projection weights and fuse the activation and multiply."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Apply the gate before the up-projection half."""
+        return self.down_proj(swiglu(torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)))
 
 
 class _Qwen4RoutingMixin:
@@ -113,5 +122,13 @@ class Qwen4ExpTextSparseMoeBlock(hf.Qwen4ExpTextSparseMoeBlock):
             context=context,
             overlap_shared_expert=False,
         )
-        self.shared_expert = hf.Qwen4ExpTextMLP(config, config.shared_expert_intermediate_size)
+        self.shared_expert = _SharedExpert(config, config.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        """Pack a CP sequence slice before HF flattens batch and sequence with view.
+
+        Args:
+            hidden_states: Local tokens with shape [batch, local_sequence, hidden_size].
+        """
+        return super().forward(hidden_states.contiguous())

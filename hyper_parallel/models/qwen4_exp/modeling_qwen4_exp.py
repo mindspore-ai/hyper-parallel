@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from torch import Tensor, nn
@@ -36,14 +36,15 @@ from transformers.utils import can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.output_capturing import capture_outputs
 
-from hyper_parallel.models import HyperAutoModelForImageTextToText
+from hyper_parallel.core.tensor_parallel import loss_parallel
+from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_parallel
 
 from .components.checkpoint import Qwen4ExpCheckpointMixin
-from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
+from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer, build_residual
 from .components.encoder_parallel import fuse_vision_features
 from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
-from .components.sequence import gather_optional_outputs, local_slice, sequence_context
-from .components.vision import Qwen4ExpVisionPatchEmbed
+from .components.sequence import gather_optional_outputs, head_input, local_slice, sequence_context
+from .components.vision import Qwen4ExpVisionBlock, Qwen4ExpVisionPatchEmbed
 
 
 class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
@@ -61,7 +62,7 @@ class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
         self.interpolation_align_corners = True
         self.interpolation_mode = "bilinear"
         self.rotary_pos_emb = hf.Qwen4ExpVisionRotaryEmbedding(config)
-        self.blocks = nn.ModuleList(hf.Qwen4ExpVisionBlock(config) for _ in range(config.depth))
+        self.blocks = nn.ModuleList(Qwen4ExpVisionBlock(config) for _ in range(config.depth))
         self.merger = hf.Qwen4ExpVisionPatchMerger(config)
         self.gradient_checkpointing = False
         self.post_init()
@@ -73,13 +74,18 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
         """Construct each decoder and its expert table once."""
         Qwen4ExpPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
+        if config.attention_dropout:
+            config.sparse_attention = False
+        if getattr(config, "indexer_loss_coeff", 0.0) and not getattr(config, "sparse_attention", False):
+            raise ValueError("Indexer KL requires sparse_attention and zero attention dropout")
         self.cp = sequence_context(context)
+        self.sp = None
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
             Qwen4ExpTextDecoderLayer(config, i, context) for i in range(config.num_hidden_layers)
         )
         self.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(config)
-        self.hyper_connection_mixer = hf.Qwen4ExpTextGatedResidual(config, use_combine=False)
+        self.hyper_connection_mixer = build_residual(config, use_combine=False)
         self.gradient_checkpointing = False
         self.post_init()
 
@@ -104,6 +110,14 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        # Shifted labels and loss normalization belong to the enclosing HF head.
+        kwargs.pop("shift_labels", None)
+        kwargs.pop("num_items_in_batch", None)
+        packed = any(kwargs.get(key) is not None for key in
+                     ("actual_seq_len", "cu_seq_lens", "cu_seq_lens_q", "cu_seq_lens_k"))
+        if packed and (self.config.ple_layer_ids or "linear_attention" in self.config.layer_types
+                       or not getattr(self.config, "sparse_attention", False) or attention_mask is not None):
+            raise ValueError("Packed input requires QSA-only layers without PLE or a custom mask")
         text_positions, positions = self._prepare_positions(position_ids, inputs_embeds)
         attention_mask = self._prepare_attention_mask(attention_mask, inputs_embeds, text_positions)
         conv_mask = attention_mask.get("linear_attention")
@@ -120,7 +134,7 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
             inputs_embeds = fuse_vision_features(inputs_embeds, plan.decoder_layout.global_start, records, anchor)
         outputs = self._decode(inputs_embeds, positions, attention_mask["indexed_attention"], conv_mask,
                                ple_input_ids, return_dict=True, **kwargs)
-        gather_optional_outputs(outputs, self.cp)
+        gather_optional_outputs(outputs, self.cp, self.sp)
         return outputs
 
     def _prepare_positions(
@@ -139,6 +153,8 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
         self, attention_mask: Tensor | dict | None, inputs_embeds: Tensor, text_positions: Tensor | None
     ) -> dict:
         """Build indexed and recurrent masks when the caller passes a tensor or None."""
+        if attention_mask is None and getattr(self.config, "sparse_attention", False):
+            return {"indexed_attention": None, "linear_attention": None}
         if isinstance(attention_mask, dict):
             return attention_mask
         # Transformers renamed the fourth mask argument from past_key_values to cache.
@@ -180,7 +196,10 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
     def _decode(
         self, embeddings, positions, mask, conv_mask, ple_input_ids, draft: DraftInputs | None = None, **kwargs
     ) -> MoeModelOutputWithPast:
+        """Build global positions before splitting decoder inputs across ranks."""
         rope = self.rotary_emb(embeddings, positions)
+        if self.sp is not None:
+            embeddings = local_slice(embeddings, self.sp)
         hidden = embeddings.repeat(1, 1, self.config.hc_count)
         for layer in self.layers:
             hidden = layer(hidden, position_embeddings=rope, attention_mask=mask, conv_mask=conv_mask,
@@ -188,17 +207,48 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
         if draft is not None:
             draft.streams, draft.positions, draft.mask = hidden, positions, mask
         hidden = self.hyper_connection_mixer(hidden)
-        if self.cp is not None:
-            hidden = self.cp.gather_sequence(hidden)[0]
+        hidden = head_input(hidden, self.cp, self.sp)
         return MoeModelOutputWithPast(last_hidden_state=hidden)
 
 
-class Qwen4ExpForCausalLM(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCausalLM):
+class _Qwen4ExpLMHead(Qwen4ExpCheckpointMixin):
+    """Shared loss for the two Transformers language modeling heads."""
+
+    _from_config: Callable[..., _Qwen4ExpLMHead]
+    loss_mesh: Any = None
+
+    @classmethod
+    def from_config(cls, config: hf.Qwen4ExpConfig | hf.Qwen4ExpTextConfig, **kwargs: Any) -> _Qwen4ExpLMHead:
+        """Apply training options that HF config loading ignores when absent from a checkpoint.
+
+        Args:
+            config: Text or multimodal checkpoint configuration.
+            **kwargs: Decoder overrides, optional draft weight and Transformers construction arguments.
+        """
+        text = config.get_text_config()
+        for name in ("gated_residual_backend", "sparse_attention", "indexer_loss_coeff"):
+            if name in kwargs:
+                setattr(text, name, kwargs.pop(name))
+        if "mtp_loss_weight" in kwargs:
+            config.hp_mtp_loss_weight = kwargs.pop("mtp_loss_weight")
+        return cls._from_config(config, **kwargs)
+
+    def sharded_loss(self, *args: Any, **kwargs: Any) -> Tensor:
+        """Use the Trainer's vocabulary-parallel CE for direct model calls as well."""
+        with loss_parallel(mesh=self.loss_mesh):
+            return causal_lm_loss_parallel(*args, **kwargs).reshape(())
+
+
+class Qwen4ExpForCausalLM(_Qwen4ExpLMHead, hf.Qwen4ExpForCausalLM):
     """Use the parallel text decoder with the HF causal LM head and loss."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
         """Retain the HF tying and router contracts."""
         Qwen4ExpPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
+        if not hasattr(config, "sparse_attention"):
+            config.sparse_attention = True
+        if not hasattr(config, "gated_residual_backend"):
+            config.gated_residual_backend = "auto"
         self.model = Qwen4ExpTextModel(config, context=context)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
@@ -220,7 +270,7 @@ class Qwen4ExpModel(Qwen4ExpCheckpointMixin, hf.Qwen4ExpModel):
         self.post_init()
 
 
-class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForConditionalGeneration):
+class Qwen4ExpForConditionalGeneration(_Qwen4ExpLMHead, hf.Qwen4ExpForConditionalGeneration):
     """HF conditional generation with an optional training-only draft loss."""
 
     def __init__(self, config: hf.Qwen4ExpConfig, *, context: dict | None = None) -> None:
@@ -229,25 +279,13 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         text = config.text_config
         self.model = Qwen4ExpModel(config, context=context)
         self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
+        self.loss_mesh = None
         self.mtp_weight = getattr(config, "hp_mtp_loss_weight", 0.0)
         if self.mtp_weight:
             if getattr(text, "mtp_num_hidden_layers", 0) != 1 or text.mtp_use_dedicated_embeddings:
                 raise ValueError("Qwen4 Exp MTP requires one draft layer with shared embeddings")
             self.mtp = Qwen4ExpMultiTokenPrediction(text, context=context)
         self.post_init()
-
-    @classmethod
-    def from_config(
-        cls, config: hf.Qwen4ExpConfig, *, context: dict | None = None, **kwargs: Any,
-    ) -> Qwen4ExpForConditionalGeneration:
-        """Construct via the registered HyperAutoModel path.
-
-        Args:
-            config: Multimodal configuration.
-            context: Job topology passed to all parallel components at construction.
-            **kwargs: Extra arguments forwarded to Transformers.
-        """
-        return cls._from_config(config, context=context, **kwargs)
 
     @can_return_tuple
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -272,9 +310,8 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         """Preserve the HF output contract and optionally supervise the next two tokens."""
         if cache is not None or kwargs.get("use_cache"):
             raise ValueError("Qwen4 Exp training requires use_cache=False")
-        if kwargs.get("encoder_parallel_plan") is not None and (
-            pixel_values is not None or pixel_values_videos is not None or mm_encoder_outputs is not None
-        ):
+        media = (pixel_values, pixel_values_videos, mm_encoder_outputs)
+        if kwargs.get("encoder_parallel_plan") is not None and any(value is not None for value in media):
             raise ValueError("encoder transport cannot be combined with raw or precomputed media")
         draft = None
         full_logits = isinstance(logits_to_keep, int) and logits_to_keep == 0
@@ -292,24 +329,17 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         if draft is not None:
             next_embeddings = self.get_input_embeddings()(F.pad(input_ids[:, 1:], (0, 1)))
             hidden = self.mtp(draft.streams, next_embeddings, draft.positions, draft.mask)
-            logits = self.lm_head(hidden[:, :-2]).flatten(0, 1).float()
-            targets = labels[:, 2:].reshape(-1)
-            loss = F.cross_entropy(logits, targets, reduction="sum") / targets.ne(-100).sum().clamp_min(1)
+            # Shift after the head reconstructs the sequence, never drop tokens from each SP shard.
+            if self.loss_mesh is not None:
+                targets = F.pad(labels[:, 2:], (0, 2), value=-100)
+                loss = self.loss_function(
+                    self.lm_head(hidden), labels, self.config.text_config.vocab_size,
+                    shift_labels=targets, num_items_in_batch=targets.ne(-100).sum().clamp_min(1),
+                )
+            else:
+                logits = self.lm_head(hidden)[:, :-2] if self.model.language_model.sp else self.lm_head(hidden[:, :-2])
+                targets = labels[:, 2:].reshape(-1)
+                loss = F.cross_entropy(logits.flatten(0, 1).float(), targets, reduction="sum")
+                loss = loss / targets.ne(-100).sum().clamp_min(1)
             result.loss = result.loss + self.mtp_weight * loss
         return result
-
-
-def build_model(config_path: str, mtp_loss_weight: float = 0.0, **kwargs: Any) -> Qwen4ExpForConditionalGeneration:
-    """Build the training model from a local HF configuration and the Trainer job mesh.
-
-    Args:
-        config_path: Local HF configuration file or directory.
-        mtp_loss_weight: Optional draft objective weight.
-        **kwargs: HyperAutoModel initialization and distributed settings.
-    """
-    config = hf.Qwen4ExpConfig.from_pretrained(config_path, local_files_only=True)
-    config.hp_mtp_loss_weight = mtp_loss_weight
-    config.text_config.use_cache = False
-    return HyperAutoModelForImageTextToText.from_config(
-        config, model_factory=Qwen4ExpForConditionalGeneration, **kwargs
-    )

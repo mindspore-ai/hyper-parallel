@@ -14,23 +14,25 @@
 # ============================================================================
 """Check discovery without importing the optional Transformers modeling implementation."""
 
+import sys
 import unittest
 from importlib.resources import files
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from hyper_parallel.models import registry
 from hyper_parallel.models.module_build import resolve_effective_model_spec
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.registry import family_dir_for_model_type, get_model_adapter
-from hyper_parallel.tools.model_integration.manifest import load_manifest
 
 
 class TestRegistration(unittest.TestCase):
-    """Keep the multimodal and text-only families independently addressable."""
+    """Resolve both HF heads through one model family."""
 
     def test_registration(self) -> None:
         """Feature: Qwen4 Exp aliases.
         Description: Resolve HF names and both configuration types in the same process.
-        Expectation: The old text-only family retains its registration and directory.
+        Expectation: Both heads use the same directory and preserve their HF identities.
         """
         text = get_model_adapter("Qwen4ExpForCausalLM")
         self.assertIs(get_model_adapter("qwen4_exp"), MODEL_SPEC)
@@ -38,21 +40,33 @@ class TestRegistration(unittest.TestCase):
         self.assertEqual(family_dir_for_model_type(MODEL_SPEC.model_type), "qwen4_exp")
         self.assertIs(get_model_adapter("qwen4_exp_text"), text)
         self.assertEqual(text.model_type, "qwen4_exp_text")
-        self.assertEqual(family_dir_for_model_type(text.model_type), "qwen3_8_flash_next")
+        self.assertEqual(family_dir_for_model_type(text.model_type), "qwen4_exp")
         for spec in (text, MODEL_SPEC):
             config = SimpleNamespace(model_type=spec.model_type, architectures=[spec.architecture])
             self.assertIs(resolve_effective_model_spec(config), spec)
 
-    def test_validation_recipe(self) -> None:
-        """Feature: Model-local validation.
-        Description: Resolve the manifest independently of the repository working directory.
-        Expectation: The reference config and Trainer recipe are present next to the manifest.
-        """
-        model_dir = files("hyper_parallel.models.qwen4_exp")
-        validation_dir = model_dir / "validation"
-        manifest = load_manifest(validation_dir / "validation.yaml")
-        self.assertIs(get_model_adapter(manifest.family), MODEL_SPEC)
-        self.assertEqual(manifest.reference_path, validation_dir / "config_precision.json")
-        self.assertEqual(manifest.launcher_config_path, model_dir / "recipe" / "qwen4_exp.yaml")
-        self.assertTrue(manifest.reference_path.is_file())
-        self.assertTrue(manifest.launcher_config_path.is_file())
+    def test_lazy_registration_order(self) -> None:
+        """Resolve both HF heads from cold registries, regardless of which alias is queried first."""
+        cases = {
+            "Qwen4ExpForCausalLM": "qwen4_exp_text",
+            "Qwen4ExpForConditionalGeneration": "qwen4_exp",
+            "qwen4_exp": "qwen4_exp",
+            "qwen4_exp_text": "qwen4_exp_text",
+        }
+        for first, expected in cases.items():
+            with self.subTest(first=first), patch.dict(sys.modules), patch.multiple(
+                registry, MODEL_ADAPTER_REGISTRY={}, _FAMILY_ALIASES={}, _DISCOVERED_PROVIDERS=None,
+            ):
+                sys.modules.pop("hyper_parallel.models.qwen4_exp.qwen4_exp_spec", None)
+                initial = get_model_adapter(first)
+                self.assertEqual(initial.model_type, expected)
+                for alias, name in cases.items():
+                    self.assertEqual(get_model_adapter(alias).model_type, name)
+                self.assertIs(get_model_adapter(first), initial)
+
+    def test_training_recipes(self) -> None:
+        """Resolve the packaged recipes independently of the working directory."""
+        recipes = files("hyper_parallel.models.qwen4_exp") / "recipe"
+        for name in ("qwen4_exp.yaml", "train_encoder_parallel.yaml"):
+            with self.subTest(recipe=name):
+                self.assertTrue((recipes / name).is_file())

@@ -12,6 +12,8 @@
 # ============================================================================
 """Regression coverage for Qwen's first Encoder Parallel batch."""
 
+from __future__ import annotations
+
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch

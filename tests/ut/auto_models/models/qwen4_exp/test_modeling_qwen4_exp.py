@@ -20,7 +20,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -49,14 +49,17 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
-from hyper_parallel.distributed.encoder_parallel.runtime import decoder_input_layout
+from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models import HyperAutoModelForImageTextToText, qwen4_exp
+from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText, qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.module_build import model_weight_mapping
+from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpTextParallelBatch
 from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.components.decoder import Qwen4ExpTextDecoderLayer, build_residual
 from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
     Qwen4ExpCPGatedDeltaNet,
     Qwen4ExpTextGatedDeltaNet,
@@ -68,27 +71,21 @@ from hyper_parallel.models.qwen4_exp.components.moe import (
 from hyper_parallel.models.qwen4_exp.components.vision import (
     Qwen4ExpVisionPatchProjection,
 )
-from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpForConditionalGeneration,
-)
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
-from hyper_parallel.models.qwen4_exp.validation import build_validation_model
-from hyper_parallel.models.qwen4_exp.validation.validation import _ReferenceDraft
+from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
 from hyper_parallel.trainer.config.parser import load_training_config
+from tests.common.qwen4_exp_config import tiny_config
 from tests.ut.auto_models.models.qwen4_exp.test_encoder_parallel import single_card_runtime
 
 
-_CONFIG = Path(__file__).with_name("tiny_config.json")
-
-
-def tiny_config() -> Qwen4ExpConfig:
-    """Use all mathematical branches at small dimensions without external assets."""
-    config = Qwen4ExpConfig.from_json_file(str(_CONFIG))
-    config.text_config.dtype = "float32"
-    config.vision_config.dtype = "float32"
-    config._attn_implementation = "sdpa"
-    config._experts_implementation = "eager"
-    return config
+def _training_model(directory: str, recipe: str = "qwen4_exp.yaml") -> torch.nn.Module:
+    setup = DistributedSetup()
+    path = Path(qwen4_exp.__file__).parent / "recipe" / recipe
+    settings = load_training_config(path)
+    normalize_distributed_setup_overrides(setup, settings)
+    config = settings.model.config.replace(pretrained_model_name_or_path=directory)
+    return settings.model.build(config=config, model_init_dtype="float32", distributed_setup=setup)
 
 
 class TestDirectModel(unittest.TestCase):
@@ -109,6 +106,166 @@ class TestDirectModel(unittest.TestCase):
     def tearDown(self) -> None:
         """Restore the caller's CPU execution policy."""
         torch.set_num_threads(self.old_threads)
+
+    def test_sparse_attention_visibility(self) -> None:
+        """Use shared QSA only for pure causal visibility and keep HF parameters."""
+        config = tiny_config().text_config
+        config.sparse_attention = True
+        module = Qwen4ExpTextDecoderLayer(config, 2).self_attn
+        reference = hf.Qwen4ExpTextAttention(config, 2)
+        reference.load_state_dict(module.state_dict(), strict=True)
+        hidden = torch.randn(1, 16, config.hidden_size)
+        angles = torch.randn(1, 16, 16)
+        positions = (angles.cos(), angles.sin())
+        causal = torch.ones(1, 1, 16, 16, dtype=torch.bool).tril()
+        custom = causal.clone()
+        custom[..., 8:, :8] = False
+        padding = causal.clone()
+        padding[..., 13:] = False
+        additive = torch.zeros_like(causal, dtype=torch.float32).masked_fill(~causal, torch.finfo(torch.float32).min)
+        for mask, calls in ((causal, 1), (additive, 1), (custom, 0), (padding, 0)):
+            with patch.object(module, "run_attention", wraps=module.run_attention) as attention:
+                output = module(hidden, positions, attention_mask=mask)[0]
+            self.assertEqual(attention.call_count, calls)
+            expected = reference(hidden, positions, attention_mask=mask)[0]
+            torch.testing.assert_close(output, expected)
+        module.indexer_loss_coeff = 0.01
+        with self.assertRaisesRegex(ValueError, "Indexer KL"):
+            module(hidden, positions, attention_mask=padding)
+
+    def test_masked_indexer(self) -> None:
+        """Match HF block membership, ties, attention outputs and input gradients."""
+        config = tiny_config().text_config
+        config.sparse_attention = True
+        module = Qwen4ExpTextDecoderLayer(config, 2).self_attn
+        reference = hf.Qwen4ExpTextAttention(config, 2)
+        reference.load_state_dict(module.state_dict(), strict=True)
+        hidden = torch.randn(2, 29, config.hidden_size, requires_grad=True)
+        angles = torch.randn(2, 29, 16)
+        positions = (angles.cos(), angles.sin())
+        padding = torch.ones(2, 1, 29, 29, dtype=torch.bool).tril()
+        padding[0, :, :, 23:] = False
+        padding[1, :, :, :3] = False
+        padding[1, :, :, 7::5] = False
+        document = padding.clone()
+        document[:, :, 12:, :12] = False
+        document[:, :, 8] = False
+        additive = torch.zeros_like(document, dtype=hidden.dtype).masked_fill(~document, -torch.inf)
+        additive[..., 15] = -0.5
+        for mask in (padding, document, additive):
+            expected = reference.indexer(hidden, positions, mask, None)
+            with patch.object(hf.Qwen4ExpTextQSAIndexer, "forward", side_effect=AssertionError):
+                actual = module.indexer(hidden, positions, mask, None)
+                output = module(hidden, positions, attention_mask=mask, past_key_values=None)[0]
+            torch.testing.assert_close(actual, expected)
+            target = reference(hidden, positions, attention_mask=mask)[0]
+            torch.testing.assert_close(output, target)
+            upstream = torch.randn_like(output)
+            torch.testing.assert_close(torch.autograd.grad(output, hidden, upstream)[0],
+                                       torch.autograd.grad(target, hidden, upstream)[0])
+        with torch.no_grad():
+            for attention in (module, reference):
+                attention.indexer.index_qk_proj.weight.zero_()
+        torch.testing.assert_close(module.indexer(hidden, positions, padding, None),
+                                   reference.indexer(hidden, positions, padding, None))
+        padding[..., 11:] = False
+        with patch.object(module.indexer, "project_raw", side_effect=AssertionError):
+            torch.testing.assert_close(module.indexer(hidden, positions, padding, None), padding)
+
+    def test_auto_residual_preserves_eager_cpu_results(self) -> None:
+        """Automatic dispatch must follow the input device even when an NPU is available."""
+        config = tiny_config().text_config
+        for combine in (True, False):
+            config.gated_residual_backend = "auto"
+            auto = build_residual(config, use_combine=combine)
+            self.assertEqual(config.gated_residual_backend, "auto")
+            eager_config = deepcopy(config)
+            eager_config.gated_residual_backend = "eager"
+            eager = build_residual(eager_config, use_combine=combine)
+            eager.load_state_dict(auto.state_dict(), strict=True)
+            inputs = torch.randn(2, 8, config.hidden_size * config.hc_count, requires_grad=True)
+            expected = eager(inputs)
+            with patch("hyper_parallel.models.qwen4_exp.components.decoder.gated_residual", side_effect=AssertionError):
+                actual = auto(inputs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if combine:
+                self.assertIs(actual[1], inputs)
+
+    def test_cp_ple_halo(self) -> None:
+        """Two shards must restore the padded PLE forward and gradients using just the left halo."""
+        config = tiny_config().text_config
+        index = config.ple_layer_ids[0] - 1
+        module = Qwen4ExpTextDecoderLayer(config, index).ple
+        width = module.short_conv_state_len + module.ple_embedding.context_len
+        length = width + 5
+        hidden = torch.randn(2, length * 2, config.hc_count * config.hidden_size, requires_grad=True)
+        ids = torch.randint(1, config.vocab_size, hidden.shape[:2])
+        mask = torch.ones_like(ids)
+        mask[0, length - 3:length + 1] = 0
+        ids[mask == 0] = config.eos_token_id
+        expected = module(hidden, ids, None, conv_mask=mask)
+        halo = torch.cat((hidden, mask.unsqueeze(-1)), -1)[:, length - width:length]
+        outputs = []
+        for rank in range(2):
+            module.cp = Mock(size=2, rank=rank)
+            with patch("hyper_parallel.models.qwen4_exp.components.decoder.exchange_convolution_halo",
+                       return_value=halo if rank else torch.zeros_like(halo)) as exchange:
+                outputs.append(module(hidden.chunk(2, 1)[rank], ids, None, conv_mask=mask.chunk(2, 1)[rank]))
+            self.assertEqual(exchange.call_args.args[1], width)
+            module.cp.gather_sequence.assert_not_called()
+        actual = torch.cat(outputs, dim=1)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        torch.testing.assert_close(torch.autograd.grad(actual, hidden, grad)[0],
+                                   torch.autograd.grad(expected, hidden, grad)[0])
+
+    def test_cp_masked_query_rows(self) -> None:
+        """Keep global key positions across padding, holes and a fully masked query shard."""
+        config = tiny_config().text_config
+        config.sparse_attention = True
+        module = Qwen4ExpTextDecoderLayer(config, 2).self_attn
+        hidden = torch.randn(2, 34, config.hidden_size, requires_grad=True)
+        angles = torch.randn(2, 34, 16)
+        positions = (angles.cos(), angles.sin())
+        padding = torch.ones(2, 1, 34, 34, dtype=torch.bool).tril()
+        padding[0, :, :, 29:] = False
+        padding[1, :, :, :4] = False
+        custom = padding.clone()
+        custom[:, :, :17] = False
+        custom[:, :, :, 6::7] = False
+        additive = torch.zeros_like(custom, dtype=torch.float32).masked_fill(~custom, -torch.inf)
+        for mask in (padding, custom, additive):
+            module.cp = None
+            expected = module(hidden, positions, mask)[0]
+            keys = module.indexer.project_raw(hidden)[1].detach()
+            bank = torch.cat(module.project_key_value(hidden, positions), dim=-1)
+            outputs = []
+            for rank, shard in enumerate(hidden.chunk(2, 1)):
+                mesh = Mock(ndim=1)
+                mesh.size.return_value = 2
+                mesh.get_local_rank.return_value = rank
+                module.cp = CPContext(mesh)
+                with patch.object(module.cp, "gather_sequence", side_effect=[(keys, None), (bank, None)]) as gather:
+                    outputs.append(module(shard, positions, mask)[0])
+                self.assertEqual(gather.call_count, 2)
+                self.assertEqual(gather.call_args.args[0].shape, bank.chunk(2, 1)[rank].shape)
+            actual = torch.cat(outputs, dim=1)
+            torch.testing.assert_close(actual, expected)
+            grad = torch.randn_like(actual)
+            torch.testing.assert_close(torch.autograd.grad(actual, hidden, grad)[0],
+                                       torch.autograd.grad(expected, hidden, grad)[0])
+
+    def test_ple_dilation(self) -> None:
+        """A partial last stride must not leak values between residue classes."""
+        config = tiny_config().text_config
+        index = config.ple_layer_ids[0] - 1
+        module = Qwen4ExpTextDecoderLayer(config, index).ple.bfloat16()
+        reference = hf.Qwen4ExpTextPLELayer(config, index, 0).bfloat16()
+        reference.load_state_dict(module.state_dict(), strict=True)
+        states = torch.randn(2, 17, config.hc_count * config.hidden_size, dtype=torch.bfloat16)
+        result = module._short_conv(states, None)
+        expected = reference._short_conv(states, None)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
     def test_public_api(self) -> None:
         """Expose each HF model and accept its positional and keyword arguments."""
@@ -137,6 +294,44 @@ class TestDirectModel(unittest.TestCase):
         )
         self.assertIsInstance(actual, tuple)
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+
+    def test_text_model_and_shifted_labels(self) -> None:
+        """Both CP ranks must receive complete tokens before the shared decoder slices them."""
+        config = tiny_config().text_config
+        config.architectures = ["Qwen4ExpForCausalLM"]
+        config.use_cache = False
+        model = HyperAutoModelForCausalLM.from_config(
+            config, model_init_dtype="float32", indexer_loss_coeff=0.01, attn_implementation="eager",
+            validate_placement=False,
+        )
+        self.assertEqual(model.config.indexer_loss_coeff, 0.01)
+        self.assertEqual(model.config.architectures, ["Qwen4ExpForCausalLM"])
+        self.assertFalse(model.config.use_cache)
+        self.assertIsInstance(model, qwen4_exp.Qwen4ExpForCausalLM)
+        self.assertIsInstance(model.model, qwen4_exp.Qwen4ExpTextModel)
+        ids = torch.arange(16).unsqueeze(0)
+        source = {"input_ids": ids, "labels": ids + 1}
+        for rank in (0, 1):
+            batch = Qwen4ExpTextParallelBatch(
+                source_type="offline", attention_mode="compressed", reset_position_ids=False,
+                mesh_context=MeshContext(), device="cpu", tokenizer=None, pp_shared_data=False,
+                data_config={"labels_are_shifted": True}, dataloader_context=DataLoaderParallelContext(
+                    cp_rank=rank, cp_world_size=2,
+                ),
+            )
+            inputs, targets = batch(iter([source]))
+            torch.testing.assert_close(inputs["input_ids"], ids)
+            torch.testing.assert_close(inputs["position_ids"], ids)
+            torch.testing.assert_close(inputs["shift_labels"], ids + 1)
+            torch.testing.assert_close(targets["shift_labels"], (ids + 1).chunk(2, dim=1)[rank])
+            self.assertEqual(targets["loss_mask"].sum().item(), 8)
+        output = model(**inputs, use_cache=False)
+        expected = torch.nn.functional.cross_entropy(output.logits.flatten(0, 1), (ids + 1).flatten())
+        torch.testing.assert_close(output.loss, expected)
+        output.loss.backward()
+        self.assertIsNotNone(model.model.embed_tokens.weight.grad)
+        with self.assertRaisesRegex(ValueError, "Packed input"):
+            model(ids, cu_seq_lens_q=(0, 8, 16), use_cache=False)
 
     def test_direct_training_components(self) -> None:
         """No recipe or post-construction rewrites are needed for the final training tree."""
@@ -200,14 +395,33 @@ class TestDirectModel(unittest.TestCase):
             torch.testing.assert_close(inputs, source)
             torch.testing.assert_close(loss["labels"], source["labels"])
 
+    def test_recipe_indexer_requires_sparse_attention(self) -> None:
+        """Reject an incompatible KL objective even when the checkpoint lacks training fields."""
+        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
+        target = load_training_config(recipe).model
+        with TemporaryDirectory() as directory:
+            config = tiny_config()
+            for sparse, dropout in ((False, 0.0), (True, 0.1)):
+                with self.subTest(sparse=sparse, dropout=dropout):
+                    config.text_config.attention_dropout = dropout
+                    config.save_pretrained(directory)
+                    source = target.config.replace(pretrained_model_name_or_path=directory)
+                    with self.assertRaisesRegex(ValueError, "Indexer KL requires"):
+                        target.build(config=source, sparse_attention=sparse, indexer_loss_coeff=0.01)
+
     def test_recipe_materialization(self) -> None:
         """Rebuild the recipe on meta twice and catch uninitialized router or draft weights."""
         recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
-            first = build_validation_model(directory, str(recipe))
+            first = _training_model(directory, recipe.name)
             torch.manual_seed(42)
-            second = build_validation_model(directory, str(recipe))
+            second = _training_model(directory, recipe.name)
+        self.assertIsInstance(first, Qwen4ExpForConditionalGeneration)
+        self.assertEqual(first.mtp_weight, 0.1)
+        self.assertFalse(first.config.text_config.use_cache)
+        self.assertTrue(first.config.text_config.sparse_attention)
+        self.assertEqual(first.config.text_config.gated_residual_backend, "auto")
         layers = first.model.language_model.layers
         self.assertIsInstance(layers[0].linear_attn, GatedDeltaNetModule)
         self.assertIsInstance(layers[0].mlp.experts, GroupedExpertsModule)
@@ -216,11 +430,63 @@ class TestDirectModel(unittest.TestCase):
         for name, value in first.named_parameters():
             with self.subTest(parameter=name):
                 torch.testing.assert_close(value, second.get_parameter(name), rtol=0, atol=0)
+                if name.endswith(("hc_norm.weight", "q_norm.weight", "k_norm.weight", "q_layernorm.weight",
+                                  "k_layernorm.weight", "pre_fc_norm_hidden.weight", "pre_fc_norm_embedding.weight")):
+                    torch.testing.assert_close(value, torch.zeros_like(value), rtol=0, atol=0)
         tokens = torch.arange(16).unsqueeze(0)
         output = first(tokens, labels=tokens)
         output.loss.backward()
         self.assertTrue(torch.isfinite(output.loss))
         self.assertGreater(first.mtp.fc_hidden.weight.grad.norm().item(), 0)
+
+    def test_tensor_parallel_layouts(self) -> None:
+        """Shard grouped heads, vocabulary and shared experts without splitting packed expert pairs."""
+        with TemporaryDirectory() as directory:
+            tiny_config().save_pretrained(directory)
+            model = _training_model(directory)
+        mesh = init_device_mesh("cpu", (1, 2, 1), mesh_dim_names=("dp", "tp", "cp"),
+                                rank_list=(0, 1), init_backend=False)
+        planner = ShardingPlanner()
+        modules = planner.plan(model, mesh, tp_size=2, sequence_parallel=False).modules
+        for name in ("model.language_model.embed_tokens", "lm_head"):
+            self.assertEqual(modules[name].params["weight"]["tp"], Shard(0))
+        layer = "model.language_model.layers.0."
+        gdn = modules[layer + "linear_attn"]
+        self.assertEqual(gdn.params["in_proj_qkv.weight"]["tp"], Shard(0))
+        self.assertEqual(gdn.params["out_proj.weight"]["tp"], Shard(1))
+        shared = modules[layer + "mlp.shared_expert"]
+        for name in ("gate_proj.weight", "up_proj.weight"):
+            self.assertEqual(shared.params[name]["tp"], Shard(0))
+        self.assertEqual(shared.params["down_proj.weight"]["tp"], Shard(1))
+        self.assertIsInstance(shared.out_src["output"]["tp"], Partial)
+        self.assertIsInstance(shared.out_dst["output"]["tp"], Replicate)
+        for axes in modules[layer + "mlp.experts"].params.values():
+            self.assertIsInstance(axes.get("tp", Replicate()), Replicate)
+        for sp, loss in ((True, False), (False, True), (True, True)):
+            with self.subTest(sp=sp, loss=loss):
+                modules = planner.plan(model, mesh, tp_size=2, sequence_parallel=sp, loss_parallel=loss).modules
+                tokens = Shard(1) if sp else Replicate()
+                self.assertEqual(modules[layer + "linear_attn"].out_dst["output"]["tp"], tokens)
+                self.assertEqual(modules[layer + "mlp.shared_expert"].in_src["x"]["tp"],
+                                 Shard(0) if sp else Replicate())
+                self.assertEqual(modules["model.language_model.embed_tokens"].out_dst["output"]["tp"], Replicate())
+                self.assertEqual(modules["lm_head"].out_dst["output"]["tp"], Shard(-1) if loss else Replicate())
+
+    def test_tensor_parallel_extended_expert_parallel(self) -> None:
+        """Do not reduce shared-expert outputs across ranks that process different tokens."""
+        with TemporaryDirectory() as directory:
+            tiny_config().save_pretrained(directory)
+            model = _training_model(directory)
+        mesh = init_device_mesh("cpu", (1, 1, 2), mesh_dim_names=("dp", "cp", "tp"),
+                                rank_list=(0, 1), init_backend=False)
+        modules = ShardingPlanner().plan(model, mesh, tp_size=2, ep_size=2, sequence_parallel=False).modules
+        name = "model.language_model.layers.0.mlp"
+        self.assertNotIn(name + ".shared_expert", modules)
+        self.assertEqual(modules[name].in_dst["hidden_states"]["tp"], Shard(1))
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            leaf = modules[f"{name}.shared_expert.{projection}"]
+            self.assertFalse(leaf.is_boundary)
+            self.assertEqual(leaf.params["weight"], {})
 
     def test_encoder_parallel_training(self) -> None:
         """Compare the recipe, transport, multimodal RoPE, PLE and MTP against ordinary training."""
@@ -228,8 +494,8 @@ class TestDirectModel(unittest.TestCase):
         config = load_training_config(recipe)
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
-            candidate = build_validation_model(directory, str(recipe))
-            reference = build_validation_model(directory)
+            candidate = _training_model(directory, recipe.name)
+            reference = _training_model(directory)
         reference.load_state_dict(candidate.state_dict(), strict=True)
         runtime = single_card_runtime(candidate, packed_attention=True, projector_mode="sharded_dispatch",
                                       balance_cost="encoder_flops")
@@ -237,9 +503,9 @@ class TestDirectModel(unittest.TestCase):
             mesh_context=MeshContext(), dataloader_context=DataLoaderParallelContext(), device="cpu")
         get_batch.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
         ids = torch.tensor([[10, 502, 500, 503, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]])
-        source = dict(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids.clone(),
-                      pixel_values=torch.linspace(0, 1, 6144).reshape(4, -1),
-                      image_grid_thw=torch.tensor([[1, 2, 2]]), mm_token_type_ids=ids.eq(500).int())
+        source = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone(),
+                      "pixel_values": torch.linspace(0, 1, 6144).reshape(4, -1),
+                      "image_grid_thw": torch.tensor([[1, 2, 2]]), "mm_token_type_ids": ids.eq(500).int()}
         source["labels"][:, :4] = -100
         inputs, _ = get_batch(iter([source.copy()]))
         self.assertNotIn("pixel_values", inputs)
@@ -259,13 +525,27 @@ class TestDirectModel(unittest.TestCase):
         sharding = ShardingPlanner().plan(candidate, mesh, tp_size=1, cp_size=2)
         self.assertIn("model.visual.blocks.0.attn", sharding.modules)
         runtime.mesh_context.cp_size = 2
-        runtime.mesh_context.cp_rank = 1
-        layout = decoder_input_layout(runtime, source)
-        self.assertEqual((layout.global_start, layout.global_stop), (8, 16))
-        with self.assertRaisesRegex(ValueError, "divisible"):
-            decoder_input_layout(runtime, {"input_ids": ids[:, :-1]})
+        runtime.encoder_dp_size = 2
+        for rank in range(2):
+            runtime.encoder_dp_rank = rank
+            runtime.mesh_context.cp_rank = rank
+            context = DataLoaderParallelContext(cp_rank=rank, cp_world_size=2)
+            loader = config.dataloader.get_batch.build(
+                mesh_context=MeshContext(), dataloader_context=context, device="cpu")
+            loader.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+            with patch.object(runtime, "finalize_plan", wraps=runtime.finalize_plan) as plan:
+                inputs, targets = loader(iter([source]))
+            items, layout = plan.call_args.args
+            self.assertEqual(items[0].decoder_token_start, 2)
+            self.assertEqual((layout.global_start, layout.global_stop), (8 * rank, 8 * (rank + 1)))
+            self.assertNotIn("vlm_global_input_ids", inputs)
+            for field in ("input_ids", "attention_mask", "mm_token_type_ids", "image_grid_thw", "labels"):
+                torch.testing.assert_close(inputs[field], source[field])
+            torch.testing.assert_close(targets["labels"], source["labels"])
         text_ids = torch.arange(16).unsqueeze(0) + 10
         text = {"input_ids": text_ids, "attention_mask": torch.ones_like(text_ids), "labels": text_ids}
+        runtime.encoder_dp_size = 1
+        runtime.encoder_dp_rank = 0
         runtime.mesh_context.cp_size = 1
         runtime.mesh_context.cp_rank = 0
         text_inputs, _ = get_batch(iter([text.copy()]))
@@ -323,13 +603,26 @@ class TestDirectModel(unittest.TestCase):
         config = tiny_config()
         config.hp_mtp_loss_weight = 0.1
         model = Qwen4ExpForConditionalGeneration(config)
-        reference = _ReferenceDraft(deepcopy(model.mtp.config))
+        draft = deepcopy(model.mtp.config)
+        width = draft.hidden_size
+        reference = torch.nn.Module()
+        reference.pre_fc_norm_hidden = hf.Qwen4ExpTextRMSNorm(width * draft.hc_count, eps=draft.rms_norm_eps)
+        reference.pre_fc_norm_embedding = hf.Qwen4ExpTextRMSNorm(width, eps=draft.rms_norm_eps)
+        reference.fc_embedding = torch.nn.Linear(width, width, bias=False)
+        reference.fc_hidden = torch.nn.Linear(width, width, bias=False)
+        reference.layers = torch.nn.ModuleList([hf.Qwen4ExpTextDecoderLayer(draft, 0)])
+        reference.hyper_connection_mixer = hf.Qwen4ExpTextGatedResidual(draft, use_combine=False)
+        reference.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(draft)
         reference.load_state_dict(model.mtp.state_dict(), strict=True)
         hidden = torch.randn(1, 16, 256)
         embedding = torch.randn(1, 16, 64)
         positions = torch.arange(16).view(1, 1, -1).expand(3, -1, -1)
         mask = torch.ones(1, 1, 16, 16, dtype=torch.bool).tril()
-        expected = reference(hidden, embedding, positions, mask)
+        token = reference.fc_embedding(reference.pre_fc_norm_embedding(embedding))
+        streams = reference.pre_fc_norm_hidden(hidden).split(width, dim=-1)
+        fused = torch.cat([reference.fc_hidden(stream) + token for stream in streams], dim=-1)
+        rope = reference.rotary_emb(fused, positions)
+        expected = reference.hyper_connection_mixer(reference.layers[0](fused, rope, attention_mask=mask))
         actual = model.mtp(hidden, embedding, positions, mask)
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
         expected.square().mean().backward()
@@ -352,6 +645,21 @@ class TestDirectModel(unittest.TestCase):
         torch.testing.assert_close(ids[inverse], routes.flatten(), atol=0, rtol=0)
         torch.testing.assert_close(packed[inverse], hidden.repeat_interleave(2, dim=0), atol=0, rtol=0)
         torch.testing.assert_close(counts, routes.flatten().bincount(minlength=experts.config.num_experts))
+
+    def test_moe_context_parallel_slice(self) -> None:
+        """Handle non-contiguous CP chunks with several examples on a TP rank."""
+        config = tiny_config().text_config
+        model = Qwen4ExpTextSparseMoeBlock(config)
+        for parameter in model.parameters():
+            torch.nn.init.normal_(parameter, std=0.02)
+        chunk = torch.randn(4, 16, config.hidden_size)[:, :8].requires_grad_()
+        self.assertFalse(chunk.is_contiguous())
+        dense = chunk.detach().contiguous().requires_grad_()
+        expected, actual = model(dense), model(chunk)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        expected.sum().backward()
+        actual.sum().backward()
+        torch.testing.assert_close(chunk.grad, dense.grad, atol=0, rtol=0)
 
     def test_bf16_moe_shared_branch_gradients(self) -> None:
         """Preserve BF16 accumulation through shared, routed and router branches."""

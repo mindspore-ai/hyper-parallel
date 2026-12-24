@@ -25,20 +25,21 @@ from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 
 
-def sequence_context(context: Mapping[str, Any] | None) -> CPContext | None:
-    """Borrow the job's CP mesh; single-rank construction needs no process group.
+def sequence_context(context: Mapping[str, Any] | None, *, axis: str = "cp") -> CPContext | None:
+    """Borrow the job's sequence mesh; single-rank construction needs no process group.
 
     Args:
         context: Model construction or numerical-validation context.
+        axis: Mesh axis partitioning tokens.
     """
-    if context is None or context.get("cp_size", 1) == 1:
+    if context is None or context.get(f"{axis}_size", 1) == 1:
         return None
     mesh = context.get("mesh")
     if mesh is None or getattr(mesh, "device_mesh", None) is None:
-        raise ValueError("Qwen4 CP construction requires the job's initialized mesh")
+        raise ValueError("Qwen4 sequence partitioning requires the job's initialized mesh")
     if isinstance(mesh.device_mesh, LogicalDeviceMesh):
         return None  # Offline planning builds topology without process groups.
-    return CPContext(mesh.device_mesh["cp"])
+    return CPContext(mesh.device_mesh[axis])
 
 
 def local_slice(value: Tensor, context: CPContext) -> Tensor:
@@ -49,33 +50,58 @@ def local_slice(value: Tensor, context: CPContext) -> Tensor:
         context: Model construction or numerical-validation context.
     """
     if value.shape[1] % context.size:
-        raise ValueError("Qwen4 requires sequence length divisible by CP size")
+        raise ValueError("Qwen4 requires sequence length divisible by the sequence partition size")
     partition = context.partition(value.shape[1] // context.size)
     return value.narrow(1, partition.offset, partition.lengths[partition.rank]).contiguous()
 
 
-def gather_optional_outputs(outputs: Any, context: CPContext | None) -> None:
+def head_input(hidden: Tensor, cp: CPContext | None, sp: CPContext | None) -> Tensor:
+    """Restore the CP dimension while keeping the input layout expected by the vocabulary head.
+
+    Args:
+        hidden: Decoder or draft states partitioned first by CP and then by SP.
+        cp: Optional outer sequence group.
+        sp: Optional inner sequence group.
+    """
+    if cp is None:
+        return hidden
+    if sp is not None:
+        hidden = sp.gather_sequence(hidden)[0]
+    hidden = cp.gather_sequence(hidden)[0]
+    return local_slice(hidden, sp) if sp is not None else hidden
+
+
+def gather_optional_outputs(outputs: Any, context: CPContext | None, sp: CPContext | None = None) -> None:
     """Restore HF diagnostic output ordering before router auxiliary loss.
 
     Args:
         outputs: Structured model outputs to gather into global sequence order.
-        context: Model construction or numerical-validation context.
+        context: Optional outer CP group.
+        sp: Optional inner TP sequence group.
     """
-    if context is None:
+    if context is None and sp is None:
         return
     batch, tokens = outputs.last_hidden_state.shape[:2]
+    if sp is not None:
+        tokens *= sp.size
+
+    def gather(value: Tensor, dim: int = 1) -> Tensor:
+        for group in (sp, context):
+            if group is not None:
+                value = group.gather_sequence(value, dim=dim)[0]
+        return value
     if outputs.router_logits is not None:
         outputs.router_logits = tuple(
-            context.gather_sequence(logits.reshape(batch, -1, logits.shape[-1]))[0].flatten(0, 1)
+            gather(logits.reshape(batch, -1, logits.shape[-1])).flatten(0, 1)
             for logits in outputs.router_logits
         )
     if outputs.hidden_states is not None:
         outputs.hidden_states = tuple(
-            context.gather_sequence(states)[0] if states is not None and states.shape[1] != tokens else states
+            gather(states) if states is not None and states.shape[1] != tokens else states
             for states in outputs.hidden_states
         )
     if outputs.attentions is not None:
         outputs.attentions = tuple(
-            context.gather_sequence(weights, dim=-2)[0] if weights is not None else None
+            gather(weights, dim=-2) if weights is not None else None
             for weights in outputs.attentions
         )

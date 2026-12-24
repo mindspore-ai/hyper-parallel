@@ -27,8 +27,11 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> type:
+def _load_model_class(name: str) -> type:
     """Keep registration usable without importing the optional HF architecture."""
     if name not in __all__:
         raise AttributeError(name)
     return getattr(import_module(".modeling_qwen4_exp", __name__), name)
+
+
+__getattr__ = _load_model_class
