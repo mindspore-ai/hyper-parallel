@@ -37,7 +37,7 @@ from ..._dependency import load_cann, require_package, require_symbol
 from ...factory import _select_for_call
 from ...registry import OpRegistry
 from ...spec import OpSpec
-from ._utils import ReduceSum, packed_segments, selected_packed_keys, selected_packed_scores
+from ._utils import ReduceSum, packed_segments, query_chunks, selected_packed_keys, selected_packed_scores
 from .indexer import _indexer_input_error
 from .layout import DsaQueryLayout
 
@@ -522,8 +522,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
         with torch.no_grad(), torch.autocast(device_type=index_query.device.type, enabled=False):
             selected_count = batch_size * min(sequence_length, query_chunk_size) * topk_indices.shape[-1]
             teacher_bank = _prepare_packed_teacher_bank(compressed_key, selected_count)
-            for start in range(0, sequence_length, query_chunk_size):
-                end = min(start + query_chunk_size, sequence_length)
+            for start, end in query_chunks(sequence_length, query_chunk_size):
                 selected = topk_indices[:, start:end]
                 valid = selected >= 0
                 # Graph capture forbids data-dependent control flow, so empty

@@ -32,7 +32,7 @@ from ..._dependency import load_cann, require_package, require_symbol
 from ...factory import _select_for_call
 from ...registry import OpRegistry
 from ...spec import OpSpec
-from ._utils import ReduceSum, batched_matmul, needs_symbolic_matmul_workaround, packed_segments
+from ._utils import ReduceSum, batched_matmul, needs_symbolic_matmul_workaround, packed_segments, query_chunks
 from .layout import DsaQueryLayout
 
 
@@ -276,8 +276,7 @@ def native_dsa_indexer(
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
     matmul = batched_matmul if needs_symbolic_matmul_workaround(compressed_length) else torch.matmul
     selected_chunks = []
-    for start in range(0, sequence_length, query_chunk_size):
-        end = min(start + query_chunk_size, sequence_length)
+    for start, end in query_chunks(sequence_length, query_chunk_size):
         # SAC may retain the matmul result; do not mutate its cached tensor.
         scores = matmul(query[:, start:end].float(), key_fp32).relu()
         scores = (scores * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)

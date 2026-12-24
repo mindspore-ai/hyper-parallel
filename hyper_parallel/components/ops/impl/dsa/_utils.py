@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import torch
 from packaging.version import Version
@@ -32,6 +32,16 @@ _SPECIALIZES_SYMBOLIC_MATMUL = Version(torch.__version__).release[:2] in ((2, 10
 def needs_symbolic_matmul_workaround(length: int | torch.SymInt) -> bool:
     """Only work around size specialization during symbolic make_fx capture."""
     return _SPECIALIZES_SYMBOLIC_MATMUL and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
+
+
+def query_chunks(length: int, chunk_size: int) -> Iterator[tuple[int, int]]:
+    """Keep the final chunk symbolic. range(0, length, ...) fixes the exact query length during tracing."""
+    if chunk_size <= 0:
+        raise ValueError(f"query_chunk_size must be positive, got {chunk_size}")
+    start = 0
+    while start < length:
+        yield start, min(length, start + chunk_size)
+        start += chunk_size
 
 
 def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
