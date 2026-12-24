@@ -30,6 +30,7 @@ class FSDPUnitSpec:
     scope: str = ""
     forward_prefetch: tuple[str, ...] | None = None
     backward_prefetch: tuple[str, ...] | None = None
+    comm_fusion: bool = False
 
 
 def _layer_key(unit):

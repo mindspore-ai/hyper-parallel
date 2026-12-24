@@ -116,6 +116,12 @@ Wan         attn1 0       → attn1 1       → attn1 2
 
 These examples show forward prefetching. Reverse each row for backward prefetching. Vision projections share the queue of the corresponding vision blocks. The final mixer enters the language queue at its execution position.
 
+### Communication fusion for vision transformers
+
+In eager training, the built-in multimodal plans set `FSDPUnitSpec.comm_fusion=True` for every independently wrapped vision transformer (ViT) unit. This includes vision blocks and separately wrapped patch embeddings, mergers, and vision norms. The Qwen3.5 and Qwen3.5-MoE plans keep the patch embedding and merger at the root, so those parameters follow the root policy.
+
+With `comm_fusion: false`, ViT units still use fusion. Text, audio, external projectors, and the root follow the recipe. Use `comm_fusion_modules` to add units or `comm_fusion: true` to enable fusion everywhere. An explicit `wrapper_class` replaces the model plan, including its ViT selections.
+
 ## Recipe and custom plans
 
 ```yaml

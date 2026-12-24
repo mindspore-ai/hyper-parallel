@@ -62,6 +62,7 @@ HSDPModule encapsulates core HSDP parameter sharding logic, including parameter 
 In an eager Trainer recipe, `comm_fusion_modules` enables fusion for existing FSDP wrapping units.
 Use `root` for the root unit, a bare class name such as `SelfAttention` for an exact class name match, or `fqn:<path>` for an exact module path.
 Each selector must match a wrapping unit. With global `comm_fusion: true`, all units use fusion.
+Built-in multimodal plans also enable fusion for individually wrapped ViT units. Recipe selectors add to these selections.
 
 ```yaml
 fsdp_config:

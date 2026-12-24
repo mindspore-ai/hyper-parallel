@@ -153,6 +153,23 @@ def test_qwen3_5_moe_registered_plan(model_type):
     if model_type == "qwen3_5_moe":
         assert links["visual.blocks.0"][0] == ("visual.blocks.1",)
         assert "visual.patch_embed" not in links and "visual.merger" not in links
+        assert {u.fqn for u in plan if u.comm_fusion} == {"visual.blocks.0", "visual.blocks.1"}
+
+
+@pytest.mark.parametrize("tower", ["vision", "vision_tower", "vision_model", "visual"])
+def test_vit_fusion_does_not_spread_to_projectors_or_text(tower):
+    """Fuse only standalone units inside the vision tower, including its terminal norm."""
+    model = _model()
+    vision = nn.Module()
+    setattr(model, tower, vision)
+    vision.layers = nn.ModuleList([_layer(), _layer()])
+    vision.norm = nn.LayerNorm(4)
+    model.mm_projector = nn.Linear(4, 4)
+    plan = transformer_fsdp_plan(model)
+    expected = {f"{tower}.layers.0", f"{tower}.layers.1"}
+    if tower == "vision":
+        expected.add("vision.norm")
+    assert {unit.fqn for unit in plan if unit.comm_fusion} == expected
 
 
 def test_qwen3_moe_48_layer_a5_schedule():

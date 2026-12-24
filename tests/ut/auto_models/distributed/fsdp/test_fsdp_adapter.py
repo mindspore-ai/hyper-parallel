@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -132,6 +133,35 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
                     policy = unit.hsdp_scheduler.comm_fusion_policy
                     self.assertEqual(policy.enable_comm_fusion, enabled)
                     self.assertEqual(policy.comm_fusion_zero_copy, enabled if zero_copy is None else zero_copy)
+
+    def test_vit_plan_fuses_only_vision_and_explicit_selections(self):
+        """Feature: ViT communication fusion in multimodal FSDP plans.
+
+        Description: Wrap a mixed vision, audio and text tree with global fusion disabled.
+        Expectation: All ViT units fuse, and the recipe may add a text unit independently.
+        """
+        for selectors in ([], ["fqn:layers.0"]):
+            with self.subTest(selectors=selectors):
+                model = _DecoderModel()
+                model.config = SimpleNamespace(model_type="qwen3_omni_moe")
+                model.visual = nn.Module()
+                model.visual.patch_embed = nn.Linear(4, 4)
+                model.visual.blocks = nn.ModuleList([checkpoint_wrapper(nn.Linear(4, 4)), nn.Linear(4, 4)])
+                model.visual.merger = nn.Linear(4, 4)
+                model.audio_tower = nn.Module()
+                model.audio_tower.layers = nn.ModuleList([nn.Linear(4, 4)])
+                config = FSDP2Config(comm_fusion=False, comm_fusion_modules=selectors)
+                with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                        patch.object(DeviceMesh, "get_group", return_value=None), \
+                        patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                              return_value=torch.device("cpu")):
+                    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+                    FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+                for unit in (model.visual.patch_embed, *model.visual.blocks, model.visual.merger):
+                    self.assertTrue(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                for unit in (model, model.audio_tower.layers[0], model.layers[1]):
+                    self.assertFalse(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                self.assertEqual(model.layers[0].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion, bool(selectors))
 
     def test_class_selector_matches_checkpointed_inner_class(self):
         """Feature: Selective FSDP communication fusion.

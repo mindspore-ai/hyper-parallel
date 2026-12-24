@@ -24,6 +24,8 @@ from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 
 
 _LAYER = re.compile(r"(?P<stack>(?:.*\.)?(?:layers|blocks|transformer_blocks|stages))\.\d+$")
+_VISION = frozenset(("visual", "vision", "vision_tower", "vision_model"))
+_ENCODERS = _VISION | {"audio_tower", "audio_encoder"}
 _ATTENTION = ("self_attn", "linear_attn", "attention", "attn", "attn1", "self_attention")
 _FFN = ("mlp", "feed_forward", "ffn", "ff", "moe", "block_sparse_moe")
 
@@ -97,6 +99,11 @@ def _terminal_units(model, modules):
             yield name, "embedding" if leaf == "embed_tokens" else "head"
 
 
+def _is_vision(path: str) -> bool:
+    """Match a vision tower by path component, independently of its wrapper class."""
+    return not _VISION.isdisjoint(path.split("."))
+
+
 def _stack_units(modules, shared_first):
     """Yield wrapping units with their stack scope, keeping encoder blocks intact."""
     for path in modules:
@@ -104,8 +111,7 @@ def _stack_units(modules, shared_first):
         if not match:
             continue
         stack = match["stack"]
-        if any(part in ("visual", "vision", "vision_tower", "vision_model", "audio_tower", "audio_encoder")
-               for part in stack.split(".")):
+        if not _ENCODERS.isdisjoint(stack.split(".")):
             yield path, "encoder_block", stack
         else:
             for name, role in _layer_units(modules, path, shared_first):
@@ -132,21 +138,23 @@ def transformer_fsdp_plan(
     heads = [unit for unit in terminals if unit.role == "head"]
     encoder, decoder, draft = [], [], []
     for name, role, scope in layers:
-        unit = FSDPUnitSpec(paths[name], role, scope)
+        unit = FSDPUnitSpec(paths[name], role, scope, comm_fusion=_is_vision(scope))
         if role == "encoder_block":
             encoder.append(unit)
         elif scope.endswith("stages"):
             draft.append(unit)
         else:
             decoder.append(unit)
-    vision_stacks = {unit.scope for unit in encoder if "audio" not in unit.scope}
+    vision_stacks = {unit.scope for unit in encoder if _is_vision(unit.scope)}
     for name in modules:
         if name.endswith(("visual.patch_embed", "vision.patch_embed", "vision_tower.patch_embed")):
             scope = _terminal_scope(name, vision_stacks)
-            encoder.insert(0, FSDPUnitSpec(paths[name], "patch_embed", scope))
+            encoder.insert(0, FSDPUnitSpec(paths[name], "patch_embed", scope, comm_fusion=True))
         elif name.endswith(("visual.merger", "vision.norm", "model.aligner", "mm_projector")):
             scope = _terminal_scope(name, vision_stacks)
-            encoder.append(FSDPUnitSpec(paths[name], name.rsplit(".", 1)[-1], scope))
+            # Standalone cross-modal projectors are outside the vision transformer.
+            encoder.append(FSDPUnitSpec(paths[name], name.rsplit(".", 1)[-1], scope,
+                                        comm_fusion=_is_vision(name)))
         elif name in ("hyper_connection_mixer", "model.hyper_connection_mixer"):
             decoder.append(FSDPUnitSpec(paths[name], "mixer", _terminal_scope(name, stacks)))
     start = encoder + embeddings if vision_first else embeddings + encoder

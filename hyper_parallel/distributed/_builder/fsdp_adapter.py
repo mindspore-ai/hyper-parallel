@@ -83,9 +83,10 @@ def _get_checkpoint_wrapped_module(module: ModuleClass) -> ModuleClass | None:
 
 
 def _resolve_comm_fusion_units(selectors: list[str], units: list[_WrapModuleInfo]) -> set[str]:
-    """Resolve selectors against the final wrapping plan before classes change."""
+    """Combine model-selected units with recipe selectors before classes change."""
+    selected = {unit.fqn for unit in units if unit.spec and unit.spec.comm_fusion}
     if not selectors:
-        return set()
+        return selected
     available = {"root": {""}}
     for unit in units:
         inner = _get_checkpoint_wrapped_module(unit.module)
@@ -99,7 +100,7 @@ def _resolve_comm_fusion_units(selectors: list[str], units: list[_WrapModuleInfo
             f"comm_fusion_modules matched no FSDP unit for {sorted(unknown)}. "
             f"Available selectors: {sorted(available)}"
         )
-    return set().union(*(available[selector] for selector in selectors))
+    return selected.union(*(available[selector] for selector in selectors))
 
 
 def _resolve_unit_comm_kwargs(base: dict[str, Any], *, selected: bool) -> dict[str, Any]:

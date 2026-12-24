@@ -62,6 +62,7 @@ HSDPModule 封装了 HSDP 参数切分的核心逻辑，包括参数 unshard/res
 在 eager Trainer 配置中，`comm_fusion_modules` 为已有的 FSDP 包装单元开启通信融合。
 用 `root` 选择根单元，直接写类名（如 `SelfAttention`）精确匹配模块类型，用 `fqn:<path>` 匹配精确的模块路径。
 每个选择器都必须命中包装单元。全局设为 `comm_fusion: true` 时，所有单元都启用融合。
+内置多模态计划默认对独立包装的 ViT 单元开启融合，配方中的选择器可在此基础上追加其他单元。
 
 ```yaml
 fsdp_config:

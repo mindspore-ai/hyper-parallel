@@ -114,6 +114,12 @@ Wan         attn1 0     → attn1 1      → attn1 2
 
 以上为前向示例，反向沿每一行反向预取。视觉投影与对应的视觉 Block 同队，终端 mixer 按位置加入语言队列。
 
+### 视觉 Transformer 的通信融合
+
+在 eager 训练中，内置多模态计划为视觉 Transformer（ViT）内每个独立包装的单元设置 `FSDPUnitSpec.comm_fusion=True`。这包括视觉 Block，以及单独包装的 Patch Embedding、Merger 和视觉 Norm。Qwen3.5 和 Qwen3.5-MoE 的 Patch Embedding、Merger 由 root 持有，跟随 root 的融合策略。
+
+即使配置 `comm_fusion: false`，ViT 单元仍开启融合。文本、音频、视觉塔外的投影层和 root 沿用配方配置。可用 `comm_fusion_modules` 追加其他单元，或用 `comm_fusion: true` 开启全局融合。显式设置 `wrapper_class` 会覆盖模型计划及其中的 ViT 融合选择。
+
 ## 配方及扩展
 
 ```yaml
