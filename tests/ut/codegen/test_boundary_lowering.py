@@ -839,7 +839,7 @@ class Host(Base):
 def test_native_packed_decoder_lowering_runs_at_cp1(tmp_path):
     """The actual Qwen packed branch must work without CP or an inherited forward."""
     target = (
-        "hyper_parallel.models.qwen3_5.components.linear_attention_decoder."
+        "hyper_parallel.models.qwen3_5.modeling_qwen3_5."
         "qwen3_5_linear_attention_decoder_wrapper"
     )
     patches = build_strategy_patches(
@@ -2045,6 +2045,8 @@ def test_explicit_replacements_preserve_partial_layers_aliases_and_initializatio
             module.weight.detach().fill_(7)
 
     class Wrapped(nn.Module):
+        """Record constructor replacement calls while keeping the original weight."""
+
         def __init__(self, *, module, module_fqn, mode):
             super().__init__()
             self.weight = module.weight

@@ -13,36 +13,47 @@
 hyper_parallel/models/qwen3_5/
 ├── README.md                         # 训练指南
 ├── __init__.py                       # 模型包入口
-├── qwen3_5_spec.py                   # 模型注册、并行和校验契约
-├── modeling_qwen3_5.py               # 原生 Qwen3.5 文本与图文模型
-├── validation.py                     # 模型结构/模块精度验证规格
-├── cp_batch.py                       # GDN 文本 CP 数据切分
+├── qwen3_5_spec.py                   # 模型注册、TP 分片规则与视觉塔 FSDP 策略
+├── checkpoint_mapping.py             # 文本权重导出与布局还原
+├── modeling_qwen3_5.py               # 文本与图文模型构建、并行度校验
+├── data/
+│   ├── __init__.py
+│   ├── batch.py                      # GDN 文本与图文批次整理、CP 切分
+│   └── packed_runtime.py             # 线性注意力和全注意力共用的文档边界
 ├── components/
 │   ├── __init__.py
-│   ├── checkpoint_export.py          # 文本 checkpoint 导出策略
-│   ├── chunk_loss.py                 # 文本分块因果 LM loss
+│   ├── chunk_loss.py                 # 文本与图文分块交叉熵
 │   ├── encoder_parallel.py           # 图像 Encoder-DP/CP 桥接与注意力替换
-│   ├── linear_attention_decoder.py   # GDN decoder 文档元数据转发与 packed 包装
-│   ├── materialization.py            # rotary 参数物化注册
-│   ├── packed_runtime.py             # 紧凑样本元数据（线性/全注意力共用）
-│   ├── replacements.py               # 模块替换注册
-│   ├── sharding.py                   # 参数分片规则与并行度校验
-│   ├── validation_inputs.py          # 验证输入身份投影
-│   ├── vlm.py                        # 图文构建与 CP forward 安装
-│   ├── vlm_chunk_loss.py             # 图文分块 loss
-│   └── vlm_cp.py                     # 图文 CP 批次、collator 和输入几何
+│   └── vision_parallel.py            # 图文模型构建与 CP 前向适配
 └── recipes/
     ├── train_text.yaml               # 文本训练配方
     ├── train_vlm.yaml                # 图文训练配方
     └── train_vlm_encoder_cp.yaml     # 图文 + Encoder-CP 训练配方
 ```
 
+### 迁移已有训练配置
+
+如果使用自己保存的 YAML，请更新下表中的 `_target_` 模块路径，保留末尾的类名或函数名。
+所有路径均相对于 `hyper_parallel.models.qwen3_5`。
+
+| 原模块 | 当前模块 | 入口 |
+| --- | --- | --- |
+| `cp_batch` | `data.batch` | `GDNCPDataCollator`、`GDNCPParallelBatch` |
+| `components.vlm_cp` | `data.batch` | `QwenVLMDataCollator`、`QwenVLMParallelBatch` |
+| `components.vlm` | `components.vision_parallel` | `build_qwen_vlm` |
+| `components.packed_runtime` | `data.packed_runtime` | `Qwen35PackedRuntime` |
+| `components.linear_attention_decoder` | `modeling_qwen3_5` | `qwen3_5_linear_attention_decoder_wrapper`、`qwen3_5_packed_model_wrapper` |
+
+仓内配方已更新。
+文本和图文模型都通过模型注册加载 `components/chunk_loss.py`。批处理先在全局序列上移位标签，
+再按 CP 切分。损失函数直接使用局部目标，避免在分片或分块边界重复移位。
+
 ## 2. 原始模型与高性能实现
 
 `modeling_qwen3_5.py` 保留 Transformers Qwen3.5 decoder 契约：`config.layer_types` 逐层选择
 `linear_attention` 或 `full_attention`，每层包含 pre-norm residual 结构、SwiGLU MLP 和 Qwen3.5 的
 零中心 RMSNorm。模型参数名和磁盘 checkpoint 布局保持与 Transformers 一致；加载时注册权重转换，
-文本导出通过 `components/checkpoint_export.py` 恢复原生命名空间，checkpoint 中的 `mtp.*` 键按
+文本导出通过 `checkpoint_mapping.py` 恢复原生命名空间，checkpoint 中的 `mtp.*` 键按
 unexpected key 忽略，不阻断加载。 [本地模型源码](modeling_qwen3_5.py)
 
 | 模块 | 模型族 | 作用 |
@@ -57,16 +68,17 @@ unexpected key 忽略，不阻断加载。 [本地模型源码](modeling_qwen3_5
 `load_model()` 根据 `config.vision_config` 是否为 `None` 选择 `Qwen35ForCausalLM` 或
 `Qwen35ForConditionalGeneration`，默认使用 HyperParallel 原生实现；`force_hf=true` 选择
 Transformers Qwen3.5 实现。`qwen3_5_spec.py` 注册 `qwen3_5`（图文）和 `qwen3_5_text`（文本）
-两个模型标识及其并行、loss、validation 和 checkpoint 契约。
+两个模型标识及其并行、loss 和 checkpoint 契约。
 
-图文 CP 路径通过 `components/vlm_cp.py` 的 `QwenVLMParallelBatch` 构造本地 token 区间和图像几何，
-`components/vlm.py` 只替换图像特征插入与 CP loss 对齐，保留 HF decoder/head。默认每个 CP rank
+图文 CP 路径通过 `data/batch.py` 的 `QwenVLMParallelBatch` 构造本地 token 区间和图像几何，
+`components/vision_parallel.py` 只替换图像特征插入与 CP loss 对齐，复用所选模型的 decoder 和 LM head。默认每个 CP rank
 按本地占位符选取图像特征；`components/encoder_parallel.py` 提供可选的图像 Encoder-DP/CP 桥接，
 通过 `plan_overrides` 替换视觉注意力模块。 [模块族说明](../../../docs/guide/linear_attention_module_families.md)
 
-文本 CP / packed 路径通过 `components/packed_runtime.py` 的 `Qwen35PackedRuntime` 从全局
-`cu_seq_lens` 构造紧凑文档边界，并由 `components/linear_attention_decoder.py` 把每次调用的
-文档元数据透传给 GDN。数据打包和 full-attention 后端仍由模型自己的训练配置选择。
+文本 CP / packed 路径通过 `data/packed_runtime.py` 的 `Qwen35PackedRuntime` 从全局
+`cu_seq_lens` 构造紧凑文档边界。原生 `Qwen35TextModel` 使用这些边界处理文档隔离，
+不再构造局部稠密掩码。原生解码层直接透传元数据，无需额外安装包装器。对需要改写前向的外部模型，
+可使用 `modeling_qwen3_5` 中的兼容入口。
 [线性注意力 TND CP](../../../docs/guide/linear_attention_tnd_cp.md)
 
 ## 3. 准备环境和数据
@@ -120,7 +132,7 @@ torchrun --standalone --nproc-per-node=8 scripts/train_lm.py \
 
 按可用卡数和拓扑覆盖 `accelerator` 与 `fsdp_config` 字段即可。需要在文本 CP 下启用 packed
 文档隔离时，在 `TextParallelBatch` 配置中增加 `attention_mode: compressed` 和
-`runtime_input_adapter._target_: hyper_parallel.models.qwen3_5.components.packed_runtime.Qwen35PackedRuntime`，
+`runtime_input_adapter._target_: hyper_parallel.models.qwen3_5.data.packed_runtime.Qwen35PackedRuntime`，
 其余 token 布局和 full-attention 后端沿用训练配方。 [线性注意力 TND CP](../../../docs/guide/linear_attention_tnd_cp.md)
 
 ### 图文单卡
@@ -167,10 +179,6 @@ config 参数面、GDN/gated GQA 前向与梯度、CP/packed 批次边界以及 
 python -m pytest -q tests/ut/auto_models/models/qwen3_5
 ```
 
-`validation.py` 提供的验证规格包含 GDN、gated GQA 和图文模型的 image attention 模块精度探针
-（支持 float32 和 bfloat16），以及 decoder 结构、checkpoint `mtp.*` 排除和输入身份投影检查；
-验证裁剪拓扑限定 TP=1、EP=1、PP=1、CP=1 或 2。
-
 ### 官方 0.8B 配置核对
 
 使用官方 `Qwen/Qwen3.5-0.8B` 的 `config.json` 在 meta 设备构建原生模型，与官方 checkpoint 的
@@ -195,7 +203,6 @@ UT 用例见 `test_qwen3_5_checkpoint_fidelity.py`。
 训练路径要求 `use_cache=False` 且不传 `past_key_values`，`Qwen35TextModel` 会对缓存参数直接报错。
 图文 CP forward 只支持关键字参数、未缓存训练，暂不聚合 router auxiliary loss，并要求
 `return_dict=True`、`logits_to_keep=0`；图文批次校验只支持图片，视频输入会明确报错。
-内置验证裁剪只覆盖 TP=EP=PP=1、CP=1 或 2，更大并行组合的精度与长稳验收需要另行扩展。
 
 高性能实现以单机昇腾 NPU 训练为主，GPU、多机、流水线并行（PP）以及图文 Encoder-CP 的完整精度
 和长稳验收仍待补充。遇到启动问题时，先检查可见卡数、模型目录、processor/tokenizer 和数据文件。

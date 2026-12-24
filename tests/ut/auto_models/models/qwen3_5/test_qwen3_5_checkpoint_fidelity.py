@@ -50,14 +50,21 @@ from hyper_parallel.components.checkpoint import InterleaveGateQKV, InterleaveQK
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import resolve_packed_sequence
 from hyper_parallel.models import HyperAutoModelForCausalLM
+from hyper_parallel.models._transformers.model_builder import _to_empty_preserving_nonpersistent_buffers
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.module_build import construct_family_model, prepare_model_components
-from hyper_parallel.models.qwen3_5.components.vlm import build_qwen_vlm
+from hyper_parallel.models.qwen3_5.components.vision_parallel import build_qwen_vlm
 from hyper_parallel.models.qwen3_5.modeling_qwen3_5 import (
     Qwen35ForCausalLM,
     Qwen35ForConditionalGeneration,
+    Qwen35TextModel,
     load_model,
+    qwen3_5_linear_attention_decoder_wrapper,
+    qwen3_5_packed_model_wrapper,
 )
+from hyper_parallel.models.registry import get_model_adapter
 
 TEXT_HIDDEN = 512
 VOCAB_SIZE = 2048
@@ -273,6 +280,33 @@ class TestQwen35CheckpointFidelity(unittest.TestCase):
         device.start()
         self.addCleanup(device.stop)
 
+    def test_meta_rotary_buffers_match_initialized_model(self) -> None:
+        """Full meta loading must restore exact non-persistent RoPE frequencies."""
+        cases = (
+            (Qwen35ForCausalLM, build_text_config, False),
+            (Qwen35ForConditionalGeneration, build_vlm_config, False),
+            (Qwen3_5ForCausalLM, build_text_config, True),
+            (Qwen3_5ForConditionalGeneration, build_vlm_config, True),
+        )
+        for model_cls, config_factory, use_hf in cases:
+            with self.subTest(model=model_cls.__name__):
+                reference = model_cls(config_factory())
+                with torch.device("meta"):
+                    model = model_cls(config_factory())
+                if use_hf:
+                    get_model_adapter(model.config.model_type).materialization(model)
+                expected = {k: v for k, v in reference.named_buffers() if k.endswith("inv_freq")}
+                self.assertTrue(expected)
+                device = torch.device("cpu")
+                _to_empty_preserving_nonpersistent_buffers(model, device)
+                actual = dict(model.named_buffers())
+                for name in expected:
+                    actual[name].fill_(float("nan"))
+                rebuild_materialized_state(model, MaterializationContext(reason="pretrained", device=device))
+                actual = dict(model.named_buffers())
+                for name, value in expected.items():
+                    torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
+
     def test_text_checkpoint_roundtrip(self):
         """Feature: Native Qwen3.5 text checkpoint loading.
 
@@ -374,6 +408,44 @@ class TestQwen35CheckpointFidelity(unittest.TestCase):
         with torch.no_grad():
             logits = model(input_ids=input_ids, position_ids=position_ids).logits
         torch.testing.assert_close(logits[0, 2:], logits[1, 2:], rtol=0, atol=0)
+
+    def test_native_packed_hybrid_decoder_isolates_documents(self) -> None:
+        """Changing the first document must not affect outputs or gradients of the second."""
+        config = build_text_config(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"])
+        model = Qwen35TextModel(config).eval()
+        for target, wrapper in ((model, qwen3_5_packed_model_wrapper),
+                                (model.layers[0], qwen3_5_linear_attention_decoder_wrapper)):
+            self.assertEqual(wrapper(target, None, None, None, None).forward, target.forward)
+        info = resolve_packed_sequence({"cu_seq_lens": [0, 3, 8]}, 8)
+        positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]])
+        hidden = torch.randn(1, 8, config.hidden_size, requires_grad=True)
+        output = model(inputs_embeds=hidden, position_ids=positions, packed_sequence_info=info).last_hidden_state
+        gradient, = torch.autograd.grad(output[:, 3:].sum(), hidden)
+        torch.testing.assert_close(gradient[:, :3], torch.zeros_like(gradient[:, :3]), atol=0, rtol=0)
+        self.assertGreater(gradient[:, 3:].abs().sum().item(), 0)
+        with torch.no_grad():
+            changed = hidden.detach().clone()
+            changed[:, :3].neg_()
+            other = model(inputs_embeds=changed, position_ids=positions, packed_sequence_info=info)
+        torch.testing.assert_close(output[:, 3:], other.last_hidden_state[:, 3:], atol=0, rtol=0)
+        with self.assertRaisesRegex(ValueError, "aliases disagree"):
+            model(inputs_embeds=hidden, packed_sequence_info=info, cu_seq_lens_q=(0, 4, 8))
+        with self.assertRaisesRegex(ValueError, "explicit attention mask"):
+            model(inputs_embeds=hidden, attention_mask=torch.ones_like(positions), packed_sequence_info=info)
+
+    def test_decoder_rejects_invalid_layout_before_building_layers(self) -> None:
+        """Validate layer count without a mesh and reject invalid Dense parallel degrees."""
+        config = build_text_config()
+        for context, message in (
+            ({"ep_size": 2}, "no experts"),
+            ({"tp_size": 0}, "positive integer"),
+            ({"tp_size": 5}, "divisible by TP"),
+        ):
+            with self.subTest(context=context), self.assertRaisesRegex(ValueError, message):
+                Qwen35TextModel(config, context=context)
+        config.layer_types = config.layer_types[:-1]
+        with self.assertRaisesRegex(ValueError, "one layer type"):
+            Qwen35TextModel(config)
 
     def test_context_selects_cp_attention_during_construction(self):
         """A configured Ulysses layout is validated against the live logical topology."""

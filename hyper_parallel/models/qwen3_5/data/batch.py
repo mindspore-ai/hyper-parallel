@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Image-only Qwen VLM training with contiguous decoder context parallelism."""
+"""Text and image-text batches for Qwen context-parallel training."""
 
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ from typing import Any, Callable, Mapping, Sequence, cast
 import torch
 from torch.nn import functional
 
-from hyper_parallel.data.batching.get_batch import OmniParallelBatch
+from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, RuntimeInputContext
 from hyper_parallel.distributed.context_parallel.wrappers import (
     inner_wrapper,
@@ -80,6 +81,64 @@ def tail_alignment(sequence_alignment: int, cp_size: int) -> int:
     if alignment % (64 * cp_size):
         raise ValueError("sequence_alignment must be divisible by 64 * cp_size")
     return alignment
+
+
+class GDNCPDataCollator:
+    """Right-pad independent conversations to whole GDN chunks on every CP rank.
+
+    Each row is a separate causal stream with its own GDN state and convolution
+    history. Right padding has ignored labels and follows all supervised tokens.
+    """
+
+    def __init__(self, mesh_context: Any | None = None, chunk_size: int = 64) -> None:
+        """Configure global alignment from the CP degree and kernel chunk size."""
+        cp_size = int(getattr(mesh_context, "cp_size", 1))
+        tp_size = int(getattr(mesh_context, "tp_size", 1))
+        if cp_size < 1 or chunk_size < 1:
+            raise ValueError("cp_size and chunk_size must be positive")
+        sp_size = tp_size if getattr(mesh_context, "sequence_parallel", False) else 1
+        self.collator = TextPackingCollator(alignment_size=cp_size * lcm(chunk_size, sp_size))
+
+    def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+        """Keep each conversation in its own batch row with ignored tail labels."""
+        rows = []
+        for sample in model_samples:
+            input_ids = sample["input_ids"]
+            if input_ids.ndim != 1 or input_ids.numel() == 0:
+                raise ValueError("GDN P2P requires nonempty one-dimensional input_ids")
+            if sample["labels"].shape != input_ids.shape:
+                raise ValueError("GDN P2P requires aligned input_ids and pre-shifted labels")
+            boundaries = sample.get("cu_seq_lens")
+            if boundaries is None:
+                boundaries = input_ids.new_tensor([0, input_ids.numel()], dtype=torch.int32)
+            if boundaries.numel() != 2:
+                raise ValueError("GDN P2P requires one conversation per batch row")
+            rows.append({**sample, "cu_seq_lens": boundaries})
+
+        batch = dict(self.collator(rows))
+        batch_size, row_length = batch["input_ids"].shape
+        # Each padded row is one causal stream. Its tail has no supervised tokens.
+        batch["cu_seq_lens"] = batch["cu_seq_lens"].new_tensor(range(0, (batch_size + 1) * row_length, row_length))
+        return batch
+
+
+class GDNCPParallelBatch(TextParallelBatch):
+    """Use contiguous token shards and delegate causal masking to the CP wrapper.
+
+    This pairs with GDNCPDataCollator. A mask dictionary bypasses HF's
+    local-length mask construction so CP attention can apply global causality.
+    Each right-padded row has its own GDN state.
+    """
+
+    def _build_runtime_inputs(self, parallel_batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Build the two HF Qwen3.5 layer-mask entries for independent rows."""
+        if self.attention_runtime.mode != "dense" or not self.causal or self.sliding_window is not None:
+            raise ValueError("GDN P2P batches require dense full causal attention without sliding_window")
+        if parallel_batch["cu_seq_lens"].numel() != parallel_batch["input_ids"].shape[0] + 1:
+            raise ValueError("GDN P2P batches require one conversation per row; use GDNCPDataCollator")
+        if parallel_batch["input_ids"].shape[1] % 64:
+            raise ValueError("GDN Triton CP requires local sequence length divisible by 64")
+        return {"attention_mask": {"full_attention": None, "linear_attention": None}}
 
 
 class QwenVLMDataCollator:

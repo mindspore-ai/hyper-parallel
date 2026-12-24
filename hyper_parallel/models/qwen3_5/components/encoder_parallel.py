@@ -32,8 +32,8 @@ from hyper_parallel.distributed.encoder_parallel.attention import current_encode
 from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderLocalInputs, EncoderParallelAdapterSpec, EncoderSegment, EncoderWorkItem,
 )
-from hyper_parallel.models.qwen3_5.components.vlm_chunk_loss import _chunk_loss_forward
-from hyper_parallel.models.qwen3_5.components.vlm_cp import validate_row_boundaries
+from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward
+from hyper_parallel.models.qwen3_5.data.batch import validate_row_boundaries
 from hyper_parallel.models.replacement import module_replacement
 
 

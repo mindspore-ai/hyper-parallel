@@ -6,7 +6,7 @@
 # accelerator.cp_size (see README 5.4 for the supported CP degrees).
 
 model:
-  _target_: hyper_parallel.models.qwen3_5.components.vlm.build_hf_qwen_vlm
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_hf_qwen_vlm
   pretrained_model_name_or_path: /path/to/qwen3_5_moe_vlm_checkpoint
   torch_dtype: bfloat16
   attn_implementation: sdpa
@@ -57,7 +57,7 @@ plan_overrides:
     when: cp
     replace:
       kind: method
-      implementation: hyper_parallel.models.qwen3_5.components.vlm_cp.qwen_hf_sdpa_cp_wrapper
+      implementation: hyper_parallel.models.qwen3_5.data.batch.qwen_hf_sdpa_cp_wrapper
   - match: "model.language_model.layers.*.mlp.experts"
     replace:
       kind: module
@@ -94,7 +94,7 @@ dataloader:
     # Unpacked conversations: pad only to the real row length, never a fixed tail.
     pad_to_length: false
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5.components.vlm_cp.QwenHFVLMParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenHFVLMParallelBatch
     sequence_alignment: 128
   batch_size: 1
   sampler_type: cyclic

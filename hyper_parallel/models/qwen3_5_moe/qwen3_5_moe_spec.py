@@ -16,15 +16,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
-from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
-from hyper_parallel.models.qwen3_5.components.materialization import register_rotary_materialization
-from hyper_parallel.models.qwen3_5.components.replacements import load_replacements
-from hyper_parallel.models.qwen3_5.components.validation_inputs import project_input_identity
+from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
+from hyper_parallel.models.qwen3_5.qwen3_5_spec import register_hf_rotary_buffers
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -84,15 +83,9 @@ def _load_sharding_rules():
 
 
 def _load_loss():
-    """Load the model-owned text objective with the shared auxiliary contract."""
+    """Load the shared text and image-text chunked objective."""
     from hyper_parallel.models.qwen3_5.components import chunk_loss  # pylint: disable=C0415
     return chunk_loss
-
-
-def _load_vlm_loss():
-    """Keep the visual training objective separate from the text loss adapter."""
-    from hyper_parallel.models.qwen3_5.components import vlm_chunk_loss  # pylint: disable=C0415
-    return vlm_chunk_loss
 
 
 def _load_encoder_parallel():
@@ -101,6 +94,36 @@ def _load_encoder_parallel():
         get_encoder_parallel_spec,
     )
     return get_encoder_parallel_spec()
+
+
+def _project_input_identity(
+    model_inputs: Mapping[str, Any],
+    loss_inputs: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Expose replicated geometry and local targets as separate hash inputs."""
+    geometry = model_inputs.get("vlm_cp_inputs")
+    projected_model = dict(model_inputs)
+    plan = projected_model.pop("encoder_parallel_plan", None)
+    local = projected_model.pop("encoder_parallel_inputs", None)
+    if plan is not None:
+        items = sorted((item for bucket in plan.buckets for item in bucket), key=lambda item: item.item_id)
+        projected_model["encoder_image_spans"] = tuple(
+            (item.decoder_token_start, item.output_rows, item.metadata["grid"]) for item in items
+        )
+    if local is not None:
+        projected_model["encoder_local_patches"] = local.patches
+    if geometry is None:
+        return projected_model, loss_inputs
+
+    projected_model["vlm_cp_inputs"] = (geometry.input_ids, geometry.attention_mask, geometry.token_type_ids)
+    projected_model["vlm_cp_targets"] = geometry.targets
+    projected_loss = dict(loss_inputs)
+    # Qwen CP rebuilds legacy labels with a sentinel at every shard boundary.
+    # The shifted targets used by the objective have the same meaning on every layout.
+    if "shift_labels" in projected_loss:
+        projected_model.pop("labels", None)
+        projected_loss.pop("labels", None)
+    return projected_model, projected_loss
 
 
 def _load_validation():
@@ -114,7 +137,7 @@ def _load_validation():
     return ModelValidationSpec(data=DataValidationSpec(
         cp_replicated_forward_fields=(*vision_fields, "vlm_cp_inputs"),
         modality_fields=vision_fields,
-        input_identity_projection=project_input_identity,
+        input_identity_projection=_project_input_identity,
     ))
 
 
@@ -133,12 +156,11 @@ QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
 )
 
 QWEN3_5_MOE_SPEC = ModelAdapterSpec(
-    materialization=register_rotary_materialization,
+    materialization=register_hf_rotary_buffers,
     architecture="Qwen3_5MoeForConditionalGeneration",
     model_type="qwen3_5_moe",
-    loss=_load_vlm_loss,
+    loss=_load_loss,
     encoder_parallel=_load_encoder_parallel,
-    replacements=load_replacements,
     sharding_rules=_load_sharding_rules,
     fsdp_plan=_vlm_fsdp_plan,
     validation=_load_validation,
