@@ -136,6 +136,7 @@ class LowPrecisionDtypeScheme:
     weight_format: Literal["mxfp4", "mxfp8", "hif4", "hif8"] = "mxfp8"
     act_format: Literal["mxfp4", "mxfp8", "hif4", "hif8"] = "mxfp8"
     block_size: int = MX_BLOCK_SIZE_32
+    enable_2d_quantization: bool = False
 
     def __post_init__(self) -> None:
         """Validate that the scheme names a consistent native/QAT policy.
@@ -145,6 +146,15 @@ class LowPrecisionDtypeScheme:
         only MX formats restrict it to the currently supported block32 value.
         """
 
+        if not isinstance(self.enable_2d_quantization, bool):
+            raise ValueError(
+                "enable_2d_quantization must be a bool, "
+                f"got {self.enable_2d_quantization!r}"
+            )
+        if self.enable_2d_quantization and (
+            self.weight_format != "mxfp8" or self.act_format != "mxfp8" or self.is_fake_quantize
+        ):
+            raise ValueError("2D weight scaling requires native MXFP8 weights and activations")
         if not isinstance(self.is_fake_quantize, bool):
             raise ValueError(
                 "LowPrecisionDtypeScheme.is_fake_quantize must be a bool, "

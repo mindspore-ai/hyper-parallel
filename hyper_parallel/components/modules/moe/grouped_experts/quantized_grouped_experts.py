@@ -64,6 +64,8 @@ def _scheme_for_mode(low_precision_mode: str, context: Mapping[str, Any]) -> Low
     configured = context.get("low_precision")
     block_size = getattr(configured, "block_size", MX_BLOCK_SIZE_32)
     if low_precision_mode == "w8a8":
+        if isinstance(configured, LowPrecisionDtypeScheme):
+            return configured
         return LowPrecisionDtypeScheme(weight_format="mxfp8", act_format="mxfp8", block_size=block_size)
     if low_precision_mode == "w4a8":
         return LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8", block_size=block_size)
@@ -190,6 +192,7 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
         owner: _QuantizedExpertsMixin,
         *,
         prefix: str,
+        context: Mapping[str, Any],
         tile_shapes: tuple[tuple[int, ...], tuple[int, ...]],
         block_size: int,
         **_: Any,
@@ -207,7 +210,8 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
             validate_npu_swiglu_runtime(clamp_limit=owner.clamp_limit)
         except RuntimeError as exc:
             raise RuntimeError(f"{prefix}: {exc}") from exc
-        owner._quantizer = MXFP8Quantizer()  # pylint: disable=protected-access
+        scheme = _scheme_for_mode("w8a8", context)
+        owner.quantizer = MXFP8Quantizer(enable_2d_quantization=scheme.enable_2d_quantization)
 
     def execute(
         self,

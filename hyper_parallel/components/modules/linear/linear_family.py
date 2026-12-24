@@ -108,7 +108,7 @@ def replace_mxfp8_linear(
         module=module,
         module_fqn=module_fqn,
         context=context,
-        scheme=_MXFP8_DENSE_SCHEME,
+        scheme=context.get("low_precision", _MXFP8_DENSE_SCHEME),
     )
 
 
