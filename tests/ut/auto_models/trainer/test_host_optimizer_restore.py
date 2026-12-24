@@ -16,6 +16,7 @@
 
 import unittest
 from copy import deepcopy
+from unittest.mock import Mock
 
 import torch
 
@@ -25,6 +26,16 @@ from hyper_parallel.components.modules.engram.host_optimizer import HostSparseOp
 
 class TestHostOptimizerRestore(unittest.TestCase):
     """Keep lazy optimizer initialization out of persisted Host state."""
+
+    def test_step_skips_debug_statistics_at_info(self) -> None:
+        """Sparse updates still run without touching debug-only weight statistics."""
+        table = Mock()
+        coordinator = HostSparseOptimizerCoordinator(Mock(optimizers_dict={}), None, {"layer": table})
+        coordinator.state = "PREPARED"
+        with self.assertNoLogs("hyper_parallel.components.modules.engram.host_optimizer", "INFO"):
+            coordinator.step()
+        table.install_grad.assert_called_once()
+        table.weight.numel.assert_not_called()
 
     def test_restored_parameter_groups_follow_dense_and_sparse_optimizers(self):
         """Refresh group references replaced by native optimizer load_state_dict."""

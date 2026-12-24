@@ -89,6 +89,7 @@ class TestOfflineBuild(unittest.TestCase):
         offline = create_offline_distributed_setup(config)
         with mock.patch.object(runtime_distributed.dist, "is_initialized", return_value=True), \
                 mock.patch.object(runtime_distributed.dist, "get_world_size", return_value=1), \
+                mock.patch.object(runtime_distributed.dist, "get_backend", return_value="gloo"), \
                 mock.patch.object(runtime_distributed, "get_device_type", return_value="cpu"), \
                 mock.patch.object(runtime_distributed.MeshContext, "build_meshs"), \
                 mock.patch.object(runtime_distributed, "_populate_mesh_ranks"):

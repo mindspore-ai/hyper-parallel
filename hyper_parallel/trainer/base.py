@@ -32,7 +32,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -101,7 +100,7 @@ from hyper_parallel.components.optim.quantized_parameters import prepare_quantiz
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
-from hyper_parallel.trainer.runtime.logging import enable_third_party_logging
+from hyper_parallel.trainer.runtime.logging import enable_third_party_logging, finish_config_logging
 from hyper_parallel.trainer.runtime.memory import empty_cache, print_device_mem_info
 from hyper_parallel.trainer.runtime.memory_profiler import memory_profiler
 from hyper_parallel.trainer.runtime.random import enable_high_precision_for_bf16, set_seed
@@ -373,7 +372,7 @@ class BaseTrainer(Stateful, ABC):
     def _setup(self):
         """Initialize logging, distributed state, and the local device."""
         # log args
-        setup_logging()
+        setup_logging(getattr(self.config.training, "log_dir", None), self.config.checkpoint.checkpoint_dir)
         timers = configure_timers(self.config.monitor.enabled)
         self.monitor = MonitorSession(self)
 
@@ -395,8 +394,8 @@ class BaseTrainer(Stateful, ABC):
         if self.config.training.seed is None:
             self.config.training.seed = self.default_seed
 
-        if self.global_rank == 0:
-            logger.info(
+        if self.global_rank == 0 and logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
                 "Trainer config:\n%s",
                 json.dumps(self.config.to_dict(), indent=2),
             )
@@ -406,7 +405,7 @@ class BaseTrainer(Stateful, ABC):
         get_torch_device().set_device(device_str)
         self.device = torch.device(device_str)
 
-        logger.info("Process rank: %s, world size: %s", self.global_rank, self.world_size)
+        logger.info("Global rank=%s, local rank=%s", self.global_rank, self.local_rank)
 
         # Register distributed_setup; the Trainer-side desugar fills its
         # normalized plan_overrides/module_replacements (05 §15.2.6) so the
@@ -428,8 +427,7 @@ class BaseTrainer(Stateful, ABC):
         enable_high_precision_for_bf16()
 
         # Enable third party logging
-        if self.local_rank == 0:
-            enable_third_party_logging()
+        enable_third_party_logging(verbose=self.local_rank == 0)
 
         # Save arguments
         if self.global_rank == 0:
@@ -878,6 +876,7 @@ class BaseTrainer(Stateful, ABC):
 
     def _init_callbacks(self):
         """Initialize callbacks."""
+        finish_config_logging()
         dp_cp_mesh = self.mesh.dp_cp_mesh
         self.moe_monitor = MoEMonitorCallback(
             self.model,
@@ -997,7 +996,7 @@ class BaseTrainer(Stateful, ABC):
             callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
 
     def _print_step_one_op_backends(self) -> None:
-        """Print the first step's operator backends to stderr on global rank zero."""
+        """Log the first step's operator backends at INFO on global rank zero."""
         local_usage = ops.used_backends()
         world_size = get_world_size_safe()
         reports = [local_usage]
@@ -1015,8 +1014,7 @@ class BaseTrainer(Stateful, ABC):
                     "  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
                     for row in rows
                 )
-                # Use the config log stream so torchrun applies the same worker prefix.
-                print(f"Fused operator backends used in training step 1\n\n{table}", file=sys.stderr, flush=True)
+                logger.info("Fused operator backends used in training step 1\n\n%s", table)
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Preprocess micro batches before forward pass.

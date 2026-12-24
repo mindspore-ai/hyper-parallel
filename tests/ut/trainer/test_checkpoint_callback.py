@@ -32,7 +32,6 @@ import yaml
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.trainer.config.resolver import ConfigResolutionError, resolve_component
-from hyper_parallel.trainer.runtime.timers import Timers
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
     FP32_MAIN_PARAM_STATE_KEY,
     MIXED_PRECISION_OPTIMIZER_STATE_KEY,
@@ -1059,14 +1058,13 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
 
     @patch("hyper_parallel.trainer.callbacks.checkpoint_callback.build_checkpointer")
     def test_async_save_timing_does_not_add_a_wait(self, build_checkpointer: MagicMock) -> None:
-        """Async DCP logs one host interval without waiting for persistence just to time it."""
+        """Async submission must not report success or add a wait for persistence."""
         config = CheckpointingConfig(is_async=True, save_optimizer=False, save_train_state=False)
         callback = CheckpointerCallback(self._build_trainer(config))
-        with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
-                self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+        with self.assertLogs(_CALLBACK_MODULE) as logs:
             callback._save_checkpoint(TrainerState(global_step=1))  # pylint: disable=protected-access
         self.assertEqual(len(logs.output), 1)
-        self.assertIn("phase=checkpoint_save", logs.output[0])
+        self.assertIn("Saving checkpoint | Step 1 | DCP | Async", logs.output[0])
         build_checkpointer.return_value.maybe_wait_for_async_save.assert_not_called()
         self.assertTrue(build_checkpointer.return_value.save.call_args.kwargs["save_async"])
 
@@ -1092,12 +1090,13 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
             trainer = self._build_trainer(config)
             callback = CheckpointerCallback(trainer)
             state = TrainerState(global_step=1)
-            with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
-                    self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+            with self.assertLogs(_CALLBACK_MODULE) as logs:
                 callback.on_step_end(state)
                 callback.on_train_end(state)
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("phase=checkpoint_save", logs.output[0])
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn("Saving checkpoint | Step", logs.output[0])
+            self.assertIn("Checkpoint saved in", logs.output[1])
+            self.assertIn(checkpoint_dir, logs.output[1])
 
             step_dir = os.path.join(checkpoint_dir, "global_step_1")
             dcp.save.assert_called_once()
@@ -1126,11 +1125,12 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
             )
             trainer = self._build_trainer(config)
             callback = CheckpointerCallback(trainer)
-            with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
-                    self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+            with self.assertLogs(_CALLBACK_MODULE) as logs:
                 callback.on_train_end(TrainerState(global_step=7))
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("phase=checkpoint_save", logs.output[0])
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn("Saving checkpoint | Step", logs.output[0])
+            self.assertIn("Checkpoint saved in", logs.output[1])
+            self.assertIn(checkpoint_dir, logs.output[1])
 
             dcp.save.assert_not_called()
             checkpoint_manager.return_value.save_pretrained.assert_called_once_with(

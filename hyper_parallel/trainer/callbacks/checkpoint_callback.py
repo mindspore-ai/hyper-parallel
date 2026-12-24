@@ -172,6 +172,7 @@ class CheckpointerCallback(Callback):
             use_gloo=ckpt_cfg.use_gloo,
             enable_consistency_check=ckpt_cfg.dcp_consistency_check,
             partial_load_mode=ckpt_cfg.partial_load_mode,
+            log_save_progress=False,
         )
         self._hf_checkpoint_manager = (
             CheckpointManager(trainer.model, getattr(trainer, "graph_compiler", None))
@@ -284,11 +285,11 @@ class CheckpointerCallback(Callback):
             save_dir = os.path.join(
                 self._checkpoint_dir, f"{STEP_PREFIX}{state.global_step}"
             )
-            timers = get_timers()
-            timers("checkpoint_save").start()
+            started = time.perf_counter()
+            logger.info("Saving checkpoint | Step %s | HF | Sync", state.global_step)
             self._save_hf_checkpoint(save_dir, state.global_step)
             self._rotate_checkpoints()
-            timers("checkpoint_save").stop()
+            self._log_saved(os.path.join(save_dir, _HF_CHECKPOINT_DIR), started)
 
     def cleanup_state(self) -> None:
         """Reset save bookkeeping and abort local persistence before device restart."""
@@ -421,8 +422,7 @@ class CheckpointerCallback(Callback):
         """
         if self._pending_optimizer_restore is not None:
             raise RuntimeError("Cannot save before deferred graph optimizer restore completes")
-        timers = get_timers()
-        timers("checkpoint_save").start()
+        started = time.perf_counter()
         if (
                 self._save_total_limit is not None
                 and self._save_total_limit > 0
@@ -439,15 +439,10 @@ class CheckpointerCallback(Callback):
         save_async = self._is_async and not force_sync
 
         logger.info(
-            "Saving checkpoint: global_step=%s, epoch=%s, dir=%s, is_async=%s, "
-            "extra_state_per_rank=%s, optimizer=%s, train_state=%s",
-            state.global_step,
-            state.epoch,
-            save_dir,
-            save_async,
-            self._save_extra_state_per_rank,
-            self._save_optimizer,
-            self._save_train_state,
+            "Saving checkpoint | Step %s | %s | %s | Optimizer: %s | Train state: %s",
+            state.global_step, "DCP + HF" if self._save_hf_weights else "DCP",
+            "Async" if save_async else "Sync", "Yes" if self._save_optimizer else "No",
+            "Yes" if self._save_train_state else "No",
         )
 
         checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
@@ -485,7 +480,12 @@ class CheckpointerCallback(Callback):
         # save() has finished snapshotting even when disk persistence is async.
         del checkpoint_state
         self._finalize_checkpoint_save(save_dir, state.global_step, save_async, optimizers)
-        timers("checkpoint_save").stop()
+        if not save_async or self._save_hf_weights:
+            self._log_saved(save_dir, started)
+
+    @staticmethod
+    def _log_saved(path: str, started: float) -> None:
+        logger.info("Checkpoint saved in %.2f ms | Path: %s", (time.perf_counter() - started) * 1000, path)
 
     def _finalize_checkpoint_save(
         self, save_dir: str, global_step: int, save_async: bool, optimizers: List[Any],
@@ -508,7 +508,7 @@ class CheckpointerCallback(Callback):
             raise RuntimeError("Hugging Face checkpoint manager is not initialized")
 
         hf_dir = os.path.join(save_dir, _HF_CHECKPOINT_DIR)
-        logger.info(
+        logger.debug(
             "Saving Hugging Face weights: global_step=%s, dir=%s",
             global_step,
             hf_dir,
@@ -522,7 +522,7 @@ class CheckpointerCallback(Callback):
 
         self._last_hf_saved_step = global_step
         if write_assets:
-            logger.info(
+            logger.debug(
                 "Hugging Face checkpoint saved successfully: global_step=%s, dir=%s",
                 global_step,
                 hf_dir,
@@ -842,8 +842,8 @@ class CheckpointerCallback(Callback):
             return
 
         logger.info(
-            "Loading checkpoint from %s: configured restore_optimizer=%s",
-            restore_path, self._restore_optimizer,
+            "Loading checkpoint | Path: %s | Optimizer: %s",
+            restore_path, "Yes" if self._restore_optimizer else "No",
         )
         defer_optimizer = self._restore_optimizer and self._uses_graph_parameter_views()
         checkpoint_state, optimizers = self._build_restore_skeleton(
@@ -888,7 +888,7 @@ class CheckpointerCallback(Callback):
         start_epoch, start_step = self._resume_position()
         message = ("Model and training state loaded; optimizer restore pending graph compilation"
                    if self._pending_optimizer_restore else "Checkpoint loaded successfully")
-        message += ": path=%s, global_step=%s, start_epoch=%s, start_step=%s"
+        message += " | Path: %s | Step %s | Start epoch %s | Start step %s"
         logger.info(
             message,
             restore_path,

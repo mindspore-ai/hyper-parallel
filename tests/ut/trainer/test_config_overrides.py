@@ -221,8 +221,9 @@ class TestConfigOverrides(unittest.TestCase):
                 self.assertEqual(config.monitor.local_grad_norm, expected)
                 self.assertEqual(config.monitor.report_rank, 3)
         self.assertIsNone(self._parse().monitor.report_rank)
+        self.assertEqual(self._parse("--monitor.report_to=[jsonl]").monitor.report_to, ["jsonl"])
         with self.assertRaisesRegex(ValueError, "monitor.report_to"):
-            self._parse("--monitor.report_to=[jsonl]")
+            self._parse("--monitor.report_to=[unknown]")
         for value in ("[]", "123", "['[']"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "local_grad_norm"):
                 self._parse(f"--monitor.local_grad_norm={value}")

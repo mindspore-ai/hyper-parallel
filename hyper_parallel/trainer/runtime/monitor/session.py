@@ -14,8 +14,8 @@
 # ============================================================================
 """Trainer-owned recorder lifecycle; device work stays on the training thread."""
 
-import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -51,11 +51,11 @@ class MonitorSession:
         self.report_rank = self.config.report_rank if self.config.report_rank is not None else self.world_size - 1
         self.dataset = DatasetStatsRecorder(self.config.datasets)
         self.step = 0
-        self.micro_step = 0
         self.in_step = False
         self.forward_active = False
         self.events = []
         self.unavailable_reasons = set()
+        self.missing_flops = None
         self.expert_recorder = ExpertLoadRecorder()
         self.names = {}
         self.parameter_names = {}
@@ -65,7 +65,7 @@ class MonitorSession:
         self.gradient_generation = 0
         self.losses = {}
         self.ns_calls = 0
-        self.console_metrics = {}
+        self.diagnostics = {}
         self.compiled_model = False
         self.closed = False
 
@@ -165,7 +165,7 @@ class MonitorSession:
         if (metric, reason) not in self.unavailable_reasons:
             self.unavailable_reasons.add((metric, reason))
             self._emit("unavailable", metric=metric, reason=reason)
-            if not self.in_step and "console" in self.config.report_to:
+            if "console" in self.config.report_to:
                 logger.warning("monitor: rank=%s unavailable/%s=%s", self.rank, metric, reason)
 
     def _emit(self, event: str, **fields: Any) -> None:
@@ -173,7 +173,8 @@ class MonitorSession:
         if not self.enabled or self.closed:
             return
         record = {"event": event, "step": self.step, **fields}
-        self._collect_console_metrics(record)
+        if "jsonl" in self.config.report_to:
+            self._collect_diagnostics(record)
         if self.writer is None:
             # Delay remote initialization until checkpoint restoration chooses the run ID.
             if len(self.events) < 256:
@@ -181,56 +182,48 @@ class MonitorSession:
             return
         self.writer.emit(record)
 
-    def _collect_console_metrics(self, record: dict) -> None:
-        """Merge record fields into one rank-local step log."""
+    def _add_metrics(self, metrics: dict) -> None:
+        for key, value in metrics.items():
+            group, _, name = key.partition("/")
+            self.diagnostics.setdefault(group, {})[name] = value
+
+    def _collect_diagnostics(self, record: dict) -> None:
+        """Group host summaries by domain for the rank-local JSON record."""
         event = record["event"]
-        metrics = self.console_metrics
-        suffix = f"/call_{record['call']}" if event == "ns_norm" else ""
-        if event not in ("train_step", "local_grad_norm"):
-            metrics.update({key + suffix: value for key, value in record.get("metrics", {}).items()})
         if event == "datasets":
-            metrics.update({f"data/{key if key != 'packing_failures' else 'packing_failure_count'}": value
-                            for key, value in record["counts"].items()})
-            metrics.update({f"data/{key}": value for key, value in record.items()
-                            if key not in ("event", "step", "scope", "counts")})
+            data = self.diagnostics.setdefault("data", {})
+            data.update({key if key != "packing_failures" else "packing_failure_count": value
+                         for key, value in record["counts"].items()})
+            data.update({key: value for key, value in record.items()
+                         if key not in ("event", "step", "scope", "counts")})
         elif event == "ns_norm":
-            metrics[f"optimizer/ns_norm_values{suffix}"] = record["values"]
-            metrics[f"optimizer/ns_norm_matrix_owners{suffix}"] = record["matrix_owners"]
-        elif event == "local_micro_loss":
-            key = f"training/local_micro_loss/{record['name']}/micro_{record['micro_step']}"
-            metrics[key], metrics[key + "/tokens"] = record["values"]
+            optimizer = self.diagnostics.setdefault("optimizer", {})
+            for key, value in record.get("metrics", {}).items():
+                optimizer.setdefault(key.partition("/")[2], []).append(value)
+            optimizer.setdefault("ns_norm_values", []).append(record["values"])
+            optimizer.setdefault("ns_norm_matrix_owners", []).append(record["matrix_owners"])
         elif event == "local_grad_norm":
-            metrics.setdefault("training/local_grad_norm", {})[record["parameter"]] = {
-                "mean": float(f"{record['values'][0]:.6g}"),
-                "max": float(f"{record['values'][1]:.6g}"),
-                "micro_batches": record["micro_batches"],
-            }
-        elif event in ("expert_load", "expert_load_local") and record.keys() & {"counts", "values"}:
-            prefix = "moe/local_distribution" if event == "expert_load_local" else "moe/distribution"
-            metrics[f"{prefix}/{record['module']}"] = record.get("counts", record.get("values"))
+            gradients = self.diagnostics.setdefault("training", {}).setdefault("local_grad_norm", {})
+            gradients[record["parameter"]] = dict(zip(("mean", "max"), record["values"]))
+        elif event in ("expert_load", "expert_load_local"):
+            moe = self.diagnostics.setdefault("moe", {})
+            if event == "expert_load":
+                moe.setdefault("layers", {})[record["module"]] = record["summary"]
+            if "counts" in record or "values" in record:
+                key = "local_distribution" if event == "expert_load_local" else "expert_distribution"
+                moe.setdefault(key, {})[record["module"]] = record.get("counts", record.get("values"))
         elif event == "flops_coverage":
-            metrics["performance/flops_complete"] = record["complete"]
+            perf = self.diagnostics.setdefault("performance", {})
+            perf["flops_complete"] = record["complete"]
             if record["complete"]:
-                metrics["performance/flops_blocks"] = record["blocks"]
+                perf["flops_blocks"] = record["blocks"]
             else:
-                metrics["performance/flops_missing_blocks"] = record["missing_blocks"]
+                perf["flops_missing_blocks"] = record["missing_blocks"]
         elif event == "unavailable":
             module = f"/{record['module']}" if "module" in record else ""
-            metrics[f"unavailable/{record['metric']}{module}"] = record["reason"]
-
-    def _print_step_metrics(self, step: int) -> None:
-        """Print and clear the completed step summary."""
-        if "console" not in self.config.report_to:
-            self.console_metrics.clear()
-            return
-        fields = [f"step={step}", f"rank={self.rank}"]
-        for key, value in sorted(self.console_metrics.items()):
-            formatted = f"{value:.6g}" if isinstance(value, (int, float)) else json.dumps(value, ensure_ascii=False)
-            fields.append(f"{key}={formatted}")
-        if not self.console_metrics:
-            fields.append("status=no_collected_metrics")
-        logger.info("training metrics: %s", " ".join(fields).replace("\n", "\\n").replace("\r", "\\r"))
-        self.console_metrics.clear()
+            self.diagnostics.setdefault("unavailable", {})[record["metric"] + module] = record["reason"]
+        elif event != "train_step":
+            self._add_metrics(record.get("metrics", {}))
 
     def start_output(self) -> None:
         """Initialize optional SDK outputs after checkpoint identity restoration."""
@@ -254,13 +247,13 @@ class MonitorSession:
         """Reset step-local summaries before any forward or backward execution."""
         if not self.enabled:
             return
-        self.step, self.micro_step, self.ns_calls = step, 0, 0
+        self.step, self.ns_calls = step, 0
         self.ns_tensor_names.clear()
         self.in_step = True
         self.forward_active = False
         self.pending.clear()
         self.gradient_norms.clear()
-        self.console_metrics.clear()
+        self.diagnostics.clear()
         self.dataset.reset()
         self.expert_recorder.begin_step(self.sampled(self.config.moe) and not self.compiled_model)
         self.losses.clear()
@@ -317,7 +310,7 @@ class MonitorSession:
             self.dataset.record(batch)
 
     def record_loss(self, losses: Any, token_counts: dict) -> None:
-        """Sample raw pre-reduction micro means plus token-weighted step sums."""
+        """Accumulate token-weighted pre-reduction loss for this optimizer step."""
         if not self.sampled(self.config.local_loss):
             return
         mapping = losses if isinstance(losses, dict) else {"foundation_loss": losses}
@@ -330,14 +323,11 @@ class MonitorSession:
                 continue
             count = torch.as_tensor(count, device=value.device).detach().float().reshape(())
             raw = value.detach().float().reshape(())
-            summary = torch.stack((raw, count))
-            self._submit("local_micro_loss", summary, {"name": name, "micro_step": self.micro_step})
             weighted = torch.stack((torch.where(count > 0, raw * count, torch.zeros_like(raw)), count))
             if name in self.losses:
                 self.losses[name].add_(weighted)
             else:
                 self.losses[name] = weighted
-        self.micro_step += 1
 
     def _submit(self, kind: str, tensor: torch.Tensor, metadata: dict) -> None:
         """Retain only owned device summaries until the step-end callback."""
@@ -382,6 +372,9 @@ class MonitorSession:
                 "accepted_assignments": total, "attempted_assignments": attempted,
                 "dropped_assignments": attempted - total,
             }
+            if attempted > total:
+                logger.warning("MoE routing dropped %g of %g assignments | Step %s | Rank %s | Module %s",
+                               attempted - total, attempted, event["step"], self.rank, name)
             if total:
                 violations.append(maximum * len(counts) / total - 1)
             metrics = {f"moe/{name}/{key}": value for key, value in summary.items() if value is not None}
@@ -401,10 +394,12 @@ class MonitorSession:
         if event["event"] == "local_grad_norm":
             event["values"] = values
             prefix = f"training/local_grad_norm/{event['parameter']}"
-            event["metrics"] = {prefix + "/micro_mean": values[0], prefix + "/micro_max": values[1]}
+            event["metrics"] = {prefix + "/mean": values[0], prefix + "/max": values[1]}
         elif event["event"] == "ns_norm":
             event["values"] = values
             if values:
+                if not all(math.isfinite(value) for value in values):
+                    logger.warning("Non-finite Muon NS norm | Step %s | Rank %s", self.step, self.rank)
                 event["metrics"] = {
                     "optimizer/ns_norm_mean": sum(values) / len(values),
                     "optimizer/ns_norm_max": max(values),
@@ -440,12 +435,16 @@ class MonitorSession:
         for name, values in sorted(self.losses.items()):
             self._submit("local_step_loss", values, {"name": name})
         if self.sampled(self.config.datasets):
-            self._emit("datasets", scope="rank_source_before_cp", **self.dataset.snapshot())
+            snapshot = self.dataset.snapshot()
+            if snapshot.get("packing_failures"):
+                logger.warning("Packing boundary check failed | Step %s | Rank %s | Reasons: %s",
+                               self.step, self.rank, ", ".join(sorted(set(snapshot["packing_failures"]))))
+            self._emit("datasets", scope="rank_source_before_cp", **snapshot)
         for name, norms in sorted(self.gradient_norms.items()):
             values = torch.stack(norms)
             self._submit("local_grad_norm", torch.stack((values.mean(), values.max())), {
                 "parameter": name, "scope": "rank", "stage": "pre_reduce",
-                "aggregation": "micro_batch_norm_mean_max", "micro_batches": len(norms),
+                "aggregation": "step_norm_mean_max",
             })
         if self.sampled(bool(self.config.local_grad_norm)) and not self.gradient_norms:
             self.unavailable("local_grad_norm", "no pre-reduction parameter gradient observed on this rank")
@@ -459,15 +458,29 @@ class MonitorSession:
     def record_flops(self, work: dict[str, float], missing: tuple[str, ...]) -> None:
         """Record the environment meter's block coverage without recalculating FLOPs."""
         if not work:
+            if self.missing_flops != missing:
+                logger.warning("Incomplete FLOPs coverage | Step %s | Rank %s | Missing: %s",
+                               self.step, self.rank, ", ".join(missing) or "no supported blocks")
+                self.missing_flops = missing
             self._emit("flops_coverage", missing_blocks=list(missing), complete=False)
         else:
+            self.missing_flops = None
             self._emit("flops_coverage", complete=True, blocks=work)
 
     def log_step(self, state: Any, metrics: dict) -> None:
         """Log each rank's local diagnostics; only the selected rank reports step metrics."""
         if self.rank == self.report_rank:
             self._emit("train_step", step=state.global_step, epoch=state.epoch, metrics=metrics)
-        self._print_step_metrics(state.global_step)
+        self.write_diagnostics(state, metrics)
+
+    def write_diagnostics(self, state: Any, metrics: dict) -> None:
+        """Persist step details independently of the SDK reporting rank."""
+        if "jsonl" not in self.config.report_to:
+            return
+        self.start_output()
+        self._add_metrics(metrics)
+        self.writer.write_step(state.global_step, state.epoch, self.diagnostics)
+        self.diagnostics.clear()
 
     def state_dict(self) -> dict:
         """Persist run identity alongside cumulative meter state."""
@@ -497,6 +510,6 @@ class MonitorSession:
         self.gradient_hooks.clear()
         self.gradient_norms.clear()
         self.pending.clear()
-        self.console_metrics.clear()
+        self.diagnostics.clear()
         self.writer.close()
         self.closed = True

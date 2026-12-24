@@ -58,7 +58,7 @@ class TestLoggingCallback(unittest.TestCase):
                 state = TrainerState(global_step=2)
                 with patch("hyper_parallel.trainer.callbacks.logging_callback.logger.info") as log:
                     callback.on_step_end(state, loss=2.5, loss_dict={"router_aux_loss": 2.0}, grad_norm=1.0)
-                self.assertIn(f"training/router_aux_loss={global_value:g}", log.call_args.args[1])
+                self.assertIn(f"Aux Loss {global_value:g}", log.call_args.args[1])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_meterless_fallback_preserves_supplied_step_value(self) -> None:
@@ -73,7 +73,7 @@ class TestLoggingCallback(unittest.TestCase):
         with patch("hyper_parallel.trainer.callbacks.logging_callback.logger.info") as log:
             callback.on_step_end(state, loss=2.5, loss_dict={"router_aux_loss": 4.0}, grad_norm=1.0)
         message = log.call_args.args[1]
-        self.assertIn("training/router_aux_loss=4", message.split(), f"expected supplied AUX=4, got={message}")
+        self.assertIn("Aux Loss 4", message, f"expected supplied AUX=4, got={message}")
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_callback_import_does_not_load_model_runtime(self) -> None:
@@ -124,18 +124,18 @@ class TestLoggingCallback(unittest.TestCase):
             callback.on_step_end(state, loss=2.5, loss_dict={}, grad_norm=1.0)
         log.assert_called_once()
         message = log.call_args.args[1]
-        self.assertIn("training/router_aux_loss=1.25", message)
-        self.assertIn("training/total_loss=2.5", message)
+        self.assertIn("Aux Loss 1.25", message)
+        self.assertIn("Loss 2.50000", message)
         self.assertEqual(trainer.step_env_metrics, {"training/total_loss": 2.5})
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_skipped_logs_do_not_read_aux_device_scalars(self) -> None:
         """
         Feature: Auxiliary-loss logging.
-        Description: Disabled logs, nonzero ranks and intermediate steps must not read auxiliary scalars.
+        Description: Disabled logs and intermediate steps must not read auxiliary scalars.
         Expectation: The aux property is never evaluated and no message is emitted.
         """
-        for cadence, rank, step in ((0, 0, 2), (2, 1, 2), (2, 0, 1)):
+        for cadence, rank, step in ((0, 0, 2), (2, 1, 1), (2, 0, 1)):
             with self.subTest(cadence=cadence, rank=rank, step=step):
                 monitor = Mock()
                 trainer = self._trainer(monitor, logging_steps=cadence, rank=rank)
@@ -162,9 +162,9 @@ class TestLoggingCallback(unittest.TestCase):
                     callback.on_step_end(TrainerState(global_step=2), loss=2.5, loss_dict={}, grad_norm=1.0)
                 message = log.call_args.args[1]
                 if monitor is not None and monitor.last_mean_aux_loss is not None:
-                    self.assertIn("training/router_aux_loss=0", message)
+                    self.assertIn("Aux Loss 0", message)
                 else:
-                    self.assertNotIn("training/router_aux_loss", message)
+                    self.assertNotIn("Aux Loss", message)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_aux_log_uses_single_monitor_writer(self) -> None:
@@ -186,9 +186,42 @@ class TestLoggingCallback(unittest.TestCase):
         self.assertEqual(trainer.monitor.log_step.call_args.args[1]["training/router_aux_loss"], 1.25)
         log.assert_not_called()
 
-    def test_pipeline_loss_is_logged_only_by_selected_rank(self) -> None:
-        """Last-rank loss is logged by default; an explicit single rank overrides the owner."""
-        for configured, expected in ((None, 7), (0, 0)):
+    def test_empty_stage_still_logs_progress(self) -> None:
+        """Missing values remain distinguishable from a measured zero."""
+        trainer = self._trainer(rank=1)
+        trainer.step_env_metrics = {}
+        with self.assertLogs("hyper_parallel.trainer.callbacks.logging_callback") as logs:
+            LoggingCallback(trainer).on_step_end(TrainerState(global_step=2), None, {}, None)
+        self.assertIn("Rank 1", logs.output[0])
+        self.assertIn("Loss None", logs.output[0])
+
+    def test_step_units_and_logical_model_summary(self) -> None:
+        """Use actual input geometry once and distinguish valid tokens from inputs and allocator peaks."""
+        trainer = self._trainer(logging_steps=1)
+        trainer.world_size = 4
+        trainer.model = torch.nn.Sequential(torch.nn.Linear(512, 2048, bias=False))
+        trainer.model[0].monitor_expert_count = 8
+        trainer.model_config = SimpleNamespace(num_experts_per_tok=2)
+        trainer.step_env_metrics.update({
+            "performance/step_time": 0.4, "performance/tflops_per_device": 0.012,
+            "data/step_tokens": 414, "data/step_input_tokens": 512,
+            "memory/device_max_allocated_gb": 0.0625, "memory/device_max_reserved_gb": 0.125,
+        })
+        callback = LoggingCallback(trainer)
+        with self.assertLogs("hyper_parallel.trainer.callbacks.logging_callback") as logs:
+            callback.on_step_end(TrainerState(global_step=1), 2.5, {}, None)
+            trainer.step_env_metrics["performance/tflops_per_device"] = 186.35
+            callback.on_step_end(TrainerState(global_step=2), 2.5, {}, None)
+        summary, first, second = logs.output
+        for field in ("Model computation summary", "1.05 M", "262.14 K", "19.20 GFLOPs", "4.80 GFLOPs"):
+            self.assertIn(field, summary)
+        self.assertIn("Step Tokens 414 | Input Tokens 512", first)
+        self.assertIn("12.00 GFLOPS/device | Peak Allocated 0.06 GiB | Peak Reserved 0.12 GiB", first)
+        self.assertIn("186.35 TFLOPS/device", second)
+
+    def test_pipeline_loss_is_logged_on_every_rank(self) -> None:
+        """Every rank forwards complete metrics for local diagnostics."""
+        for configured in (None, 0):
             for rank in (0, 7):
                 with self.subTest(configured=configured, rank=rank):
                     trainer = self._trainer(rank=rank, logging_steps=1)
@@ -200,10 +233,11 @@ class TestLoggingCallback(unittest.TestCase):
                     callback = LoggingCallback(trainer)
                     with patch("hyper_parallel.trainer.callbacks.logging_callback.logger.info") as log:
                         callback.on_step_end(TrainerState(global_step=1), loss=2.5, loss_dict={}, grad_norm=1.0)
-                    self.assertEqual(log.call_count, int(rank == expected))
+                    log.assert_called_once()
+                    self.assertIn(f"Rank {rank}", log.call_args.args[1])
                     trainer.monitor.log_step.assert_called_once()
                     metrics = trainer.monitor.log_step.call_args.args[1]
-                    self.assertEqual(metrics, {"training/total_loss": 2.5} if rank == expected else {})
+                    self.assertEqual(metrics, {"training/total_loss": 2.5})
 
     def test_progress_and_metrics_share_one_console_line(self) -> None:
         """Feature: Combined progress and logging.
@@ -232,14 +266,14 @@ class TestLoggingCallback(unittest.TestCase):
                     callback.on_step_end(state, loss=2.5, loss_dict={}, grad_norm=1.0)
                     callback.on_step_end(state, loss=2.5, loss_dict={}, grad_norm=1.0)
                 if console:
-                    self.assertEqual(len(captured.records), 2 if active else 1)
+                    self.assertEqual(len(captured.records), 1)
                     line = captured.records[0].getMessage()
                     self.assertNotIn("\n", line)
                     self.assertNotIn("\r", line)
                     self.assertIn("Training:  15%|", line)
-                    self.assertIn("3/20 [ETA ?] | step=3 epoch=0", line)
-                    self.assertEqual(line.count("training/total_loss=2.5"), 1)
-                    self.assertNotIn("loss=", line.split(" | step=", 1)[0])
+                    self.assertIn("3/20 [ETA ?] | Rank 0 | Epoch 0", line)
+                    self.assertEqual(line.count("Loss 2.50000"), 1)
+                    self.assertNotIn("training/", line)
                 trainer.monitor.close()
                 if active:
                     steps = [record for record in records if record["event"] == "train_step"]
@@ -283,4 +317,4 @@ class TestLoggingCallback(unittest.TestCase):
         ):
             callback.on_step_end(TrainerState(global_step=2), loss=2.5, loss_dict={}, grad_norm=1.0)
         log.assert_called_once()
-        self.assertTrue(log.call_args.args[1].startswith("step=2 epoch=0 "))
+        self.assertTrue(log.call_args.args[1].startswith("Training: Step 2 | Rank 0 | Epoch 0 "))

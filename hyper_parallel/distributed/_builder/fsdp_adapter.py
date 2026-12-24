@@ -711,8 +711,36 @@ class FSDP2Manager:
         hsdp_module.set_gradient_scaling_factor(1.0 / source_gradient_domain_size)
         return True
 
-    def _configure_prefetch(self, hsdp_modules: list[HSDPModule]) -> None:
+    def _log_prefetch_plan(self, units: list[_WrapModuleInfo]) -> None:
+        """Report scheduler targets in configured order, excluding the unlinked root."""
+        if not logger.isEnabledFor(logging.INFO):
+            return
+        indices = {id(unit.module): index for index, unit in enumerate(units)}
+
+        def targets(modules: Sequence[ModuleClass]) -> str:
+            return str([indices[id(module)] for module in modules]) if modules else "-"
+
+        rows = [("ID", "Module", "Forward Prefetch", "Backward Prefetch")]
+        for index, unit in enumerate(units):
+            scheduler = unit.module.hsdp_scheduler
+            rows.append((str(index), unit.fqn, targets(scheduler.forward_prefetch_cells),
+                         targets(scheduler.backward_prefetch_cells)))
+        widths = [max(map(len, column)) for column in zip(*rows)]
+        lines = ["  " + "  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
+                 for row in rows]
+        border = "=" * (sum(widths) + 2 * len(widths))
+        divider = "-" * len(border)
+        logger.info("FSDP Prefetch Plan\n%s", "\n".join([
+            border,
+            f"  Forward Prefetch Depth  : {self.config.forward_prefetch_depth or 'Disabled'}",
+            f"  Backward Prefetch Depth : {self.config.backward_prefetch_depth or 'Disabled'}",
+            f"  FSDP Units              : {len(units)}",
+            divider, lines[0], divider, *lines[1:], border,
+        ]))
+
+    def _configure_prefetch(self, units: list[_WrapModuleInfo]) -> None:
         """Configure forward and backward prefetch targets by list depth."""
+        hsdp_modules = [unit.module for unit in units]
         for module_index, hsdp_module in enumerate(hsdp_modules):
             forward_end = module_index + self.config.forward_prefetch_depth + 1
             hsdp_module.set_modules_to_forward_prefetch(
@@ -725,6 +753,7 @@ class FSDP2Manager:
             hsdp_module.set_modules_to_backward_prefetch(
                 list(reversed(hsdp_modules[backward_start:module_index]))
             )
+        self._log_prefetch_plan(units)
 
     def _order_wrap_modules(
         self,
@@ -929,9 +958,7 @@ class FSDP2Manager:
         )
         self._log_gradient_scaling(gradient_scaled_units)
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
-        self._configure_prefetch(
-            [wrap_module.module for wrap_module in ordered_wrap_modules]
-        )
+        self._configure_prefetch(ordered_wrap_modules)
         logger.info(
             "Applied FSDP2 to %d child units and the root module",
             len(wrap_modules),

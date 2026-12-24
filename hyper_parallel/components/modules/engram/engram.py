@@ -193,7 +193,7 @@ class EngramModule(nn.Module):
         owner_rows = partition.rows_per_owner
         storage_rows = (owner_rows + storage_shards - 1) // storage_shards
         upper_bytes = storage_rows * self.embed.weight.shape[1] * self.embed.weight.dtype.itemsize
-        logger.info(
+        logger.debug(
             "Engram layer=%d logical_rows=%d physical_rows=%d owner_rows=%d VP=%d VDP_shard=%d "
             "VDP_replicate=%d backend=%s max_parameter_bytes_per_rank=%d",
             self.layer_id, self.logical_num_embeddings, self.padded_num_embeddings,
