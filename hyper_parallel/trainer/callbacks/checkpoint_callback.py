@@ -40,7 +40,6 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     MixedPrecisionOptimizer,
 )
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
-from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.data.batching.elastic_online import online_state
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
@@ -84,20 +83,6 @@ def _unwrap_single(values: List[Any]) -> Any:
     if len(values) == 1:
         return values[0]
     return values
-
-
-def _cleanup_muon_checkpoint_state(optimizer: Any) -> None:
-    """Release ordinary Muon replicas after checkpoint consumers finish."""
-    if isinstance(optimizer, MixedPrecisionOptimizer):
-        optimizer = optimizer.optimizer
-    leaves = getattr(optimizer, "chained_optimizers", (optimizer,))
-    for leaf in leaves:
-        if leaf is not optimizer:
-            _cleanup_muon_checkpoint_state(leaf)
-            continue
-        # Swap wrappers and subclasses own their checkpoint state lifecycle.
-        if type(leaf) is Muon:  # pylint: disable=unidiomatic-typecheck
-            leaf.cleanup_synced_state()
 
 
 class CheckpointerCallback(Callback):
@@ -484,15 +469,13 @@ class CheckpointerCallback(Callback):
         self._last_saved_step = state.global_step
         # save() has finished snapshotting even when disk persistence is async.
         del checkpoint_state
-        self._finalize_checkpoint_save(save_dir, state.global_step, save_async, optimizers)
+        self._finalize_checkpoint_save(save_dir, state.global_step, save_async)
         timers("checkpoint_save").stop()
 
     def _finalize_checkpoint_save(
-        self, save_dir: str, global_step: int, save_async: bool, optimizers: List[Any],
+        self, save_dir: str, global_step: int, save_async: bool,
     ) -> None:
-        """Clean transient optimizer views, export weights and rotate completed saves."""
-        for optimizer in optimizers:
-            _cleanup_muon_checkpoint_state(optimizer)
+        """Export weights and rotate completed saves."""
         if self._save_hf_weights:
             # The full-weight gather is memory-intensive, so never overlap it
             # with an asynchronous DCP persistence job.
@@ -752,8 +735,6 @@ class CheckpointerCallback(Callback):
         # Loading parameter groups can overwrite the LR restored before compilation.
         # Reapply only scheduler state; the current batch has already consumed data/RNG.
         self._apply_scheduler_state(self._pending_scheduler_state)
-        for optimizer in optimizers:
-            _cleanup_muon_checkpoint_state(optimizer)
         self._pending_optimizer_restore = None
         self._pending_scheduler_state = None
         logger.info(
@@ -879,8 +860,6 @@ class CheckpointerCallback(Callback):
             self.trainer.graph_compiler.add_post_compile_hook(self._restore_bound_graph_optimizer)
 
         del checkpoint_state
-        for optimizer in optimizers:
-            _cleanup_muon_checkpoint_state(optimizer)
         empty_cache()
         # Computed here because this log is the only consumer: the training loops
         # derive their own starting position from ``state`` instead, so carrying it

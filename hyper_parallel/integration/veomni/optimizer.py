@@ -408,8 +408,7 @@ class HyperOptimizerAdapter:
                         entries,
                     )
             set_optim_state_dict(self.model, optimizer, {**payload, "state": restored})
-            # DCP materializes transport state on replica peers as well. Keep
-            # Hyper's owner-only state contract after restore, as after save.
+            # Optional adapters may own temporary checkpoint buffers.
             cleanup = getattr(optimizer, "cleanup_synced_state", None)
             if cleanup is not None:
                 cleanup()

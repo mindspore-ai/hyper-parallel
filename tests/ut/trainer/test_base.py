@@ -19,6 +19,7 @@ import io
 import logging
 import unittest
 from contextlib import ExitStack, redirect_stderr
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,8 @@ import torch
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.components.optim import AdamW, Muon, Sinkhorn
+from hyper_parallel.core.optimizer.optimizer import DEFER_REPLICA_PLANNING
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
 from tests.common.mark_utils import arg_mark
 
@@ -36,6 +39,37 @@ base_module = importlib.import_module("hyper_parallel.trainer.base")
 
 class TestBaseTrainerCallbacks(unittest.TestCase):
     """Checkpoint callback identity is shared by dispatch and recovery integration."""
+
+    def test_replica_optimizer_defaults(self) -> None:
+        """Activate replica sharding for dense or expert replication while preserving local training."""
+        for builder, dense, expert, enabled, recovery, expected in (
+                (AdamW, 1, False, True, False, False), (AdamW, 2, False, True, False, True),
+                (Muon, 1, True, True, False, True), (Muon, 2, True, False, False, False),
+                (Muon, 2, True, True, True, False), (Sinkhorn, 2, True, True, False, False),
+                (object, 2, False, True, False, False)):
+            with self.subTest(builder=builder, dense=dense, expert=expert, enabled=enabled, recovery=recovery):
+                trainer = MagicMock()
+                trainer.mesh.dp_replicate_size = dense
+                trainer.mesh.vdp_replicate_size = 1
+                trainer.mesh.fsdp_moe_mesh.mesh_dim_names = ("edp_replicate", "edp_shard") if expert else ()
+                trainer.config.training.low_precision.enabled = False
+                trainer.config.compile.selects_graph_compiler.return_value = False
+                trainer.config.optimizer.replica_dedup = base_module.ReplicaDedupConfig(enabled=enabled)
+                trainer.config.optimizer.fp32_main_params = False
+                trainer.config.optimizer.swap.enabled = False
+                target = trainer.config.optimizer.target
+                target.callable = builder
+                raw = target.build.return_value.get_optimizer.return_value
+                target.build.side_effect = partial(self._check_planning, expected, target.build.return_value)
+                with patch.object(base_module, "get_model_external_state", return_value=None), \
+                        patch.object(base_module, "is_recovery_enabled", return_value=recovery), \
+                        patch.object(base_module, "ShardedOptimizer") as wrapper:
+                    base_module.BaseTrainer._build_optimizer(trainer)
+                self.assertIs(trainer.optimizer, wrapper.return_value if expected else raw)
+
+    def _check_planning(self, expected: bool, builder: Any, **_kwargs: Any) -> Any:
+        self.assertIs(DEFER_REPLICA_PLANNING.get(), expected)
+        return builder
 
     def test_fp32_graph_resume_defers_optimizer_binding(self) -> None:
         """Feature: FP32 master weights can resume after graph compilation.

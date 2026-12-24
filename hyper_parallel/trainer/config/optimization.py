@@ -23,6 +23,7 @@ from typing import Any, List, Optional
 
 from torch.optim import Optimizer
 
+from hyper_parallel.core.optimizer.replica_dedup_config import ReplicaDedupConfig
 from hyper_parallel.core.optimizer.swap_optimizer_base import validate_state_keys
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 
@@ -77,15 +78,23 @@ class OptimizerSwapConfig:
 
 @dataclass
 class OptimizerConfig:
-    """Optimizer target plus Trainer-owned parameter precision policy."""
+    """Optimizer target and Trainer policies for precision, swap and replica deduplication."""
 
     target: Target[Optimizer]
     fp32_main_params: bool = False
     swap: OptimizerSwapConfig = field(default_factory=OptimizerSwapConfig)
+    replica_dedup: ReplicaDedupConfig = field(default_factory=ReplicaDedupConfig)
+
+    def __post_init__(self) -> None:
+        """Use the same replica options as the standalone builder."""
+        self.replica_dedup = ReplicaDedupConfig.from_value(self.replica_dedup)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize optimizer options in their compact target YAML shape."""
         config = self.target.to_dict()
         config["fp32_main_params"] = self.fp32_main_params
         config["swap"] = _serialize_config_value(self.swap)
+        dedup = self.replica_dedup.to_dict()
+        if dedup:
+            config["replica_dedup"] = dedup
         return config

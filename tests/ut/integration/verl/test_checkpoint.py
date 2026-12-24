@@ -58,13 +58,19 @@ class TestCheckpointAdapter(unittest.TestCase):
                 lr_scheduler=self.scheduler, processing_class=self.processing,
             )
 
-    def test_failed_export_releases_checkpoint_replicas(self):
+    def test_failed_export_preserves_local_state(self) -> None:
+        """Feature: VeRL checkpoint export.
+        Description: Fail while serializing optimizer state.
+        Expectation: Preserve the live state and skip the writer.
+        """
+        before = deepcopy(self.optimizer.state_dict())
         with TemporaryDirectory() as directory, patch.object(
             self.optimizer, "state_dict", side_effect=RuntimeError("export failed"),
-        ), patch.object(checkpoint, "_cleanup_muon_checkpoint_state") as cleanup:
+        ):
             with self.assertRaisesRegex(RuntimeError, "export failed"):
                 self.manager.save_checkpoint(directory)
-            cleanup.assert_called_once_with(self.optimizer)
+        self.dcp.save.assert_not_called()
+        torch.testing.assert_close(self.optimizer.state_dict(), before)
 
     def test_save_and_load_restores_training_state(self) -> None:
         """Check parameters, Adam moments, scheduler and RNG."""

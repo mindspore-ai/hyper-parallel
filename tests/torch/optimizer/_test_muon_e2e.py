@@ -261,32 +261,25 @@ def _assert_matches_reference(model, optimizer, reference):
         _assign_gradients(model, _full_grads(step, model))
         _optimizer_step(optimizer)
         ref_snapshot = reference[step]
-        # HSDP keeps Muon state only on each parameter's replica owner. Use the
-        # checkpoint synchronization path while validating the full logical state,
-        # then release temporary non-owner copies before the next optimizer step.
-        muon_optimizer._broadcast_state_fused_for_ckpt()  # pylint: disable=protected-access
-        try:
-            for name, param in model.named_parameters():
-                is_muon = param.ndim >= 2
-                rtol, atol = (_MUON_RTOL, _MUON_ATOL) if is_muon else (_STATE_RTOL, _STATE_ATOL)
+        for name, param in model.named_parameters():
+            is_muon = param.ndim >= 2
+            rtol, atol = (_MUON_RTOL, _MUON_ATOL) if is_muon else (_STATE_RTOL, _STATE_ATOL)
+            _assert_close(
+                ref_snapshot["params"][name], _logical_value(param),
+                f"step {step} param {name}", rtol, atol,
+            )
+            if is_muon:
                 _assert_close(
-                    ref_snapshot["params"][name], _logical_value(param),
-                    f"step {step} param {name}", rtol, atol,
+                    ref_snapshot["momentum"][name],
+                    _logical_optimizer_state(muon_optimizer.state[param]["momentum_buffer"], param),
+                    f"step {step} momentum {name}", _STATE_RTOL, _STATE_ATOL,
                 )
-                if is_muon:
-                    _assert_close(
-                        ref_snapshot["momentum"][name],
-                        _logical_optimizer_state(muon_optimizer.state[param]["momentum_buffer"], param),
-                        f"step {step} momentum {name}", _STATE_RTOL, _STATE_ATOL,
-                    )
-                else:
-                    _assert_close(
-                        ref_snapshot["exp_avg"][name],
-                        _logical_optimizer_state(adamw_optimizer.state[param]["exp_avg"], param),
-                        f"step {step} exp_avg {name}", _STATE_RTOL, _STATE_ATOL,
-                    )
-        finally:
-            muon_optimizer.cleanup_synced_state()
+            else:
+                _assert_close(
+                    ref_snapshot["exp_avg"][name],
+                    _logical_optimizer_state(adamw_optimizer.state[param]["exp_avg"], param),
+                    f"step {step} exp_avg {name}", _STATE_RTOL, _STATE_ATOL,
+                )
 
 
 def _run_sharding_parity_case(shard_model_fn, muon_overrides=None):
@@ -459,7 +452,7 @@ def test_muon_e2e_fsdp_overlap_2p():
 
 
 def test_muon_e2e_hsdp_overlap_4p():
-    """Feature: Replica broadcasts consume completed updates from the caller stream.
+    """Feature: Shard broadcasts consume completed updates on each replica.
 
     Description: Compare four-batch pipelining with serial Muon on a 2 x 2 HSDP mesh.
     Expectation: Sharded weights and replica copies match the serial path exactly.
@@ -472,10 +465,10 @@ def test_muon_e2e_hsdp_overlap_4p():
 
 def test_muon_e2e_hybrid_shard_replicate_8p():
     """
-    Feature: Muon e2e precision self-consistency under hybrid sharding with replica dedup.
+    Feature: Muon e2e precision self-consistency under hybrid sharding with replicated momentum.
     Description:
-        Params sharded on a (replicate=2, shard=4) mesh with hsdp_replica_count=2, so NS
-        compute is split across replica peers and broadcast back.
+        Each replica on the (replicate=2, shard=4) mesh runs shard-axis NS locally
+        and retains its own momentum even when the legacy size hint is set.
     Expectation: Every step matches the single-card reference within tolerance.
     """
     _run_sharding_parity_case(_shard_hybrid_2x4, {"hsdp_replica_count": 2})

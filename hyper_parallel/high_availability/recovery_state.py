@@ -102,48 +102,11 @@ class ModelOptimizerState:
         if len(owned) != len(set(owned)):
             raise ValueError("a recovery parameter must belong to exactly one optimizer leaf")
 
-    def _optimizer_ownership(self, rank: int = None) -> str:
-        """Fingerprint the state slots this rank owns after Muon's second partition."""
-        ownership = []
-        for leaf in self.leaves:
-            if isinstance(leaf, Muon):
-                owned = self._muon_owned_parameter_ids(leaf, rank)
-            else:
-                owned = {id(param) for group in leaf.param_groups for param in group["params"]}
-            ownership.append(tuple(tuple(self.names[id(param)] for param in group["params"] if id(param) in owned)
-                                   for group in leaf.param_groups))
+    def _optimizer_ownership(self) -> str:
+        """Fingerprint the local optimizer slots in parameter group order."""
+        ownership = [tuple(tuple(self.names[id(param)] for param in group["params"])
+                           for group in leaf.param_groups) for leaf in self.leaves]
         return hashlib.sha256(repr(ownership).encode()).hexdigest()
-
-    @staticmethod
-    def _muon_owned_parameter_ids(optimizer: Muon, rank: int = None) -> set[int]:
-        """Resolve owners from Muon's existing local and distributed assignments."""
-        owned = set()
-        assignments = vars(optimizer)["_hsdp_assignment_batches"]
-        for info in assignments.values():
-            owned.update(id(param) for param in info["no_comm"])
-            for batch in info["batch_groups"]:
-                for assignment in batch["sub_batches"]:
-                    if rank is None:
-                        owned.update(id(param) for param in assignment.owned_params)
-                        continue
-                    domain = batch["hsdp_group"].comm_key
-                    coordinate = np.unravel_index(domain.mesh_rank_list.index(rank), domain.mesh_shape)
-                    logical = tuple(coordinate[axis] % size for axis, size in
-                                    zip(domain.replicate_mesh_dims, assignment.replicate_sizes))
-                    owned.update(id(record.param) for record in assignment.all_records
-                                 if assignment.owner_by_index.get(record.index) == logical)
-        return owned
-
-    def replica_ownership(self, rank: int) -> str:
-        """Derive a model replica's optimizer owners from the existing Muon assignment map.
-
-        Args:
-            rank: Global rank with the same local model shard layout.
-
-        Returns:
-            Optimizer-state ownership fingerprint without remote communication.
-        """
-        return self._optimizer_ownership(rank)
 
     def _schema(self) -> str:
         """Fingerprint local shard shape, dtype, storage device, aliases and optimizer ownership."""
@@ -154,7 +117,6 @@ class ModelOptimizerState:
         items += [("aliases", tuple((name, self.names[id(param)])
                                     for name, param in self.model.named_parameters(remove_duplicate=False)))]
         items += [("optimizer", tuple((type(leaf).__module__, type(leaf).__qualname__,
-                                       getattr(leaf, "hsdp_replica_count", None),
                                        tuple(tuple(self.names[id(param)] for param in group["params"])
                                              for group in leaf.param_groups)) for leaf in self.leaves))]
         items += [("optimizer_swap", tuple((index, swap.config.packed_swap, swap.config.min_numel,

@@ -54,6 +54,7 @@ from hyper_parallel.core.distributed_checkpoint.standard_planner import (
 )
 from hyper_parallel.core.distributed_checkpoint.utils import (
     dcp_timer_decorator,
+    traverse_state_dict,
     logger,
 )
 
@@ -142,6 +143,7 @@ class DataCopier:
 
     @staticmethod
     def _copy_others(obj):
+        """Stage non-callable attributes of an object without a registered copier."""
         obj_c = copy.deepcopy(obj)
         for name, value in obj_c.__dict__.items():
             if callable(value):
@@ -160,21 +162,25 @@ def _copy_tensor_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
 
 @DataCopier.register(int, float, complex, bool, str, type(None), Enum, torch.dtype)
 def _copy_const(obj):
+    """Reuse immutable checkpoint values."""
     return obj
 
 
 @DataCopier.register(bytes, bytearray)
 def _copy_bytes(obj):
+    """Freeze mutable byte buffers before asynchronous persistence."""
     return bytes(obj)
 
 
 @DataCopier.register(np.ndarray)
 def _copy_ndarray(obj):
+    """Snapshot a NumPy array independently of its original storage."""
     return obj.copy()
 
 
 @DataCopier.register(torch.Tensor)
 def _copy_tensor(obj):
+    """Stage a tensor on the host with its checkpoint chunk metadata."""
     result = _copy_tensor_to_cpu(obj)
     return result
 
@@ -196,24 +202,28 @@ def _copy_dtensor(obj):
 
 @DataCopier.register(Namespace)
 def _copy_namespace(obj):
+    """Build a namespace from staged attributes."""
     c = DataCopier.copy(vars(obj))
     return Namespace(**c)
 
 
 @DataCopier.register(list)
 def _copy_list(obj):
+    """Stage list elements in their original order."""
     result = [DataCopier.copy(item) for item in obj]
     return result
 
 
 @DataCopier.register(tuple)
 def _copy_tuple(obj):
+    """Stage tuple elements while preserving the tuple container."""
     result = tuple(DataCopier.copy(item) for item in obj)
     return result
 
 
 @DataCopier.register(dict)
 def _copy_dict(obj):
+    """Stage both keys and values of a checkpoint mapping."""
     result = {}
     for k, v in obj.items():
         result[DataCopier.copy(k)] = DataCopier.copy(v)
@@ -337,6 +347,34 @@ def build_staged_state_dict(state_dict: dict[str, Any]) -> dict[str, Any]:
         dict[str, Any]: New dict with identical nesting and keys; tensor leaves are staging copies.
     """
     return DataCopier.copy(state_dict)
+
+
+class PersistState(dict):
+    """Carry rank and tensor attributes through the spawn multiprocessing reducer.
+
+    Torch shares tensor storage but drops Python attributes on unpickling.
+    Include a side table in the same pickle so its tensor references resolve
+    to the already shared staged tensors. Fork does not need the side table.
+    """
+
+    def __init__(self, state: dict, topology: tuple[int, int], chunks: tuple = ()) -> None:
+        """Restore the process topology and chunk metadata on the staged tensors."""
+        super().__init__(state)
+        self.topology = topology
+        for tensor, info in chunks:
+            setattr(tensor, CHUNK_INFO, info)
+
+    def __reduce__(self) -> tuple:
+        """Include chunk metadata in the state transferred to the persist process."""
+        chunks = []
+
+        def collect(path: tuple, value: Any) -> None:
+            del path
+            if isinstance(value, torch.Tensor) and hasattr(value, CHUNK_INFO):
+                chunks.append((value, getattr(value, CHUNK_INFO)))
+
+        traverse_state_dict(self, collect)
+        return type(self), (dict(self), self.topology, tuple(chunks))
 
 
 def _start_parent_monitor() -> None:
@@ -520,7 +558,7 @@ def execute_async_persist(
         planner: Pre-constructed SavePlanner (or None → StandardSavePlanner).
         no_dist: Whether it is a distributed scenario or a standalone scenario.
         use_collectives: Total world size (inherited from parent).
-        use_storage_comm: TCP rendezvous address for the gloo store.
+        use_storage_comm: Coordinate plans and writes through shared storage.
         enable_consistency_check: Check staged payload consistency on every save.
     """
     # ``api`` imports this module at load time, so this import has to stay function local.
@@ -535,6 +573,7 @@ def execute_async_persist(
             no_dist=no_dist,
             use_collectives=use_collectives,
             use_storage_comm=use_storage_comm,
+            parent_topology=staged.topology if isinstance(staged, PersistState) else None,
             enable_consistency_check=enable_consistency_check,
         )
         # The plan cache is also returned and can be reused for the next dcp async save.

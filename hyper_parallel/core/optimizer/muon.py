@@ -17,11 +17,12 @@
 
 import math
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain, groupby
 import logging
+from types import MappingProxyType
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -29,10 +30,11 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
-from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster, BaseDistributedOptimizer
+from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
+from hyper_parallel.core.optimizer.swap_optimizer_base import _restore_dtensor_metadata
 from hyper_parallel.core.optimizer.sharding_category import (
-    HSDPGroupAssignment,
+    ShardAssignment,
     ParamShardMeta,
     build_owner_by_size,
 )
@@ -87,16 +89,15 @@ class _ShardBatch:
     """One batch and its original assignment boundary."""
 
     group_idx: int
-    assignment: HSDPGroupAssignment
+    assignment: ShardAssignment
     params: List[torch.nn.Parameter]
-    last_in_assignment: bool
 
 
 _PackedShardUpdates = Dict[
     Tuple[int, ...], Tuple[torch.Tensor, List[Tuple[torch.nn.Parameter, int, int]]]
 ]
-_AssignmentEntry = Tuple[int, HSDPGroupAssignment]
-_ShardPipelineKey = Tuple[torch.device, Tuple[dist.ProcessGroup, ...], Tuple[dist.ProcessGroup, ...]]
+_AssignmentEntry = Tuple[int, ShardAssignment]
+_ShardPipelineKey = Tuple[torch.device, Tuple[dist.ProcessGroup, ...]]
 _LocalQueueKey = Tuple[int, torch.device]
 _LocalBatches = Deque[List[torch.nn.Parameter]]
 _LocalWindowQuotas = Dict[_LocalQueueKey, Deque[int]]
@@ -306,7 +307,8 @@ class Muon(BaseDistributedOptimizer):
                 use the serial schedule.
             zero_rms_scale_mode: Scaling behavior when matched AdamW RMS is zero.
             apply_lr_in_update: Whether the update callback applies the learning rate.
-            hsdp_replica_count: Optional optimizer-state replica group size.
+            hsdp_replica_count: Positive group size for the outer sharded optimizer. Smaller replica
+                axes use all ranks. Standalone Muon does not split replica groups.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
         """
@@ -357,24 +359,33 @@ class Muon(BaseDistributedOptimizer):
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm
-        self.reset_optimizer_parameters()
+        self._initialize_parameters()
 
-    def reset_optimizer_parameters(self) -> None:
-        """Rebuild all parameter-identity caches from current param groups."""
+    @property
+    def shard_metadata(self) -> Mapping[torch.nn.Parameter, ParamShardMeta]:
+        """Expose shard shapes for stage workers sharing this optimizer's parameters."""
+        return MappingProxyType(self._param_shard_metadata)
+
+    def reset_optimizer_parameters(
+            self, *, shard_metadata: Optional[Mapping[torch.nn.Parameter, ParamShardMeta]] = None,
+    ) -> None:
+        """Rebuild parameter caches, optionally reusing the logical Muon's shard metadata."""
         self._group_dtensor_by_mesh()
-        if is_recovery_bootstrapping():
+        if shard_metadata is not None:
+            # Stage workers use the same parameter objects and shard layouts as the logical optimizer.
+            self._param_shard_metadata = {}
+            for _, groups in self._hsdp_grouping.values():
+                for group in groups:
+                    for record in group.records:
+                        record.shard_meta = shard_metadata[record.param]
+                        self._param_shard_metadata[record.param] = record.shard_meta
+        elif is_recovery_bootstrapping():
             # Peers are parked until communication rebuild. Shape collectives
             # must run on all workers from rebuild_recovery_state instead.
             self._param_shard_metadata = {}
         else:
             self._build_param_shard_metadata()
-        if self.hsdp_replica_count is None:
-            self.hsdp_replica_count = self._auto_deduce_replica_count()
-        # Retain the original cache if graph binding has to roll back.
-        self._split_sub_pg_cache = self._split_sub_pg_cache.copy()
-        self._split_replicate_groups()
-        self._build_hsdp_batch()
-        self._build_param_broadcast_info()
+        self._build_update_assignments()
         self._classify_parameters_for_step()
 
     def rebuild_recovery_state(self) -> None:
@@ -424,10 +435,6 @@ class Muon(BaseDistributedOptimizer):
     ) -> Optional[float]:
         """Perform a single optimization step.
 
-        De-duplication is controlled by the caller: ``param_to_ns_input`` should already contain only the owned
-        params (via ``hsdp_assign.owned_params``). The caller is responsible for broadcasting the updated params to
-        replica peers via ``AsyncReplicateBroadcaster.flush_group``.
-
         Args:
             closure: Optional callable that reevaluates the model and returns loss.
 
@@ -438,16 +445,14 @@ class Muon(BaseDistributedOptimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        broadcaster = AsyncReplicateBroadcaster(self)
 
         for group in self.param_groups:
             group['step'] = (group.get('step') or 0) + 1
 
-        self._run_step_assignments(broadcaster)
-        broadcaster.wait_all()
+        self._run_step_assignments()
         return loss
 
-    def _run_step_assignments(self, broadcaster: AsyncReplicateBroadcaster) -> None:
+    def _run_step_assignments(self) -> None:
         """Submit shard and independent local batches in one schedule."""
         assignments: Iterable[_AssignmentEntry] = self._step_assignments()
         local_batches: Dict[_LocalQueueKey, _LocalBatches] = {}
@@ -465,11 +470,11 @@ class Muon(BaseDistributedOptimizer):
         for run_idx, (key, run) in enumerate(runs):
             if key is None:
                 for group_idx, assignment in run:
-                    self._process_serial_assignment(group_idx, assignment, broadcaster)
+                    self._process_serial_assignment(group_idx, assignment)
             else:
-                device, _, _ = key
+                device = key[0]
                 batches = iter(shard_runs[run_idx]) if run_idx in shard_runs else self._iter_shard_batches(run)
-                self._process_shard_pipeline(batches, device, broadcaster, local_batches, quotas)
+                self._process_shard_pipeline(batches, device, local_batches, quotas)
         for (group_idx, _), queue in local_batches.items():
             while queue:
                 self._run_local_batch(group_idx, queue)
@@ -477,7 +482,7 @@ class Muon(BaseDistributedOptimizer):
     def _plan_overlap_batches(
             self, assignments: Iterable[_AssignmentEntry],
     ) -> Tuple[List[_AssignmentEntry], Dict[_LocalQueueKey, _LocalBatches]]:
-        """Extract updates that need neither shard collectives nor replica synchronization."""
+        """Extract independent updates that need no collectives."""
         entries = list(assignments)
         queues: Dict[_LocalQueueKey, _LocalBatches] = {}
         for entry in entries:
@@ -487,8 +492,8 @@ class Muon(BaseDistributedOptimizer):
 
         remaining = []
         for group_idx, assignment in entries:
-            if not assignment.is_shard and not assignment.is_replicated and assignment.owned_records:
-                params = assignment.owned_params
+            if not assignment.is_shard and assignment.trainable_records:
+                params = assignment.trainable_params
                 device = to_local_if_dtensor(params[0]).device
                 queue = queues.get((group_idx, device))
                 if queue is not None:
@@ -535,8 +540,7 @@ class Muon(BaseDistributedOptimizer):
         """Use the same local queue for parameters outside HSDP assignments."""
         no_comm_inputs = []
         for group_idx, group in enumerate(self.param_groups):
-            info = self._hsdp_assignment_batches.get(group_idx)
-            params = info.get("no_comm", []) if info else self.unshard_params_by_group.get(group_idx, [])
+            params = self._hsdp_grouping[group_idx][0]
             if local_batches and params:
                 eligible = defaultdict(list)
                 eager = []
@@ -574,22 +578,19 @@ class Muon(BaseDistributedOptimizer):
 
     def _step_assignments(self) -> Iterator[_AssignmentEntry]:
         """Yield assignments in the original round-robin optimizer group order."""
-        by_group = []
-        for group_idx in range(len(self.param_groups)):
-            batch_groups = self._hsdp_assignment_batches.get(group_idx, {}).get("batch_groups", [])
-            by_group.append(list(chain.from_iterable(batch_group["sub_batches"] for batch_group in batch_groups)))
+        by_group = list(self._shard_batches.values())
         for batch_idx in range(max(map(len, by_group), default=0)):
             for group_idx, assignments in enumerate(by_group):
                 if batch_idx < len(assignments):
                     yield group_idx, assignments[batch_idx]
 
     def _process_serial_assignment(
-            self, group_idx: int, assignment: HSDPGroupAssignment, broadcaster: AsyncReplicateBroadcaster,
+            self, group_idx: int, assignment: ShardAssignment,
             overlap_work: Optional[Callable[[], None]] = None,
     ) -> None:
         """Keep whole-assignment callback inputs and the serial shard path."""
         group = self.param_groups[group_idx]
-        ns_inputs = self._update_muon_momentum(group, assignment.owned_params)
+        ns_inputs = self._update_muon_momentum(group, assignment.trainable_params)
         if assignment.is_shard:
             self._process_shard_params(
                 group, ns_inputs, [assignment], group_idx, buffer_cache={}, overlap_work=overlap_work,
@@ -598,32 +599,31 @@ class Muon(BaseDistributedOptimizer):
             self._process_unshard_params(group, ns_inputs)
         if self.post_update_fn is not None:
             self._run_post_update_fn(group, ns_inputs.keys())
-        broadcaster.flush_group(assignment)
 
     def _shard_pipeline_key(
-            self, entry: Tuple[int, HSDPGroupAssignment],
+            self, entry: Tuple[int, ShardAssignment],
     ) -> Optional[_ShardPipelineKey]:
         """Only look ahead across consecutive assignments with the same communication groups."""
         _, assignment = entry
         if not self.overlap_shard_comm or self.momentum_update_fn is not None or self.post_update_fn is not None:
             return None
-        if not assignment.is_shard or len(assignment.shard_pgs) != 1 or not assignment.owned_records:
+        if not assignment.is_shard or len(assignment.shard_pgs) != 1 or not assignment.trainable_records:
             return None
         pg = assignment.shard_pgs[0]
         if pg is None or dist.get_world_size(pg) <= 1:
             return None
-        device = to_local_if_dtensor(assignment.owned_records[0].param).device
+        device = to_local_if_dtensor(assignment.trainable_records[0].param).device
         if device.type not in ("cuda", "npu"):
             return None
-        return device, assignment.shard_pgs, assignment.replicate_pgs
+        return (device, assignment.shard_pgs)
 
-    def _iter_shard_batches(self, assignments: Iterable[Tuple[int, HSDPGroupAssignment]]) -> Iterator[_ShardBatch]:
-        """Keep the serial shard batch membership and replica flush boundaries."""
+    def _iter_shard_batches(self, assignments: Iterable[Tuple[int, ShardAssignment]]) -> Iterator[_ShardBatch]:
+        """Keep serial shard batch membership and assignment boundaries."""
         for group_idx, assignment in assignments:
             shard_size = dist.get_world_size(assignment.shard_pgs[0])
-            batches = self._split_into_memory_safe_batches(assignment.owned_params, shard_size, shard_size)
-            for batch_idx, params in enumerate(batches):
-                yield _ShardBatch(group_idx, assignment, params, batch_idx == len(batches) - 1)
+            batches = self._split_into_memory_safe_batches(assignment.trainable_params, shard_size, shard_size)
+            for params in batches:
+                yield _ShardBatch(group_idx, assignment, params)
 
     def _prepare_shard_batch(
             self, batch: _ShardBatch, buffers: _ShardPipelineBuffers, while_gathering: Callable[[], None],
@@ -638,7 +638,7 @@ class Muon(BaseDistributedOptimizer):
             )
 
     def _process_shard_pipeline(
-            self, batches: Iterator[_ShardBatch], device: torch.device, broadcaster: AsyncReplicateBroadcaster,
+            self, batches: Iterator[_ShardBatch], device: torch.device,
             local_batches: Dict[_LocalQueueKey, _LocalBatches],
             quotas: _LocalWindowQuotas,
     ) -> None:
@@ -650,13 +650,13 @@ class Muon(BaseDistributedOptimizer):
             queue = local_batches.get(key)
             windows = quotas.get(key)
             overlap_work = partial(self._run_local_window, first.group_idx, queue, windows) if windows else None
-            self._process_serial_assignment(first.group_idx, first.assignment, broadcaster, overlap_work)
+            self._process_serial_assignment(first.group_idx, first.assignment, overlap_work)
             return
 
         buffers = _ShardPipelineBuffers()
         try:
             self._run_shard_pipeline(
-                first, chain((second,), batches), broadcaster, local_batches, device, buffers, quotas,
+                first, chain((second,), batches), local_batches, device, buffers, quotas,
             )
         except Exception:
             # Drain any partially submitted collective before releasing its scratch.
@@ -664,12 +664,13 @@ class Muon(BaseDistributedOptimizer):
             raise
 
     def _run_shard_pipeline(
-            self, batch: _ShardBatch, following_batches: Iterator[_ShardBatch], broadcaster: AsyncReplicateBroadcaster,
+            self, batch: _ShardBatch, following_batches: Iterator[_ShardBatch],
             local_batches: Dict[_LocalQueueKey, _LocalBatches], device: torch.device,
             buffers: _ShardPipelineBuffers, quotas: _LocalWindowQuotas,
     ) -> None:
         """Overlap process-group collectives with work on the caller's compute stream."""
         def run_local(group_idx: int) -> None:
+            """Fill the current communication window with local NS work."""
             key = group_idx, device
             self._run_local_window(group_idx, local_batches.get(key), quotas.get(key))
 
@@ -677,6 +678,7 @@ class Muon(BaseDistributedOptimizer):
         pending = None
 
         def compute_and_broadcast() -> None:
+            """Compute the pending shard update and submit its broadcasts."""
             nonlocal pending
             pg = batch.assignment.shard_pgs[0]
             with torch.profiler.record_function("muon.pipeline.ns"):
@@ -686,7 +688,7 @@ class Muon(BaseDistributedOptimizer):
 
             if pending is not None:
                 run_local(pending.batch.group_idx)
-                self._apply_pipeline_batch(pending, broadcaster)
+                self._apply_pipeline_batch(pending)
 
             # Apply has consumed the previous broadcast slot. Pack before the
             # next gather unpacks into the owner slot, which updates may alias.
@@ -704,10 +706,10 @@ class Muon(BaseDistributedOptimizer):
             batch = following
         compute_and_broadcast()
         run_local(batch.group_idx)
-        self._apply_pipeline_batch(pending, broadcaster)
+        self._apply_pipeline_batch(pending)
 
     def _apply_pipeline_batch(
-            self, pending: _BroadcastShardBatch, broadcaster: AsyncReplicateBroadcaster,
+            self, pending: _BroadcastShardBatch,
     ) -> None:
         """Join the shard broadcasts on the caller stream before applying or reusing the slot."""
         batch = pending.batch
@@ -715,15 +717,13 @@ class Muon(BaseDistributedOptimizer):
             for work in pending.works:
                 work.wait()
             self._apply_shard_updates(pending.packed, self.param_groups[batch.group_idx], batch.assignment)
-        if batch.last_in_assignment and batch.assignment.is_replicated:
-            broadcaster.flush_group(batch.assignment)
 
     def _run_post_update_fn(
             self,
             group: Dict[str, Any],
             params: Iterable[torch.nn.Parameter],
     ) -> None:
-        """Run the optional model callback on updated owner parameters before broadcast."""
+        """Run the optional model callback after applying the local updates."""
         if self.post_update_fn is None:
             return
         context_values = {
@@ -745,48 +745,24 @@ class Muon(BaseDistributedOptimizer):
 
         unshard: run Newton-Schulz locally.
         shard: all-gather before Newton-Schulz.
-
-        Reads from self._hsdp_assignment_batches which is organized by batch.
         """
         self.unshard_params_by_group: Dict[int, List] = {}
         self.shard_params_by_group: Dict[int, List] = {}
-        self.shard_assignments_by_group: Dict[int, List[HSDPGroupAssignment]] = {}
-        # Per group: record.index -> shard coord that computes NS.
         self._shard_compute_coord: Dict[int, Dict[int, Tuple[int, ...]]] = {}
-
-        for group_idx, group in enumerate(self.param_groups):
-            assignment_info = self._hsdp_assignment_batches.get(group_idx)
-
-            unshard_params = []
-            shard_hsdp_assignments: List[HSDPGroupAssignment] = []
-
-            if assignment_info:
-                unshard_params.extend(assignment_info["no_comm"])
-                for bg in assignment_info["batch_groups"]:
-                    for hsdp_assign in bg["sub_batches"]:
-                        if hsdp_assign.is_shard:
-                            shard_hsdp_assignments.append(hsdp_assign)
-                        else:
-                            unshard_params.extend(hsdp_assign.owned_params)
-            else:
-                unshard_params.extend(group["params"])
-
-            # Shard params only include locally owned params; replica ownership is enforced at apply time.
-            shard_params = [p for a in shard_hsdp_assignments for p in a.owned_params]
-
-            # Greedily assign NS compute across shard ranks.
-            self._shard_compute_coord[group_idx] = {}
-            for hsdp_assign in shard_hsdp_assignments:
-                shard_sizes, _, _, _ = self._get_shard_info(hsdp_assign)
-                compute_by_index = build_owner_by_size(
-                    records=hsdp_assign.owned_records,
-                    replicate_sizes=shard_sizes,
-                )
-                self._shard_compute_coord[group_idx].update(compute_by_index)
-
-            self.unshard_params_by_group[group_idx] = unshard_params
-            self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
-            self.shard_params_by_group[group_idx] = shard_params
+        for group_idx, assignments in self._shard_batches.items():
+            local = list(self._hsdp_grouping[group_idx][0])
+            sharded = []
+            coords = {}
+            for assignment in assignments:
+                if assignment.is_shard:
+                    sharded.extend(assignment.trainable_params)
+                    shard_sizes, _, _, _ = self._get_shard_info(assignment)
+                    coords.update(build_owner_by_size(assignment.trainable_records, shard_sizes))
+                else:
+                    local.extend(assignment.trainable_params)
+            self.unshard_params_by_group[group_idx] = local
+            self.shard_params_by_group[group_idx] = sharded
+            self._shard_compute_coord[group_idx] = coords
 
     @staticmethod
     def _update_muon_momentum_foreach(
@@ -856,7 +832,10 @@ class Muon(BaseDistributedOptimizer):
             if g is None:
                 continue
             if "momentum_buffer" not in self.state[p]:
-                self.state[p]["momentum_buffer"] = torch.zeros_like(g)
+                buffer = torch.zeros_like(g)
+                if not hasattr(buffer, "to_local"):
+                    buffer = _restore_dtensor_metadata(p, buffer)
+                self.state[p]["momentum_buffer"] = buffer
             valid_params.append(p)
             grads.append(g)
             bufs.append(self.state[p]["momentum_buffer"])
@@ -933,7 +912,7 @@ class Muon(BaseDistributedOptimizer):
             self,
             valid_params: List[torch.nn.Parameter],
             param_to_ns_input: Dict[torch.nn.Parameter, torch.Tensor],
-            hsdp_assign: HSDPGroupAssignment,
+            hsdp_assign: ShardAssignment,
             shard_compute_coord: Dict[int, Tuple[int, ...]],
             group: Dict[str, Any],
             buffer_cache: Optional[Dict],
@@ -960,7 +939,7 @@ class Muon(BaseDistributedOptimizer):
             self,
             params: List[torch.nn.Parameter],
             param_to_ns_input: Dict[torch.nn.Parameter, torch.Tensor],
-            hsdp_assign: HSDPGroupAssignment,
+            hsdp_assign: ShardAssignment,
             shard_compute_coord: Dict[int, Tuple[int, ...]],
             buffer_cache: Optional[Dict],
             fallback_dtype: Optional[torch.dtype] = None,
@@ -969,7 +948,7 @@ class Muon(BaseDistributedOptimizer):
     ) -> Tuple[Dict[torch.nn.Parameter, torch.Tensor], Dict[torch.nn.Parameter, Tuple[int, ...]]]:
         """Gather a fused buffer and retain only locally assigned NS inputs."""
         shard_sizes, local_coords, shard_pgs, _ = self._get_shard_info(hsdp_assign)
-        param_to_index = {record.param: record.index for record in hsdp_assign.owned_records}
+        param_to_index = {record.param: record.index for record in hsdp_assign.trainable_records}
         param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]] = {}
         my_indices: set = set()
 
@@ -1016,7 +995,7 @@ class Muon(BaseDistributedOptimizer):
             self,
             group: Dict[str, Any],
             param_to_ns_input: Dict[torch.nn.Parameter, torch.Tensor],
-            hsdp_assignments: List[HSDPGroupAssignment],
+            hsdp_assignments: List[ShardAssignment],
             group_idx: int,
             buffer_cache: Optional[Dict] = None,
             overlap_work: Optional[Callable[[], None]] = None,
@@ -1025,10 +1004,9 @@ class Muon(BaseDistributedOptimizer):
         shard_compute_coord = self._shard_compute_coord.get(group_idx, {})
 
         for hsdp_assign in hsdp_assignments:
-            owned_params = hsdp_assign.owned_params
             # Communication membership is static per assignment. Ranks with empty
             # local shards still participate via build_pad_ns_inputs().
-            valid_params = owned_params
+            valid_params = hsdp_assign.trainable_params
 
             shard_sizes, _, shard_pgs, total_shard_size = self._get_shard_info(hsdp_assign)
 
@@ -1086,6 +1064,7 @@ class Muon(BaseDistributedOptimizer):
 
     @staticmethod
     def _shape_to_core_shape(shape: Tuple[int, ...]) -> Tuple[int, int]:
+        """Resolve the matrix dimensions used to group Newton-Schulz inputs."""
         if len(shape) == 2:
             return (shape[0], shape[1])
         if len(shape) == 3 and shape[1] == 1:
@@ -1431,7 +1410,7 @@ class Muon(BaseDistributedOptimizer):
             my_updates: Dict[torch.nn.Parameter, torch.Tensor],
             param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]],
             group: Dict[str, Any],
-            hsdp_assign: HSDPGroupAssignment,
+            hsdp_assign: ShardAssignment,
             overlap_work: Optional[Callable[[], None]] = None,
     ) -> None:
         """Fused broadcast and apply for shard-group updates."""
@@ -1492,7 +1471,7 @@ class Muon(BaseDistributedOptimizer):
         return packed
 
     def _apply_shard_updates(
-            self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: HSDPGroupAssignment,
+            self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: ShardAssignment,
     ) -> None:
         """Apply the local shard of each update after its broadcast completes."""
         lr = group["lr"]
@@ -1539,15 +1518,14 @@ class Muon(BaseDistributedOptimizer):
                 if hsdp_group.layout_spec is None or not hsdp_group.layout_spec.shard_axes:
                     continue
                 group_param_to_meta = build_param_shard_metadata_for_group(hsdp_group)
-                for param, shard_meta in group_param_to_meta.items():
-                    self._param_shard_metadata[param] = shard_meta
+                self._param_shard_metadata.update(group_param_to_meta)
                 _debug_param_shard_metadata(hsdp_group, group_param_to_meta)
 
     @staticmethod
     def _get_shard_info(
-            hsdp_assign: HSDPGroupAssignment,
+            hsdp_assign: ShardAssignment,
     ) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[dist.ProcessGroup, ...], int]:
-        """Extract shard topology from HSDPGroupAssignment.
+        """Extract shard topology from ShardAssignment.
 
         Returns:
             shard_sizes: Size of each shard mesh dimension.

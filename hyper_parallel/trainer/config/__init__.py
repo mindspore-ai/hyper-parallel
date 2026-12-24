@@ -43,6 +43,7 @@ __all__ = [
     "ModelIntegrationConfig",
     "OptimizerConfig",
     "OptimizerSwapConfig",
+    "ReplicaDedupConfig",
     "ProfilingAnalysisConfig",
     "ProfilingConfig",
     "StressDetectConfig",
@@ -69,6 +70,7 @@ from hyper_parallel.trainer.config.optimization import (
     MixedPrecisionConfig,
     OptimizerConfig,
     OptimizerSwapConfig,
+    ReplicaDedupConfig,
 )
 from hyper_parallel.trainer.config.parallelism import (
     AcceleratorConfig,

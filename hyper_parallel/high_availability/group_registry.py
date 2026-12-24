@@ -53,49 +53,6 @@ class GroupDescriptor:
     group: Any
 
 
-def recovery_optimizer_subgroup(parent: Any, sub_size: int) -> Any:
-    """Split recorded mesh groups without a world collective during worker reboot.
-
-    Return None outside recovery so normal optimizer construction is unchanged.
-    All ranks have the canonical mesh-group catalog, including nonmember groups.
-
-    Args:
-        parent: Recorded parent process group to split.
-        sub_size: Number of ranks in each optimizer subgroup.
-
-    Returns:
-        The local optimizer subgroup, or None when recovery is inactive.
-    """
-    registry = _ACTIVE_REGISTRY.get()
-    if registry is None:
-        return None
-    parent_ranks = tuple(sorted(dist.get_process_group_ranks(parent)))
-    parents = {descriptor.ranks for descriptor in registry.groups
-               if len(descriptor.ranks) == len(parent_ranks) and descriptor.purpose != "recovery_backup"}
-    if len(parent_ranks) == dist.get_world_size():
-        parents.add(tuple(range(dist.get_world_size())))
-    if parent_ranks not in parents:
-        raise ValueError("register the optimizer's parent mesh groups before recovery subgroup construction")
-    key = (tuple(sorted(parents)), sub_size)
-    if key not in registry.optimizer_subgroups:
-        groups = {}
-        for ranks in key[0]:
-            if len(ranks) % sub_size:
-                raise ValueError("optimizer subgroup size must divide each recorded parent group")
-            for start in range(0, len(ranks), sub_size):
-                members = ranks[start:start + sub_size]
-                group = dist.new_group(
-                    ranks=list(members),
-                    backend="hccl",
-                    group_desc="recovery_optimizer",
-                )
-                groups[members] = group
-        registry.optimizer_subgroups[key] = groups
-    rank = dist.get_rank()
-    start = (parent_ranks.index(rank) // sub_size) * sub_size
-    return registry.optimizer_subgroups[key][parent_ranks[start:start + sub_size]]
-
-
 class GroupRegistry:
     """Preserve process group identities retained by mesh, buckets and optimizer.
 
@@ -112,7 +69,6 @@ class GroupRegistry:
         self._original_c10d_new_group = None
         self.reboot = False
         self.sealed = False
-        self.optimizer_subgroups: dict[Any, Any] = {}
 
     def __enter__(self) -> "GroupRegistry":
         """Record process groups created in the current execution context."""
