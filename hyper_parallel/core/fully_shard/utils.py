@@ -364,6 +364,13 @@ class CPUOffloadPolicy(OffloadPolicy):
     pin_memory: bool = True
 
 
+def validate_reduce_comm_interval(interval: int) -> None:
+    """Validate a unit count used to defer waiting on reduce-scatter."""
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(interval) is not int or interval < 0:
+        raise ValueError(f"reduce_comm_interval must be a non-negative integer, got {interval!r}")
+
+
 @dataclass
 class CommFusionPolicy():
     enable_comm_fusion: bool = False

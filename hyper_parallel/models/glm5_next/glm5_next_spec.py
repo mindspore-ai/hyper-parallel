@@ -30,6 +30,7 @@ from hyper_parallel.distributed.encoder_parallel.attention import encoder_attent
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_custom_model
 
 __all__ = ["MODEL_SPEC", "model_sharding", "configure_activation_checkpointing"]
@@ -190,6 +191,7 @@ def _encoder_parallel() -> EncoderParallelAdapterSpec:
 
 
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="Glm5NextForConditionalGeneration",
     model_type="glm5_next",
     encoder_parallel=_encoder_parallel,

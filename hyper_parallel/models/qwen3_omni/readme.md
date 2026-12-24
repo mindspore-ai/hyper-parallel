@@ -41,7 +41,7 @@ Linear（保证分片友好）、HF vision merger 在 FSDP2 CPU-offload 下的 b
 | Provider | 实现位置 | 作用 |
 | --- | --- | --- |
 | `materialization` | `materialization.py` | 注册 RoPE / 位置编码等派生 buffer 的 FSDP2 重建规则，分片-去分片后保持一致 |
-| `fsdp_wrap_modules` | `qwen3_omni_spec.py` | 把 vision tower 的 `patch_embed` / `merger` 声明为独立 FSDP 单元，使 all-gather hook 在自身 `__call__` 上触发 |
+| `fsdp_plan` | `qwen3_omni_spec.py` | 把 vision tower 的 `patch_embed` / `merger` 声明为独立 FSDP 单元，使 all-gather hook 在自身 `__call__` 上触发 |
 | `sharding_rules` | `sharding.py` | planner 参数命名规则覆盖，保证 omni 外围模块命名能被 planner 识别 |
 | `encoder_parallel` | `sharding.py` | 声明模态外围子树（audio/vision tower、talker codec、waveform decoder）的整树 Replicate 布局 |
 

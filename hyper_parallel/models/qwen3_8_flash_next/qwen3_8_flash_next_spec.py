@@ -26,6 +26,7 @@ from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapp
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, collect_family_modules
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.registry import register_custom_model
 from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.models.materialization import register_rebuildable_buffer
@@ -121,15 +122,6 @@ def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tu
     return rules
 
 
-def get_fsdp_wrap_modules(model: nn.Module) -> tuple[str, ...]:
-    """Gather the final mixer as one unit before it reads child projection weights."""
-    # Generic decoder discovery would wrap its child Linears separately, but the
-    # functional GR forward does not call those child forwards to trigger unsharding.
-    if getattr(getattr(model, "model", None), "hyper_connection_mixer", None) is None:
-        return ()
-    return ("model.hyper_connection_mixer",)
-
-
 def configure_activation_checkpointing(model: nn.Module) -> None:
     """Retain only discrete indexer routes inside actual checkpointed subtrees."""
     def configure(module: nn.Module, checkpointed: bool = False) -> None:
@@ -145,11 +137,11 @@ def configure_activation_checkpointing(model: nn.Module) -> None:
 
 
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen4ExpForCausalLM", model_type="qwen4_exp_text",
     replacements=get_replacement_rules, sharding=model_sharding,
     activation_checkpointing=configure_activation_checkpointing,
     materialization=register_materialization,
-    fsdp_wrap_modules=get_fsdp_wrap_modules,
 )
 register_custom_model(
     "Qwen4ExpForCausalLM", "hyper_parallel.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next", "Qwen4ExpForCausalLM"

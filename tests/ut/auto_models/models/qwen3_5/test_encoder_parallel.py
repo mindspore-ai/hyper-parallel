@@ -171,20 +171,17 @@ class TestQwenEncoderTransport(TestCase):
 
     def test_visual_fsdp_boundaries(self) -> None:
         """Feature: Patch embedding and merger share the root mixed-precision scope.
-        Description: Inspect automatic FSDP units for the native and HF backbones.
+        Description: Inspect the declared FSDP plan for the native and HF backbones.
         Expectation: Only transformer blocks become visual children.
         """
         native = _tiny_model()
         for model in (native, Qwen3_5ForConditionalGeneration(native.config)):
             with self.subTest(model=type(model).__name__):
                 # Exercise the planner before wrapping, without a process group.
-                excluded = FSDP2Manager._find_adapter_excluded_subtrees(model)  # pylint: disable=protected-access
-                discover = FSDP2Manager._find_transformer_block_modules  # pylint: disable=protected-access
-                _, wrapped = discover(model, excluded)
-                visual = model.model.visual
-                self.assertIn(id(visual.blocks[0]), wrapped)
-                self.assertNotIn(id(visual.patch_embed.proj), wrapped)
-                self.assertNotIn(id(visual.merger.linear_fc2), wrapped)
+                discover = FSDP2Manager._find_adapter_declared_wrap_modules  # pylint: disable=protected-access
+                visual_units = {unit.fqn for unit in discover(model) if unit.fqn.startswith("model.visual.")}
+                expected = {f"model.visual.blocks.{i}" for i in range(len(model.model.visual.blocks))}
+                self.assertEqual(visual_units, expected)
 
     def test_first_batches_match_native_qwen(self) -> None:
         """Feature: Qwen CPU encoder payload transport.

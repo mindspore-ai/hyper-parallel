@@ -19,10 +19,12 @@ import tempfile
 import unittest
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
@@ -105,6 +107,96 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
         """Isolate mesh metadata between tests."""
         clear_device_mesh_cache()
         self.addCleanup(clear_device_mesh_cache)
+
+    def test_selective_fusion_preserves_units_and_resolves_zero_copy_per_unit(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Build an FSDP tree with global and selective fusion settings.
+        Expectation: Each owner keeps its wrapping boundary and resolves its own zero-copy policy.
+        """
+        for global_fusion, zero_copy in ((False, None), (False, False), (False, True), (True, None)):
+            with self.subTest(global_fusion=global_fusion, zero_copy=zero_copy):
+                model = _DecoderModel()
+                config = FSDP2Config(
+                    comm_fusion=global_fusion, comm_fusion_modules=["root", "fqn:layers.0"],
+                    comm_fusion_zero_copy=zero_copy, reduce_comm_interval=0,
+                )
+                with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                        patch.object(DeviceMesh, "get_group", return_value=None), \
+                        patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                              return_value=torch.device("cpu")):
+                    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+                    FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+                self.assertEqual(model.hsdp_scheduler.scheduler_ctx.reduce_interval, 0)
+                units = (model, model.layers[0], model.layers[1])
+                for unit, enabled in zip(units, (True, True, global_fusion)):
+                    policy = unit.hsdp_scheduler.comm_fusion_policy
+                    self.assertEqual(policy.enable_comm_fusion, enabled)
+                    self.assertEqual(policy.comm_fusion_zero_copy, enabled if zero_copy is None else zero_copy)
+
+    def test_vit_plan_fuses_only_vision_and_explicit_selections(self):
+        """Feature: ViT communication fusion in multimodal FSDP plans.
+
+        Description: Wrap a mixed vision, audio and text tree with global fusion disabled.
+        Expectation: All ViT units fuse, and the recipe may add a text unit independently.
+        """
+        for selectors in ([], ["fqn:layers.0"]):
+            with self.subTest(selectors=selectors):
+                model = _DecoderModel()
+                model.config = SimpleNamespace(model_type="qwen3_omni_moe")
+                model.visual = nn.Module()
+                model.visual.patch_embed = nn.Linear(4, 4)
+                model.visual.blocks = nn.ModuleList([checkpoint_wrapper(nn.Linear(4, 4)), nn.Linear(4, 4)])
+                model.visual.merger = nn.Linear(4, 4)
+                model.audio_tower = nn.Module()
+                model.audio_tower.layers = nn.ModuleList([nn.Linear(4, 4)])
+                config = FSDP2Config(comm_fusion=False, comm_fusion_modules=selectors)
+                with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                        patch.object(DeviceMesh, "get_group", return_value=None), \
+                        patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                              return_value=torch.device("cpu")):
+                    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+                    FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+                for unit in (model.visual.patch_embed, *model.visual.blocks, model.visual.merger):
+                    self.assertTrue(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                for unit in (model, model.audio_tower.layers[0], model.layers[1]):
+                    self.assertFalse(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                self.assertEqual(model.layers[0].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion, bool(selectors))
+
+    def test_class_selector_matches_checkpointed_inner_class(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Resolve an exact class selector against a checkpoint wrapper.
+        Expectation: The selected wrapper uses the fusion policy of the matched inner class.
+        """
+        model = _DecoderModel()
+        wrapper = checkpoint_wrapper(model.layers[0])
+        model.layers[0] = wrapper
+        config = FSDP2Config(comm_fusion_modules=["Linear"])
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                      return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+        self.assertIs(model.layers[0], wrapper)
+        self.assertTrue(wrapper.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+        self.assertTrue(model.layers[1].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+        self.assertFalse(model.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+
+    def test_unmatched_fusion_selector_fails_before_wrapping(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Build with a selector that matches none of the existing wrapping units.
+        Expectation: The builder raises an error before applying any wrapper.
+        """
+        model = _DecoderModel()
+        config = FSDP2Config(comm_fusion=True, comm_fusion_modules=["Attention"])
+        with self.assertRaisesRegex(ValueError, "Attention.*fqn:layers.0"):
+            FSDP2Manager(config, MeshContext()).parallelize(model)
+        self.assertIs(type(model), _DecoderModel)
+        self.assertIs(type(model.layers[0]), nn.Linear)
+        self.assertFalse(any(getattr(param, "_hsdp_param_initialized", False) for param in model.parameters()))
 
     def test_graph_unit_bindings_follow_actual_inner_parameter_claims(self):
         """Dry unit binding excludes inner/ignored identities without installing hooks."""

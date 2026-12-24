@@ -19,14 +19,14 @@ import unittest
 from functools import partial
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 
 # pylint: disable=wrong-import-position
 import torch
 import torch.distributed as dist
 
-from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Shard
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo, HSDPMeshInfo
 from hyper_parallel.core.fully_shard.param_group import (
@@ -117,6 +117,7 @@ def _fake_param(
         grad.dtype if grad is not None else dtype
     )
     hsdp_param.offload_to_cpu = False
+    hsdp_param.uses_fsdp_extension = False
     hsdp_param.apply_grad_on_fp32_main_grad = False
     hsdp_param.sharded_param = sharded_param
     hsdp_param._sharded_param_data = sharded_param._local_tensor.view(-1)
@@ -231,6 +232,7 @@ class TestParamGroupHelpers(unittest.TestCase):
 
         self.assertEqual(metadata.inp_split_sizes, [2, 3])
         self.assertEqual(metadata.total_input_numel, 5)
+        self.assertEqual(metadata.aligned_input_numel, 128)
         self.assertEqual(metadata.dtype, torch.float32)
 
     def test_get_all_gather_metadata_rejects_mixed_dtype(self):
@@ -249,19 +251,30 @@ class TestParamGroupHelpers(unittest.TestCase):
         torch.testing.assert_close(local_input, torch.tensor([1.0, 2.0, 3.0, 4.0]))
         self.assertIs(full_output, output)
 
+    def test_reduce_scatter_respects_quantization_block_boundaries(self):
+        """Six rows in blocks of two are partitioned as four and two, not three and three."""
+        param = SimpleNamespace(hsdp_placement=RaggedShard((6, 2), 2, 2),
+                                padded_sharded_param_size=torch.Size((4, 2)))
+        grad = torch.arange(12, dtype=torch.bfloat16).reshape(6, 2)
+        output = torch.empty(16)
+        reduce_scatter_copy_in([param], [grad], output, 2)
+        torch.testing.assert_close(output, torch.cat([grad.float().flatten(), torch.zeros(4)]))
+
     def test_reduce_scatter_batches_padded_dim_zero_gradients(self):
         """A whole-bucket pack widens BF16 gradients and zero-pads each rank row."""
         grads = [torch.arange(10, dtype=torch.bfloat16).reshape(5, 2),
                  torch.arange(3, dtype=torch.bfloat16)]
         params = [SimpleNamespace(hsdp_placement=Shard(0), padded_sharded_param_size=size)
                   for size in (torch.Size((3, 2)), torch.Size((2,)))]
-        output = torch.empty(16, dtype=torch.float32)
+        output = torch.full((256,), float("nan"), dtype=torch.float32)
         with patch.object(torch, "_chunk_cat", wraps=torch._chunk_cat) as chunk_cat:
             reduce_scatter_copy_in(params, grads, output, 2)
         chunk_cat.assert_called_once()
         expected = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1],
                                  [6, 7, 8, 9, 0, 0, 2, 0]], dtype=torch.float32)
-        self.assertTrue(torch.equal(output.view(2, -1), expected))
+        rows = output.view(2, 128)
+        torch.testing.assert_close(rows[:, :8], expected)
+        torch.testing.assert_close(rows[:, 8:], torch.zeros_like(rows[:, 8:]))
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
@@ -303,7 +316,7 @@ class TestParamGroupHelpers(unittest.TestCase):
         """Reduce-scatter packing should support mixed shard dimensions."""
         dim0_grad = torch.arange(8, dtype=torch.float32).view(4, 2)
         dim1_grad = torch.arange(16, dtype=torch.float32).view(4, 4)
-        reduce_scatter_input = torch.empty(24)
+        reduce_scatter_input = torch.full((256,), float("nan"))
         params = [
             SimpleNamespace(
                 hsdp_placement=Shard(0),
@@ -325,11 +338,85 @@ class TestParamGroupHelpers(unittest.TestCase):
         packed_rows = reduce_scatter_input.view(2, -1)
         torch.testing.assert_close(packed_rows[:, :4], dim0_grad.view(2, 4))
         expected_dim1 = torch.cat(torch.chunk(dim1_grad, 2, dim=1), dim=0).view(2, 8)
-        torch.testing.assert_close(packed_rows[:, 4:], expected_dim1)
+        torch.testing.assert_close(packed_rows[:, 4:12], expected_dim1)
+        torch.testing.assert_close(packed_rows[:, 12:], torch.zeros_like(packed_rows[:, 12:]))
 
 
 class TestAllGatherBuckets(unittest.TestCase):
     """Cover ordered dtype buckets and all-gather buffer ownership."""
+
+    @patch("hyper_parallel.core.fully_shard.param_group.dist.all_gather_into_tensor")
+    def test_packed_extension_gather_tracks_phase_and_preserves_rank_order(self, gather):
+        """Pack bytes separately from dense weights and refresh lengths on each gather."""
+        mesh = _mesh_info()
+        dense, first, second = [_fake_param([1., 2.], mesh_info=mesh) for _ in range(3)]
+        first.uses_fsdp_extension = second.uses_fsdp_extension = True
+        group = HSDPParamGroup([first, dense, second], device=torch.device("cpu"), enable_zero_copy=True)
+
+        def collect(output, local, **unused):
+            rows = output.view(2, -1)
+            rows[0].copy_(local)
+            rows[1].copy_(local + 10)
+            return MagicMock()
+
+        gather.side_effect = collect
+        for phase, size in enumerate((3, 6), start=1):
+            first.all_gather_inputs = [torch.arange(size, dtype=torch.uint8)]
+            second.all_gather_inputs = [torch.tensor([7, 8], dtype=torch.uint8)]
+            # The fake parameter has no extension-aware buffer resize.
+            first.unsharded_param_buffers = []
+            group.unshard(async_op=True)
+            group.unshard(async_op=True)
+            self.assertEqual(gather.call_count, 2 * phase)
+            group.wait_for_unshard()
+            self.assertIsNone(group.all_gather_buckets[0].flat_param_buffer)
+            for param in (first, second):
+                local = param.all_gather_inputs[0]
+                torch.testing.assert_close(param.unsharded_param_buffers[0], torch.cat([local, local + 10]))
+
+    @patch("hyper_parallel.core.fully_shard.param_group.dist.all_gather_into_tensor")
+    def test_extension_buckets_follow_hook_dtype_and_layout(self, gather):
+        """Regroup changing hook inputs once per gather and preserve dense zero-copy storage."""
+        mesh = _mesh_info()
+        dense = _fake_param([1., 2.], mesh_info=mesh)
+        first = _fake_param([[1., 2.], [3., 4.]], mesh_info=mesh, shard_dim=1)
+        second = _fake_param([5., 6.], mesh_info=mesh)
+        first.uses_fsdp_extension = second.uses_fsdp_extension = True
+        group = HSDPParamGroup([first, dense, second], device=torch.device("cpu"), enable_zero_copy=True)
+
+        def collect(output, local, **unused):
+            self.assertEqual(local.numel() * local.element_size(), 512)
+            rows = output.view(2, -1)
+            rows[0].copy_(local)
+            rows[1].copy_(local + 10)
+            return MagicMock()
+
+        gather.side_effect = collect
+        payloads = [(torch.arange(3, dtype=torch.float32), torch.ones(2)),
+                    (torch.arange(5, dtype=torch.float16), torch.ones(2, dtype=torch.bfloat16))]
+        dense_flat = None
+        for phase, (left, right) in enumerate(payloads):
+            for param in (first, second):
+                param.unsharded_param_buffers = []
+            with patch.object(type(first), "all_gather_inputs", new_callable=PropertyMock,
+                              create=True, return_value=[left]) as left_hook, \
+                    patch.object(type(second), "all_gather_inputs", new_callable=PropertyMock,
+                                 create=True, return_value=[right]) as right_hook:
+                group.unshard(async_op=True)
+                group.unshard(async_op=True)
+                group.wait_for_unshard()
+                left_hook.assert_called_once_with()
+                right_hook.assert_called_once_with()
+            self.assertEqual(len(group.all_gather_buckets), 2 + phase)
+            self.assertEqual(gather.call_count, 2 + phase)
+            gather.reset_mock()
+            dense_bucket = next(b for b in group.all_gather_buckets if b.hsdp_params[0] is dense)
+            self.assertIsNotNone(dense_bucket.flat_param_buffer)
+            if dense_flat is not None:
+                self.assertIs(dense_bucket.flat_param_buffer, dense_flat)
+            dense_flat = dense_bucket.flat_param_buffer
+            for param, local in ((first, left), (second, right)):
+                torch.testing.assert_close(param.unsharded_param_buffers[0], torch.cat([local, local + 10]))
 
     def test_init_all_gather_buckets_groups_by_process_group_and_dtype(self):
         """All-gather buckets should group parameters by process group and dtype."""
@@ -386,8 +473,8 @@ class TestAllGatherBuckets(unittest.TestCase):
     def test_flat_param_buffer_rebases_homogeneous_storage(self):
         """Zero-copy all-gather should rebase homogeneous parameter storage."""
         mesh_info = _mesh_info()
-        param_a = _fake_param([1.0, 2.0], mesh_info=mesh_info)
-        param_b = _fake_param([3.0, 4.0], mesh_info=mesh_info)
+        param_a = _fake_param([1.0, 2.0], mesh_info=mesh_info, param_dtype=torch.bfloat16)
+        param_b = _fake_param([3.0, 4.0], mesh_info=mesh_info, param_dtype=torch.bfloat16)
         param_group = HSDPParamGroup(
             [param_a, param_b],
             device=torch.device("cpu"),
@@ -399,7 +486,8 @@ class TestAllGatherBuckets(unittest.TestCase):
         all_gather_bucket.init_flat_param_buffer(param_group.device)
 
         self.assertTrue(all_gather_bucket.is_flat_buffer_valid())
-        self.assertEqual(all_gather_bucket.flat_param_buffer.numel(), 4)
+        self.assertEqual(all_gather_bucket.flat_param_buffer.numel(), 256)
+        torch.testing.assert_close(all_gather_bucket.flat_param_buffer[4:], torch.zeros(252))
         flat_storage_ptr = all_gather_bucket.flat_param_buffer.untyped_storage().data_ptr()
         self.assertEqual(param_a._sharded_param_data.untyped_storage().data_ptr(), flat_storage_ptr)
         self.assertEqual(param_b._sharded_param_data.untyped_storage().data_ptr(), flat_storage_ptr)
@@ -422,34 +510,36 @@ class TestAllGatherBuckets(unittest.TestCase):
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.all_gather_into_tensor")
     def test_all_gather_result_releases_temporary_references(self, mock_all_gather):
-        """Waiting for unshard should release temporary all-gather references."""
-        hsdp_param = _fake_param([1.0, 2.0])
-        param_group = HSDPParamGroup(
-            [hsdp_param],
-            device=torch.device("cpu"),
-            enable_zero_copy=False,
-        )
-        handle = MagicMock()
+        """Keep AG rows aligned through copy-in, zero-copy, and dtype conversion."""
+        for zero_copy, storage_dtype in product((False, True), (torch.bfloat16, torch.float32)):
+            with self.subTest(zero_copy=zero_copy, storage_dtype=storage_dtype):
+                hsdp_param = _fake_param([1.0, 2.0], dtype=storage_dtype, param_dtype=torch.bfloat16)
+                param_group = HSDPParamGroup([hsdp_param], device=torch.device("cpu"), enable_zero_copy=zero_copy)
+                handle = MagicMock()
 
-        def all_gather(output, input_tensor, **unused):
-            output.view(2, -1)[0].copy_(input_tensor)
-            output.view(2, -1)[1].copy_(input_tensor + 2)
-            return handle
+                def all_gather(output, input_tensor, work=handle, **_unused):
+                    self.assertEqual(input_tensor.dtype, torch.bfloat16)
+                    self.assertEqual(input_tensor.numel() * input_tensor.element_size(), 512)
+                    torch.testing.assert_close(input_tensor[2:], torch.zeros(254, dtype=torch.bfloat16))
+                    output.view(2, 256)[0].copy_(input_tensor)
+                    output.view(2, 256)[1].copy_(input_tensor + 2)
+                    return work
 
-        mock_all_gather.side_effect = all_gather
+                mock_all_gather.side_effect = all_gather
 
-        param_group.foreach_all_gather(async_op=True)
-        all_gather_bucket = param_group.all_gather_buckets[0]
-        self.assertIsNotNone(all_gather_bucket.all_gather_result.all_gather_input)
-        param_group.wait_for_unshard()
+                param_group.foreach_all_gather(async_op=True)
+                bucket = param_group.all_gather_buckets[0]
+                if zero_copy and storage_dtype == torch.bfloat16:
+                    self.assertIs(bucket.all_gather_result.all_gather_input, bucket.flat_param_buffer)
+                param_group.wait_for_unshard()
 
-        handle.wait.assert_called_once_with()
-        hsdp_param.wait_for_unshard.assert_called_once_with()
-        self.assertIsNone(all_gather_bucket.all_gather_result)
-        torch.testing.assert_close(
-            hsdp_param.unsharded_param_buffers[0],
-            torch.tensor([1.0, 2.0, 3.0, 4.0]),
-        )
+                handle.wait.assert_called_once_with()
+                hsdp_param.wait_for_unshard.assert_called_once_with()
+                self.assertIsNone(bucket.all_gather_result)
+                torch.testing.assert_close(
+                    hsdp_param.unsharded_param_buffers[0],
+                    torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16),
+                )
 
     def test_copy_out_preserves_stable_buffer_version(self):
         """All-gather copy-out should preserve the persistent buffer version."""
@@ -469,15 +559,18 @@ class TestAllGatherBuckets(unittest.TestCase):
         )
         output_buffer = hsdp_param.unsharded_param_buffers[0]
         initial_version = output_buffer._version
+        packed = torch.full((2, 128), float("nan"))
+        packed[:, :2] = torch.arange(4, dtype=torch.float32).view(2, 2)
         all_gather_bucket.all_gather_result = AllGatherResult(
-            all_gather_input=torch.ones(2),
-            all_gather_output=torch.arange(4, dtype=torch.float32),
+            all_gather_input=packed[0],
+            all_gather_output=packed.flatten(),
             handle=None,
         )
 
         all_gather_bucket.copy_out()
 
         self.assertEqual(output_buffer._version, initial_version)
+        torch.testing.assert_close(output_buffer, torch.arange(4, dtype=torch.float32))
 
     def test_copy_out_restores_mixed_shard_dimensions(self):
         """All-gather copy-out should restore parameters sharded on mixed dimensions."""
@@ -509,9 +602,11 @@ class TestAllGatherBuckets(unittest.TestCase):
             4.0, 5.0, 6.0, 7.0,
             2.0, 3.0, 6.0, 7.0, 10.0, 11.0, 14.0, 15.0,
         ])
+        gathered_rows = torch.full((2, 128), float("nan"))
+        gathered_rows[:, :12] = torch.stack((rank0_input, rank1_input))
         all_gather_bucket.all_gather_result = AllGatherResult(
-            all_gather_input=rank0_input,
-            all_gather_output=torch.cat((rank0_input, rank1_input)),
+            all_gather_input=gathered_rows[0],
+            all_gather_output=gathered_rows.flatten(),
             handle=None,
         )
 
@@ -652,7 +747,8 @@ class TestReduceBuckets(unittest.TestCase):
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
     def test_requires_all_reduce_accumulates_fresh_reduce_outputs(self, mock_reduce_scatter):
         """Deferred all-reduce should accumulate fresh reduce-scatter outputs."""
-        hsdp_param = _fake_param([1.0, 2.0])
+        mesh = _mesh_info(HSDPMeshInfo, shard_group=_FakeGroup(), replicate_group=_FakeGroup())
+        hsdp_param = _fake_param([1.0, 2.0], mesh_info=mesh)
         param_group = HSDPParamGroup([hsdp_param], device=torch.device("cpu"))
 
         def reduce_scatter(**collective_args):
@@ -677,10 +773,10 @@ class TestReduceBuckets(unittest.TestCase):
             reduce_scatter_bucket = param_group.reduce_scatter_buckets[0]
             bucket_key = reduce_scatter_bucket.bucket_key
             param_group.wait_reduce_scatter_and_issue_all_reduce()
-            torch.testing.assert_close(
-                param_group.reduce_partial_outputs[bucket_key],
-                expected_partial,
-            )
+            partial_result = param_group.reduce_partial_outputs[bucket_key]
+            self.assertEqual(partial_result.numel(), 128)
+            torch.testing.assert_close(partial_result[:2], expected_partial)
+            torch.testing.assert_close(partial_result[2:], torch.zeros(126))
             if parked_output is None:
                 parked_output = param_group.reduce_partial_outputs[bucket_key]
             self.assertIsNone(hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output)
@@ -698,13 +794,16 @@ class TestReduceBuckets(unittest.TestCase):
         param_group.requires_all_reduce = True
         _set_unsharded_grad(hsdp_param, torch.ones(4))
         param_group.foreach_reducescatter(dist.ReduceOp.SUM)
-        param_group.wait_reduce_scatter_and_issue_all_reduce()
+        with patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce") as all_reduce:
+            param_group.wait_reduce_scatter_and_issue_all_reduce()
+            all_reduce.assert_called_once()
+            param_group.wait_all_reduce_and_save_grad()
 
         torch.testing.assert_close(
-            hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output,
+            hsdp_param.all_reduce_comm_ctx.all_reduce_output,
             torch.tensor([8.0, 10.0]),
         )
-        self.assertIsNone(hsdp_param.all_reduce_comm_ctx.all_reduce_output)
+        self.assertIsNone(hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output)
         self.assertEqual(param_group.reduce_partial_outputs, {})
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
@@ -716,11 +815,13 @@ class TestReduceBuckets(unittest.TestCase):
         param_group.gradient_scaling_factor = 0.5
 
         def reduce_scatter(**collective_args):
+            packed_rows = collective_args["input"].view(2, 128)
             torch.testing.assert_close(
-                collective_args["input"],
-                torch.tensor([0.5, 1.0, 1.5, 2.0]),
+                packed_rows[:, :2],
+                torch.tensor([[0.5, 1.0], [1.5, 2.0]]),
             )
-            collective_args["output"].copy_(collective_args["input"].view(2, -1).sum(dim=0))
+            torch.testing.assert_close(packed_rows[:, 2:], torch.zeros_like(packed_rows[:, 2:]))
+            collective_args["output"].copy_(packed_rows.sum(dim=0))
             return MagicMock()
 
         mock_reduce_scatter.side_effect = reduce_scatter
@@ -761,8 +862,13 @@ class TestReduceBuckets(unittest.TestCase):
         mock_all_reduce.return_value = MagicMock()
 
         param_group.foreach_reducescatter(dist.ReduceOp.SUM)
+        rs_output = param_group.reduce_scatter_buckets[0].reduce_scatter_output
         param_group.wait_reduce_scatter_and_issue_all_reduce()
         all_reduce_bucket = param_group.all_reduce_buckets[0]
+        ar_buffer = mock_all_reduce.call_args.args[0]
+        self.assertIs(ar_buffer, rs_output)
+        self.assertEqual(ar_buffer.numel() * ar_buffer.element_size(), 512)
+        torch.testing.assert_close(ar_buffer[2:], torch.zeros(126))
         param_group.wait_all_reduce_and_save_grad()
 
         torch.testing.assert_close(
@@ -889,12 +995,16 @@ class TestReduceBuckets(unittest.TestCase):
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce")
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
-    def test_all_reduce_rejects_different_routes_in_one_reduce_scatter_bucket(
+    def test_reduce_scatter_splits_different_replica_routes(
         self,
         mock_reduce_scatter,
         mock_all_reduce,
     ):
-        """One RS bucket cannot transfer its output to different AR groups."""
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Pack gradients from parameters with different replica groups.
+        Expectation: ReduceScatter buffers and replica AllReduce calls remain independent.
+        """
         shard_group = _FakeGroup(size=2)
         replicate_group_a = _FakeGroup(size=2)
         replicate_group_b = _FakeGroup(size=4)
@@ -926,13 +1036,15 @@ class TestReduceBuckets(unittest.TestCase):
         mock_reduce_scatter.side_effect = reduce_scatter
         mock_all_reduce.return_value = MagicMock()
 
-        with self.assertRaisesRegex(ValueError, "subsequent all-reduce group"):
-            param_group.foreach_reducescatter(dist.ReduceOp.SUM)
-
-        mock_reduce_scatter.assert_not_called()
-        mock_all_reduce.assert_not_called()
-        self.assertIsNotNone(param_a.unsharded_param.grad)
-        self.assertIsNotNone(param_b.unsharded_param.grad)
+        param_group.foreach_reducescatter(dist.ReduceOp.SUM)
+        param_group.wait_reduce_scatter_and_issue_all_reduce()
+        self.assertEqual(mock_reduce_scatter.call_count, 2)
+        self.assertEqual(
+            [call.kwargs["group"] for call in mock_all_reduce.call_args_list],
+            [replicate_group_a, replicate_group_b],
+        )
+        for rs, ar in zip(mock_reduce_scatter.call_args_list, mock_all_reduce.call_args_list):
+            self.assertIs(rs.kwargs["output"], ar.args[0])
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce")
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
@@ -1070,12 +1182,16 @@ class TestReduceBuckets(unittest.TestCase):
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce")
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
-    def test_hsdp_replicate_group_size_one_still_uses_all_reduce_output(
+    def test_hsdp_replicate_group_size_one_finishes_without_all_reduce(
         self,
         mock_reduce_scatter,
         mock_all_reduce,
     ):
-        """A size-one replicate group should still save through all-reduce output."""
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Finish a fused shard reduction whose replicate group has size one.
+        Expectation: The result is published without a replica collective.
+        """
         mesh_info = _mesh_info(
             HSDPMeshInfo,
             shard_group=_FakeGroup(size=2),
@@ -1095,13 +1211,11 @@ class TestReduceBuckets(unittest.TestCase):
         param_group.foreach_reducescatter(dist.ReduceOp.SUM)
         param_group.wait_reduce_scatter_and_issue_all_reduce()
 
-        self.assertEqual(len(param_group.all_reduce_buckets), 1)
-        self.assertIsNone(hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output)
+        self.assertFalse(param_group.all_reduce_buckets)
         mock_all_reduce.assert_not_called()
-
         param_group.wait_all_reduce_and_save_grad()
         torch.testing.assert_close(
-            hsdp_param.all_reduce_comm_ctx.all_reduce_output,
+            hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output,
             torch.tensor([4.0, 6.0]),
         )
 
@@ -1128,7 +1242,8 @@ class TestReduceBuckets(unittest.TestCase):
             self.assertEqual(op, dist.ReduceOp.SUM)
             if group is tp_group:
                 self.assertFalse(async_op)
-                self.assertEqual(gradient.numel(), 4)
+                self.assertEqual(gradient.numel(), 128)
+                torch.testing.assert_close(gradient[4:], torch.zeros(124))
                 events.append("tp_sum")
             else:
                 self.assertIs(group, replica_group)
@@ -1144,7 +1259,7 @@ class TestReduceBuckets(unittest.TestCase):
         group.wait_reduce_scatter_and_issue_all_reduce()
         group.wait_all_reduce_and_save_grad()
 
-        self.assertEqual(events, ["rs_wait", "tp_sum", "replica_sum"])
+        self.assertEqual(events, ["rs_wait", "rs_wait", "tp_sum", "replica_sum", "replica_sum"])
         for param, expected in zip(params, (2.0, 2.0, 1.0)):
             torch.testing.assert_close(param.all_reduce_comm_ctx.all_reduce_output, torch.full((2,), expected))
 

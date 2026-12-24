@@ -27,6 +27,7 @@ from examples.torch.module_family.grouped_experts import GroupedExperts
 from hyper_parallel.core.dtensor.placement_types import Replicate
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.registry import register_model_adapter
 
 
@@ -61,9 +62,9 @@ class FamilyDecoder(nn.Module):
         return attended + self.experts(flat, indices, weights).reshape_as(attended)
 
 
-def _fsdp_units(model: nn.Module) -> tuple[str, ...]:
+def _fsdp_units(model: nn.Module) -> tuple[FSDPUnitSpec, ...]:
     del model
-    return ("attention", "experts")
+    return tuple(FSDPUnitSpec(name, name) for name in ("attention", "router", "experts"))
 
 
 def _model_sharding(*, model: nn.Module, context: Any) -> dict[str, ModuleShardingSpec]:
@@ -72,6 +73,6 @@ def _model_sharding(*, model: nn.Module, context: Any) -> dict[str, ModuleShardi
                                         in_src={}, in_dst={}, is_boundary=False)}
 
 
-MODEL_SPEC = ModelAdapterSpec("FamilyDecoder", "module_family_decoder", fsdp_wrap_modules=_fsdp_units,
+MODEL_SPEC = ModelAdapterSpec("FamilyDecoder", "module_family_decoder", fsdp_plan=_fsdp_units,
                               sharding=_model_sharding)
 register_model_adapter(MODEL_SPEC)

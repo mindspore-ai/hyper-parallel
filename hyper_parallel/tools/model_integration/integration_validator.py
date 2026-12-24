@@ -239,7 +239,7 @@ def _validate_gradient_domains(
                 },
                 why_unsafe="one storage cannot be reduced or sharded under two incompatible contracts",
                 remediation="assign every alias of the tied parameter to one owner and source layout",
-                related_config=("plan_overrides", "model adapter fsdp_wrap_modules"),
+                related_config=("plan_overrides", "model adapter fsdp_plan"),
             )
         )
     for owner_fqn, domain_entries in sorted(grouped.items()):
@@ -261,7 +261,7 @@ def _validate_gradient_domains(
                         "declare homogeneous child FSDP units and keep dense gates/norms "
                         "in a dense owner"
                     ),
-                    related_config=("model adapter fsdp_wrap_modules", "plan_overrides"),
+                    related_config=("model adapter fsdp_plan", "plan_overrides"),
                 )
             )
         root_domains = domains & {"EXPERT", "VOCAB"} if owner_fqn == "<root>" else ()
@@ -279,7 +279,7 @@ def _validate_gradient_domains(
                     },
                     why_unsafe=f"the dense root lacks the {domain.lower()} reduction mesh",
                     remediation=f"declare a homogeneous nested {domain.lower()} FSDP unit",
-                    related_config=("model adapter fsdp_wrap_modules",),
+                    related_config=("model adapter fsdp_plan",),
                 )
             )
     return findings

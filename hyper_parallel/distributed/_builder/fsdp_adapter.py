@@ -46,8 +46,10 @@ from hyper_parallel.distributed._builder.source_shard import (
     _build_source_shard_info_by_param,
     _source_infos_for_fully_shard,
 )
+from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec, prefetch_links
 from hyper_parallel.models.build_options import FSDP2Config
 from hyper_parallel.models.registry import get_model_adapter
+from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.mesh import (
@@ -63,6 +65,7 @@ class _WrapModuleInfo:
 
     fqn: str
     module: ModuleClass
+    spec: FSDPUnitSpec | None = None
 
 
 def _is_expert_source_mesh(mesh: DeviceMesh | None) -> bool:
@@ -77,6 +80,32 @@ def _get_checkpoint_wrapped_module(module: ModuleClass) -> ModuleClass | None:
         if isinstance(wrapped_module, ModuleClass):
             return wrapped_module
     return None
+
+
+def _resolve_comm_fusion_units(selectors: list[str], units: list[_WrapModuleInfo]) -> set[str]:
+    """Combine model-selected units with recipe selectors before classes change."""
+    selected = {unit.fqn for unit in units if unit.spec and unit.spec.comm_fusion}
+    if not selectors:
+        return selected
+    available = {"root": {""}}
+    for unit in units:
+        inner = _get_checkpoint_wrapped_module(unit.module)
+        class_name = type(inner if inner is not None else unit.module).__name__
+        if class_name != "root":
+            available.setdefault(class_name, set()).add(unit.fqn)
+        available[f"fqn:{unit.fqn}"] = {unit.fqn}
+    unknown = set(selectors).difference(available)
+    if unknown:
+        raise ValueError(
+            f"comm_fusion_modules matched no FSDP unit for {sorted(unknown)}. "
+            f"Available selectors: {sorted(available)}"
+        )
+    return selected.union(*(available[selector] for selector in selectors))
+
+
+def _resolve_unit_comm_kwargs(base: dict[str, Any], *, selected: bool) -> dict[str, Any]:
+    """Enable fusion for a unit while preserving its zero-copy setting."""
+    return dict(base, comm_fusion=base["comm_fusion"] or selected)
 
 
 def _wrap_repeated_blocks(
@@ -347,43 +376,17 @@ class FSDP2Manager:
     @staticmethod
     def _find_transformer_block_modules(
         model: ModuleClass,
-        excluded_subtree_module_fqns: set[str] | None = None,
     ) -> tuple[list[_WrapModuleInfo], set[int]]:
-        """Find transformer blocks under HF gradient-checkpointing containers.
-
-        Args:
-            model: Root model to inspect.
-            excluded_subtree_module_fqns: Roots declared by a model adapter as
-                non-decoder branches or self-contained FSDP units. Automatic
-                decoder discovery skips these roots and their descendants.
-        """
+        """Discover decoder blocks only for models without an explicit plan."""
         wrap_modules = []
         wrapped_module_ids = set()
-        excluded_subtree_module_fqns = excluded_subtree_module_fqns or set()
-
-        def is_inside_declared_subtree(module_fqn: str) -> bool:
-            """Whether one module is inside an automatic-discovery exclusion.
-
-            Args:
-                module_fqn: Fully qualified name of the module.
-            """
-            return any(
-                module_fqn == declared_fqn
-                or module_fqn.startswith(f"{declared_fqn}.")
-                for declared_fqn in excluded_subtree_module_fqns
-            )
-
         for container_fqn, container in model.named_modules():
-            if container_fqn and is_inside_declared_subtree(container_fqn):
-                continue
             if id(container) in wrapped_module_ids:
                 continue
             if not hasattr(container, "gradient_checkpointing"):
                 continue
             for child_name, child in container.named_children():
                 child_fqn = f"{container_fqn}.{child_name}" if container_fqn else child_name
-                if is_inside_declared_subtree(child_fqn):
-                    continue
                 blocks = list(child.named_children())
                 if not blocks:
                     continue
@@ -436,6 +439,7 @@ class FSDP2Manager:
         identities = (
             getattr(config, "model_type", ""),
             *((getattr(config, "architectures", None) or [])[:1]),
+            type(model).__name__ if isinstance(config, Mapping) else "",
         )
         for identity in identities:
             if identity:
@@ -449,80 +453,32 @@ class FSDP2Manager:
         cls,
         model: ModuleClass,
     ) -> list[_WrapModuleInfo]:
-        """Resolve adapter-declared FSDP units outside HF decoder containers.
-
-        ``ModelAdapterSpec.fsdp_wrap_modules`` keeps architecture-specific
-        execution boundaries on the family adapter side. It receives the
-        finalized model and returns exact root-relative module FQNs.
-
-        Args:
-            model: Root model being wrapped.
-
-        Returns:
-            Additional FSDP child units selected by model declarations.
-
-        Raises:
-            ValueError: If a declaration has an invalid type, targets no
-                module in the model tree, or aliases the same module twice.
-        """
-        adapter_spec = cls._get_model_adapter_spec(model)
-        if adapter_spec is None or adapter_spec.fsdp_wrap_modules is None:
+        """Validate the complete plan before installing any FSDP hooks."""
+        provider = getattr(cls._get_model_adapter_spec(model), "fsdp_plan", None)
+        if provider is None:
             return []
-
-        declared_fqns = adapter_spec.fsdp_wrap_modules(model)
-        if isinstance(declared_fqns, str) or not isinstance(declared_fqns, Sequence):
-            raise ValueError(
-                "ModelAdapterSpec.fsdp_wrap_modules must return a sequence of exact module FQNs"
-            )
-        module_by_fqn = dict(model.named_modules())
-        declared_wrap_modules = []
-        wrapped_module_ids = set()
-        for module_fqn in declared_fqns:
-            if not isinstance(module_fqn, str) or not module_fqn:
-                raise ValueError(
-                    "ModelAdapterSpec.fsdp_wrap_modules entries must be non-empty strings"
-                )
-            wrap_module = module_by_fqn.get(module_fqn)
-            if wrap_module is None:
-                raise ValueError(
-                    "ModelAdapterSpec.fsdp_wrap_modules declared an unknown module: "
-                    f"{module_fqn}"
-                )
-            if id(wrap_module) in wrapped_module_ids:
-                raise ValueError(
-                    "ModelAdapterSpec.fsdp_wrap_modules aliases one module more than once: "
-                    f"{module_fqn}"
-                )
-            wrapped_module_ids.add(id(wrap_module))
-            declared_wrap_modules.append(_WrapModuleInfo(module_fqn, wrap_module))
-        return declared_wrap_modules
-
-    @classmethod
-    def _find_adapter_excluded_subtrees(cls, model: ModuleClass) -> set[str]:
-        """Resolve model branches excluded from automatic decoder discovery."""
-        adapter_spec = cls._get_model_adapter_spec(model)
-        excluded_subtrees_provider = getattr(adapter_spec, "fsdp_excluded_subtrees", None)
-        if excluded_subtrees_provider is None:
-            return set()
-        if not callable(excluded_subtrees_provider):
-            raise ValueError("ModelAdapterSpec.fsdp_excluded_subtrees must be callable")
-        excluded_fqns = excluded_subtrees_provider(model)  # pylint: disable=not-callable
-        if isinstance(excluded_fqns, str) or not isinstance(excluded_fqns, Sequence):
-            raise ValueError(
-                "ModelAdapterSpec.fsdp_excluded_subtrees must return a sequence of exact module FQNs"
-            )
-        module_by_fqn = dict(model.named_modules())
-        for module_fqn in excluded_fqns:
-            if not isinstance(module_fqn, str) or not module_fqn:
-                raise ValueError(
-                    "ModelAdapterSpec.fsdp_excluded_subtrees entries must be non-empty strings"
-                )
-            if module_fqn not in module_by_fqn:
-                raise ValueError(
-                    "ModelAdapterSpec.fsdp_excluded_subtrees declared an unknown module: "
-                    f"{module_fqn}"
-                )
-        return set(excluded_fqns)
+        if not callable(provider):
+            raise ValueError("ModelAdapterSpec.fsdp_plan must be callable")
+        plan = provider(model)
+        if not isinstance(plan, Sequence) or not all(isinstance(unit, FSDPUnitSpec) for unit in plan):
+            raise ValueError("ModelAdapterSpec.fsdp_plan must return a sequence of FSDPUnitSpec")
+        modules = {}
+        for name, module in model.named_modules(remove_duplicate=False):
+            modules.setdefault(name, module)
+        names = {unit.fqn for unit in plan}
+        seen = set()
+        selected = []
+        for unit in plan:
+            module = modules.get(unit.fqn)
+            if not unit.fqn or module is None or not unit.role or id(module) in seen:
+                raise ValueError(f"Invalid or duplicate fsdp_plan unit: {unit}")
+            seen.add(id(module))
+            for targets in (unit.forward_prefetch, unit.backward_prefetch):
+                if targets is not None and (not isinstance(targets, tuple) or not set(targets) <= names
+                                            or unit.fqn in targets or len(set(targets)) != len(targets)):
+                    raise ValueError(f"Invalid fsdp_plan prefetch targets for {unit.fqn}: {targets}")
+            selected.append(_WrapModuleInfo(unit.fqn, module, unit))
+        return selected
 
     def _find_class_wrap_modules(self, model: ModuleClass) -> list[_WrapModuleInfo]:
         """Select explicit classes, retaining checkpoint wrappers as the units."""
@@ -559,42 +515,24 @@ class FSDP2Manager:
         model: ModuleClass,
         metadata_by_parameter: SourceShardInfoByParam | None = None,
     ) -> list[_WrapModuleInfo]:
-        """Find automatic decoder/expert units and adapter-declared units."""
+        """Prefer explicit class overrides, then a complete plan, then discovery."""
+        planned = not self.config.wrapper_class and getattr(
+            self._get_model_adapter_spec(model), "fsdp_plan", None
+        ) is not None
         if self.config.wrapper_class:
             wrap_modules = self._find_class_wrap_modules(model)
-            wrapped_module_ids = {id(unit.module) for unit in wrap_modules}
+        elif planned:
+            wrap_modules = self._find_adapter_declared_wrap_modules(model)
         else:
-            declared_wrap_modules = self._find_adapter_declared_wrap_modules(model)
-            if declared_wrap_modules:
-                logger.info(
-                    "Adapter-declared FSDP child units: %s",
-                    [wrap_module.fqn for wrap_module in declared_wrap_modules],
-                )
-            excluded_subtree_module_fqns = {
-                wrap_module.fqn for wrap_module in declared_wrap_modules
-            }
-            excluded_subtree_module_fqns.update(
-                self._find_adapter_excluded_subtrees(model)
-            )
-            wrap_modules, wrapped_module_ids = self._find_transformer_block_modules(
-                model,
-                excluded_subtree_module_fqns=excluded_subtree_module_fqns,
-            )
-            wrapped_module_ids.update(
-                id(wrap_module.module) for wrap_module in declared_wrap_modules
-            )
-            wrap_modules.extend(declared_wrap_modules)
-        wrap_modules.extend(
-            self._find_expert_wrap_modules(
-                model,
-                metadata_by_parameter,
-                wrapped_module_ids,
-            )
-        )
-        if not wrap_modules:
+            wrap_modules, _ = self._find_transformer_block_modules(model)
+        ids = {id(unit.module) for unit in wrap_modules}
+        missing = self._find_expert_wrap_modules(model, metadata_by_parameter, ids)
+        if missing and planned:
+            raise ValueError(f"fsdp_plan omitted EP units: {[unit.fqn for unit in missing]}")
+        wrap_modules.extend(missing)
+        if not wrap_modules and not planned:
             raise ValueError(
-                "wrap_policy='transformer_block' found no decoder, expert, or "
-                "adapter-declared FSDP child unit"
+                "wrap_policy='transformer_block' found no decoder, expert, or adapter-declared FSDP child unit"
             )
         return wrap_modules
 
@@ -731,48 +669,20 @@ class FSDP2Manager:
         model: ModuleClass,
         wrap_modules: list[_WrapModuleInfo],
     ) -> list[_WrapModuleInfo]:
-        """Order FSDP units by adapter execution order or module traversal."""
-        module_order = {
-            id(module): module_index
-            for module_index, (_, module) in enumerate(model.named_modules())
-        }
-        default_order = sorted(
-            wrap_modules,
-            key=lambda wrap_module: module_order.get(id(wrap_module.module), len(module_order)),
-        )
-        adapter_spec = self._get_model_adapter_spec(model)
-        execution_order_provider = getattr(adapter_spec, "fsdp_execution_order", None)
-        if execution_order_provider is None:
-            return default_order
-        if not callable(execution_order_provider):
-            raise ValueError("ModelAdapterSpec.fsdp_execution_order must be callable")
+        """Plan order is independent of the bottom-up wrapper installation order."""
+        if wrap_modules and wrap_modules[0].spec is not None:
+            return wrap_modules
+        order = {id(module): index for index, module in enumerate(model.modules())}
+        return sorted(wrap_modules, key=lambda unit: order[id(unit.module)])
 
-        wrap_module_by_fqn = {
-            wrap_module.fqn: wrap_module for wrap_module in wrap_modules
-        }
-        execution_fqns = execution_order_provider(  # pylint: disable=not-callable
-            model,
-            tuple(wrap_module.fqn for wrap_module in default_order),
-        )
-        if isinstance(execution_fqns, str) or not isinstance(execution_fqns, Sequence):
-            raise ValueError(
-                "ModelAdapterSpec.fsdp_execution_order must return a sequence of module FQNs"
-            )
-        if any(not isinstance(module_fqn, str) for module_fqn in execution_fqns):
-            raise ValueError(
-                "ModelAdapterSpec.fsdp_execution_order entries must be module FQN strings"
-            )
-        if (
-            len(execution_fqns) != len(wrap_module_by_fqn)
-            or len(set(execution_fqns)) != len(execution_fqns)
-            or set(execution_fqns) != set(wrap_module_by_fqn)
-        ):
-            raise ValueError(
-                "ModelAdapterSpec.fsdp_execution_order must return every selected FSDP "
-                "child-unit FQN exactly once"
-            )
-        logger.info("Adapter-declared FSDP execution order: %s", list(execution_fqns))
-        return [wrap_module_by_fqn[module_fqn] for module_fqn in execution_fqns]
+    def _configure_plan_prefetch(self, units):
+        """Translate model paths into references to the installed child wrappers."""
+        modules = {unit.fqn: unit.module for unit in units}
+        links = prefetch_links([unit.spec for unit in units], self.config.forward_prefetch_depth,
+                               self.config.backward_prefetch_depth)
+        for name, (forward, backward) in links.items():
+            modules[name].set_modules_to_forward_prefetch([modules[target] for target in forward])
+            modules[name].set_modules_to_backward_prefetch([modules[target] for target in backward])
 
     def _parallelize_child_units(
         self,
@@ -783,6 +693,7 @@ class FSDP2Manager:
         dense_fsdp_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
         placement_factory: Callable | None = None,
+        fusion_units: set[str] | None = None,
     ) -> int:
         """Apply FSDP to child units and return the gradient-scaled count."""
         gradient_scaled_units = 0
@@ -804,6 +715,10 @@ class FSDP2Manager:
                 fsdp_sublayer_kwargs = dict(fsdp_sublayer_kwargs, shard_placement_fn=placement_factory(
                     wrap_module.module, fsdp_sublayer_kwargs["mesh"].size(-1),
                 ))
+            if fusion_units:
+                fsdp_sublayer_kwargs = _resolve_unit_comm_kwargs(
+                    fsdp_sublayer_kwargs, selected=wrap_module.fqn in fusion_units,
+                )
             fully_shard(  # pylint: disable=unexpected-keyword-arg
                 wrap_module.module,
                 source_shard_infos=_source_infos_for_fully_shard(managed_source_info),
@@ -826,6 +741,7 @@ class FSDP2Manager:
         dense_root_kwargs: dict[str, Any],
         ignored_params: set[ParameterClass] | None = None,
         placement_factory: Callable | None = None,
+        fusion_selected: bool = False,
     ) -> int:
         """Apply root FSDP and report whether gradient scaling was configured."""
         root_source_info = _build_managed_source_shard_info(
@@ -839,6 +755,8 @@ class FSDP2Manager:
             dense_root_kwargs = dict(dense_root_kwargs, shard_placement_fn=placement_factory(
                 model, dense_root_kwargs["mesh"].size(-1),
             ))
+        if fusion_selected:
+            dense_root_kwargs = _resolve_unit_comm_kwargs(dense_root_kwargs, selected=True)
         fully_shard(  # pylint: disable=unexpected-keyword-arg
             model,
             source_shard_infos=_source_infos_for_fully_shard(root_source_info),
@@ -904,6 +822,10 @@ class FSDP2Manager:
         self._resolve_model_precision_policy(model)
 
         wrap_modules = self._find_wrap_modules(model, metadata_by_parameter)
+        fusion_units = _resolve_comm_fusion_units(self.config.comm_fusion_modules, wrap_modules)
+        reduce_comm_interval = self.config.reduce_comm_interval
+        if (fusion_units or reduce_comm_interval is not None) and is_device_runtime_simulated():
+            raise ValueError("FSDP comm_fusion_modules and reduce_comm_interval require eager device execution")
         owner_by_parameter = self._resolve_parameter_owners(model, wrap_modules)
         dense_fsdp_kwargs, dense_root_kwargs = self._build_fully_shard_kwargs(
             self._build_fsdp_actual_mesh()
@@ -917,6 +839,7 @@ class FSDP2Manager:
             dense_fsdp_kwargs,
             ignored_params,
             placement_factory,
+            fusion_units,
         )
         gradient_scaled_units += self._parallelize_root(
             model,
@@ -926,12 +849,16 @@ class FSDP2Manager:
             dense_root_kwargs,
             ignored_params,
             placement_factory,
+            fusion_selected="" in fusion_units,
         )
+        if reduce_comm_interval is not None:
+            model.set_reduce_comm_interval(reduce_comm_interval)
         self._log_gradient_scaling(gradient_scaled_units)
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
-        self._configure_prefetch(
-            [wrap_module.module for wrap_module in ordered_wrap_modules]
-        )
+        if ordered_wrap_modules and ordered_wrap_modules[0].spec is not None:
+            self._configure_plan_prefetch(ordered_wrap_modules)
+        else:
+            self._configure_prefetch([unit.module for unit in ordered_wrap_modules])
         logger.info(
             "Applied FSDP2 to %d child units and the root module",
             len(wrap_modules),

@@ -33,7 +33,6 @@ accelerator:
 
 fsdp_config:
   dp_shard_size: 1
-  wrapper_class: [Qwen3_5MoeDecoderLayer]
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16
@@ -43,6 +42,7 @@ fsdp_config:
   requires_grad_sync: true
   forward_prefetch_depth: 1
   backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   comm_fusion: false
 
 activation_checkpoint:

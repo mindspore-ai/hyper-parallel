@@ -18,12 +18,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
 from hyper_parallel.models.qwen3_5.components.materialization import register_rotary_materialization
 from hyper_parallel.models.qwen3_5.components.replacements import load_replacements
 from hyper_parallel.models.qwen3_5.components.validation_inputs import project_input_identity
-from hyper_parallel.models.qwen3_5.components.vision_sharding import get_fsdp_execution_order
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -117,7 +118,13 @@ def _load_validation():
     ))
 
 
+def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
+    """Keep patch embedding and merger in the same root precision scope as Qwen3.5."""
+    return [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+
+
 QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     checkpoint_export=_export_text_checkpoint,
     architecture="Qwen3_5MoeForCausalLM",
     model_type="qwen3_5_moe_text",
@@ -133,7 +140,7 @@ QWEN3_5_MOE_SPEC = ModelAdapterSpec(
     encoder_parallel=_load_encoder_parallel,
     replacements=load_replacements,
     sharding_rules=_load_sharding_rules,
-    fsdp_execution_order=get_fsdp_execution_order,
+    fsdp_plan=_vlm_fsdp_plan,
     validation=_load_validation,
 )
 

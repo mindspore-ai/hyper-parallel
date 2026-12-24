@@ -1178,8 +1178,8 @@ class HSDPParamV2:
         self.alloc_unsharded_param_buffers()
 
         self.allgather_comm_ctx.allgather_output = self.unsharded_param_buffers[0]
-        if self.hsdp_placement.dim != 0:
-            # Non-dim-0 sharding uses an extra all-gather buffer before
+        if not self.uses_fsdp_extension and self.hsdp_placement.dim != 0:
+            # Only ordinary non-dim-0 shards need an extra all-gather buffer before
             # restoring the original dimension with chunk + cat.
             self.allgather_comm_ctx.allgather_output = torch.empty_like(
                 self.unsharded_param_buffers[0]

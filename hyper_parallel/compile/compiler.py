@@ -90,6 +90,17 @@ def _preserve_python_rng():
         random.setstate(state)
 
 
+def _get_graph_fsdp_config(trainer_config: Optional[Any]) -> Optional[FSDP2Config]:
+    """Reject eager-only communication options at compiler construction."""
+    config = getattr(trainer_config, 'fsdp_config', None)
+    if (
+        getattr(config, "comm_fusion_modules", ())
+        or getattr(config, "reduce_comm_interval", None) is not None
+    ):
+        raise ValueError("FSDP comm_fusion_modules and reduce_comm_interval require eager execution")
+    return config
+
+
 class GraphCompiler:
     """
     Graph-mode Compiler
@@ -161,7 +172,7 @@ class GraphCompiler:
         self._expert_shard_degree: Optional[int] = None
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
-        self._fsdp_config = getattr(trainer_config, 'fsdp_config', None)
+        self._fsdp_config = _get_graph_fsdp_config(trainer_config)
         # Set by ``forward_backward_micro_batches`` before the lazy compile:
         # that whole-step entry follows the Trainer loss contract (every
         # microbatch loss is a token-weighted numerator, normalized later by

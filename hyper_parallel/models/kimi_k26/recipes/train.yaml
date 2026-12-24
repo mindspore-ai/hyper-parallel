@@ -55,6 +55,9 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 128
   edp_shard_size: 4
   enable_offload: false
@@ -62,8 +65,6 @@ fsdp_config:
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 3
-  backward_prefetch_depth: 3
   comm_fusion: false
 
 plan_overrides:

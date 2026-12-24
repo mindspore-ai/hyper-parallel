@@ -23,14 +23,12 @@ pipeline calls directly and are imported eagerly.
 from typing import Any
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.qwen3_5.components.checkpoint_export import export_text_checkpoint
 from hyper_parallel.models.qwen3_5.components.materialization import register_rotary_materialization
 from hyper_parallel.models.qwen3_5.components.replacements import load_replacements
 from hyper_parallel.models.qwen3_5.components.sharding import build_parameter_sharding_rules
-from hyper_parallel.models.qwen3_5.components.vision_sharding import (
-    get_fsdp_excluded_subtrees,
-    get_fsdp_execution_order,
-)
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -75,12 +73,17 @@ def load_vlm_validation() -> Any:
     return get_validation_spec(multimodal=True)
 
 
+def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
+    """Keep patch embedding and merger in the root mixed-precision scope."""
+    # Patch embedding reads the projection dtype before entering the convolution.
+    return [unit for unit in transformer_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+
+
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=_vlm_fsdp_plan,
     architecture="Qwen3_5ForConditionalGeneration",
     model_type="qwen3_5",
     materialization=register_rotary_materialization,
-    fsdp_execution_order=get_fsdp_execution_order,
-    fsdp_excluded_subtrees=get_fsdp_excluded_subtrees,
     loss=load_vlm_loss,
     validation=load_vlm_validation,
     encoder_parallel=load_encoder_parallel,
@@ -93,6 +96,7 @@ MODEL_SPEC = ModelAdapterSpec(
 # a second declaration. ``registry._FAMILY_DIR_ALIASES`` routes the
 # ``qwen3_5_text`` lookup to this module, which registers both specs on import.
 QWEN3_5_TEXT_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3_5ForCausalLM",
     model_type="qwen3_5_text",
     checkpoint_export=export_text_checkpoint,

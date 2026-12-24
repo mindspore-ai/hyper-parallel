@@ -27,6 +27,9 @@ accelerator:
   cp_size: 2
   ep_size: 2
 fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 4
   edp_shard_size: 2
   mix_precision:

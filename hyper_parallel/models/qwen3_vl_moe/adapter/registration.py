@@ -15,6 +15,7 @@
 """Qwen3-VL-MoE architecture identity and distributed capabilities."""
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.qwen3_vl_moe.adapter.policies.sharding import (
     build_parameter_sharding_rules,
 )
@@ -38,6 +39,7 @@ def _load_expert_parallel():
 
 
 QWEN3_VL_MOE_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3VLMoeForConditionalGeneration",
     model_type="qwen3_vl_moe",
     context_parallel=_load_context_parallel,

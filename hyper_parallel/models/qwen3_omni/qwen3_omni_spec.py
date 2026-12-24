@@ -14,9 +14,8 @@
 # ============================================================================
 """Qwen3-Omni model identity and distributed capabilities."""
 
-import torch
-
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -55,40 +54,11 @@ def _load_encoder_parallel_spec():
     return get_qwen3_omni_encoder_parallel_spec()
 
 
-def _load_fsdp_wrap_modules(model):
-    """Declare the vision tower's FSDP2 child units on ``model``.
-
-    The omni ``visual`` branch (patch embed / blocks / merger) lives outside
-    the HF decoder-container convention; declare its projection modules as
-    explicit FSDP units so their all-gather hooks fire on their own
-    ``__call__`` (a merger iterates an internal ``ModuleList`` by hand, so
-    wrapping the grandchildren would register hooks that never fire and
-    leave parameters sharded at compute time).
-    """
-
-    # ``model.visual`` exists only on the bare thinker; the conditional-
-    # generation wrapper nests it under ``thinker``.
-    prefix = "visual"
-    visual = getattr(model, "visual", None)
-    if visual is None:
-        thinker = getattr(model, "thinker", None)
-        visual = getattr(thinker, "visual", None) if thinker is not None else None
-        prefix = "thinker.visual"
-    if visual is None:
-        return []
-    fqns = []
-    for name in ("patch_embed", "merger"):
-        child = getattr(visual, name, None)
-        if isinstance(child, torch.nn.Module) and not isinstance(child, torch.nn.ModuleList):
-            fqns.append(f"{prefix}.{name}")
-    return fqns
-
-
 MODEL_SPEC = ModelAdapterSpec(
+    fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen3OmniMoeForConditionalGeneration",
     model_type="qwen3_omni_moe",
     materialization=_load_materialization,
-    fsdp_wrap_modules=_load_fsdp_wrap_modules,
     sharding_rules=_load_sharding_rules,
     encoder_parallel=_load_encoder_parallel_spec,
 )

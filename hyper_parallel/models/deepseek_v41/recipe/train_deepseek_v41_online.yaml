@@ -122,6 +122,9 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   # The DP+CP domain has 16 ranks: two replicas of each eight-rank shard group.
   dp_shard_size: 8
   edp_shard_size: 1
@@ -134,8 +137,6 @@ fsdp_config:
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 mixed_precision:

@@ -53,6 +53,30 @@ class HSDPModule
 
 HSDPModule encapsulates core HSDP parameter sharding logic, including parameter unshard/reshard and gradient synchronization.
 
+#### Model wrapping and prefetching
+
+`ModelAdapterSpec.fsdp_plan` defines the child units, their execution order, and cross-layer prefetch targets. See [FSDP wrapping and prefetching by model](fsdp_plan.md).
+
+#### Selective communication fusion
+
+In an eager Trainer recipe, `comm_fusion_modules` enables fusion for existing FSDP wrapping units.
+Use `root` for the root unit, a bare class name such as `SelfAttention` for an exact class name match, or `fqn:<path>` for an exact module path.
+Each selector must match a wrapping unit. With global `comm_fusion: true`, all units use fusion.
+Built-in multimodal plans also enable fusion for individually wrapped ViT units. Recipe selectors add to these selections.
+
+```yaml
+fsdp_config:
+  comm_fusion: false
+  comm_fusion_modules: [root, SelfAttention]
+  reduce_comm_interval: 2
+```
+
+This example assumes `SelfAttention` modules are independently wrapped.
+`reduce_comm_interval` controls how many subsequent FSDP units can overlap a gradient reduce-scatter.
+Omitting it keeps the root's default of one. A value of zero waits immediately after submitting the reduce-scatter.
+When calling `fully_shard` directly, set the same depth with `root.set_reduce_comm_interval(2)` before the first forward.
+Fused and per-parameter units share one queue. This interval counts FSDP units and does not control all-gather prefetch or replica all-reduce waits.
+
 ---
 
 ### `hsdp_sync_stream`

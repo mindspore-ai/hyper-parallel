@@ -881,6 +881,10 @@ def apply_model_infrastructure(
         model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
         validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
     )
+    # Trainer binds the loss after wrapping. Functional projections must already
+    # belong to the root when the eager or graph plan is resolved.
+    if getattr(distributed_setup, "loss_reads_head_weight", False) is True:
+        model._hp_loss_reads_head_weight = True  # pylint: disable=protected-access
     if graph_mode_requested and fsdp2_manager is None:
         # Keep the graph package out of eager and per-layer torch.compile builds.
         from hyper_parallel.compile.graph_shard_init import maybe_shard_meta_parameters  # pylint: disable=C0415

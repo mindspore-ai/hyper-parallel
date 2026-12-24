@@ -33,7 +33,8 @@ from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy, DDPMeshInfo,
 from hyper_parallel.core.fully_shard.api import HSDPModule, _extend_module_with_hsdp_interface
 from hyper_parallel.core.fully_shard import hsdp_state as state_mod
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
-from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup
+from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, HSDPParamGroup
+from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2, _to_dtype_if_needed
 
 
@@ -148,6 +149,7 @@ class _FakeHSDPParam:
 def _new_state(hsdp_params=None, replicate_params=None, *, comm_fusion=False, offload_policy=None):
     """Create an uninitialized HSDPStateV2 with direct state fields set."""
     state = object.__new__(HSDPStateV2)
+    state.reset_backward_tracking()
     state.modules = ()
     state.hsdp_params = list(hsdp_params or [])
     state.replicate_params = list(replicate_params or [])
@@ -649,6 +651,222 @@ class TestHSDPStateV2(unittest.TestCase):
                         )
                         self.assertIsNone(param.reduce_partial_output)
 
+    def test_mixed_tree_reductions_share_unit_order(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Run instrumented reductions for fused, per-parameter, and mixed trees.
+        Expectation: Each wait depth preserves the corresponding FIFO completion order.
+        """
+        expected = {
+            0: ["r0", "w0", "a0", "r1", "w1", "a1", "r2", "w2", "a2"],
+            1: ["r0", "w0", "r1", "a0", "w1", "r2", "a1", "w2", "a2"],
+            2: ["r0", "r1", "w0", "r2", "a0", "w1", "a1", "w2", "a2"],
+            8: ["r0", "r1", "r2", "w0", "a0", "w1", "a1", "w2", "a2"],
+        }
+        for fusion in ((False, False, False), (True, True, True), (True, False, True), (False, True, False)):
+            for depth, events in expected.items():
+                with self.subTest(fusion=fusion, depth=depth):
+                    self._assert_reduction_order(fusion, depth, events)
+
+    def test_reused_unit_waits_only_through_its_fifo_position(self):
+        """Wait through unit 1, keeping all replica reductions asynchronous until root finalization."""
+        for fusion in ((False, True, False), (True, False, True)):
+            for depth in (0, 1, 3):
+                with self.subTest(fusion=fusion, depth=depth):
+                    self._assert_reduction_order(fusion, depth, None, visits=2)
+
+    def test_unused_forward_finalizes_deferred_all_reduce(self):
+        """Two contributions from three forward visits must still reduce once at root."""
+        for fusion in ((False, True, False), (True, False, True)):
+            with self.subTest(fusion=fusion):
+                self._assert_reduction_order(fusion, 3, None, visits=3)
+
+    def test_reused_unit_consumes_direct_rs_once(self):
+        """A completed direct RS must never cause later units to be drained."""
+        for depth in (1, 3):
+            ctx = HSDPSchedulerContext()
+            ctx.reduce_interval = depth
+            first, second = [
+                _new_state([_FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(4))]) for _ in range(2)
+            ]
+            for state in (first, second):
+                state.scheduler_ctx = ctx
+                state.post_backward()
+            first.finish_pending_reduce_scatter()
+            first.finish_pending_reduce_scatter()
+            first.hsdp_params[0].apply_reduced_grad.assert_called_once()
+            second.hsdp_params[0].reduce_scatter_output.assert_not_called()
+            self.assertEqual(len(ctx.pre_reduce_scatter_params), 1)
+
+    def test_reused_empty_unit_does_not_drain_unrelated_work(self):
+        """An empty entry counts toward depth without creating any reuse dependency."""
+        active = _new_state([_FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(4))])
+        empty = _new_state([_FakeHSDPParam(requires_grad=False)])
+        empty.scheduler_ctx = active.scheduler_ctx
+        active.scheduler_ctx.reduce_interval = 3
+        active.post_backward()
+        empty.post_backward()
+        empty.finish_pending_reduce_scatter()
+        self.assertEqual(len(active.scheduler_ctx.pre_reduce_scatter_params), 2)
+        active.hsdp_params[0].reduce_scatter_output.assert_not_called()
+        self.assertIsNone(empty.pending_rs_entry)
+        self.assertIs(active.pending_rs_entry, active.scheduler_ctx.pre_reduce_scatter_params[0])
+        active.remaining_backward_calls = 1
+        active.reset_iter_state()
+        self.assertIsNone(active.pending_rs_entry)
+        self.assertEqual(active.remaining_backward_calls, 0)
+
+    def test_reused_unit_finishes_before_backward_unshard(self):
+        """The previous contribution must be applied before the new backward starts."""
+        state = _new_state([_FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(4))])
+        state.module_name = "shared"
+        scheduler = _new_root_scheduler(state)
+        scheduler.backward_prefetch_cells = []
+        scheduler.reshard_after_forward = True
+        state.set_all_gather_phase = MagicMock()
+        events = []
+        state.unshard = lambda: events.append("unshard")
+        state.hsdp_params[0].apply_reduced_grad.side_effect = lambda grad: events.append("apply")
+        state.post_backward()
+        scheduler._hsdp_backward_pre_hook(None, None)
+        self.assertEqual(events, ["apply", "unshard"])
+        self.assertIsNone(state.pending_rs_entry)
+
+    def test_gradient_handoff_accepts_completed_direct_rs(self):
+        """A previous submission with a released slot cannot conflict with a new gradient."""
+        param = _FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(4))
+        state = _new_state([param])
+        state.scheduler_ctx.reduce_interval = 0
+        state.post_backward()
+        state.post_backward()
+        self.assertEqual(param.apply_reduced_grad.call_count, 2)
+
+    def test_gradient_handoff_rejects_an_unconsumed_submission(self):
+        """A missing pre-hook must fail before consuming fresh gradients."""
+        param = _FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(4))
+        state = _new_state([param])
+        state.module_name = "reused"
+        state.post_backward()
+        param.reduce_scatter_comm_ctx.reduce_scatter_output = torch.ones(2)
+        param.unsharded_param.grad = torch.ones(4)
+        with self.assertRaisesRegex(RuntimeError, "previous reduction"):
+            state.post_backward()
+        param.accumulate_unsharded_grad_if_needed.assert_called_once()
+        param.reduce_scatter_output.assert_not_called()
+
+    def _record_forward_visits(self, state, visits):
+        """Count the real forward calls and exclude activation replay."""
+        context = state.scheduler_ctx
+        shared = object.__new__(HSDPSchedulerV2)
+        shared.scheduler_ctx = context
+        shared.hsdp_state = state
+        shared.scheduler_state = None
+        shared.lazy_init = MagicMock()
+        shared.reshard_after_forward = True
+        shared.forward_prefetch_cells = []
+        shared.mp_policy = SimpleNamespace(cast_forward_inputs=False)
+        state.module_name = "shared"
+        state.set_all_gather_phase = MagicMock()
+        state.unshard = MagicMock()
+        for _ in range(visits):
+            shared._hsdp_forward_pre_hook(None, (), {})
+        with patch("hyper_parallel.core.fully_shard.hsdp_scheduler.is_recomputing", return_value=True):
+            shared._hsdp_forward_pre_hook(None, (), {})
+        self.assertEqual(state.remaining_backward_calls, visits)
+
+    def _assert_reduction_order(self, fusion, depth, expected, visits=1):
+        """Feed real fused and per-parameter adapters with instrumented collectives."""
+        timeline = []
+        context = HSDPSchedulerContext()
+        context.reduce_interval = depth
+        states = []
+        for index, fused in enumerate(fusion):
+            param = _FakeHSDPParam(unsharded_grad=torch.ones(4))
+            param.mesh_info.shard_process_group = _FakeGroup()
+            param.mesh_info.shard_process_group.unit = index
+            param.mesh_info.replicate_process_group.unit = index
+            param.hsdp_placement = Shard(0)
+            param.get_source_replicate_process_group = lambda: None
+
+            def _issue_rs(*, reduce_op, output_buffer, unit=index, current=param):
+                self.assertEqual(reduce_op, torch.distributed.ReduceOp.SUM)
+                timeline.append(f"r{unit}")
+                output_buffer.fill_(1)
+
+                def _wait():
+                    timeline.append(f"w{unit}")
+                    return output_buffer
+
+                current.reduce_scatter_output.side_effect = _wait
+
+            param.reduce_scatter_grad.side_effect = _issue_rs
+            param.apply_reduced_grad.side_effect = lambda grad, unit=index: timeline.append(f"p{unit}")
+            state = _new_state([param], comm_fusion=fused)
+            state.reduce_op_type = torch.distributed.ReduceOp.SUM
+            state.scheduler_ctx = context
+            if fused:
+                state.param_group = HSDPParamGroup([param])
+            states.append(state)
+
+        def _reduce_scatter(*, output, group, **kwargs):
+            self.assertTrue(kwargs["async_op"])
+            timeline.append(f"r{group.unit}")
+
+            def _complete():
+                output.fill_(1)
+                timeline.append(f"w{group.unit}")
+
+            return SimpleNamespace(wait=_complete)
+
+        def _all_reduce(output, *, group, **kwargs):
+            self.assertTrue(kwargs["async_op"])
+            torch.testing.assert_close(output[:2], torch.ones(2) * (2 if visits > 1 and group.unit == 1 else 1))
+            timeline.append(f"a{group.unit}")
+            return SimpleNamespace(wait=lambda: timeline.append(f"v{group.unit}"))
+
+        scheduler = _new_root_scheduler(states[0])
+        context.all_hsdp_schedulers.extend(SimpleNamespace(hsdp_state=state) for state in states[1:])
+        with patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor", _reduce_scatter), \
+                patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce", _all_reduce):
+            if visits > 1:
+                self._record_forward_visits(states[1], visits)
+            for state in states:
+                state.post_backward()
+            if visits > 1:
+                self.assertEqual(states[1].remaining_backward_calls, visits - 1)
+                self.assertIsNotNone(states[1].pending_rs_entry)
+                states[1].finish_pending_reduce_scatter()
+                self.assertIsNone(states[1].pending_rs_entry)
+                self.assertFalse([e for e in timeline if e[0] in "vp"])
+                self.assertEqual([e for e in timeline if e[0] == "w"],
+                                 ["w0", "w1"] if depth else ["w0", "w1", "w2"])
+                self.assertEqual(len(context.pre_reduce_scatter_params), int(depth > 0))
+                # Submit a second contribution before any replica reduction is waited.
+                reused = states[1].hsdp_params[0]
+                reused.unsharded_param.grad = torch.ones(4)
+                reused.unsharded_grad_data = reused.unsharded_param.grad
+                states[1].post_backward()
+                self.assertFalse([e for e in timeline if e[0] in "vp"])
+                if visits == 2 and depth == 0:
+                    self.assertIn("a1", timeline)
+                self.assertEqual(timeline.count("r1"), 2)
+                scheduler._finalize_gradients()
+                self.assertEqual([e for e in timeline if e.startswith("a")], ["a0", "a2", "a1"])
+                self.assertEqual(timeline[-6:], ["v0", "v2", "v1", "p0", "p1", "p2"])
+                for state in states:
+                    self.assertEqual(state.remaining_backward_calls, 0)
+                    self.assertIsNone(state.pending_rs_entry)
+                self.assertFalse(context.deferred_all_reduces)
+                reused.apply_reduced_grad.assert_called_once()
+                torch.testing.assert_close(reused.apply_reduced_grad.call_args.args[0], torch.full((2,), 2.0))
+                self.assertFalse(context.pending_all_reduce_groups)
+                return
+            scheduler._finalize_gradients()
+
+        self.assertEqual(timeline, expected + ["v0", "v1", "v2", "p0", "p1", "p2"])
+        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.pending_all_reduce_groups)
+
     def test_post_backward_for_comm_fusion_drains_context_and_launches_param_group(self):
         """Comm-fusion post-backward should drain prior groups before launching this group."""
         replicate = _FakeHSDPParam(unsharded_grad=torch.ones(2), shard_size=1)
@@ -733,6 +951,7 @@ class TestHSDPStateV2(unittest.TestCase):
         state = _new_state([param])
         scheduler = _new_root_scheduler(state)
         completed_group = MagicMock(spec=AllReduceParamGroup)
+        completed_group.defer_all_reduce = False
         completed_group.hsdp_params = [param]
         context = state.scheduler_ctx
         context.pre_reduce_scatter_params.append([])
