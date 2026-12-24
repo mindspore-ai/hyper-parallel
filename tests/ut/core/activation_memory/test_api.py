@@ -206,7 +206,7 @@ class TestLazyApiDelegates(unittest.TestCase):
         self.assertIs(result, sentinel.noop_context_fn)
 
     def test_checkpoint_exclude_wrapper_forwards_arguments(self):
-        """Test checkpoint-exclusion wrapper forwards all swap options."""
+        """Test checkpoint exclusion forwards swap and input preservation options."""
         with patch.object(
             _wrapper_impl,
             "checkpoint_exclude_wrapper",
@@ -217,6 +217,7 @@ class TestLazyApiDelegates(unittest.TestCase):
                 swap=True,
                 group_swap=True,
                 cpu_pool=sentinel.cpu_pool,
+                preserve_inputs=True,
             )
 
         self.assertIs(result, sentinel.wrapper)
@@ -225,6 +226,7 @@ class TestLazyApiDelegates(unittest.TestCase):
             swap=True,
             group_swap=True,
             cpu_pool=sentinel.cpu_pool,
+            preserve_inputs=True,
         )
 
     def test_checkpoint_exclude_wrapper_forwards_defaults(self):
@@ -242,6 +244,7 @@ class TestLazyApiDelegates(unittest.TestCase):
             swap=False,
             group_swap=False,
             cpu_pool=None,
+            preserve_inputs=False,
         )
 
     def test_checkpoint_exclude_wrapper_rejects_removed_save_output_argument(self):

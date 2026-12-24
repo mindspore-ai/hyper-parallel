@@ -15,11 +15,15 @@
 """CPU tests for sparse-attention construction, metadata and indexer scaling."""
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+import yaml
 
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.core.activation_memory.api import checkpoint, checkpoint_wrapper
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule,
     DeepseekSparseAttention,
@@ -36,7 +40,10 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
 )
 from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
 from hyper_parallel.distributed.module_binding import ParallelBinding
+from hyper_parallel.models import deepseek_v32
 from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.trainer.config.resolver import resolve_component
+from hyper_parallel.trainer.config.target import Target
 
 
 def _config() -> SimpleNamespace:
@@ -580,3 +587,94 @@ class TestPackedDSAInvocation(unittest.TestCase):
             self.assertLess(events.index("main_wait"), events.index("worker_projection"))
         self.assertEqual(events.count("main_wait"), 1)
         self.assertEqual(events.count("topk_wait"), 1)
+
+    def test_layerwise_recipe_resolves_before_model_loading(self) -> None:
+        """Resolve actual Trainer recipes and forward the switch without loading pretrained weights."""
+        recipes = Path(deepseek_v32.__file__).parent / "recipes"
+        flag = "dsa_layerwise_indexer_backward"
+        for name in ("train.yaml", "train_parallel_offline.yaml"):
+            model = yaml.safe_load((recipes / name).read_text(encoding="utf-8"))["model"]
+            self.assertIs(model[flag], False)
+            for enabled in (False, True):
+                with self.subTest(name=name, enabled=enabled), patch.object(deepseek_v32, "models") as models:
+                    target = resolve_component({**model, flag: enabled}, annotation=Target, path="$.model")
+                    self.assertIs(target.callable, deepseek_v32.from_pretrained)
+                    target.build()
+                    loader = models.HyperAutoModelForCausalLM.from_pretrained
+                    self.assertIs(loader.call_args.kwargs["config_overrides"][flag], enabled)
+
+    def test_layerwise_reuses_indexer_and_requires_forward_scale(self) -> None:
+        """Keep the original parameter owner and reject unscaled early backward."""
+        config = _config()
+        source = DeepseekSparseAttention(config=config)
+        source.config.dsa_layerwise_indexer_backward = True
+        module = DeepseekSparseAttentionModule(module=source)
+        self.assertTrue(module.dsa_layerwise_indexer_backward)
+        self.assertIs(module.indexer, source.indexer)
+        self.assertEqual(tuple(module.state_dict()), tuple(source.state_dict()))
+
+        hidden = torch.randn(1, 4, 16, requires_grad=True)
+        states, _ = module.prepare_attention(hidden, None, use_dense=False)
+        loss = sum(state.square().mean() for state in states)
+        with aux_loss_scale_context(), self.assertRaisesRegex(RuntimeError, "forward loss scale"):
+            module._publish_aux_loss(hidden, loss)
+        with aux_loss_scale_context(forward_scale=torch.tensor(2.0)):
+            self.assertIs(module._publish_aux_loss(hidden, loss), hidden)
+        self.assertIsNone(hidden.grad)
+        self.assertIsNone(module.linear_qkv.weight.grad)
+        for param in source.indexer.parameters():
+            self.assertIsNotNone(param.grad)
+
+    def test_layerwise_shared_projection_guard(self) -> None:
+        """A served objective needs its leader's graph again in the next layer."""
+        config = _config()
+        config.dsa_layerwise_indexer_backward = True
+        config.num_hidden_layers = 2
+        config.dsa_indexer_types = ["full", "shared"]
+        with self.assertRaisesRegex(ValueError, "shared projections"):
+            DeepseekSparseAttention(config=config, layer_idx=0)
+        config.dsa_index_share_loss = "leader"
+        leader = DeepseekSparseAttention(config=config, layer_idx=0)
+        shared = DeepseekSparseAttention(config=config, layer_idx=1)
+        self.assertIsNotNone(leader.indexer)
+        self.assertIsNone(shared.indexer)
+
+    def test_layerwise_kl_checkpoint_gradient(self) -> None:
+        """Compare native dense and sparse KL through two real weighted microsteps."""
+        config = _config()
+        config.dsa_loss_coeff = 0.25
+        config.index_topk = 4
+        reference = DeepseekSparseAttention(config=config)
+        inputs = torch.randn(1, 4, 16)
+        for dense in (False, True):
+            baseline = None
+            for early in (False, True):
+                for recompute in (False, True):
+                    with self.subTest(dense=dense, early=early, recompute=recompute):
+                        config.dsa_layerwise_indexer_backward = early
+                        module = DeepseekSparseAttention(config=config, dense_warmup=dense)
+                        module.load_state_dict(reference.state_dict())
+                        if early:
+                            with self.assertRaisesRegex(ValueError, "non-reentrant"):
+                                checkpoint_wrapper(module, use_reentrant=True)
+                        results = []
+                        for scale in (2.0, 5.0):
+                            hidden = inputs.clone().requires_grad_()
+                            with aux_loss_scale_context(forward_scale=torch.tensor(scale)):
+                                if recompute:
+                                    out, _ = checkpoint(module, hidden, actual_seq_len=[2, 4], use_reentrant=False)
+                                else:
+                                    out, _ = module(hidden, actual_seq_len=[2, 4])
+                                if not results:
+                                    self.assertEqual(module.indexer.wq_b.weight.grad is not None, early)
+                                self.assertIsNone(hidden.grad)
+                                main_loss = out.square().mean()
+                                bind_aux_loss_scale(main_loss)
+                                (main_loss * scale).backward()
+                                results.extend((out.detach(), hidden.grad))
+                        self.assertGreater(module.indexer.wq_b.weight.grad.abs().sum().item(), 0)
+                        results.extend(p.grad for p in module.parameters())
+                        if baseline is None:
+                            baseline = results
+                        else:
+                            torch.testing.assert_close(results, baseline)

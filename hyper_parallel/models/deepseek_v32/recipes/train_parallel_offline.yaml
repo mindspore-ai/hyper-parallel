@@ -6,7 +6,9 @@
 # DeepSeek-V3.2 tokenizer. run_parallel_offline.sh fills in both paths.
 
 model:
-  _target_: hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained
+  _target_: hyper_parallel.models.deepseek_v32.from_pretrained
+  experimental_attention_variant: dsa
+  dsa_layerwise_indexer_backward: false
   pretrained_model_name_or_path: /path/to/DeepSeek-V3.2-8layer-crop
   torch_dtype: bfloat16
   attn_implementation: sdpa

@@ -341,6 +341,7 @@ class _AuxLossScaleState:
     active: bool = False
     handles: list[Any] = field(default_factory=list)
     reduced_scales: dict[tuple[int, ...], torch.Tensor] = field(default_factory=dict)
+    forward_scale: torch.Tensor | None = None
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
@@ -348,7 +349,9 @@ _RECOMPUTE_SCALE_STATE_KEY = object()
 
 
 @contextmanager
-def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
+def aux_loss_scale_context(
+    scale: torch.Tensor | float = 1.0, *, forward_scale: torch.Tensor | None = None,
+) -> Iterator[None]:
     """Isolate auxiliary gradient scaling for one forward/backward microstep.
 
     Call :func:`bind_aux_loss_scale` on the local scalar task loss before
@@ -359,8 +362,9 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
 
     Args:
         scale: Initial gradient multiplier for stages that do not compute the task loss.
+        forward_scale: Microstep multiplier available before the main loss is backpropagated.
     """
-    state = _AuxLossScaleState(scale=scale)
+    state = _AuxLossScaleState(scale=scale, forward_scale=forward_scale)
     token = _AUX_LOSS_STATE.set(state)
     try:
         yield
@@ -368,6 +372,14 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
         for handle in state.handles:
             handle.remove()
         _AUX_LOSS_STATE.reset(token)
+
+
+def get_forward_aux_loss_scale() -> torch.Tensor:
+    """Return the current microstep's loss multiplier before main backward."""
+    state = _AUX_LOSS_STATE.get()
+    if state is None or state.forward_scale is None:
+        raise RuntimeError("Early auxiliary backward requires an explicit forward loss scale")
+    return state.forward_scale
 
 
 def bind_aux_loss_scale(loss: torch.Tensor) -> None:
