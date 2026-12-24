@@ -202,6 +202,8 @@ class RuntimeInputAdapter(ABC):
     unchanged; document boundaries remain global offsets over the batch.
     """
 
+    # The producer isolates documents before sharding, including any auxiliary targets.
+    flattened_documents: bool = False
     requires_flattened_packed_batch: bool = False
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
@@ -304,18 +306,34 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     remain with TextParallelBatch; this adapter does not shard document bounds.
     """
 
+    def __init__(self, *, flattened_documents: bool = False) -> None:
+        """Select an already flattened document stream for text or multimodal batches."""
+        self.flattened_documents = flattened_documents
+
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the two leading-zero FA length arguments."""
         return ("cu_seq_lens_q", "cu_seq_lens_k")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Read boundaries once per batch and preserve their global batch-major coordinates."""
-        if context.options.get("attention_mode") != "compressed":
-            raise ValueError("PackedAttentionRuntime requires attention_mode='compressed'")
         shape = context.local_input_shape
-        if len(shape) != 2:
-            raise ValueError("Packed attention requires input_ids with shape [batch, local_sequence]")
-        boundaries = batch.get("cu_seq_lens")
+        if self.flattened_documents:
+            if len(shape) != 2 or shape[0] != 1:
+                raise ValueError("Expected one flattened document stream")
+        else:
+            if context.options.get("attention_mode") != "compressed":
+                raise ValueError("PackedAttentionRuntime requires attention_mode='compressed'")
+            if len(shape) != 2:
+                raise ValueError("Packed attention requires input_ids with shape [batch, local_sequence]")
+        boundaries = self._validated_offsets(batch.get("cu_seq_lens"))
+        tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
+        if boundaries[-1] != tokens:
+            raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
+        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+
+    @staticmethod
+    def _validated_offsets(boundaries: Any) -> tuple[int, ...]:
+        """Validate global offsets supplied directly by the batch."""
         if isinstance(boundaries, torch.Tensor):
             if boundaries.ndim != 1:
                 raise ValueError("Packed attention requires one-dimensional global cu_seq_lens")
@@ -328,10 +346,7 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
             raise ValueError("Packed attention cu_seq_lens must start with zero and contain a document")
         if any(end <= start for start, end in zip(boundaries, boundaries[1:])):
             raise ValueError("Packed attention cu_seq_lens must be strictly increasing")
-        tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
-        if boundaries[-1] != tokens:
-            raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        return boundaries
 
 
 class AttentionRuntime(RuntimeInputAdapter):

@@ -44,12 +44,13 @@ from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.components.ops import ops
+from hyper_parallel.data.batching.packed_runtime import PackedAttentionRuntime
 from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.models._transformers import HyperAutoModelForImageTextToText
 from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
 from hyper_parallel.models.glm5_next import Glm5NextForConditionalGeneration
 from hyper_parallel.models.glm5_next.components.batch import Glm5NextBatch, Glm5NextOmniBatch
-from hyper_parallel.models.glm5_next.components.packed import Glm5NextPackedRuntime, document_scales
+from hyper_parallel.models.glm5_next.components.packed import document_scales
 from hyper_parallel.models.glm5_next.components.kpool_attention import CPGlmExpandedKPool, CPGlmKPool, GlmExpandedKPool
 from hyper_parallel.models.glm5_next.components.mhc import Glm5NextFusedHyperConnection
 from hyper_parallel.models.glm5_next.components.moe import Glm5NextTrainingMoE
@@ -133,7 +134,7 @@ class TestGlmFlash(unittest.TestCase):
         batch = Glm5NextBatch(
             mesh_context=None, device="cpu", tokenizer=SimpleNamespace(eod=99),
             data_config={"labels_are_shifted": True}, pp_shared_data=False, source_type="offline",
-            runtime_input_adapter=Glm5NextPackedRuntime(), attention_mode="compressed",
+            runtime_input_adapter=PackedAttentionRuntime(flattened_documents=True), attention_mode="compressed",
             dataloader_context=DataLoaderParallelContext(cp_world_size=1, cp_rank=0),
         )
         ids = torch.arange(1, 65).reshape(2, 32)
@@ -182,7 +183,8 @@ class TestGlmFlash(unittest.TestCase):
             batch = Glm5NextBatch(
                 mesh_context=None, device="cpu", tokenizer=SimpleNamespace(eod=99),
                 data_config={"labels_are_shifted": True}, pp_shared_data=False, source_type="offline",
-                runtime_input_adapter=Glm5NextPackedRuntime() if packed else None, attention_mode="compressed",
+                runtime_input_adapter=PackedAttentionRuntime(flattened_documents=True) if packed else None,
+                attention_mode="compressed",
                 dataloader_context=DataLoaderParallelContext(cp_world_size=1, cp_rank=0),
             )
             model.zero_grad(set_to_none=True)
@@ -217,7 +219,7 @@ class TestGlmFlash(unittest.TestCase):
             batch = Glm5NextBatch(
                 mesh_context=None, device="cpu", tokenizer=SimpleNamespace(eod=99),
                 data_config={"labels_are_shifted": True}, pp_shared_data=False, source_type="offline",
-                runtime_input_adapter=Glm5NextPackedRuntime(), attention_mode="compressed",
+                runtime_input_adapter=PackedAttentionRuntime(flattened_documents=True), attention_mode="compressed",
                 dataloader_context=DataLoaderParallelContext(cp_world_size=2, cp_rank=rank),
             )
             inputs, _ = batch(iter([{"input_ids": ids, "labels": ids + 1, "cu_seq_lens": torch.tensor(ends)}]))
@@ -235,7 +237,7 @@ class TestGlmFlash(unittest.TestCase):
         model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager").float()
         batch = Glm5NextOmniBatch(
             mesh_context=SimpleNamespace(sequence_parallel=False), device="cpu", image_token_id=99, mtp=True,
-            runtime_input_adapter=Glm5NextPackedRuntime(),
+            runtime_input_adapter=PackedAttentionRuntime(flattened_documents=True),
             dataloader_context=DataLoaderParallelContext(cp_world_size=1, cp_rank=0),
         )
         ids = torch.arange(1, 33).reshape(2, 16)

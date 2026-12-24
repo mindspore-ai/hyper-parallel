@@ -20,10 +20,10 @@ import torch
 
 from hyper_parallel.core.fully_shard.utils import apply_to_tensors
 from hyper_parallel.data.batching import FixedBatchDataLoader, TextParallelBatch, build_online_text_collate_fn
+from hyper_parallel.data.batching.packed_runtime import PackedLinearAttentionRuntime
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.models.qwen3_5.data.batch import GDNCPDataCollator, GDNCPParallelBatch
-from hyper_parallel.models.qwen3_5.data.packed_runtime import Qwen35PackedRuntime
 from tests.common.mark_utils import arg_mark
 
 _DATA_CONFIG = {"create_attention_mask_in_dataloader": False, "labels_are_shifted": True}
@@ -58,7 +58,7 @@ class TestGDNCPBatch(TestCase):
                     mesh_context=mesh, device="cpu", tokenizer=None, data_config=_DATA_CONFIG,
                     pp_shared_data=False, dataloader_context=context,
                     source_type="online", attention_mode="compressed", reset_position_ids=True,
-                    runtime_input_adapter=Qwen35PackedRuntime(),
+                    runtime_input_adapter=PackedLinearAttentionRuntime(dense_passthrough=True),
                 )
                 model, loss = runtime(iter((batch,)))
                 model = apply_to_tensors(lambda tensor: tensor.clone(), model)

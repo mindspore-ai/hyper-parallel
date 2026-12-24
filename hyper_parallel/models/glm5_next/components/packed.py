@@ -14,52 +14,11 @@
 # ============================================================================
 """Document boundaries shared by GLM recurrent and sparse attention."""
 
-from collections.abc import Mapping
 from typing import Any
 
 import torch
 
-from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, RuntimeInputContext
 from hyper_parallel.data.constants import IGNORE_INDEX
-from hyper_parallel.data.parallel.batch_parallel import flatten_packed_batch
-
-
-class Glm5NextPackedRuntime(RuntimeInputAdapter):
-    """Opt into document isolation. GLM flattens before building its auxiliary targets."""
-
-    def runtime_input_fields(self) -> tuple[str, ...]:
-        """Pass only aliases understood by both KDA and KPool."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
-
-    def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> dict[str, Any]:
-        """Keep global offsets on the host, including documents straddling a CP cut."""
-        offsets = tuple(batch["cu_seq_lens"].tolist())
-        rows, length = context.local_input_shape
-        if rows != 1 or offsets[-1] != length * context.parallel_sizes["cp"]:
-            raise ValueError("GLM TND expects one flattened stream covering all CP ranks")
-        return {"cu_seq_lens_q": offsets, "cu_seq_lens_k": offsets}
-
-
-def pack_documents(batch: Mapping[str, Any], offsets: torch.Tensor, *, shifted: bool,
-                   fields: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Flatten once and prohibit next-token prediction across true document boundaries.
-
-    Args:
-        batch: Complete source rows before CP sharding.
-        offsets: Global cumulative lengths including zero and every row end.
-        shifted: Whether labels already predict the following token.
-        fields: Additional aligned modality fields.
-    """
-    source = dict(batch, cu_seq_lens=offsets)
-    source.pop("position_ids", None)
-    packed = flatten_packed_batch(source, offsets, reset_position_ids=True, labels_are_shifted=shifted,
-                                  token_fields=fields)
-    labels = packed.get("shift_labels", packed["labels"]).clone()
-    labels[:, offsets[1:].long() - 1] = IGNORE_INDEX
-    if "loss_mask" in packed:
-        labels.masked_fill_(~packed["loss_mask"].bool(), IGNORE_INDEX)
-    packed.update(shift_labels=labels, loss_mask=labels.ne(IGNORE_INDEX))
-    return packed
 
 
 def document_targets(batch: dict[str, Any]) -> dict[str, Any]:

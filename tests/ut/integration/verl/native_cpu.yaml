@@ -28,7 +28,7 @@ dataloader:
     attention_mode: compressed
     reset_position_ids: true
     runtime_input_adapter:
-      _target_: hyper_parallel.data.batching.runtime_input.PackedAttentionRuntime
+      _target_: hyper_parallel.data.batching.packed_runtime.PackedAttentionRuntime
 optimizer:
   _target_: hyper_parallel.components.optim.Muon
   muon_config:

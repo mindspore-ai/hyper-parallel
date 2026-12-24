@@ -25,14 +25,13 @@ MoE 与 Dense 共用的 [Qwen3.5 组件](../qwen3_5/)（仅列出训练相关入
 ```text
 hyper_parallel/models/qwen3_5/
 ├── data/batch.py                   图文批次的文档边界、CP 尾部对齐与 GDN 批次
-├── data/packed_runtime.py          文本批次的文档边界和有效 token 掩码
 ├── components/chunk_loss.py        文本与图文分块交叉熵（可选）
 └── components/vision_parallel.py   HF 图文模型构建与混合训练前向
 ```
 
 文本训练默认使用普通交叉熵。配置 `ChunkedCausalLMLoss` 后，模型通过 [chunk_loss.py](../qwen3_5/components/chunk_loss.py) 分块计算。
-文本 recipe 使用 [packed_runtime.py](../qwen3_5/data/packed_runtime.py) 中的 `Qwen35PackedRuntime`，
-在 `dense` 模式下透传批次中的 `cu_seq_lens` 和可选的 `token_valid_mask`。
+文本 recipe 使用 [packed_runtime.py](../../data/batching/packed_runtime.py) 中的 `PackedLinearAttentionRuntime`，
+配置 `dense_passthrough: true` 后在 `dense` 模式下透传批次中的 `cu_seq_lens` 和可选的 `token_valid_mask`。
 
 [vision_parallel.py](../qwen3_5/components/vision_parallel.py) 中的 `build_hf_qwen_vlm` 构建 HF 模型，复用公共 CP 前向并处理纯文本分卡的视觉占位。
 [batch.py](../qwen3_5/data/batch.py) 中的 `QwenHFVLMParallelBatch` 负责单条对话的 EOD 边界和 CP 尾部对齐。
@@ -65,7 +64,7 @@ HP 侧的做法是「模型族拼装 + 可逆权重转换」，不重新定义�
 - **GroupedExperts**：分组 GEMM（`npu_grouped_matmul`），支持 EP 切分。
 - **权重转换**：experts 逐专家 → `gate_up_proj`/`down_proj`，GDN QKV 交织，
   全注意力 `q/k/v_proj` → `linear_qkv`（含 bias），全部可逆，导出时还原。
-- **packed 边界**：dataloader 的 `cu_seq_lens` 通过公共 `Qwen35PackedRuntime` 送进 GDN，
+- **packed 边界**：dataloader 的 `cu_seq_lens` 通过公共 `PackedLinearAttentionRuntime` 送进 GDN，
   在文档边界重置卷积与递归状态；full attention 仍走 4D 文档隔离掩码。
 - **并行**：FSDP / TP / EP 由 HP 分布式层提供，`world = dp × cp × tp × pp`。
 

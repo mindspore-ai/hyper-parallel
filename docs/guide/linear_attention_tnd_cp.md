@@ -93,13 +93,13 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.kimi_k3.adapter.data.runtime.KimiK3PackedRuntime
+      _target_: hyper_parallel.data.batching.packed_runtime.PackedLinearAttentionRuntime
 ```
 
 这里展示的是配置增量，token packing、并行大小和 full-attention 后端仍使用模型自己的训练配置。
 `attention_mode: compressed` 保留紧凑累计长度而不创建平方大小的 dense mask，并不选择或实现 full attention。
-Qwen3.5 使用 `hyper_parallel.models.qwen3_5.data.packed_runtime.Qwen35PackedRuntime`。
-这两个 adapter 从全局 `cu_seq_lens` 和当前 CP 坐标构造元数据，并保留供 full-attention 层消费的全局长度别名。
+若 dense 模式需要原样透传全局边界和有效 token 掩码，在同一 adapter 下设置 `dense_passthrough: true`。
+公共 adapter 从全局 `cu_seq_lens` 和当前 CP 坐标构造元数据，并保留供 full-attention 层消费的全局长度别名。
 
 Qwen3.5 来源 decoder 若未向 mixer 转发文档元数据，需要下面的显式转发规则；
 已原生转发 `**kwargs` 的新版 decoder 可省略该规则。mixer 选择完整 GDN 模块族，decoder wrapper 只转发元数据：
