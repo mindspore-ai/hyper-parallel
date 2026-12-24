@@ -967,9 +967,37 @@
 
   async function load() {
     const payload = root.querySelector('.op-payload').textContent.trim();
-    const bytes = Uint8Array.from(atob(payload), character => character.charCodeAt(0));
+    const binary = atob(payload), bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    cards = await new Response(stream).json();
+    const cardLengths = [];
+    if (!cardLengths.length) cards = await new Response(stream).json();
+    else {
+      cards = [];
+      const reader = stream.getReader(), decoder = new TextDecoder('utf-8', {fatal:true});
+      let chunk = new Uint8Array(), offset = 0;
+      async function read(length) {
+        const result = new Uint8Array(length);
+        let written = 0;
+        while (written < length) {
+          if (offset === chunk.length) {
+            const next = await reader.read();
+            if (next.done) throw new Error('算子数据不完整');
+            chunk = next.value; offset = 0;
+          }
+          const size = Math.min(length - written, chunk.length - offset);
+          result.set(chunk.subarray(offset, offset + size), written);
+          written += size; offset += size;
+        }
+        return result;
+      }
+      for (const length of cardLengths) {
+        if ((await read(1))[0] !== (cards.length ? 44 : 91)) throw new Error('算子数据分段错误');
+        cards.push(JSON.parse(decoder.decode(await read(length))));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      if ((await read(1))[0] !== 93 || offset !== chunk.length || !(await reader.read()).done) throw new Error('算子数据尾部错误');
+    }
     if (cards.some(card => card.host)) {
       host.parentElement.hidden = false;
       for (const name of new Set(cards.map(card => card.host ?? ''))) {

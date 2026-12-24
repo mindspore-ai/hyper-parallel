@@ -98,7 +98,7 @@ def refresh(output_dir, force=False):
             row = load_json(cache)
             for item in row["fingerprint"]:
                 state = file_state(Path(item["path"]))
-                if state.get("size") != item["size"] or state.get("mtime_ns") != item["mtime_ns"]:
+                if state != item:
                     raise ValueError("原始profiling发生变化，请运行正常分析入口")
             rows.append(row)
         overrides = (
@@ -167,8 +167,8 @@ def refresh(output_dir, force=False):
 
 
 if __name__ == "__main__":
-    import argparse
-    import json
+    argparse = import_module("argparse")
+    json = import_module("json")
 
     lock_file = import_module("workflow_support").lock_file
 
