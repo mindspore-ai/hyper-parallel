@@ -20,8 +20,8 @@ import inspect
 from collections import defaultdict
 from typing import Any, Dict
 
-import torch  # pylint: disable=forbidden-backend-import
-import torch.nn.functional as F  # pylint: disable=forbidden-backend-import
+import torch
+import torch.nn.functional as F
 
 from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.core.utils import clip_grad_norm_
@@ -29,6 +29,7 @@ from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.dit import DiTBatch
 from hyper_parallel.models._transformers import resolve_dit_provider
 from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.callbacks import GarbageCollectionCallback
 from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.runtime.device import synchronize
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -137,6 +138,7 @@ class DiTTrainer:
     base: BaseTrainer
 
     def __init__(self, config: TrainerConfig) -> None:
+        """Build the shared Trainer stages and DiT input pipeline."""
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.config = config
 
@@ -323,6 +325,7 @@ class DiTTrainer:
         self.base.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm_value)
         return {"loss": total_loss, "grad_norm": grad_norm_value}
 
+    @GarbageCollectionCallback.manage_gc
     def train(self) -> None:
         """Run the full training loop across epochs."""
         config = self.base.config
