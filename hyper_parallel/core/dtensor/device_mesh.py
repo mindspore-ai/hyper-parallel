@@ -456,7 +456,7 @@ class DeviceMesh:
             if rank == dist.get_rank():
                 group_key = str(sorted_rank)
         split_ranks = sorted([list(item) for item in split_ranks])
-        _utils.split_group(split_ranks=split_ranks)
+        _utils.split_group(split_ranks=split_ranks, timing_name="_".join(dim_name))
         return group_key
 
     @staticmethod
@@ -491,10 +491,11 @@ class DeviceMesh:
             sub_layout: _MeshLayout,
             rank_map: Tensor,
             group_desc: Optional[str],
+            timing_name: str,
     ) -> Optional[str]:
         """Create one axis's process groups and return the local cache key."""
         split_ranks, group_key = DeviceMesh._build_dim_split_ranks(sub_layout, rank_map, group_desc)
-        _utils.split_group(split_ranks=split_ranks, group_desc=group_desc)
+        _utils.split_group(split_ranks=split_ranks, group_desc=group_desc, timing_name=timing_name)
         return group_key
 
     def _init_process_groups_for_layout(
@@ -517,7 +518,7 @@ class DeviceMesh:
                 dim_group_names.append(None)
                 continue
             alias = self._group_aliases.get(mesh_dim_names[dim])
-            dim_group_names.append(self._init_layout_axis_group(sub_layout, self._rank_map, alias))
+            dim_group_names.append(self._init_layout_axis_group(sub_layout, self._rank_map, alias, mesh_dim_names[dim]))
         return dim_group_names
 
     @property
@@ -1377,7 +1378,9 @@ class DeviceMesh:
 
         name = self.mesh_dim_names[mesh_dim] if self.mesh_dim_names else None
         alias = self._group_aliases.get(name)
-        group_key = self._init_layout_axis_group(self._layout[mesh_dim], self._rank_map, alias)
+        group_key = self._init_layout_axis_group(
+            self._layout[mesh_dim], self._rank_map, alias, name or f"dim_{mesh_dim}"
+        )
         self._dim_group_names[mesh_dim] = group_key
         return group_key
 

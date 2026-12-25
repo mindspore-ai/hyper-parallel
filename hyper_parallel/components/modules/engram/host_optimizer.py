@@ -55,21 +55,24 @@ class HostSparseOptimizerCoordinator:
         for table in self.tables.values():
             table.install_grad()
         result = self.dense.step(closure=closure)
+        debug = logger.isEnabledFor(logging.DEBUG)
         sparse_seconds = 0.0
         if self.sparse is not None:
-            started = time.perf_counter()
+            started = time.perf_counter() if debug else None
             self.sparse.step()
-            sparse_seconds = time.perf_counter() - started
-        for fqn, table in self.tables.items():
-            logger.info(
-                "Host Engram %s: requests=%d unique_ids=%d forward_a2a_bytes=%d "
-                "host_to_device_bytes=%d cpu_weight_moments_bytes=%d max_synced_nnz=%d "
-                "coalesce_ms=%.3f sparse_adam_ms=%.3f",
-                fqn, table.lookup_requests, table.lookup_unique_ids,
-                table.forward_a2a_bytes, table.host_to_device_bytes,
-                table.weight.numel() * 12, table.max_synced_nnz,
-                table.coalesce_seconds * 1000.0, sparse_seconds * 1000.0,
-            )
+            if debug:
+                sparse_seconds = time.perf_counter() - started
+        if debug:
+            for fqn, table in self.tables.items():
+                logger.debug(
+                    "Host Engram %s: requests=%d unique_ids=%d forward_a2a_bytes=%d "
+                    "host_to_device_bytes=%d cpu_weight_moments_bytes=%d max_synced_nnz=%d "
+                    "coalesce_ms=%.3f sparse_adam_ms=%.3f",
+                    fqn, table.lookup_requests, table.lookup_unique_ids,
+                    table.forward_a2a_bytes, table.host_to_device_bytes,
+                    table.weight.numel() * 12, table.max_synced_nnz,
+                    table.coalesce_seconds * 1000.0, sparse_seconds * 1000.0,
+                )
         self.state = "STEPPED"
         return result
 

@@ -22,6 +22,7 @@ here is the part with nontrivial autograd/stream-lifetime semantics, which
 must stay identical across dtensor, expert_parallel and context_parallel.
 """
 # pylint: disable=C9006,C9007
+import time
 from typing import Any, Optional, Sequence, Union
 
 from packaging.version import Version
@@ -167,11 +168,15 @@ def get_created_group(rank_list: Union[list[int], tuple[int, ...]]):
     return EXISTING_COMM_GROUPS.get(get_group_cache_key(rank_list))
 
 
+group_timing_observer = None
+
+
 def split_group(parent_pg: Optional[ProcessGroup] = None,
                 split_ranks: Optional[list] = None,
                 timeout: Optional[Any] = None,
                 pg_options: Optional[Any] = None,
                 group_desc: Optional[str] = None,
+                timing_name: Optional[str] = None,
                 ) -> Optional[ProcessGroup]:
     """Create process groups for each rank list.
 
@@ -181,6 +186,7 @@ def split_group(parent_pg: Optional[ProcessGroup] = None,
         timeout: Reserved for compatibility.
         pg_options: Options to use when creating a process group.
         group_desc: Communication domain for groups with the same members.
+        timing_name: Axis label for logging only, independent of the communication domain.
 
     Returns:
         The process group containing the current rank, if any.
@@ -190,15 +196,28 @@ def split_group(parent_pg: Optional[ProcessGroup] = None,
         raise ValueError("split_ranks cannot be None or empty")
 
     rank = dist.get_rank()
+    observer = group_timing_observer
+    label = timing_name or group_desc
+    started = time.perf_counter() if observer else None
+    local_ranks = None
+    created = 0
     split_group_pg = None
     for split_rank in split_ranks:
         key = get_group_cache_key(split_rank, group_desc)
         dist_group = EXISTING_COMM_GROUPS.get(key)
         if dist_group is None:
+            before = time.perf_counter() if observer else None
             dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options, group_desc=group_desc)
             EXISTING_COMM_GROUPS[key] = dist_group
+            if observer:
+                created += 1
+                observer(label, split_rank, time.perf_counter() - before, None)
         if rank in split_rank:
             split_group_pg = dist_group
+            local_ranks = split_rank
+
+    if observer and local_ranks is not None:
+        observer(label, local_ranks, time.perf_counter() - started, created)
 
     return split_group_pg
 

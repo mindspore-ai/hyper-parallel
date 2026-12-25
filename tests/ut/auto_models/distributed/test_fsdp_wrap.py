@@ -180,8 +180,35 @@ class TestFSDPRootWrap(unittest.TestCase):
         self.assertEqual(len(shard.call_args_list), 5)
         self.assertIs(shard.call_args_list[-1].args[0], model)
         self.assertTrue(all(call.kwargs["reshard_after_forward"] for call in shard.call_args_list))
-        self.assertEqual(prefetch.call_args.args[0],
+        self.assertEqual([unit.module for unit in prefetch.call_args.args[0]],
                          [model.model.embed_tokens, *model.model.layers, model.lm_head])
+
+    def test_prefetch_plan_reports_scheduler_order(self):
+        """Log one plan with full names, ordered targets, boundaries and disabled directions."""
+        model = _make_model()
+        manager = self._manager(wrapper_class=["Embedding", "Linear"],
+                                forward_prefetch_depth=2, backward_prefetch_depth=2)
+        units = manager._order_wrap_modules(model, manager._find_wrap_modules(model))
+        for unit in units:
+            scheduler = SimpleNamespace()
+            unit.module.hsdp_scheduler = scheduler
+            unit.module.set_modules_to_forward_prefetch = lambda cells, s=scheduler: setattr(
+                s, "forward_prefetch_cells", cells)
+            unit.module.set_modules_to_backward_prefetch = lambda cells, s=scheduler: setattr(
+                s, "backward_prefetch_cells", cells)
+        with self.assertLogs(fsdp_adapter.logger, level="INFO") as logs:
+            manager._configure_prefetch(units)
+        self.assertEqual(len(logs.records), 1)
+        plan = logs.records[0].getMessage()
+        self.assertIn("FSDP Prefetch Plan", plan)
+        self.assertRegex(plan, r"0 +model\.embed_tokens +\[1, 2\] +-")
+        self.assertRegex(plan, r"2 +model\.layers\.1 +\[3\] +\[1, 0\]")
+        self.assertRegex(plan, r"3 +lm_head +- +\[2, 1\]")
+        disabled = self._manager(forward_prefetch_depth=0, backward_prefetch_depth=0)
+        with self.assertLogs(fsdp_adapter.logger, level="INFO") as logs:
+            disabled._configure_prefetch(units)
+        self.assertEqual(logs.output[0].count("Disabled"), 2)
+        self.assertRegex(logs.output[0], r"0 +model\.embed_tokens +- +-")
 
     def test_tied_embedding_head_rejected_for_separate_units(self):
         """Shared weights keep their old root owner unless independent wrapping is requested."""
