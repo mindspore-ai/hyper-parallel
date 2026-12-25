@@ -77,17 +77,18 @@ compile:
 
 dataset:
   training_mode: sft
-  _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_dataset.build_emilia_duplex_parquet_dataset
-  data_path: /disk0/z30015122/dataset/EmiliaDuplex_qa/data/qa/p000
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_path: /disk0/z30015122/dataset/data_duplex_stream/data_minicpmo_v2.json
   data_config:
     max_seq_len: 2048
+    filter_trainable: false
+    shuffle: false
   model_assets:
     _target_: hyper_parallel.data.omni.build_auto_processor
     pretrained_model_name_or_path: /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
     local_files_only: true
   data_transform:
-    _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_transform.build_minicpm_o_duplex_transform
-    audio_channel: 0
+    _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_json_transform.build_minicpm_o_duplex_json_transform
 
 dataloader:
   _target_: hyper_parallel.data.batching.build_dataloader.FixedBatchDataLoader

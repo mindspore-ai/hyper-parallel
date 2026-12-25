@@ -161,3 +161,49 @@ audio-code 监督族。
 
 未在真实 9B checkpoint 与 8 卡 Ascend NPU 上运行精度/性能对比；完整模型数值验收与
 checkpoint 恢复验收需按 `docs/guide/trainer/model_integration_validation.zh.md` 另行执行。
+
+## 全双工音频训练数据准备
+```
+ python \
+    hyper_parallel/models/minicpm_o_4_5/recipes/prepare_emilia_duplex_stream_minicpmo_data.py \
+    --source /disk0/z30015122/dataset/EmiliaDuplex_qa/data/qa \
+    --tokenizer-model-path /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5 \
+    --output-json /disk0/z30015122/dataset/data_duplex_stream/data_minicpmo_v2.json \
+    --augment-mid-turn-speak \
+    --reuse-audio
+```
+  --source（默认 /disk0/.../EmiliaDuplex_qa/data/qa）和 --tokenizer-model-path（默认 MiniCPM-o-4_5 checkpoint）走默认值。
+
+  prep 脚本逐步做的事
+
+  1. 过滤：只留 timing_status == "training_aligned" 且 alignment_issue is None 的行 → 1054/1054 全过。
+
+  2. 音频：FLAC 解码 → 取用户声道（channel 0）→ 校验 16kHz → 写 audio/<session_id>.wav（PCM_16 单声道）。本次 --reuse-audio，1054 个 wav 全部复用 v1
+  生成时的（同源同名）。
+
+  3. 前缀：源 prompt 文本不存在，统一替换为 MiniCPM-o 原生双工前缀 "<|im_start|>system\nStreaming Omni Conversation.<|im_end|>" → 8 token。
+
+  4. 每个回合（turn）重建：
+  - reply_decision_frame 处：源是 Qwen 的 [speak + 全文 out 槽]，重做成 MiniCPM token → [<|speak|>@0.5, 首文本@1.0]（2-token 帧）
+  - 中段文本帧：assistant_text 用 MiniCPM tokenizer 重切，每帧一个 token
+    - v1：[text@0.5] ← 文本挤占决策位
+    - v2（--augment-mid-turn-speak）：[<|speak|>@0.5, text@0.5] ← 每帧重新确认“继续说”
+  - 完成轮：末帧 [<|turn_eos|>@0.5]
+  - 打断轮（4 条）：文本截断到实际说出的帧数——没说出口的不监督
+  - 全程 listen 帧：[<|listen|>@0.2]，yield_label 逐帧照抄源数据
+
+  5. 校验：所有 token id 落在 [0, 151748)，tokens/labels/weights 等长。
+
+  输出 schema（每条记录）
+
+  {
+    "session_id": "...", "language": "...",
+    "audio_path": "audio/<sid>.wav",
+    "prefix_input_ids": [8 个 token],
+    "num_frames": 994,
+    "frames": [
+      {"tokens": [151705], "labels": [151705], "weights": [0.2], "yield_label": 0.0},
+      {"tokens": [151706, 68043], "labels": [151706, 68043], "weights": [0.5, 0.5], "yield_label": 0.0},
+      ...
+    ]
+  }
