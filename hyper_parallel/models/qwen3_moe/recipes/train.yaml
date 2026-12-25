@@ -130,7 +130,7 @@ dataloader:
     attention_mode: compressed
     reset_position_ids: true
     runtime_input_adapter:
-      _target_: hyper_parallel.data.batching.runtime_input.PackedAttentionRuntime
+      _target_: hyper_parallel.data.batching.packed_runtime.PackedAttentionRuntime
   # Packed batches consume multiple documents; keep the complete source for the step budget.
   sampler_type: cyclic
 

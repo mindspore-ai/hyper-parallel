@@ -18,8 +18,7 @@ hyper_parallel/models/qwen3_5/
 ├── modeling_qwen3_5.py               # 文本与图文模型构建、并行度校验
 ├── data/
 │   ├── __init__.py
-│   ├── batch.py                      # GDN 文本与图文批次整理、CP 切分
-│   └── packed_runtime.py             # 线性注意力和全注意力共用的文档边界
+│   └── batch.py                      # GDN 文本与图文批次整理、CP 切分
 ├── components/
 │   ├── __init__.py
 │   ├── chunk_loss.py                 # 文本与图文分块交叉熵
@@ -41,7 +40,7 @@ hyper_parallel/models/qwen3_5/
 | `cp_batch` | `data.batch` | `GDNCPDataCollator`、`GDNCPParallelBatch` |
 | `components.vlm_cp` | `data.batch` | `QwenVLMDataCollator`、`QwenVLMParallelBatch` |
 | `components.vlm` | `components.vision_parallel` | `build_qwen_vlm` |
-| `components.packed_runtime` | `data.packed_runtime` | `Qwen35PackedRuntime` |
+| `components.packed_runtime` | `hyper_parallel.data.batching.packed_runtime` | `PackedLinearAttentionRuntime` |
 | `components.linear_attention_decoder` | `modeling_qwen3_5` | `qwen3_5_linear_attention_decoder_wrapper`、`qwen3_5_packed_model_wrapper` |
 
 仓内配方已更新。
@@ -75,7 +74,7 @@ Transformers Qwen3.5 实现。`qwen3_5_spec.py` 注册 `qwen3_5`（图文）和 
 按本地占位符选取图像特征；`components/encoder_parallel.py` 提供可选的图像 Encoder-DP/CP 桥接，
 通过 `plan_overrides` 替换视觉注意力模块。 [模块族说明](../../../docs/guide/linear_attention_module_families.md)
 
-文本 CP / packed 路径通过 `data/packed_runtime.py` 的 `Qwen35PackedRuntime` 从全局
+文本 CP / packed 路径通过 `hyper_parallel/data/batching/packed_runtime.py` 的 `PackedLinearAttentionRuntime` 从全局
 `cu_seq_lens` 构造紧凑文档边界。原生 `Qwen35TextModel` 使用这些边界处理文档隔离，
 不再构造局部稠密掩码。原生解码层直接透传元数据，无需额外安装包装器。对需要改写前向的外部模型，
 可使用 `modeling_qwen3_5` 中的兼容入口。
@@ -132,7 +131,7 @@ torchrun --standalone --nproc-per-node=8 scripts/train_lm.py \
 
 按可用卡数和拓扑覆盖 `accelerator` 与 `fsdp_config` 字段即可。需要在文本 CP 下启用 packed
 文档隔离时，在 `TextParallelBatch` 配置中增加 `attention_mode: compressed` 和
-`runtime_input_adapter._target_: hyper_parallel.models.qwen3_5.data.packed_runtime.Qwen35PackedRuntime`，
+`runtime_input_adapter._target_: hyper_parallel.data.batching.packed_runtime.PackedLinearAttentionRuntime`，
 其余 token 布局和 full-attention 后端沿用训练配方。 [线性注意力 TND CP](../../../docs/guide/linear_attention_tnd_cp.md)
 
 ### 图文单卡

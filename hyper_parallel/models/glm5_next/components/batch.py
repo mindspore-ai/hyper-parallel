@@ -24,12 +24,13 @@ from safetensors.torch import load_file
 from torch.nn import functional as F
 
 from hyper_parallel.data.batching import OmniParallelBatch, TextParallelBatch
+from hyper_parallel.data.batching.packed_runtime import pack_documents
 from hyper_parallel.data.constants import IGNORE_INDEX, OMNI_CP_TOKEN_FIELDS
 from hyper_parallel.data.omni import OmniDataTransform
 from hyper_parallel.data.parallel import CPBatchSharder, TPBatchBroadcaster
 
 from .image_metadata import defer_source_batch_error, derive_image_token_starts
-from .packed import Glm5NextPackedRuntime, document_targets, pack_documents
+from .packed import document_targets
 
 
 def _with_mtp(batch: dict[str, Any], targets: torch.Tensor) -> dict[str, Any]:
@@ -72,16 +73,17 @@ class Glm5NextBatch(TextParallelBatch):
         fields = frozenset(("input_ids", "labels", "position_ids", "shift_labels", "loss_mask",
                             "token_valid_mask", "mtp_input_ids", "mtp_labels"))
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=fields)
+        adapter = self.runtime_input_adapter
+        self._packed_documents = adapter is not None and adapter.flattened_documents
         if self.parallel_context.tp_world_size > 1 and (
-                self.parallel_context.cp_world_size > 1
-                or isinstance(self.runtime_input_adapter, Glm5NextPackedRuntime)):
+                self.parallel_context.cp_world_size > 1 or self._packed_documents):
             self.tp_broadcaster = _MTPBroadcaster(self.parallel_context, self.device)
 
     def _read_source_batch(self, data_iterator: Any) -> dict[str, torch.Tensor] | None:
         batch = super()._read_source_batch(data_iterator)
         if batch is None:
             return None
-        if isinstance(self.runtime_input_adapter, Glm5NextPackedRuntime):
+        if self._packed_documents:
             offsets = self.boundary_resolver.resolve(batch)
             packed = document_targets(pack_documents(batch, offsets, shifted=True))
             counts = packed["loss_mask"].reshape(self.parallel_context.cp_world_size, -1).sum(1)
@@ -98,7 +100,7 @@ class Glm5NextBatch(TextParallelBatch):
 
     def _build_runtime_inputs(self, parallel_batch: Mapping[str, Any]) -> dict[str, Any]:
         inputs = super()._build_runtime_inputs(parallel_batch)
-        if isinstance(self.runtime_input_adapter, Glm5NextPackedRuntime):
+        if self._packed_documents:
             inputs["empty_lm_shard"] = bool(parallel_batch["empty_lm_shard"])
             inputs.update({key: parallel_batch[key] for key in (
                 "mtp_input_ids", "mtp_labels", "mtp_counts", "document_counts")})
@@ -182,7 +184,7 @@ class Glm5NextOmniBatch(OmniParallelBatch):
         batch = super()._normalize_source_batch(source_batch)
         context = self.parallel_context
         adapter = getattr(self.runtime_input_adapter, "inner", self.runtime_input_adapter)
-        packed = isinstance(adapter, Glm5NextPackedRuntime)
+        packed = adapter is not None and adapter.flattened_documents
         if packed:
             try:
                 batch = self._pack_images(batch)
@@ -199,19 +201,32 @@ class Glm5NextOmniBatch(OmniParallelBatch):
             _normalize_padding(batch, context)
             if "shift_labels" in batch:
                 raise ValueError("GLM Omni expects unshifted labels")
-        ids = batch["input_ids"]
         if packed:
             targets = batch["shift_labels"]
         else:
-            supervised = batch["labels"].masked_fill(~batch["loss_mask"].bool(), IGNORE_INDEX)
-            targets = F.pad(supervised[:, 1:], (0, 1), value=IGNORE_INDEX)
-            batch.update(shift_labels=targets, loss_mask=targets.ne(IGNORE_INDEX))
-            if not self.mtp and targets.size(0) > 1:
-                batch["lm_row_counts"] = targets.ne(IGNORE_INDEX).sum(1)
+            targets = self._shift_dense_targets(batch)
             if context.cp_world_size == 1:
                 return _with_mtp(batch, targets) if self.mtp else batch
         if self.batch_transport is None and "pixel_values_videos" in batch:
             raise ValueError("GLM Omni CP supports images only")
+        self._set_shard_metadata(batch, targets)
+        if packed:
+            return document_targets(batch)
+        return _with_mtp(batch, targets) if self.mtp else batch
+
+    def _shift_dense_targets(self, batch: dict[str, Any]) -> torch.Tensor:
+        """Shift supervision within each row before splitting the sequence."""
+        supervised = batch["labels"].masked_fill(~batch["loss_mask"].bool(), IGNORE_INDEX)
+        targets = F.pad(supervised[:, 1:], (0, 1), value=IGNORE_INDEX)
+        batch.update(shift_labels=targets, loss_mask=targets.ne(IGNORE_INDEX))
+        if not self.mtp and targets.size(0) > 1:
+            batch["lm_row_counts"] = targets.ne(IGNORE_INDEX).sum(1)
+        return targets
+
+    def _set_shard_metadata(self, batch: dict[str, Any], targets: torch.Tensor) -> None:
+        """Track local image indices and detect shards without supervised tokens."""
+        context = self.parallel_context
+        ids = batch["input_ids"]
         if context.cp_world_size > 1 and self.batch_transport is None and "pixel_values" in batch:
             # Number features in HF's row-major scatter order, even for split images.
             mask = ids.eq(self.image_token_id)
@@ -222,9 +237,6 @@ class Glm5NextOmniBatch(OmniParallelBatch):
         counts = targets.ne(IGNORE_INDEX).reshape(ids.size(0), context.cp_world_size, -1).sum((0, 2))
         if (counts == 0).any():
             batch["empty_lm_shard"] = True
-        if packed:
-            return document_targets(batch)
-        return _with_mtp(batch, targets) if self.mtp else batch
 
     def _pack_images(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Resolve visual spans in source coordinates before switching to a single CP stream."""
@@ -258,6 +270,14 @@ class Glm5NextOmniBatch(OmniParallelBatch):
         return packed
 
 
+def _row_boundaries(ids: torch.Tensor, mask: torch.Tensor | None) -> set[int]:
+    """Include both real token ends and padded row ends."""
+    allowed = set(range(0, ids.numel() + 1, ids.size(1)))
+    if mask is not None:
+        allowed.update(i * ids.size(1) + n for i, n in enumerate(mask.sum(1).tolist()))
+    return allowed
+
+
 def _normalize_padding(batch: dict[str, Any], context: Any) -> None:
     """Allow one continuous row per example and isolate the collator's right padding."""
     ids = batch["input_ids"]
@@ -266,9 +286,7 @@ def _normalize_padding(batch: dict[str, Any], context: Any) -> None:
     if ends is not None:
         # The collator emits an extra segment for a padded suffix, never a second document.
         boundaries = set(ends.tolist())
-        allowed = set(range(0, ids.numel() + 1, ids.size(1)))
-        if mask is not None:
-            allowed.update(i * ids.size(1) + n for i, n in enumerate(mask.sum(1).tolist()))
+        allowed = _row_boundaries(ids, mask)
         if boundaries != allowed or ends.numel() != len(allowed) or (ends[1:] <= ends[:-1]).any():
             raise ValueError(f"Invalid GLM row boundaries or packed documents; boundaries={ends[:16].tolist()}")
     if mask is None or bool(mask.all()):

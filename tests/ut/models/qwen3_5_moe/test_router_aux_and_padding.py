@@ -22,9 +22,9 @@ import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import load_balancing_loss_func
 
+from hyper_parallel.data.batching.packed_runtime import PackedLinearAttentionRuntime
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward, bind_chunk_loss
-from hyper_parallel.models.qwen3_5.data.packed_runtime import Qwen35PackedRuntime
 from hyper_parallel.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForCausalLM,
     _aux_loss_mask,
@@ -247,7 +247,7 @@ class TestPackedBoundaryAdapter(unittest.TestCase):
 
     def test_forwards_boundaries_and_token_validity(self) -> None:
         """The packed runtime adapter must forward boundaries and token validity unchanged."""
-        adapter = Qwen35PackedRuntime()
+        adapter = PackedLinearAttentionRuntime(dense_passthrough=True)
         batch = {
             "cu_seq_lens": torch.tensor([0, 4, 8]),
             "token_valid_mask": torch.ones(1, 8, dtype=torch.bool),
@@ -261,7 +261,7 @@ class TestPackedBoundaryAdapter(unittest.TestCase):
         self.assertEqual(sorted(runtime_inputs), ["cu_seq_lens", "token_valid_mask"])
 
     def test_unpacked_batch_adds_nothing(self) -> None:
-        adapter = Qwen35PackedRuntime()
+        adapter = PackedLinearAttentionRuntime(dense_passthrough=True)
 
         context = RuntimeInputContext((2, 8), {}, {}, {"attention_mode": "dense"})
         self.assertEqual(adapter.build_runtime_inputs(batch={}, context=context), {})

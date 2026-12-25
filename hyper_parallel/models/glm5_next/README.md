@@ -121,7 +121,8 @@ torchrun --standalone --nproc-per-node=4 scripts/train_vl.py "$root/cc100/E100.y
 
 ```yaml
 runtime_input_adapter:
-  _target_: hyper_parallel.models.glm5_next.components.packed.Glm5NextPackedRuntime
+  _target_: hyper_parallel.data.batching.packed_runtime.PackedAttentionRuntime
+  flattened_documents: true
 ```
 
 - 文本使用 `attention_mode: compressed`，在 `dataset.data_config` 下设置
