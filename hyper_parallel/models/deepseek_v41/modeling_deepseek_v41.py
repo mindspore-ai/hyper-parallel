@@ -30,7 +30,6 @@ from typing import Any
 
 import torch
 from torch import distributed as dist, nn
-from torch.nn import functional
 from transformers import PreTrainedModel
 from transformers.generation import GenerationMixin
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -72,10 +71,11 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.moe_utils import router_sharding
 from hyper_parallel.components.modules.moe.router import GateModule, MegaGateModule
-from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
 from hyper_parallel.models.deepseek_v41.checkpoint_mapping import load_hf_weights
-from hyper_parallel.models.deepseek_v41.components.dspark_attention import DSparkDraftAttention
+from hyper_parallel.models.deepseek_v41.components.dspark import (
+    DeepseekV41DSpark, DSparkStage, deepseek_v41_dspark,
+)
 from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     DeepseekV41VisionRMSNorm,
     _vision_cos_sin,
@@ -322,16 +322,18 @@ def _initialize_v41_owned_module(module: nn.Module, std: float) -> None:
         module.reset_parameters()
     elif isinstance(module, CompressedSparseAttention2Module):
         module.sinks.zero_()
-    elif isinstance(module, DSparkMoE):
-        # Both draft projections use the same standard deviation, without depth scaling.
-        nn.init.normal_(module.experts.gate_up_proj, std=std)
-        nn.init.normal_(module.experts.down_proj, std=std)
     elif isinstance(module, ShiftedPipelinedMhcModule):
         nn.init.normal_(module.fn, mean=0.0, std=std)
         module.base.zero_()
         module.scale.fill_(1.0)
     elif isinstance(module, DeepseekV41DSpark):
-        module.init_weights(std)
+        nn.init.normal_(module.noise_embedding, std=std)
+        # Transformers can skip DSparkMoE because it owns no direct parameters.
+        # Both draft expert projections use the same standard deviation without depth scaling.
+        for stage in module.stages:
+            nn.init.zeros_(stage.self_attn.attn_sink)
+            nn.init.normal_(stage.mlp.experts.gate_up_proj, std=std)
+            nn.init.normal_(stage.mlp.experts.down_proj, std=std)
 
 
 def _hc_pre(hidden_states: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
@@ -358,21 +360,17 @@ def _identity_residual_mix(reference: torch.Tensor) -> torch.Tensor:
 
 
 def _build_mhc(
-        config: Any, context: Mapping[str, Any] | None, *, draft: bool = False, megakernel: bool = False,
+        config: Any, context: Mapping[str, Any] | None, *, megakernel: bool = False,
 ) -> nn.Module:
-    """The backbone shifts coefficient computation. DSpark uses learned normalization."""
-    boundary = PipelinedMhc(
+    """Build the backbone's shifted coefficient predictor."""
+    return PipelinedMhc(
         config=SimpleNamespace(
             num_stream=config.hc_mult, hidden_size=config.hidden_size, sinkhorn_iters=config.hc_sinkhorn_iters,
-            hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=draft,
+            hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=False,
             init_scale=1.0, init_method_std=config.initializer_range,
         ),
-        context=context, shifted=not draft, megakernel=megakernel,
+        context=context, shifted=True, megakernel=megakernel,
     )
-    if draft:
-        # DSpark initializes the draft coefficients with fixed per-stage seeds.
-        boundary._hp_reset_after_materialization = False  # pylint: disable=protected-access
-    return boundary
 
 
 class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
@@ -1413,7 +1411,7 @@ def get_pipeline_spec() -> PipelineAdapterSpec:
 
 
 class DSparkMoE(nn.Module):
-    """Keep draft expert dispatch outside the recomputed shared projection."""
+    """Route draft tokens to packed experts and a shared expert."""
 
     def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
         """Keep draft routing independent of the backbone's MegaMoE selection."""
@@ -1435,13 +1433,7 @@ class DSparkMoE(nn.Module):
             input_ids: torch.Tensor | None = None,
             image_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Drafter MoE forward that recomputes the shared expert in backward.
-
-        The routed-expert container performs the expert-parallel dispatch and
-        must not sit inside a recomputed region (its collectives would
-        interleave with FSDP backward collectives), but the shared expert is
-        purely local, so checkpointing it trims the drafter's resident
-        activations on the long flattened draft stream.
+        """Combine routed and shared expert outputs for the draft stream.
 
         Args:
             hidden_states: ``[batch, seq, hidden]`` FFN input.
@@ -1455,412 +1447,8 @@ class DSparkMoE(nn.Module):
         batch_size, sequence_length, hidden_size = hidden_states.shape
         _, weights, indices = self.gate(hidden_states, image_mask=image_mask)
         routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
-        if torch.is_grad_enabled() and self.training and hidden_states.device.type != "cpu":
-            shared = torch.utils.checkpoint.checkpoint(
-                self.shared_experts, hidden_states, use_reentrant=False)
-        else:
-            shared = self.shared_experts(hidden_states)
+        shared = self.shared_experts(hidden_states)
         return routed.view(batch_size, sequence_length, hidden_size) + shared
-
-
-def _checkpoint(function: Callable, *args: Any) -> Any:
-    """Activation-checkpoint on device; run directly on CPU.
-
-    Non-reentrant checkpoint replays the device autocast state when it
-    recomputes, which initializes the accelerator. On a CPU-only host that
-    has ``torch_npu`` installed (the CI unit-test image) that lazy
-    initialization raises. Checkpointing is a device-memory optimization
-    with no benefit on CPU, so the function runs directly there; the
-    autograd result is identical either way.
-    """
-    on_device = any(isinstance(arg, torch.Tensor) and arg.device.type != "cpu"
-                    for arg in args)
-    if on_device:
-        return torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False)
-    return function(*args)
-
-
-class DSparkMarkovHead(nn.Module):
-    """Low-rank 2-gram head biasing draft logits with the previous token."""
-
-    def __init__(self, vocab_size: int, markov_rank: int) -> None:
-        """Create the tied-rank embedding and output projections."""
-        super().__init__()
-        self.embed = nn.Embedding(vocab_size, markov_rank)
-        self.head = nn.Linear(markov_rank, vocab_size, bias=False)
-
-    def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the vocabulary bias and the rank-space embedding.
-
-        Args:
-            token_ids: Teacher-forced tokens preceding each draft position.
-        """
-        embedded = self.embed(token_ids)
-        return self.head(embedded), embedded
-
-
-class DSparkConfidenceHead(nn.Module):
-    """FP32 acceptance-probability head over hidden and Markov features."""
-
-    def __init__(self, input_dim: int) -> None:
-        """Create the FP32 scalar projection."""
-        super().__init__()
-        self.proj = nn.Linear(input_dim, 1, bias=False, dtype=torch.float32)
-
-    def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
-        """Return per-position confidence logits in FP32.
-
-        Args:
-            hidden: Draft hidden states.
-            markov_embed: Embeddings of the preceding tokens.
-        """
-        joined = torch.cat([hidden, markov_embed], dim=-1)
-        return self.proj(joined.float()).squeeze(-1)
-
-
-class DSparkStage(nn.Module):
-    """One trainable DSpark Transformer stage with pipelined-mHC semantics."""
-
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
-        """Create the stage from the shared crop configuration.
-
-        Args:
-            config: Crop configuration carrying ``v41_dspark_*`` fields.
-            mlp_factory: Zero-argument callable building the stage MoE FFN.
-            context: Logical parallel topology for family selection.
-        """
-        super().__init__()
-        self.hc_mult = int(config.hc_mult)
-        self.attn_hc = _build_mhc(config, context, draft=True)
-        self.ffn_hc = _build_mhc(config, context, draft=True)
-        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = DSparkDraftAttention(config)
-        self.mlp = mlp_factory()
-
-    def _pre_ffn(
-            self,
-            hidden_streams: torch.Tensor,
-            pre_mix: torch.Tensor,
-            main_states: torch.Tensor,
-            rope_cos: torch.Tensor,
-            rope_sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the communication-free stage prefix up to the FFN input.
-
-        Kept separate so activation checkpointing can recompute it without
-        replaying the draft-MoE dispatch: collectives inside a recomputed
-        region interleave with FSDP's backward collectives and deadlock
-        across ranks.
-
-        Args:
-            hidden_streams: ``[batch, seq, block, streams, hidden]`` input.
-            pre_mix: Previous-stage mHC pre-mix coefficients.
-            main_states: Stage KV source stream.
-            rope_cos: Rotary cosine table.
-            rope_sin: Rotary sine table.
-
-        Returns:
-            Post-attention flat stream, FFN input, and the mHC pre/post/
-            combine coefficients of the FFN half.
-        """
-        batch, seq, block, streams, hidden = hidden_streams.shape
-        flat = hidden_streams.reshape(batch, seq * block, streams, hidden)
-        residual = flat
-        attn_pre, attn_post, attn_comb = self.attn_hc(flat)
-        collapsed = (pre_mix.unsqueeze(-1) * flat.float()).sum(dim=2).to(flat.dtype)
-        attn_input = self.input_layernorm(collapsed).view(batch, seq, block, hidden)
-        attn_output = self.self_attn(attn_input, main_states, rope_cos, rope_sin)
-        flat = pipelined_mhc_post(attn_output.reshape(batch, seq * block, hidden), residual, attn_post, attn_comb)
-        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(flat)
-        collapsed = (attn_pre.unsqueeze(-1) * flat.float()).sum(dim=2).to(flat.dtype)
-        ffn_input = self.post_attention_layernorm(collapsed)
-        return flat, ffn_input, ffn_pre, ffn_post, ffn_comb
-
-    def forward(
-            self,
-            hidden_streams: torch.Tensor,
-            pre_mix: torch.Tensor,
-            main_states: torch.Tensor,
-            rope_cos: torch.Tensor,
-            rope_sin: torch.Tensor,
-            input_ids: torch.Tensor,
-            use_checkpoint: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one DSpark stage over the flattened draft stream.
-
-        Args:
-            hidden_streams: ``[batch, seq, block, streams, hidden]`` input.
-            pre_mix: Previous-stage mHC pre-mix coefficients.
-            main_states: Stage KV source stream.
-            rope_cos: Rotary cosine table.
-            rope_sin: Rotary sine table.
-            input_ids: Flattened draft token ids for the MoE router.
-            use_checkpoint: Recompute the communication-free prefix in
-                backward instead of storing its activations.
-
-        Returns:
-            Updated hidden streams and the FFN-half pre-mix coefficients.
-        """
-        batch, seq, block, streams, hidden = hidden_streams.shape
-        if use_checkpoint:
-            flat, ffn_input, ffn_pre, ffn_post, ffn_comb = _checkpoint(
-                self._pre_ffn, hidden_streams, pre_mix, main_states,
-                rope_cos, rope_sin)
-        else:
-            flat, ffn_input, ffn_pre, ffn_post, ffn_comb = self._pre_ffn(
-                hidden_streams, pre_mix, main_states, rope_cos, rope_sin)
-        ffn_output = self.mlp(ffn_input, input_ids=input_ids)
-        flat = pipelined_mhc_post(ffn_output, flat, ffn_post, ffn_comb)
-        return flat.view(batch, seq, block, streams, hidden), ffn_pre
-
-
-class DeepseekV41DSpark(nn.Module):
-    """Draft future tokens from detached backbone states with Markov and confidence heads.
-
-    Each draft attends to a sliding window of backbone keys. The Markov head
-    models dependencies within a draft block under teacher forcing. Training
-    uses token-weighted cross-entropy and confidence BCE with configurable
-    coefficients, without materializing FP4/FP8 scale companions.
-    """
-
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
-        """Create ``num_stages`` DSpark stages plus entry/exit components."""
-        super().__init__()
-        self.block_size = int(config.v41_dspark_block_size)
-        self.noise_token_id = int(config.v41_dspark_noise_token_id)
-        self.num_targets = len(tuple(config.v41_dspark_target_layer_ids))
-        self.hc_mult = int(config.hc_mult)
-        self.rope_theta = float(config.rope_theta)
-        self.head_dim = int(config.head_dim)
-        self.rope_dim = int(round(self.head_dim * float(config.partial_rotary_factor)))
-        self.confidence_coeff = float(config.v41_dspark_confidence_coeff)
-        # Sequence-chunk granularity of the draft objective: smaller chunks
-        # lower the vocabulary-logits peak at the cost of more recompute
-        # rounds; the loss value itself is chunking-invariant.
-        self.loss_chunk_size = int(getattr(config, "v41_dspark_loss_chunk_size", 64) or 64)
-        if self.block_size <= 0 or self.num_targets == 0:
-            raise ValueError("DSpark requires a positive block size and target layers")
-        hidden = int(config.hidden_size)
-        self.main_proj = nn.Linear(hidden * self.num_targets, hidden, bias=False)
-        self.main_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
-        depth = int(config.v41_dspark_depth)
-        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory, context) for _ in range(depth))
-        # v1 deviation (recorded): the released checkpoint feeds the noise
-        # placeholder through the tied backbone embedding row; a drafter-owned
-        # vector is training-equivalent and avoids sharded-embedding lookups
-        # from the frozen tied table.
-        # An all-zero noise vector puts zero vectors through the stage
-        # RMSNorms, whose backward scales like 1/sqrt(eps) and compounds
-        # across stages into overflow-level gradients.
-        self.noise_embedding = nn.Parameter(
-            torch.randn(hidden) * float(config.initializer_range))
-        self.norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.markov_head = DSparkMarkovHead(int(config.vocab_size), int(config.v41_dspark_markov_rank))
-        self.confidence_head = DSparkConfidenceHead(hidden + int(config.v41_dspark_markov_rank))
-
-    def _rope_tables(self, seq: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build cosine/sine tables over backbone positions."""
-        half = self.rope_dim // 2
-        inv_freq = 1.0 / (
-            self.rope_theta ** (torch.arange(0, half, device=device, dtype=torch.float32) / half)
-        )
-        angles = torch.arange(seq, device=device, dtype=torch.float32)[:, None] * inv_freq[None, :]
-        emb = torch.cat([angles, angles], dim=-1)
-        return emb.cos()[None].to(dtype), emb.sin()[None].to(dtype)
-
-    def init_weights(self, std: float) -> None:
-        """Deterministically initialize drafter-owned bare parameters.
-
-        Meta-device construction discards __init__-time values, and these
-        parameters are replicated across data-parallel ranks, so every
-        rank must draw identical values; fixed-seed CPU generators
-        provide that.
-
-        Args:
-            std: Backbone initializer range for the random draws.
-        """
-        def _local(parameter: torch.Tensor) -> torch.Tensor:
-            return parameter.to_local() if hasattr(parameter, "to_local") else parameter
-
-        def _fill(parameter: torch.Tensor, seed: int) -> None:
-            target = _local(parameter)
-            # A replicated local equals the full shape and must draw the
-            # same values on every rank; a dp-sharded local holds a
-            # distinct slice, so an independent per-rank stream is valid.
-            if tuple(target.shape) != tuple(parameter.shape):
-                rank = (torch.distributed.get_rank()
-                        if torch.distributed.is_initialized() else 0)
-                seed = seed + 7919 * (rank + 1)
-            generator = torch.Generator().manual_seed(seed)
-            values = torch.randn(target.shape, generator=generator) * std
-            with torch.no_grad():
-                target.copy_(values.to(target.device, target.dtype))
-
-        _fill(self.noise_embedding, 0x44530001)
-        for index, stage in enumerate(self.stages):
-            _fill(stage.attn_hc.fn, 0x44530100 + index)
-            _fill(stage.ffn_hc.fn, 0x44530200 + index)
-            with torch.no_grad():
-                _local(stage.attn_hc.base).zero_()
-                _local(stage.ffn_hc.base).zero_()
-                _local(stage.attn_hc.scale).fill_(1.0)
-                _local(stage.ffn_hc.scale).fill_(1.0)
-                _local(stage.self_attn.attn_sink).zero_()
-
-    def forward(
-            self,
-            target_hiddens: list[torch.Tensor],
-            input_ids: torch.Tensor,
-            labels: torch.Tensor | None,
-            inputs_embeds: torch.Tensor,
-            lm_head: nn.Linear,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Compute the DSpark draft objective for one batch.
-
-        Args:
-            target_hiddens: Detached collapsed backbone hiddens, one per
-                configured target layer, each ``[batch, seq, hidden]``.
-            input_ids: ``[batch, seq]`` backbone input tokens.
-            labels: Optional ``[batch, seq]`` supervised labels with
-                ``IGNORE_INDEX`` holes; ``None`` supervises every position
-                from ``input_ids`` (full LM-draft objective).
-            embed_tokens: Backbone embedding tied into the drafter.
-            lm_head: Backbone output head tied into the drafter.
-
-        Returns:
-            The scalar DSpark loss and a metrics dictionary.
-        """
-        if any(hidden.requires_grad for hidden in target_hiddens):
-            raise ValueError("DSpark target hiddens must be detached from the backbone")
-        batch, seq = input_ids.shape
-        block = self.block_size
-        device = input_ids.device
-        main_states = self.main_norm(self.main_proj(torch.cat(target_hiddens, dim=-1)))
-
-        # Tied-but-frozen backbone surfaces: the drafter reuses the backbone
-        # token embeddings (already computed by the backbone forward, handed
-        # over detached) and the frozen output head; the report forbids DSpark
-        # gradients from reaching the backbone.
-        if inputs_embeds.requires_grad:
-            raise ValueError("DSpark inputs_embeds must be detached from the backbone")
-        token_embeddings = inputs_embeds
-        noise = self.noise_embedding.to(token_embeddings.dtype)
-        draft = torch.empty(batch, seq, block, token_embeddings.shape[-1],
-                            dtype=token_embeddings.dtype, device=device)
-        draft[:, :, 0] = token_embeddings
-        draft[:, :, 1:] = noise
-        streams = draft.unsqueeze(3).expand(-1, -1, -1, self.hc_mult, -1).contiguous()
-        pre_mix = streams.new_zeros(batch, seq * block, self.hc_mult, dtype=torch.float32)
-        pre_mix[:, :, 0] = 1.0
-        rope_cos, rope_sin = self._rope_tables(seq, device, token_embeddings.dtype)
-        draft_ids = input_ids.unsqueeze(-1).expand(-1, -1, block).reshape(batch, seq * block)
-        # The flattened draft stream (seq x block positions, hc streams) makes
-        # stage activations the dominant memory term; each stage recomputes
-        # its communication-free prefix in backward while the draft-MoE
-        # dispatch stays outside the recomputed region (DSparkStage._pre_ffn).
-        gradient_active = torch.is_grad_enabled() and self.training
-        for stage in self.stages:
-            streams, pre_mix = stage(streams, pre_mix, main_states, rope_cos,
-                                     rope_sin, draft_ids, use_checkpoint=gradient_active)
-
-        def _collapse(streams_in: torch.Tensor, pre_mix_in: torch.Tensor) -> torch.Tensor:
-            merged = (pre_mix_in.unsqueeze(-1)
-                      * streams_in.reshape(batch, seq * block, self.hc_mult, -1).float())
-            merged = merged.sum(dim=2).to(streams_in.dtype).view(batch, seq, block, -1)
-            return self.norm(merged)
-
-        # The fp32 merge buffer otherwise stays resident for the norm
-        # backward; recomputing it is cheap and communication-free.
-        if gradient_active:
-            hidden_out = _checkpoint(_collapse, streams, pre_mix)
-        else:
-            hidden_out = _collapse(streams, pre_mix)
-
-        # Teacher-forced targets: draft offset j at position t predicts the
-        # token at t + 1 + j; the Markov head is conditioned on t + j.  When
-        # the trainer keeps labels on the loss-only path (the model never sees
-        # them), the drafter supervises every next token from input_ids — the
-        # standard LM-draft objective; labels only add the SFT ignore mask.
-        pad_ids = functional.pad(input_ids, (0, block), value=self.noise_token_id)
-        offsets = torch.arange(block, device=device)
-        gather = torch.arange(seq, device=device)[:, None] + offsets[None, :]
-        gather_flat = gather.reshape(1, -1).expand(batch, -1)
-        markov_inputs = pad_ids.gather(1, gather_flat).view(batch, seq, block)
-        # Draft targets always come from input_ids: offset j at position t
-        # predicts input_ids[t + 1 + j].  Trainer labels are already shifted
-        # (labels[t] supervises input_ids[t + 1]), so they must not be
-        # gathered as values; they only contribute the SFT ignore mask,
-        # aligned via labels[t + j] <-> input_ids[t + 1 + j].
-        pad_target_ids = functional.pad(input_ids, (0, block), value=IGNORE_INDEX)
-        targets = pad_target_ids.gather(1, (gather + 1).reshape(1, -1).expand(batch, -1)).view(batch, seq, block)
-        if labels is not None:
-            pad_label_mask = functional.pad(labels, (0, block), value=IGNORE_INDEX)
-            label_mask = pad_label_mask.gather(1, gather_flat).view(batch, seq, block) == IGNORE_INDEX
-            targets = targets.masked_fill(label_mask, IGNORE_INDEX)
-
-        # Sequence-chunked objective: the [batch, seq, block, vocab] draft
-        # logits are never materialized whole.  Each chunk recomputes its
-        # logits inside activation checkpointing, bounding the vocabulary
-        # spike to one chunk (same technique as the repository chunk loss).
-        # The tied head may live as a sharded distributed tensor once it owns
-        # an FSDP unit; gather one frozen full copy for the draft projection.
-        raw_head_weight = lm_head.weight
-        if hasattr(raw_head_weight, "full_tensor"):
-            raw_head_weight = raw_head_weight.full_tensor()
-        head_weight = raw_head_weight.detach()
-        chunk = self.loss_chunk_size
-
-        def _chunk_objective(hidden_chunk, markov_chunk, target_chunk):
-            markov_bias, markov_embed = self.markov_head(markov_chunk)
-            logits = functional.linear(hidden_chunk, head_weight) + markov_bias  # pylint: disable=not-callable
-            chunk_mask = target_chunk != IGNORE_INDEX
-            ce_sum = functional.cross_entropy(
-                logits.reshape(-1, logits.shape[-1]).float(),
-                target_chunk.reshape(-1),
-                ignore_index=IGNORE_INDEX,
-                reduction="sum",
-            )
-            with torch.no_grad():
-                hit_sum = ((logits.argmax(dim=-1) == target_chunk) & chunk_mask).sum()
-            confidence = self.confidence_head(hidden_chunk, markov_embed)
-            if bool(chunk_mask.any()):
-                with torch.no_grad():
-                    chunk_hits = (logits.argmax(dim=-1) == target_chunk) & chunk_mask
-                bce_sum = functional.binary_cross_entropy_with_logits(
-                    confidence[chunk_mask], chunk_hits[chunk_mask].float(), reduction="sum"
-                )
-            else:
-                bce_sum = confidence.sum() * 0.0
-            return ce_sum, bce_sum, hit_sum.float()
-
-        ce_total = hidden_out.new_zeros((), dtype=torch.float32)
-        bce_total = hidden_out.new_zeros((), dtype=torch.float32)
-        hit_total = hidden_out.new_zeros((), dtype=torch.float32)
-        for start in range(0, seq, chunk):
-            stop = min(start + chunk, seq)
-            ce_sum, bce_sum, hit_sum = _checkpoint(
-                _chunk_objective,
-                hidden_out[:, start:stop],
-                markov_inputs[:, start:stop],
-                targets[:, start:stop],
-            )
-            ce_total = ce_total + ce_sum
-            bce_total = bce_total + bce_sum
-            hit_total = hit_total + hit_sum
-        supervised = (targets != IGNORE_INDEX).sum()
-        denominator = supervised.clamp(min=1).float()
-        draft_ce = ce_total / denominator
-        confidence_bce = bce_total / denominator
-        loss = draft_ce + self.confidence_coeff * confidence_bce
-        accuracy = (hit_total / denominator).detach()
-        metrics = {
-            "dspark_ce": draft_ce.detach(),
-            "dspark_confidence_bce": confidence_bce.detach(),
-            "dspark_draft_accuracy": accuracy,
-            "dspark_supervised_tokens": supervised.detach(),
-        }
-        return loss, metrics
 
 
 class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
@@ -1886,8 +1474,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         self.dspark = None
         self.dspark_loss_coeff = 0.0
         if int(getattr(config, "v41_dspark_depth", 0) or 0) > 0:
-            self.dspark = DeepseekV41DSpark(
-                config, mlp_factory=partial(DSparkMoE, config, context=context), context=context,
+            self.dspark = deepseek_v41_dspark(
+                config=config, moe=DSparkMoE, rotary_factory=partial(_build_rotary_embedding, name="main"),
+                context=context,
             )
             self.dspark_loss_coeff = float(getattr(config, "v41_dspark_loss_coeff", 1.0))
         self.post_init()
@@ -1957,8 +1546,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
             targets = getattr(self.model, "dspark_target_hiddens", None)
             if not targets:
                 raise RuntimeError("DSpark is enabled but no backbone target hiddens were collected")
+            # Trainer aligns labels before CP slicing, including the target at a shard boundary.
+            draft_labels = kwargs.get("shift_labels", labels)
             dspark_loss, dspark_metrics = self.dspark(
-                targets, input_ids, labels, self.model.dspark_inputs_embeds, self.lm_head
+                targets, input_ids, draft_labels, self.model.dspark_inputs_embeds, self.lm_head,
+                packed_seq_params=kwargs.get("packed_seq_params"),
             )
             dspark_term = self.dspark_loss_coeff * dspark_loss
             # The trainer's default ModelOutputLoss backpropagates
