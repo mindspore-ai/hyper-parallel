@@ -804,18 +804,18 @@ def _build_accumulation_graph(joint: JointGraph) -> torch.fx.GraphModule:
     """
     module = joint.graph_module
     graph = torch.fx.Graph()
-    outputs = graph.graph_copy(module.graph, {})
+    # FSDP may schedule gathers and waits between state and user inputs.
+    # Match run_traced_graph's positional order before copying any operations.
+    inputs = {node: graph.node_copy(node) for node in module.graph.nodes if node.op == "placeholder"}
+    # Unused parameters still participate in collectives but have no optimizer gradient.
+    active = [i for i, name in enumerate(joint.param_names) if name not in joint.unused_params]
+    buffers = [graph.placeholder(f"accumulated_grad_{i}") for i in active]
+    outputs = graph.graph_copy(module.graph, inputs)
     count = len(joint.param_names)
     metrics = len(getattr(module, "loss_dict_keys", ()))
     if not isinstance(outputs, (tuple, list)) or len(outputs) != 1 + count + metrics:
         raise ValueError("Joint graph output count does not match the trainable parameters and loss metrics")
 
-    first_op = next((node for node in graph.nodes if node.op != "placeholder"), None)
-    # Unused parameters still participate in collectives, but their zero
-    # placeholders must never initialize or update optimizer gradients.
-    active = [i for i, name in enumerate(joint.param_names) if name not in joint.unused_params]
-    with graph.inserting_before(first_op):
-        buffers = [graph.placeholder(f"accumulated_grad_{i}") for i in active]
     for buffer, index in zip(buffers, active):
         grad = outputs[1 + index]
         # An unreduced gradient may be a user input. Keep all placeholders first.

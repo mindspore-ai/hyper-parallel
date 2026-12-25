@@ -65,3 +65,18 @@ def test_simple_model_fsdp8() -> None:
     Expectation: Each rank observes finite metrics and a local weight update.
     """
     torchrun_case(file_name=_WORKER, case_name="test_simple_model_fsdp8", num_proc=8)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level1",
+    card_mark="allcards",
+    essential_mark="unessential",
+)
+def test_fsdp_accumulated_inputs_training() -> None:
+    """Feature: FSDP accumulation with two positional user tensors.
+
+    Description: Run two SGD updates with one and three microbatches on two NPUs.
+    Expectation: Losses, reduced gradient shards and weights match the FP32 reference exactly.
+    """
+    torchrun_case(file_name=_WORKER, case_name="test_fsdp_accumulated_inputs_training", num_proc=2)

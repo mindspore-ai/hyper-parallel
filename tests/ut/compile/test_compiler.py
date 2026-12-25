@@ -952,6 +952,59 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
             "an identical second step must double the accumulated gradient",
         )
 
+    def test_accumulation_with_prefetched_weight_before_user_inputs(self) -> None:
+        """
+        Feature: FSDP shard accumulation with prefetched weights.
+        Description: Simulate gather and wait between the weight and two user inputs.
+        Expectation: Both the first accumulation and cached replay use the live gradient after x and y.
+        """
+        model = nn.Linear(4, 4, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(4))
+        x = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+        y = x.flip(1)
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        compiler.compile(x=x, y=y)
+        joint = compiler.joint_graph
+        module = joint.graph_module
+        module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        graph = module.graph
+        weight, first, second = [node for node in graph.nodes if node.op == "placeholder"]
+        users = list(weight.users)
+        with graph.inserting_before(first):
+            gather = graph.call_function(torch.clone, (weight,))
+            gather.meta["comm_type"] = "fsdp_all_gather"
+            wait = graph.call_function(torch.ops.aten.alias.default, (gather,))
+        for user in users:
+            user.replace_input_with(weight, wait)
+        graph.lint()
+        module.recompile()
+        self.assertEqual(list(graph.nodes)[:5], [weight, gather, wait, first, second])
+
+        expected = torch.zeros_like(model.weight)
+        for index in range(4):
+            inputs = {"x": x + index, "y": y - index}
+            reference = _mse_train_fn(model, **inputs)
+            expected.add_(torch.autograd.grad(reference, model.weight)[0])
+            loss, _ = compiler.forward_backward(**inputs)
+            torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+            torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+            if index == 0:
+                storage = model.weight.grad
+                self.assertIsNone(joint.accumulation_graph)
+                continue
+            self.assertIs(model.weight.grad, storage)
+            if index == 1:
+                variant = joint.accumulation_graph
+                variant.graph.lint()
+                copied = list(variant.graph.nodes)
+                self.assertEqual(copied[4].meta["comm_type"], "fsdp_all_gather")
+                self.assertEqual(
+                    [node.target for node in variant.graph.nodes if node.op == "placeholder"],
+                    [weight.target, first.target, second.target, "accumulated_grad_0"],
+                )
+            self.assertIs(joint.accumulation_graph, variant)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_shard_accumulation_reuses_graph_and_live_gradients(self) -> None:
         """
