@@ -31,6 +31,7 @@ import itertools
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
 import torch
@@ -69,8 +70,12 @@ from hyper_parallel.components.modules import (
     OffsetRMSNorm,
     RotaryEmbedding,
 )
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import resolve_packed_sequence
+from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.distributed import inner_wrapper
+from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText
-from hyper_parallel.models.qwen3_5.components.sharding import validate_parallelism
+from hyper_parallel.models.materialization import register_rebuildable_buffer
 
 
 LINEAR_ATTENTION = "linear_attention"
@@ -223,6 +228,10 @@ class Qwen35DecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """Apply the selected mixer, then the MLP, each inside its own residual."""
+        if kwargs.get("packed_sequence_info") is not None:
+            if past_key_values is not None or use_cache or kwargs.get("cache") is not None:
+                raise ValueError("Packed Qwen attention requires training without recurrent cache.")
+            _check_packed_mixer(self)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
 
@@ -257,6 +266,7 @@ class Qwen35PreTrainedModel(Qwen3_5PreTrainedModel):
     """Keep the upstream loading contract for the native Qwen3.5 text tree."""
 
     config: Qwen3_5TextConfig
+    _hp_owns_rotary_buffers = True
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Qwen35DecoderLayer"]
@@ -292,7 +302,17 @@ class Qwen35TextModel(Qwen35PreTrainedModel):
                 HyperParallel model-build context with logical parallel degrees.
         """
         super().__init__(config)
-        validate_parallelism(config, context)
+        if len(config.layer_types) != config.num_hidden_layers:
+            raise ValueError("Qwen3.5 requires one layer type per decoder layer")
+        if context:
+            if context.get("ep_size", 1) != 1:
+                raise ValueError("Qwen3.5 Dense has no experts to partition, use ep_size=1")
+            tp = context.get("tp_size", 1)
+            if isinstance(tp, bool) or not isinstance(tp, int) or tp < 1:
+                raise ValueError("tp_size must be a positive integer")
+            if config.intermediate_size % tp:
+                raise ValueError("intermediate_size must be divisible by TP")
+
         # HyperParallel's mixer kernels never consult Hugging Face's attention
         # implementation flag; they consume a materialized mask. Asking
         # Transformers for eager mask construction keeps causality and padding
@@ -357,7 +377,22 @@ class Qwen35TextModel(Qwen35PreTrainedModel):
             text_position_ids = position_ids if position_ids.ndim == 2 else None
             rope_position_ids = position_ids
 
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
+        packed = kwargs.get("packed_sequence_info")
+        if packed is not None:
+            if attention_mask is not None:
+                raise ValueError("Packed Qwen attention cannot also receive an explicit attention mask.")
+            if kwargs.get("cache") is not None:
+                raise ValueError("Packed Qwen attention requires training without recurrent cache.")
+            # GDN and GQA must agree on document boundaries even on a local CP shard.
+            length = packed.length
+            resolve_packed_sequence(
+                kwargs, length, cp_rank=packed.start // length, cp_size=packed.global_offsets[-1] // length,
+            )
+            kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = packed.global_offsets
+            causal_mask_mapping = {FULL_ATTENTION: None, LINEAR_ATTENTION: None}
+        elif isinstance(attention_mask, dict):
+            causal_mask_mapping = attention_mask
+        else:
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
@@ -479,6 +514,15 @@ class Qwen35Model(Qwen35PreTrainedModel):
         """
         super().__init__(config)
         self.visual = AutoModel.from_config(config.vision_config)
+        rotary = self.visual.rotary_pos_emb
+        with torch.device("cpu"):
+            if hasattr(rotary, "compute_axial_rope_parameters"):
+                frequencies, _ = rotary.compute_axial_rope_parameters(config.vision_config)
+            else:
+                frequencies = type(rotary)(rotary.dim, rotary.theta).inv_freq
+        for name in ("inv_freq", "original_inv_freq"):
+            if hasattr(rotary, name):
+                register_rebuildable_buffer(rotary, name, value=frequencies.to(dtype=getattr(rotary, name).dtype))
         self.language_model = Qwen35TextModel(config.text_config, context=context)
         self.post_init()
 
@@ -856,6 +900,160 @@ class Qwen35ForConditionalGeneration(Qwen35PreTrainedModel):
         )
 
 
+def _check_packed_mixer(layer: nn.Module) -> None:
+    """Require a mixer that consumes document boundaries before omitting the dense mask."""
+    attention = getattr(layer, "linear_attn", None)
+    if attention is None:
+        attention = getattr(layer, "self_attn", None)
+    family = get_family_build_info(attention) if attention is not None else None
+    if family is None or family.resolved.family.name not in ("gated_delta_net", "gated_grouped_query_attention"):
+        raise RuntimeError("Packed Qwen requires packed-capable GDN and GQA module families in every decoder.")
+
+
+@inner_wrapper
+def qwen3_5_linear_attention_decoder_wrapper(
+    target_module: nn.Module,
+    mesh: Any,
+    tp_mesh: Any,
+    cp_mesh: Any,
+    ep_mesh: Any,
+) -> _ForwardRewriteRequest:
+    """Forward explicit per-invocation sample metadata through a linear decoder.
+
+    Install on linear-attention decoder layers in addition to the GDN core rule.
+    Full-attention decoders already forward kwargs and need their existing
+    packed-capable attention backend. No parameters or module FQNs are changed.
+
+    Args:
+        target_module: Source-model module receiving the compatibility adapter.
+        mesh: Root device mesh supplied by the legacy adapter interface.
+        tp_mesh: Tensor-parallel mesh; linear-attention CP requires compatible ownership.
+        cp_mesh: Sequence-ordered CP device mesh.
+        ep_mesh: Expert-parallel mesh supplied by the legacy adapter interface.
+    """
+    del mesh, tp_mesh, cp_mesh, ep_mesh
+    required = ("linear_attn", "input_layernorm", "post_attention_layernorm", "mlp")
+    block_type = getattr(target_module, "block_type", getattr(target_module, "layer_type", None))
+    if block_type != "linear_attention" or any(
+        not hasattr(target_module, name) for name in required
+    ):
+        raise TypeError("Packed decoder wrapper requires a Qwen3.5 linear-attention decoder.")
+    if isinstance(target_module, Qwen35DecoderLayer):
+        return _ForwardRewriteRequest(target_module, target_module.forward)
+    original_forward = target_module.forward
+
+    @wraps(original_forward)
+    def packed_forward(
+        hidden_states: torch.Tensor,
+        position_embeddings: Any = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Keep metadata local to this invocation, including checkpoint replay.
+
+        Args:
+            hidden_states: Local hidden activations in BSH or flat TH layout.
+            position_embeddings: Source decoder positional embeddings forwarded unchanged.
+            attention_mask: Optional source-model mask; packed boundaries carry document resets.
+            position_ids: Source decoder position indices forwarded unchanged.
+            past_key_values: Source-model inference cache; training-family execution requires None.
+        """
+        packed = any(
+            kwargs.get(key) is not None
+            for key in ("packed_sequence_info", "cu_seq_lens", "cu_seqlens", "cu_seq_lens_q", "cu_seq_lens_k")
+        )
+        if not packed:
+            return original_forward(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                **kwargs,
+            )
+        if past_key_values is not None or kwargs.get("use_cache", False):
+            raise NotImplementedError("Packed linear attention supports training without recurrent cache.")
+        family = get_family_build_info(target_module.linear_attn)
+        if family is None or family.resolved.family.name != "gated_delta_net":
+            raise RuntimeError(
+                "Select the GDN module family before installing packed decoder metadata forwarding.")
+        residual = hidden_states
+        hidden_states = target_module.input_layernorm(hidden_states)
+        hidden_states = target_module.linear_attn(
+            hidden_states=hidden_states, cache_params=None, attention_mask=attention_mask, **kwargs
+        )
+        hidden_states = residual + hidden_states
+        return hidden_states + target_module.mlp(target_module.post_attention_layernorm(hidden_states))
+
+    return _ForwardRewriteRequest(target_module, packed_forward)
+
+
+@inner_wrapper
+def qwen3_5_packed_model_wrapper(
+    target_module: nn.Module,
+    mesh: Any,
+    tp_mesh: Any,
+    cp_mesh: Any,
+    ep_mesh: Any,
+) -> _ForwardRewriteRequest:
+    """Delegate packed causal masking to the selected attention families.
+
+    Install on the text model's forward with packed-capable GDN and GQA
+    replacements. Their global document offsets define the causal mask;
+    HF must not construct a second mask from only the local CP interval.
+
+    Args:
+        target_module: Text decoder model with packed-capable attention families.
+        mesh: Framework mesh, unused by this metadata adapter.
+        tp_mesh: Tensor-parallel mesh, unused by this metadata adapter.
+        cp_mesh: Context-parallel mesh, unused by this metadata adapter.
+        ep_mesh: Expert-parallel mesh, unused by this metadata adapter.
+
+    Returns:
+        Forward rewrite that delegates causal masking to the attention families.
+    """
+    del mesh, tp_mesh, cp_mesh, ep_mesh
+    if not hasattr(target_module, "layers") or not hasattr(target_module, "rotary_emb"):
+        raise TypeError("Packed model wrapper requires a Qwen3.5 text decoder model.")
+    if isinstance(target_module, Qwen35TextModel):
+        return _ForwardRewriteRequest(target_module, target_module.forward)
+    for layer in target_module.layers:
+        _check_packed_mixer(layer)
+    original_forward = target_module.forward
+
+    @wraps(original_forward)
+    def packed_forward(
+        input_ids: torch.Tensor | None = None,
+        attention_mask: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Preserve ordinary calls; use document metadata for packed calls.
+
+        Args:
+            input_ids: Token IDs accepted by the source text model.
+            attention_mask: Source mask for ordinary, unpacked calls.
+            **kwargs: Source forward arguments, including packed document metadata.
+
+        Returns:
+            Unmodified output from the source text-model forward.
+        """
+        if kwargs.get("packed_sequence_info") is not None:
+            if attention_mask is not None:
+                raise ValueError("Packed Qwen attention cannot also receive an explicit attention mask.")
+            if (
+                kwargs.get("past_key_values") is not None
+                or kwargs.get("cache") is not None
+                or kwargs.get("use_cache", False)
+            ):
+                raise NotImplementedError("Packed Qwen attention requires training without recurrent cache.")
+            attention_mask = {"full_attention": None, "linear_attention": None}
+        return original_forward(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+
+    return _ForwardRewriteRequest(target_module, packed_forward)
+
+
 def _build_checkpoint_conversion_mapping(
     config: Qwen3_5TextConfig, *, prefix: str = "model."
 ) -> list[Any]:
@@ -948,6 +1146,8 @@ __all__ = [
     "Qwen35PreTrainedModel",
     "Qwen35TextModel",
     "load_model",
+    "qwen3_5_linear_attention_decoder_wrapper",
+    "qwen3_5_packed_model_wrapper",
 ]
 
 

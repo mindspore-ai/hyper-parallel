@@ -39,8 +39,8 @@ from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.qwen3_5.components.encoder_parallel import (
     QwenEncoderAttention, QwenVisionBridge, get_encoder_parallel_spec, replace_vision_attention,
 )
-from hyper_parallel.models.qwen3_5.components.vlm import select_local_image_features
-from hyper_parallel.models.qwen3_5.components.vlm_cp import QwenVLMDataCollator, QwenVLMParallelBatch
+from hyper_parallel.models.qwen3_5.components.vision_parallel import select_local_image_features
+from hyper_parallel.models.qwen3_5.data.batch import QwenVLMDataCollator, QwenVLMParallelBatch
 from hyper_parallel.models.qwen3_5.modeling_qwen3_5 import Qwen35ForConditionalGeneration
 from hyper_parallel.models.replacement import ModuleReplacementRequest
 from tests.ut.auto_models.models.qwen3_5.test_qwen3_5_checkpoint_fidelity import eager_attention

@@ -24,7 +24,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import load_balancing_
 
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward, bind_chunk_loss
-from hyper_parallel.models.qwen3_5.components.packed_runtime import Qwen35PackedRuntime
+from hyper_parallel.models.qwen3_5.data.packed_runtime import Qwen35PackedRuntime
 from hyper_parallel.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForCausalLM,
     _aux_loss_mask,

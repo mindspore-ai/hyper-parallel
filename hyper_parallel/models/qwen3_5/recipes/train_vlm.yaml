@@ -1,5 +1,5 @@
 model:
-  _target_: hyper_parallel.models.qwen3_5.components.vlm.build_qwen_vlm
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_qwen_vlm
   pretrained_model_name_or_path: ./inputs/model
   torch_dtype: float32
   attn_implementation: sdpa
@@ -58,7 +58,7 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5.components.vlm_cp.QwenVLMParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenVLMParallelBatch
     sequence_alignment: 128
   sampler_type: cyclic
 loss_fn:

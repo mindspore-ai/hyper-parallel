@@ -23,10 +23,10 @@ from torch import nn
 from torch.nn import functional
 
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderFeature
-from hyper_parallel.models.qwen3_5.components.encoder_parallel import QwenVisionBridge
-from hyper_parallel.models.qwen3_5.components.vlm_chunk_loss import _chunk_loss_forward
-from hyper_parallel.models.qwen3_5.components.vlm_cp import QwenVLMCPInputs
 from hyper_parallel.models import HyperAutoModelForImageTextToText
+from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward
+from hyper_parallel.models.qwen3_5.components.encoder_parallel import QwenVisionBridge
+from hyper_parallel.models.qwen3_5.data.batch import QwenVLMCPInputs
 
 
 def placeholder_vision_anchor(model: Any) -> torch.Tensor | None:

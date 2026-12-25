@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen text checkpoint export policy shared by dense and MoE adapters."""
+"""Text checkpoint export shared by the Qwen3.5 model family."""
 
 from typing import Any
 

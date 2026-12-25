@@ -82,7 +82,7 @@ dataloader:
     attention_mode: dense
     # Document offsets must reach GDN; the 4D mask alone cannot reset its state.
     runtime_input_adapter:
-      _target_: hyper_parallel.models.qwen3_5.components.packed_runtime.Qwen35PackedRuntime
+      _target_: hyper_parallel.models.qwen3_5.data.packed_runtime.Qwen35PackedRuntime
   sampler_type: cyclic
 
 optimizer:

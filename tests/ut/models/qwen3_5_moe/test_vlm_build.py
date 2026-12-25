@@ -28,9 +28,12 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 
 from hyper_parallel.data.parallel import DataLoaderParallelContext
-from hyper_parallel.models.qwen3_5.components import vlm, vlm_chunk_loss, vlm_cp
-from hyper_parallel.models.qwen3_5.components.vlm import build_hf_qwen_vlm, placeholder_vision_anchor
-from hyper_parallel.models.qwen3_5.components.vlm_cp import (
+from hyper_parallel.models._transformers.model_builder import _to_empty_preserving_nonpersistent_buffers
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
+from hyper_parallel.models.qwen3_5.components import chunk_loss, vision_parallel
+from hyper_parallel.models.qwen3_5.components.vision_parallel import build_hf_qwen_vlm, placeholder_vision_anchor
+from hyper_parallel.models.qwen3_5.data import batch
+from hyper_parallel.models.qwen3_5.data.batch import (
     QwenHFVLMParallelBatch,
     qwen_hf_sdpa_cp_wrapper,
     tail_alignment,
@@ -87,6 +90,24 @@ def _tiny_vlm_config() -> Qwen3_5MoeConfig:
 
 class Qwen35MoeVlmBuildTest(unittest.TestCase):
     """The build adapter must survive the vision rotary materialization contract."""
+
+    def test_meta_rotary_buffers_match_initialized_model(self) -> None:
+        """Full meta loading must restore exact non-persistent RoPE frequencies."""
+        reference = Qwen3_5MoeForConditionalGeneration(_tiny_vlm_config())
+        with torch.device("meta"):
+            model = Qwen3_5MoeForConditionalGeneration(_tiny_vlm_config())
+        QWEN3_5_MOE_SPEC.materialization(model)
+        expected = {k: v for k, v in reference.named_buffers() if k.endswith("inv_freq")}
+        self.assertTrue(expected)
+        device = torch.device("cpu")
+        _to_empty_preserving_nonpersistent_buffers(model, device)
+        actual = dict(model.named_buffers())
+        for name in expected:
+            actual[name].fill_(float("nan"))
+        rebuild_materialized_state(model, MaterializationContext(reason="pretrained", device=device))
+        actual = dict(model.named_buffers())
+        for name, value in expected.items():
+            torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
 
     def test_vision_rotary_buffers_are_rebuilt(self) -> None:
         """Materialization reconstructs axial vision rope from its config."""
@@ -169,8 +190,8 @@ class TestQwenVLMPlaceholderVision(unittest.TestCase):
         device = next(self.model.parameters()).device
         ids = torch.tensor([[1, 2, 3, 5, 6, 7]], device=device)
         try:
-            with mock.patch.object(vlm.dist, "is_initialized", return_value=True), \
-                    mock.patch.object(vlm.dist, "get_world_size", return_value=2):
+            with mock.patch.object(vision_parallel.dist, "is_initialized", return_value=True), \
+                    mock.patch.object(vision_parallel.dist, "get_world_size", return_value=2):
                 output = self.model(input_ids=ids, labels=ids)
             self.assertEqual(len(calls), 1)
             self.assertTrue(torch.isfinite(output.loss))
@@ -185,11 +206,11 @@ class TestQwenVLMPlaceholderVision(unittest.TestCase):
 
     def test_cp_image_shard_uses_shared_chunk_loss(self) -> None:
         """The HF image path uses the shared loss with targets already shifted across CP."""
-        self.assertIs(QWEN3_5_MOE_SPEC.loss(), vlm_chunk_loss)
+        self.assertIs(QWEN3_5_MOE_SPEC.loss(), chunk_loss)
         device = next(self.model.parameters()).device
         ids = torch.tensor([[1, VISION_START_TOKEN_ID, IMAGE_TOKEN_ID, VISION_END_TOKEN_ID, 8, 9]], device=device)
         targets = ids[:, 1:4].contiguous()
-        geometry = vlm_cp.QwenVLMCPInputs(0, 3, ids, torch.ones_like(ids), None, targets, 2)
+        geometry = batch.QwenVLMCPInputs(0, 3, ids, torch.ones_like(ids), None, targets, 2)
         inputs = {
             "input_ids": ids[:, :3],
             "vlm_cp_inputs": geometry,
@@ -206,12 +227,12 @@ class TestQwenVLMPlaceholderVision(unittest.TestCase):
         """An empty-supervision CP slice must still join vision backward exactly once."""
         self.model.zero_grad(set_to_none=True)
         ids = torch.tensor([[1, 2, 3, 8, 9, 10]], device=next(self.model.parameters()).device)
-        geometry = vlm_cp.QwenVLMCPInputs(
+        geometry = batch.QwenVLMCPInputs(
             3, 6, ids, torch.ones_like(ids), None, torch.full_like(ids[:, 3:], -100), 2,
         )
-        with mock.patch.object(vlm.dist, "is_initialized", return_value=True), \
-                mock.patch.object(vlm.dist, "get_world_size", return_value=2), \
-                mock.patch.object(vlm, "placeholder_vision_anchor", wraps=placeholder_vision_anchor) as anchor:
+        with mock.patch.object(vision_parallel.dist, "is_initialized", return_value=True), \
+                mock.patch.object(vision_parallel.dist, "get_world_size", return_value=2), \
+                mock.patch.object(vision_parallel, "placeholder_vision_anchor", wraps=placeholder_vision_anchor) as anchor:
             output = self.model(input_ids=ids[:, 3:], vlm_cp_inputs=geometry)
         anchor.assert_called_once_with(self.model)
         self.assertEqual(output.loss.item(), 0.0)
@@ -251,8 +272,8 @@ class TestQwenVLMTailAlignment(unittest.TestCase):
             calls.append(("ulysses",))
             return "ulysses"
 
-        with mock.patch.object(vlm_cp, "sdpa_hf_hybrid_cp_wrapper", fake_hybrid), \
-                mock.patch.object(vlm_cp, "sdpa_hf_ulysses_cp_wrapper", fake_ulysses):
+        with mock.patch.object(batch, "sdpa_hf_hybrid_cp_wrapper", fake_hybrid), \
+                mock.patch.object(batch, "sdpa_hf_ulysses_cp_wrapper", fake_ulysses):
             for cp_size in (2, 4, 8):
                 mesh.size = lambda cp_size=cp_size: cp_size
                 self.assertEqual(qwen_hf_sdpa_cp_wrapper(module, None, None, mesh, None), calls[-1][0])
@@ -272,8 +293,8 @@ class TestQwenVLMTailAlignment(unittest.TestCase):
                     distributed_enabled=True, cp_rank=rank, cp_world_size=4,
                 ),
             )
-            batch = batcher._pad(source)  # pylint: disable=protected-access
-            self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 256])
+            padded = batcher._pad(source)  # pylint: disable=protected-access
+            self.assertEqual(padded["cu_seq_lens"].tolist(), [0, 256])
             model_inputs, loss_inputs = batcher(None, external_batch=source)
             self.assertEqual(tuple(model_inputs["input_ids"].shape), (1, 64))
             targets.append(loss_inputs["shift_labels"])

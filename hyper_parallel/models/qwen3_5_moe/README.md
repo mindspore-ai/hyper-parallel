@@ -20,23 +20,22 @@ hyper_parallel/models/qwen3_5_moe/
 
 MoE 文本解码器独立处理专家权重、路由辅助损失和 Q/K 归一化偏移。
 
-MoE 与 Dense 共用的 [Qwen3.5 组件](../qwen3_5/components/)（仅列出训练相关入口）：
+MoE 与 Dense 共用的 [Qwen3.5 组件](../qwen3_5/)（仅列出训练相关入口）：
 
 ```text
-hyper_parallel/models/qwen3_5/components/
-├── chunk_loss.py              文本分块交叉熵（可选）
-├── packed_runtime.py          文本批次的文档边界和有效 token 掩码
-├── vlm.py                     HF 图文模型构建与混合训练前向
-├── vlm_chunk_loss.py          图文分块交叉熵（可选）
-└── vlm_cp.py                  图文批次的文档边界与 CP 尾部对齐
+hyper_parallel/models/qwen3_5/
+├── data/batch.py                   图文批次的文档边界、CP 尾部对齐与 GDN 批次
+├── data/packed_runtime.py          文本批次的文档边界和有效 token 掩码
+├── components/chunk_loss.py        文本与图文分块交叉熵（可选）
+└── components/vision_parallel.py   HF 图文模型构建与混合训练前向
 ```
 
 文本训练默认使用普通交叉熵。配置 `ChunkedCausalLMLoss` 后，模型通过 [chunk_loss.py](../qwen3_5/components/chunk_loss.py) 分块计算。
-文本 recipe 使用 [packed_runtime.py](../qwen3_5/components/packed_runtime.py) 中的 `Qwen35PackedRuntime`，
+文本 recipe 使用 [packed_runtime.py](../qwen3_5/data/packed_runtime.py) 中的 `Qwen35PackedRuntime`，
 在 `dense` 模式下透传批次中的 `cu_seq_lens` 和可选的 `token_valid_mask`。
 
-[vlm.py](../qwen3_5/components/vlm.py) 中的 `build_hf_qwen_vlm` 构建 HF 模型，复用公共 CP 前向并处理纯文本分卡的视觉占位。
-[vlm_cp.py](../qwen3_5/components/vlm_cp.py) 中的 `QwenHFVLMParallelBatch` 负责单条对话的 EOD 边界和 CP 尾部对齐。
+[vision_parallel.py](../qwen3_5/components/vision_parallel.py) 中的 `build_hf_qwen_vlm` 构建 HF 模型，复用公共 CP 前向并处理纯文本分卡的视觉占位。
+[batch.py](../qwen3_5/data/batch.py) 中的 `QwenHFVLMParallelBatch` 负责单条对话的 EOD 边界和 CP 尾部对齐。
 VLM 还复用视觉编码器并行、旋转位置编码重建、FSDP 执行顺序、输入校验和 checkpoint 导出组件。
 
 ## 2. 原始模型与高性能实现

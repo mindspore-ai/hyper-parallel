@@ -124,10 +124,10 @@ dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   collate_fn:
     # Align each contiguous CP shard to the fused GDN kernel chunk size.
-    _target_: hyper_parallel.models.qwen3_5.cp_batch.GDNCPDataCollator
+    _target_: hyper_parallel.models.qwen3_5.data.batch.GDNCPDataCollator
     chunk_size: 64
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5.cp_batch.GDNCPParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.GDNCPParallelBatch
     source_type: online
     attention_mode: dense
   sampler_type: cyclic
