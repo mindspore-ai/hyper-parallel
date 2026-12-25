@@ -28,7 +28,6 @@ import importlib
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from hyper_parallel.components.functional.gated_residual import gated_residual
     from hyper_parallel.components.functional.swiglu import swiglu
 
 _EXPORT_TO_MODULE = {
@@ -40,17 +39,13 @@ _EXPORT_TO_MODULE = {
     "apply_rotary_pos_emb_single": "rotary_embedding",
     "apply_rotary_pos_emb_single_freqs": "rotary_embedding",
     "attention_rescale": "attention_rescale",
-    "block_attention_residuals": "attention_residuals",
     "dsa_sparse_attention_rescale": "dsa_sparse_attention_rescale",
-    "gated_residual": "gated_residual",
     "make_gram_newton_schulz": "gram_newton_schulz",
     "mhc_post": "mhc_post",
     "mhc_pre": "mhc_pre",
     "rms_norm": "rms_norm",
     "sink_attention": "sink_attention",
     "sinkhorn": "sinkhorn",
-    "situ": "activation_situ",
-    "situ_packed": "activation_situ",
     "swiglu": "swiglu",
 }
 
@@ -79,16 +74,12 @@ __all__ = [
     "apply_rotary_pos_emb_single",
     "apply_rotary_pos_emb_single_freqs",
     "attention_rescale",
-    "block_attention_residuals",
     "dsa_sparse_attention_rescale",
-    "gated_residual",
     "make_gram_newton_schulz",
     "mhc_post",
     "mhc_pre",
     "rms_norm",
     "sink_attention",
     "sinkhorn",
-    "situ",
-    "situ_packed",
     "swiglu",
 ]

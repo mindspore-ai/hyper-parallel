@@ -9,7 +9,6 @@ model:
     text_config:
       use_cache: false
   mtp_loss_weight: 0.1
-  gated_residual_backend: auto
   sparse_attention: true
   indexer_loss_coeff: 0.0  # HF has no indexer KL objective.
 model_init_dtype: float32
@@ -23,6 +22,7 @@ ops:
   grouped_swiglu: auto
   moe_token_permute: auto
   moe_token_unpermute: auto
+  gated_residual: auto
   gdn: ascendc
   causal_conv1d: ascendc
   pooled_indexer: cann

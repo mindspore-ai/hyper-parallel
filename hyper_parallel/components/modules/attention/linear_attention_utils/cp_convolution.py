@@ -56,6 +56,13 @@ def causal_convolutions_with_halo(
         )
     packed_halo = exchange_convolution_halo(projected, halo_width, cp_mesh, cp_rank, cp_size)
     halos = torch.split(packed_halo, [tensor.shape[-1] for tensor in projected], dim=-1)
+    if cp_rank == 0 and sequence_info is None:
+        # Like a packed document start, rank zero has no preceding tokens. Extra zeros
+        # change the convolution weight reduction. Keep the exchange in backward.
+        return tuple(
+            run_causal_short_conv(torch.cat((halo[:, :0], tensor), dim=1), convolution)
+            for tensor, halo, convolution in zip(projected, halos, convolutions)
+        )
     return tuple(
         run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info)
         for tensor, halo, convolution in zip(projected, halos, convolutions)

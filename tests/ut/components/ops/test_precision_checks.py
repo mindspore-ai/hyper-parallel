@@ -97,6 +97,41 @@ class TestPrecisionChecks(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "gradient"):
                             check_case(case, backend=backend)
 
+    def test_small_situ_rounding_only_affects_the_fused_product_and_up_gradient(self) -> None:
+        """Preserve the default split gate and native checks and bound absolute error near zero."""
+        cases = {(c.variant, c.name): c for c in precision_cases("situ", torch.float32)}
+        target = torch.full((8,), 1e-4)
+        for variant, name, backend, path, accepted in (
+            ("standard", "small", "ascendc", "args.1", True),
+            ("packed", "small", "ascendc", "args.0", True),
+            ("standard", "small", "ascendc", "args.0", False),
+            ("standard", "small", "native", "args.1", False),
+            ("standard", "saturation", "ascendc", "args.1", False),
+        ):
+            case = cases[variant, name]
+            evaluations = [([], {path: target}), ([], {path: target * 1.00015})]
+            with self.subTest(variant=variant, case=name, backend=backend, path=path), \
+                    patch("tests.common.op_precision._evaluate", side_effect=evaluations), \
+                    patch.object(ops, "used_backends", return_value=(("situ", variant, backend),)):
+                if accepted:
+                    check_case(case, backend=backend, device="npu:0")
+                else:
+                    with self.assertRaisesRegex(AssertionError, "gradient"):
+                        check_case(case, backend=backend, device="npu:0")
+
+    def test_small_situ_still_rejects_local_and_systematic_drift(self) -> None:
+        """A near-zero outlier and accumulated relative error must each fail independently."""
+        case = next(c for c in precision_cases("situ", torch.float32) if c.name == "small")
+        target = torch.full((1024,), 1e-8)
+        target[0] = 0
+        local = target.clone()
+        local[0] = 2e-11
+        for value in (local, target * 1.0003):
+            with patch("tests.common.op_precision._evaluate", side_effect=[([target], {}), ([value], {})]), \
+                    patch.object(ops, "used_backends", return_value=(("situ", case.variant, "ascendc"),)):
+                with self.assertRaisesRegex(AssertionError, "output"):
+                    check_case(case, backend="ascendc", device="npu:0")
+
     def test_packed_dsa_limits_follow_the_fused_family(self) -> None:
         """Only fused KL affects the bias update and only sparse attention affects the three VJPs."""
         sparse = {"deepseek_sparse_attention": "cann"}
@@ -127,7 +162,7 @@ class TestPrecisionChecks(unittest.TestCase):
             assert_precision(ref * 1.015625, ref, dtype=case.dtype, tolerance=tolerance)
 
     def test_ascendc_rounding_limits_are_local_to_the_bf16_core(self) -> None:
-        """A fused convolution, another backend or a different variant must keep the default checks."""
+        """Only the AscendC core with native or AscendC convolution gets the measured budgets."""
         cases = {case.name: case for case in attention_module_cases(hardware=True)}
         for family, keys in (("gdn", {"grad.layer.A_log", "grad.layer.dt_bias"}),
                              ("kda", {"output.0", "grad.layer.k_proj.weight", "grad.layer.o_proj.weight"})):
@@ -135,6 +170,10 @@ class TestPrecisionChecks(unittest.TestCase):
                 case = cases[family]
                 selections = {family: "ascendc", "causal_conv1d": "native"}
                 self.assertEqual(set(_module_limits(case, "npu:0", selections)), keys)
+                both = {family: "ascendc", "causal_conv1d": "ascendc"}
+                extra = {"grad.layer.q_proj.weight", "grad.layer.v_proj.weight", "grad.layer.v_conv1d.weight"}
+                self.assertEqual(set(_module_limits(case, "npu:0", both)), keys | extra if family == "kda" else keys)
+                self.assertFalse(_module_limits(case, "npu", {**selections, "causal_conv1d": "triton_ascend"}))
                 self.assertFalse(_module_limits(case, "cpu", selections))
                 self.assertFalse(_module_limits(replace(case, dtype=torch.float32), "npu", selections))
                 self.assertFalse(_module_limits(replace(case, variants=((family, "state"),)), "npu", selections))

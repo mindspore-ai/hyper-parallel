@@ -34,7 +34,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.functional.gated_residual import gated_residual
+from hyper_parallel.components.ops import gated_residual
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
@@ -110,14 +110,6 @@ class GatedResidualModule(nn.Module):
 
         source_config = config if config is not None else getattr(module, "config", None)
         self.config = source_config
-        configured_backend = _config_value(source_config, "gated_residual_backend")
-        if configured_backend is None:
-            configured_backend = _config_value(source_config, "gated_res_backend")
-        if configured_backend is None:
-            configured_backend = _config_value(module, "backend", "eager")
-        if configured_backend not in ("eager", "torch", "ascendc", "cann"):
-            raise ValueError("GatedResidual backend must be eager or ascendc")
-        self.backend = "eager" if configured_backend in ("eager", "torch") else "ascendc"
         if module is not None:
             self._adopt_source(module, use_combine)
             return
@@ -217,31 +209,20 @@ class GatedResidualModule(nn.Module):
                 f"Expected {self.hyper_hidden_size} hyper-connection features, got {hyper_input.shape[-1]}"
             )
         weight_gate = self.block_inject_weight.weight if self.use_combine else None
-        compute_input = hyper_input
-        if self.backend == "ascendc" and hyper_input.dtype == torch.float32:
-            # The fused kernel accepts BF16/FP16, but the residual stream may be
-            # FP32. Cast only the mixer branch and retain the original bypass;
-            # this is mixed-precision compute, not FP32-equivalent arithmetic.
-            device_type = hyper_input.device.type
-            compute_dtype = (torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type)
-                             else self.input_mix_weight_down.weight.dtype)
-            compute_input = hyper_input.to(compute_dtype)
         mixed, injection = gated_residual(
-            compute_input,
+            hyper_input,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
             weight_gate,
             channels=self.hc_count,
             gamma=self.hc_norm.weight,
             eps=self.hc_norm.eps,
-            backend=self.backend,
         )
-        mixed = mixed.to(hyper_input.dtype)
         if not self.use_combine:
             return mixed
         if injection is None:
             raise RuntimeError("GatedResidual combine requires injection weights")
-        return mixed, hyper_input, injection.to(hyper_input.dtype)
+        return mixed, hyper_input, injection
 
 
 def gated_residual_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:

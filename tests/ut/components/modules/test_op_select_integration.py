@@ -83,7 +83,8 @@ class TestOpSelectIntegration(unittest.TestCase):
     def test_compiled_pointwise_members(self) -> None:
         """Dynamo/AOTAutograd captures selectable norm and activation calls with backward."""
         for case in module_precision_cases(torch.float32):
-            if case.name in ("rms_False", "mlp_0.0_input"):
+            if case.name in ("rms_False", "mlp_0.0_input", "situ_mlp",
+                             "block_attention_residuals", "gated_residual"):
                 with self.subTest(case=case.name):
                     check_module_case(case, compile_module=True)
 

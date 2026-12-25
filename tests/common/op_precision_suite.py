@@ -21,7 +21,7 @@ import torch
 
 from hyper_parallel.components.ops.catalog import builtin_registry
 from tests.common.op_precision import PrecisionCase
-from tests.common.op_precision_basic import pointwise_cases
+from tests.common.op_precision_basic import block_residual_cases, gated_residual_cases, pointwise_cases, situ_cases
 from tests.common.op_precision_experts import expert_cases
 from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 from tests.common.op_precision_dsa import dsa_cases
@@ -34,6 +34,9 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "pooled_indexer_kl": pooled_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
+    "situ": situ_cases,
+    "block_attention_residuals": block_residual_cases,
+    "gated_residual": gated_residual_cases,
     "rope": pointwise_cases,
     "mhc_post": pointwise_cases,
     "sinkhorn": pointwise_cases,
@@ -66,12 +69,12 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
             torch.float32, torch.float16, torch.bfloat16)
     if backend == "torch_grouped_mm":
         return (torch.bfloat16,)
-    if family in ("rms_norm", "swiglu", "rope", "attention", "grouped_matmul",
+    if family in ("situ", "block_attention_residuals", "rms_norm", "swiglu", "rope", "attention", "grouped_matmul",
                   "grouped_swiglu", "moe_token_permute", "moe_token_unpermute"):
         return (torch.float32, torch.float16, torch.bfloat16)
     if family == "sinkhorn":
         return (torch.float32,)
-    if family == "mhc_post":
+    if family in ("mhc_post", "gated_residual"):
         return (torch.float16, torch.bfloat16)
     return (torch.bfloat16,)
 

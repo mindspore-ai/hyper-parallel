@@ -102,8 +102,8 @@ def _assert_gradients(model, reference, ep: int) -> None:
 def _check(cp: int, ep: int, device: str, *, include_vision: bool = True, text_only: bool = False) -> None:
     """Compare distributed training outputs and gradients against the unsharded model."""
     torch.manual_seed(42)
-    # This FP32 fixture has 16-wide heads. AscendC GDN needs low precision and 128-wide heads.
-    ops.set_backends({"gdn": "native", "causal_conv1d": "native"})
+    # AscendC GDN and gated residual need low precision. GDN also requires 128-wide heads.
+    ops.set_backends({"gdn": "native", "causal_conv1d": "native", "gated_residual": "native"})
     config = _config()
     auto, head = HyperAutoModelForImageTextToText, Qwen4ExpForConditionalGeneration
     text = config.text_config

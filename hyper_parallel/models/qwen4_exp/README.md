@@ -81,10 +81,10 @@ Trainer 根据 `accelerator` / `fsdp_config` 建立拓扑并切分参数。
 
 ### A2 融合算子
 
-两个多模态配方默认按设备选择门控残差，通过 `ops.gdn` 和 `ops.causal_conv1d` 选择 AscendC。
+两个多模态配方通过 `ops.gated_residual: auto` 按设备选择门控残差，通过 `ops.gdn` 和 `ops.causal_conv1d` 选择 AscendC。
 GDN 的 K/V 头宽须均为 128，其他头宽请将 `ops.gdn` 设为 `native`。需安装对应芯片版本的 FLA NPU 训练扩展与 CANN
 ops-transformer，并加载配套 OPP 和动态库。配置显式选择的后端缺失时会报错。
-`gated_residual_backend` 可设为 `eager`。
+门控残差的 AscendC 实现要求混合分支使用 BF16 或 FP16，残差旁路可保持 FP32。全 FP32 计算请设 `ops.gated_residual: native`。
 
 - QSA 在全因果输入上使用 CANN 索引和块稀疏注意力。含 padding 的因果掩码按原顺序压紧可见键，
   每个样本只池化一次，批量选择完整块并保留各查询的尾块。自定义掩码按查询分批处理，保留文档边界。
@@ -93,8 +93,8 @@ ops-transformer，并加载配套 OPP 和动态库。配置显式选择的后端
 - PLE 按位置对膨胀率取模分组执行短卷积。视觉塔逐帧调用双向注意力，编码器并行保留有效键边界。
   共享专家使用 SwiGLU，路由专家使用分组矩阵乘和 token 排列、还原。DeepSeek 路由器与本模型
   的投影精度和选路规则不同，保留 HF 路由。MTP 复用解码器，词表并行仍走原有分片交叉熵。
-- 仅使用 CPU 或缺少可选扩展时，将上述两个模型后端设为 `eager`，并将 `ops` 下的
-  `causal_conv1d`、`pooled_indexer`、`pooled_indexer_kl` 和 `block_sparse_attention` 设为 `native`。
+- 仅使用 CPU 或缺少可选扩展时，将 `ops` 下的 `gated_residual`、`gdn`、`causal_conv1d`、
+  `pooled_indexer`、`pooled_indexer_kl` 和 `block_sparse_attention` 设为 `native`。
 
 ### 视觉与并行实现
 

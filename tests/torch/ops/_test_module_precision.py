@@ -89,13 +89,16 @@ def test_module_position_precision(case: PrecisionCase) -> None:
     pytest.param(case, id=f"{case.name}/{dtype}")
     for dtype in (torch.float32, torch.float16, torch.bfloat16)
     for case in _hardware_cases(dtype)
-    if case.variants[0][0] in ("rms_norm", "swiglu", "grouped_matmul", "moe_router", "attention", "gdn", "kda")
+    if case.variants[0][0] in ("rms_norm", "swiglu", "grouped_matmul", "moe_router", "attention", "gdn", "kda",
+                                "situ", "block_attention_residuals", "gated_residual")
+    and not (case.variants[0][0] == "gated_residual" and dtype == torch.float32)
 ])
 def test_module_auto_precision(case: ModulePrecisionCase) -> None:
     """Omitted ops configuration must reach real kernels through production members."""
     device = _device("npu")
-    overrides = {"moe_router": "megagate", "gdn": "triton_ascend", "kda": "triton_ascend",
-                 "causal_conv1d": "triton_ascend"}
+    overrides = dict.fromkeys(("gdn", "kda", "causal_conv1d", "situ", "block_attention_residuals",
+                               "gated_residual"), "ascendc")
+    overrides["moe_router"] = "megagate"
     expected = {family: overrides.get(family, "torch_npu") for family, _ in case.variants}
     for family, variant in case.variants:
         _require_implementation(family, variant, expected[family], "npu")

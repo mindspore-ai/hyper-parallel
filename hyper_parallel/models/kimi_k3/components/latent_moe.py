@@ -27,7 +27,7 @@ from torch.nn import functional as F
 from transformers.core_model_loading import Concatenate, MergeModulelist
 
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.functional.activation_situ import situ
+from hyper_parallel.components.ops import situ
 from hyper_parallel.components.modules import GroupedExperts, MLP, RMSNorm
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, ModuleFamily, ResolvedFamily, build_family, get_family_build_info,

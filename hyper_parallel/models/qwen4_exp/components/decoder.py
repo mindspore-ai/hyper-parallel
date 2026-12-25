@@ -27,7 +27,6 @@ from transformers import initialization as init
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
-from hyper_parallel.components.functional.gated_residual import gated_residual
 from hyper_parallel.components.modules.attention.gated_delta_net import (
     GatedDeltaNetModule,
 )
@@ -55,39 +54,9 @@ from .moe import Qwen4ExpTextSparseMoeBlock
 from .sequence import local_slice
 
 
-class _AutoGatedResidual(GatedResidualModule):
-    """Choose the mixer from the actual execution tensors after meta initialization."""
-
-    def forward(self, hyper_input: Tensor) -> Tensor | tuple[Tensor, Tensor, Tensor]:
-        """Keep the residual stream in its original dtype when only the mixer uses AscendC."""
-        if hyper_input.device.type != "npu":
-            return super().forward(hyper_input)
-        down = self.input_mix_weight_down.weight
-        dtype = hyper_input.dtype
-        if dtype == torch.float32:
-            dtype = torch.get_autocast_dtype("npu") if torch.is_autocast_enabled("npu") else down.dtype
-        if dtype not in (torch.bfloat16, torch.float16):
-            return super().forward(hyper_input)
-        mixed, injection = gated_residual(
-            hyper_input.to(dtype), down, self.input_mix_weight_up.weight,
-            self.block_inject_weight.weight if self.use_combine else None,
-            channels=self.hc_count, gamma=self.hc_norm.weight, eps=self.hc_norm.eps, backend="ascendc",
-        )
-        mixed = mixed.to(hyper_input.dtype)
-        if not self.use_combine:
-            return mixed
-        if injection is None:
-            raise RuntimeError("GatedResidual combine requires injection weights")
-        return mixed, hyper_input, injection.to(hyper_input.dtype)
-
-
 def build_residual(config: hf.Qwen4ExpTextConfig, *, use_combine: bool = True) -> GatedResidualModule:
     """Keep HF's zero-offset gamma initialization during meta materialization."""
     source = hf.Qwen4ExpTextGatedResidual(config, use_combine=use_combine)
-    if getattr(config, "gated_residual_backend", None) == "auto":
-        # Adopt the HF weights with the shared module's eager fallback, without mutating the text config.
-        return _AutoGatedResidual(module=source)
-    source.config = config
     return GatedResidualModule(module=source)
 
 

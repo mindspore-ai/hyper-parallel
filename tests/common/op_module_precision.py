@@ -41,7 +41,7 @@ from hyper_parallel.components.functional.rotary_embedding import (
 )
 from hyper_parallel.components.functional.sinkhorn import sinkhorn, sinkhorn_knopps
 from hyper_parallel.components.functional.swiglu import swiglu, swiglu_activation
-from hyper_parallel.components.modules import MHCPost, PipelinedMhc, MLP
+from hyper_parallel.components.modules import AttentionResidual, GatedResidual, MHCPost, PipelinedMhc, MLP
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule, OffsetRMSNormModule
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     apply_gqa_position,
@@ -55,6 +55,7 @@ from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.components.ops import ops
 from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionRMSNorm
 from tests.common.op_precision import PrecisionCase, Tolerance, assert_precision
+from tests.common.op_precision_basic import _block_residuals, _gated_residual, _situ
 from tests.common.op_precision_inputs import Inputs
 from tests.common.op_precision_suite import precision_cases
 
@@ -109,9 +110,17 @@ def _module_limits(case: ModulePrecisionCase, device: str, selections: Mapping[s
             limits["update.layer.indexer.k_norm.bias"] = Tolerance(5e-9, 1e-2, 8e-3)
         return limits
     if ((case.name, "zero_state") not in case.variants
-            or selections != {case.name: "ascendc", "causal_conv1d": "native"}):
+            or selections.get(case.name) != "ascendc"
+            or selections.get("causal_conv1d") not in ("native", "ascendc")):
         return {}
-    return _ASCENDC_BF16_LIMITS.get(case.name, {})
+    limits = _ASCENDC_BF16_LIMITS.get(case.name, {})
+    if case.name == "kda" and selections["causal_conv1d"] == "ascendc":
+        # Rounding in both fused VJPs also reaches Q/V and the V convolution.
+        # Reuse the projection pointwise bound while keeping the 1% L2 check.
+        projection = limits["grad.layer.k_proj.weight"]
+        return {**limits, "grad.layer.q_proj.weight": projection, "grad.layer.v_proj.weight": projection,
+                "grad.layer.v_conv1d.weight": projection}
+    return limits
 
 
 def _rms(module, x):
@@ -131,6 +140,49 @@ def _mlp(module, x):
         up = up.clamp(-module.swiglu_limit, module.swiglu_limit)
     activated = (F.silu(gate) * up).to(x.dtype)
     return F.linear(activated, module.down_proj.weight, module.down_proj.bias)
+
+
+def _situ_mlp(module, x):
+    gate = F.linear(x, module.gate_proj.weight)
+    up = F.linear(x, module.up_proj.weight)
+    hidden = _situ(gate, up, module.act_fn.beta, module.act_fn.linear_beta)
+    return F.linear(hidden, module.down_proj.weight)
+
+
+def _attention_residual(module, prefix, history):
+    result = _block_residuals(prefix.flatten(0, 1), history.flatten(0, 1), module.projection,
+                              module.norm_weight, norm_eps=module.eps)
+    return result.reshape_as(prefix)
+
+
+def _gated_mixer(module, x):
+    mixed, injection = _gated_residual(x, module.input_mix_weight_down.weight, module.input_mix_weight_up.weight,
+                                       module.block_inject_weight.weight, channels=module.hc_count,
+                                       gamma=module.hc_norm.weight, eps=module.hc_norm.eps)
+    return mixed, x, injection
+
+
+def _residual_and_situ_cases(dtype: torch.dtype, hardware: bool) -> list[ModulePrecisionCase]:
+    """Use complete hidden rows and training-compatible block counts on Ascend."""
+    inputs = Inputs(dtype)
+    width = 128 if hardware else 8
+    config = SimpleNamespace(hidden_size=width, intermediate_size=2 * width, hidden_act="situ",
+                             activation_situ_beta=4.0, activation_situ_linear_beta=25.0)
+    mlp = MLP(config=config).to(dtype=dtype)
+    tokens, hidden = (64, 2048) if hardware else (6, 16)
+    attention = AttentionResidual(config=SimpleNamespace(hidden_size=hidden, rms_norm_eps=1e-6))
+    nn.init.normal_(attention.projection, std=0.02)
+    branch_width, rank = (512, 128) if hardware else (16, 8)
+    mixer_config = SimpleNamespace(hidden_size=branch_width, hc_lowrank=rank, hc_count=4)
+    mixer = GatedResidual(config=mixer_config).to(dtype=dtype)
+    return [
+        ModulePrecisionCase("situ_mlp", mlp, _situ_mlp, (inputs.tensor(2, 5, width),), (("situ", "packed"),), dtype),
+        ModulePrecisionCase("block_attention_residuals", attention, _attention_residual,
+                            (inputs.tensor(2, tokens // 2, hidden), inputs.tensor(2, tokens // 2, 3, hidden)),
+                            (("block_attention_residuals", "standard"),), dtype),
+        ModulePrecisionCase("gated_residual", mixer, _gated_mixer, (inputs.tensor(2, 4, 4 * branch_width),),
+                            (("gated_residual", "standard"),), dtype),
+    ]
 
 
 def _post(module, x, residual, post, combine):
@@ -227,10 +279,11 @@ def module_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> lis
             variant = "clamped_fp32" if activation_dtype == "float32" else "standard"
             cases.append(ModulePrecisionCase(f"shared_{activation_dtype}", member, _shared,
                                              (inputs.tensor(2, 5, width),), (("swiglu", variant),), dtype))
+        cases.extend(_residual_and_situ_cases(dtype, hardware))
     return cases
 
 
-def _experts(module, x, indices, weights):
+def _experts(module, x, indices, weights, *, activation=None):
     """Evaluate routed experts in token order without permutation or grouped GEMM."""
     flat = x.reshape(-1, x.shape[-1])
     output = flat * 0 + (module.gate_up_proj[:0].sum() + module.down_proj[:0].sum() + weights.sum() * 0)
@@ -241,7 +294,7 @@ def _experts(module, x, indices, weights):
             bound = module.config.swiglu_limit
             gate = gate.float().clamp(max=bound)
             up = up.float().clamp(-bound, bound)
-        hidden = (F.silu(gate) * up).to(x.dtype)
+        hidden = (activation(gate, up) if activation is not None else F.silu(gate) * up).to(x.dtype)
         probabilities = weights[tokens, slots, None]
         if module.config.routing_weight_mode == "before_fc2":
             hidden = (hidden * probabilities).to(hidden.dtype)

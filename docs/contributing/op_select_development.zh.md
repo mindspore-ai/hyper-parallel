@@ -224,7 +224,10 @@ relative_l2 = norm(actual - reference, 2) / norm(reference, 2)
 | FP16 | `1e-3 / 1e-3` | ≤ `1e-3` | `3e-3 / 3e-3` | ≤ `3e-3` |
 | BF16 | `2e-3 / 1e-2` | ≤ `5e-3` | `8e-3 / 2e-2` | ≤ `1e-2` |
 
-NPU BF16 模块测试单独切换 AscendC 的 GDN 或 KDA `zero_state` 核心时，分块中间量的 BF16 舍入会影响少数输出和梯度。[模块判据](../../tests/common/op_module_precision.py)仅对 GDN 的 `dt_bias`、`A_log` 梯度，以及 KDA 的首个输出、`k_proj.weight` 和 `o_proj.weight` 梯度使用专项容差。单算子、native、Triton、卷积单切、参数更新和重载检查保持原标准。
+AscendC 的专项容差仅适用于以下情况，其余检查沿用默认门槛。
+
+- [SiTU](../../tests/common/op_precision.py) 的 FP32 `small` 用例仅调整前向输出和 up 梯度的容差。拼接布局按整个输入梯度检查。
+- [GDN 和 KDA](../../tests/common/op_module_precision.py) 的 BF16 `zero_state` 模块在短卷积为 `native` 或 `ascendc` 时，对部分输出和梯度使用专项容差。KDA 与短卷积均使用 AscendC 时，另覆盖 Q、V 投影和 V 卷积的权重梯度。
 
 `precision_dtype` 按计算路径显式选择，不能仅按返回张量的 dtype 推断。例如 BF16 计算链路中的 FP32 系数梯度仍需考虑中间舍入；内部全 FP32 计算的变体则需据其契约判断使用的门槛。
 

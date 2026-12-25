@@ -12,22 +12,73 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Gated Residual formulas with eager and optional CANN implementations."""
+"""Gated residual stream mixing and optional block injection."""
 
-import importlib
 from collections.abc import Callable
+from functools import partial
 from math import isfinite
+from typing import Protocol
 
 import torch
 import torch.nn.functional as F
 
+from .._dependency import require_package, require_symbol
+from ..factory import _select_for_call
+from ..registry import ImplementationUnavailable, OpRegistry
+from ..spec import OpSpec
 
-_BACKEND_ALIASES = {
-    "eager": "eager",
-    "torch": "eager",
-    "ascendc": "ascendc",
-    "cann": "ascendc",
-}
+
+class GatedResidualFn(Protocol):
+    """Mix normalized residual branches with learned gates."""
+
+    def __call__(
+        self, x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, w_gate: torch.Tensor | None,
+        gamma: torch.Tensor | None, channels: int, eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return mixed states and optional injection weights in the residual dtype."""
+
+
+GATED_RESIDUAL = OpSpec[GatedResidualFn](config_key="gated_residual")
+
+
+def gated_residual(
+    x: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    w_gate: torch.Tensor | None = None,
+    *,
+    channels: int = 4,
+    gamma: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run the low-rank gated residual mixer with optional write injection.
+
+    Args:
+        x: Residual state with final width ``channels * hidden_size``.
+        w_down: Low-rank down projection with shape ``[rank, channels * hidden_size]``.
+        w_up: Low-rank up projection with shape ``[channels * hidden_size, rank]``.
+        w_gate: Optional write-gate projection with shape ``[channels, channels * hidden_size]``.
+        channels: Number of residual branches.
+        gamma: Optional zero-centered RMSNorm scale. The effective scale is ``1 + gamma``.
+        eps: RMSNorm epsilon.
+
+    Returns:
+        A pair ``(mixed, injection)``. ``injection`` is ``None`` when ``w_gate`` is absent.
+
+    Notes:
+        Both outputs follow the input dtype. AscendC computes FP32 residual streams
+        in the autocast or down-projection dtype, leaving the bypass unchanged.
+
+    Raises:
+        ValueError: The input layout or execution dtype is invalid.
+    """
+    _validate_input_layout(x, channels)
+    _validate_eps(eps)
+    _validate_projection_shapes(x, w_down, w_up, w_gate, gamma, channels)
+    operation = _select_for_call(GATED_RESIDUAL, device=x.device)
+    if not x.numel():
+        return _empty_result(x, w_down, w_up, w_gate, gamma, channels)
+    return operation(x, w_down, w_up, w_gate, gamma, channels, eps)
 
 
 def _validate_input_layout(x: torch.Tensor, channels: int) -> None:
@@ -36,12 +87,12 @@ def _validate_input_layout(x: torch.Tensor, channels: int) -> None:
         raise ValueError("Gated Residual input must have at least one dimension")
     if isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0:
         raise ValueError("Gated Residual channels must be a positive integer")
-    if x.shape[-1] % channels:
-        raise ValueError("Gated Residual input width must be divisible by channels")
+    if x.shape[-1] == 0 or x.shape[-1] % channels:
+        raise ValueError("Gated Residual input width must be positive and divisible by channels")
 
 
 def _validate_eps(eps: float) -> None:
-    """Validate epsilon for the eager and empty-input paths."""
+    """Validate epsilon for every implementation."""
     if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not isfinite(eps) or eps <= 0:
         raise ValueError("Gated Residual eps must be finite and positive")
 
@@ -87,7 +138,7 @@ def _empty_result(
     return mixed, injection
 
 
-def _gated_residual_eager(
+def _native(
     x: torch.Tensor,
     w_down: torch.Tensor,
     w_up: torch.Tensor,
@@ -112,28 +163,8 @@ def _gated_residual_eager(
     return mixed, injection
 
 
-def _load_text_gated_residual() -> Callable:
-    """Load the optional differentiable ops-transformer Python entry point."""
-    errors = []
-    for package_name in ("cann_ops_transformer", "cann_ops_transformer_custom"):
-        try:
-            module = importlib.import_module(f"{package_name}.ops.mhc.text_gated_residual")
-        except (ImportError, OSError) as error:
-            errors.append(f"{package_name}.ops.mhc.text_gated_residual: {error}")
-            continue
-        operator = getattr(module, "text_gated_residual", None)
-        if callable(operator):
-            return operator
-        errors.append(f"{module.__name__}: text_gated_residual is not exported")
-    detail = "; ".join(errors)
-    raise ImportError(
-        "Gated Residual backend='ascendc' requires the ops-transformer differentiable "
-        "text_gated_residual Python wrapper and matching native forward/backward kernels. Install the matching "
-        f"standalone package. Import details: {detail}"
-    )
-
-
-def _gated_residual_fused(
+def _ascendc(
+    operator: Callable,
     x: torch.Tensor,
     w_down: torch.Tensor,
     w_up: torch.Tensor,
@@ -143,7 +174,14 @@ def _gated_residual_fused(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Invoke the differentiable ops-transformer TextGatedResidual API."""
-    operator = _load_text_gated_residual()
+    output_dtype = x.dtype
+    if output_dtype == torch.float32:
+        # Only the mixer uses reduced precision. Preserve the bypass and the caller's dtype.
+        device = x.device.type
+        compute_dtype = torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else w_down.dtype
+        x = x.to(compute_dtype)
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("AscendC Gated Residual requires a float16 or bfloat16 mixer dtype")
     output_shape = tuple(x.shape[:-1])
     hidden_size = x.shape[-1] // channels
     # The native API takes [B, S, D]. Flatten arbitrary leading token axes while
@@ -170,66 +208,35 @@ def _gated_residual_fused(
         if not isinstance(result, tuple) or len(result) != 2:
             raise RuntimeError("TextGatedResidual must return (mixed, inject) when w_gate is provided")
         mixed, injection = result
-    mixed = mixed.reshape(output_shape + (hidden_size,))
+    mixed = mixed.reshape(output_shape + (hidden_size,)).to(output_dtype)
     if injection is not None:
-        injection = injection.reshape(output_shape + (channels,))
+        injection = injection.reshape(output_shape + (channels,)).to(output_dtype)
     return mixed, injection
 
 
-def gated_residual(
-    x: torch.Tensor,
-    w_down: torch.Tensor,
-    w_up: torch.Tensor,
-    w_gate: torch.Tensor | None = None,
-    *,
-    channels: int = 4,
-    gamma: torch.Tensor | None = None,
-    eps: float = 1e-6,
-    backend: str = "eager",
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run Gated Residual with eager Torch or the CANN fused implementation.
-
-    Args:
-        x: Residual state with final width ``channels * hidden_size``.
-        w_down: Low-rank down projection with shape ``[rank, channels * hidden_size]``.
-        w_up: Low-rank up projection with shape ``[channels * hidden_size, rank]``.
-        w_gate: Optional write-gate projection with shape ``[channels, channels * hidden_size]``.
-        channels: Number of residual branches.
-        gamma: Optional zero-centered RMSNorm scale. The effective scale is ``1 + gamma``.
-        eps: RMSNorm epsilon.
-        backend: ``eager``/``torch`` or ``ascendc``/``cann``.
-
-    Returns:
-        A pair ``(mixed, injection)``. ``injection`` is ``None`` when ``w_gate`` is absent.
-
-    Raises:
-        ImportError: The selected native backend is unavailable or lacks its training API.
-        ValueError: The backend or input layout is invalid.
-    """
-    try:
-        resolved_backend = _BACKEND_ALIASES[backend]
-    except (KeyError, TypeError) as error:
-        raise ValueError("Gated Residual backend must be eager or ascendc") from error
-
-    _validate_input_layout(x, channels)
-    if x.numel() == 0 or any(size == 0 for size in x.shape[:-1]):
-        # The native kernel is skipped for empty inputs, so validate the complete
-        # eager contract here rather than relying on CANN's operator checks.
-        _validate_eps(eps)
-        _validate_projection_shapes(x, w_down, w_up, w_gate, gamma, channels)
-        return _empty_result(x, w_down, w_up, w_gate, gamma, channels)
-    if resolved_backend == "eager":
-        _validate_eps(eps)
-        _validate_projection_shapes(x, w_down, w_up, w_gate, gamma, channels)
-        return _gated_residual_eager(x, w_down, w_up, w_gate, gamma, channels, eps)
-    if x.device.type != "npu":
-        raise ValueError("Gated Residual backend='ascendc' requires NPU tensors")
-    if x.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("Gated Residual backend='ascendc' supports float16 or bfloat16 inputs")
-    # For nonempty AscendC calls, CANN validates projection shapes, optional
-    # inputs, dtypes and epsilon. Keep only the checks needed before Python
-    # reshaping and backend dispatch above.
-    return _gated_residual_fused(x, w_down, w_up, w_gate, gamma, channels, eps)
+def _load_ascendc() -> GatedResidualFn:
+    """Support the standalone and custom distributions of the differentiable wrapper."""
+    errors = []
+    missing_symbol = None
+    for package in ("cann_ops_transformer", "cann_ops_transformer_custom"):
+        try:
+            module = require_package(f"{package}.ops.mhc.text_gated_residual")
+        except ImplementationUnavailable as error:
+            errors.append(str(error))
+            continue
+        try:
+            require_symbol(module, "text_gated_residual")
+        except ImplementationUnavailable as error:
+            missing_symbol = error
+            continue
+        return partial(_ascendc, module.text_gated_residual)
+    if missing_symbol is not None:
+        raise missing_symbol
+    raise ImplementationUnavailable(", ".join(errors))
 
 
-__all__ = ["gated_residual"]
+def register_gated_residual(registry: OpRegistry) -> None:
+    """Register the native mixer and optional AscendC implementation."""
+    registry.register_family("gated_residual", specs=(GATED_RESIDUAL,))
+    registry.register_impl(GATED_RESIDUAL, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native)
+    registry.register_impl(GATED_RESIDUAL, name="ascendc", devices=("npu",), load=_load_ascendc)
