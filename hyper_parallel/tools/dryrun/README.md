@@ -80,9 +80,21 @@ trainer="vlm")` runs `VLMTrainer`. Level 1 supports both; level 0 only
 supports `trainer="text"` and rejects the rest. For VLM, level 1 supports
 `pp_size == 1` recipes; `encoder_parallel.enabled=true` is supported too,
 because the level-1 encoder patches fill peer all-gather slots with zeros,
-pack each rank's own patches locally and use the largest local bucket as the
-projector call count. Encoder shapes and memory match one rank; encoder values
-are not a real run's. The remaining refusals (`checkpoint.is_async`,
+preserve the local receive and backward buffers, and pack each rank's own CPU
+patches while retaining the real bounded TP staging allocation. Encoder
+values are not a real run's, and allocator peaks still require same-rank
+real-run comparison.
+
+For leader projection, the real encoder uses a global MAX for both encoder
+activity and its projector slot count. A dry run only sees the simulated
+decoder parent group's batch and uses the largest bucket in that group.
+If another group has images while this group has none, the dry run may skip
+dummy encoder work; if another group has more images in a bucket, it may run
+fewer projector calls. Representative ranks with matching batch-global
+activity and slot counts should be selected for comparison. Do not treat
+local tensor-shape parity as a guarantee of global memory parity.
+
+The remaining refusals (`checkpoint.is_async`,
 `dataloader.load_balance`, `checkpoint.restore_from`) are shared with text.
 
 Level 1 keeps the real loop: only the steps whose value needs peers are
@@ -91,7 +103,7 @@ patched inside `run_dry_run`
 afterwards, namely collectives the fake backend leaves unwritten, the index
 cache download owned by a rank-0 peer, and expert-ID mapping, plus the
 encoder variable all-gather, batch transport and projector call count.
-behavior the fake backend already answers (gather duplicates, no-op barriers
+Behavior the fake backend already answers (gather duplicates, no-op barriers
 and broadcasts) is left untouched. For level 1, `checkpoint.is_async`,
 `dataloader.load_balance` and `checkpoint.restore_from` need peers and are
 rejected at configuration time; level 0 keeps its original validation in

@@ -136,6 +136,14 @@ def _run_level_one(
         dry_run.world_size,
     )
 
+    encoder_config = getattr(getattr(config, "accelerator", None), "encoder_parallel", None)
+    if getattr(encoder_config, "enabled", False):
+        logger.warning(
+            "Dry-run encoder activity and leader projector slots are derived from the "
+            "local decoder parent group's batch; different image counts in other "
+            "groups can change the real execution path and memory usage."
+        )
+
     # Imported late: the trainer pulls in the whole parallel stack. The
     # peer-dependent steps are patched only for the duration of the run.
     with dry_run_patches():
