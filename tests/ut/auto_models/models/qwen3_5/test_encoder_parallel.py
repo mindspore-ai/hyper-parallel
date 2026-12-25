@@ -12,12 +12,16 @@
 # ============================================================================
 """Regression coverage for Qwen's first Encoder Parallel batch."""
 
+from __future__ import annotations
+
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
-from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from transformers import (
+    Qwen3_5Config, Qwen3_5ForConditionalGeneration, Qwen3_5MoeConfig, Qwen3_5MoeForConditionalGeneration,
+)
 
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
@@ -25,7 +29,7 @@ from hyper_parallel.components.modules.attention.grouped_query_attention.grouped
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
-from hyper_parallel.data.parallel import DataLoaderParallelContext
+from hyper_parallel.data.parallel import DataLoaderParallelContext, TPBatchBroadcaster
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
@@ -42,9 +46,9 @@ from hyper_parallel.models.replacement import ModuleReplacementRequest
 from tests.ut.auto_models.models.qwen3_5.test_qwen3_5_checkpoint_fidelity import eager_attention
 
 
-def _tiny_model() -> Qwen35ForConditionalGeneration:
+def _tiny_model(*, moe: bool = False) -> Qwen35ForConditionalGeneration | Qwen3_5MoeForConditionalGeneration:
     """Build a test model without loading a checkpoint."""
-    config = Qwen3_5Config.from_dict({
+    settings = {
         "image_token_id": 15,
         "video_token_id": 16,
         "text_config": {
@@ -57,10 +61,15 @@ def _tiny_model() -> Qwen35ForConditionalGeneration:
             "in_channels": 3, "patch_size": 2, "temporal_patch_size": 2, "spatial_merge_size": 2,
             "num_position_embeddings": 16,
         },
-    })
+    }
+    if moe:
+        settings["text_config"].update(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                                       shared_expert_intermediate_size=16)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(123)
-        model = Qwen35ForConditionalGeneration(config)
+        if moe:
+            return Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeConfig.from_dict(settings))
+        model = Qwen35ForConditionalGeneration(Qwen3_5Config.from_dict(settings))
         for module in model.modules():
             if isinstance(module, GroupedQueryAttentionModule):
                 module.attention_interface = eager_attention
@@ -188,7 +197,30 @@ class TestQwenEncoderTransport(TestCase):
         Description: Compare text-only and differently sized image batches to native Qwen.
         Expectation: Text skips vision work and image logits, loss and gradients preserve token order.
         """
-        model = _tiny_model()
+        self._check_batches(_tiny_model())
+
+    def test_moe_batches_match_native_qwen(self) -> None:
+        """Exercise the MoE decoder with both inactive and active vision transport."""
+        self._check_batches(_tiny_model(moe=True))
+
+    def test_moe_cp_layout_and_unsupported_video(self) -> None:
+        """Keep CP-local lengths and report unsupported videos before collective planning."""
+        runtime = self._runtime(_tiny_model(moe=True))
+        runtime.mesh_context.cp_size = 2
+        runtime.mesh_context.cp_rank = 1
+        batch = _batch(False)
+        _, layout = runtime.preflight_batch(batch)
+        self.assertEqual((layout.global_start, layout.global_stop), (4, 8))
+        transport = EncoderParallelBatchTransport(runtime=runtime)
+        broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
+        batch["video_grid_thw"] = torch.tensor([[2, 2, 2]])
+        with patch.object(runtime, "finalize_plan") as plan:
+            with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: .*not videos"):
+                transport(batch, broadcaster)
+            plan.assert_not_called()
+
+    def _runtime(self, model: torch.nn.Module) -> EncoderParallelRuntime:
+        """Bind the model's vision attention without initializing process groups."""
         fqn = "model.visual.blocks.0.attn"
         request = ModuleReplacementRequest(
             match=("model.visual.blocks.*.attn",), target=replace_vision_attention,
@@ -199,11 +231,15 @@ class TestQwenEncoderTransport(TestCase):
                                 rank_list=(0,), init_backend=False)
         context = SimpleNamespace(device_mesh=mesh, cp_size=1, tp_size=1, cp_rank=0, tp_rank=0,
                                   pp_size=1, sequence_parallel=False, loss_parallel=False)
-        runtime = EncoderParallelRuntime(
+        return EncoderParallelRuntime(
             config=EncoderParallelConfig(enabled=True), mesh_context=context, model=model,
             spec=get_encoder_parallel_spec(), execution_options={"micro_batch_size": 2},
         )
-        get_batch = OmniParallelBatch(mesh_context=context, device="cpu",
+
+    def _check_batches(self, model: torch.nn.Module) -> None:
+        """Compare native and transported outputs and patch projection gradients."""
+        runtime = self._runtime(model)
+        get_batch = OmniParallelBatch(mesh_context=runtime.mesh_context, device="cpu",
                                       dataloader_context=DataLoaderParallelContext())
         get_batch.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
         visual = model.model.visual

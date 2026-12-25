@@ -26,6 +26,7 @@ from hyper_parallel.data.parallel import DataLoaderParallelContext, TPBatchBroad
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
 from hyper_parallel.distributed.encoder_parallel.planning import assign_lpt, build_segments
+from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionBridge, _vision_cos_sin
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
@@ -110,6 +111,40 @@ class TestEncoderTransport(unittest.TestCase):
         self.assertEqual(self.batch["pixel_values"].device.type, "cpu")
         self.assertEqual(runtime.finalize_plan.call_args.args[0], self.items)
 
+    def test_deepseek_cp_input_stays_local(self) -> None:
+        """DeepSeek supplies 16 tokens per CP rank, even when the decoder also uses SP."""
+        runtime = self._runtime(cp_size=2, tp_size=2)
+        runtime.mesh_context.cp_rank = 1
+        runtime.mesh_context.tp_rank = 1
+        runtime.mesh_context.sequence_parallel = True
+        runtime.finalize_plan.return_value = SimpleNamespace(active=False)
+        items, layout = EncoderParallelRuntime.preflight_batch(runtime, self.batch)
+        self.assertEqual((layout.cp_local_length, layout.global_sequence_length), (16, 32))
+        self.assertEqual((layout.global_start, layout.global_stop), (24, 32))
+        broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
+        with patch("hyper_parallel.distributed.encoder_parallel.transport.dist.is_initialized", return_value=False):
+            EncoderParallelBatchTransport(runtime=runtime)(self.batch, broadcaster)
+        runtime.finalize_plan.assert_called_once_with(items, layout)
+
+    def test_peer_error_stops_planning_on_valid_rank(self) -> None:
+        """A locally valid source must honor a peer's failure before planning."""
+        runtime = self._runtime()
+        runtime.global_mesh = Mock()
+        runtime.global_mesh.size.return_value = 2
+        broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
+
+        def reject_on_peer(flag: torch.Tensor, *, op: Any, group: Any) -> None:
+            self.assertEqual(flag.item(), 0)
+            self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+            self.assertIs(group, runtime.global_mesh.get_group())
+            flag.fill_(1)
+
+        with patch("hyper_parallel.distributed.encoder_parallel.transport.dist.is_initialized", return_value=True), \
+                patch("hyper_parallel.distributed.encoder_parallel.transport.dist.all_reduce", reject_on_peer):
+            with self.assertRaisesRegex(ValueError, "another source rank rejected its batch"):
+                EncoderParallelBatchTransport(runtime=runtime)(self.batch, broadcaster)
+        runtime.finalize_plan.assert_not_called()
+
     def test_tp_destinations_receive_different_buckets_and_cp_shards(self) -> None:
         """Feature: destination-specific TP image transport.
 
@@ -183,6 +218,19 @@ class TestEncoderTransport(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(ValueError, "invalid encoder CPU input"):
                         transport(batch, broadcaster)
+        runtime.finalize_plan.assert_not_called()
+
+    def test_source_error_discards_unserializable_fields(self) -> None:
+        """Send only the error metadata even if parsing raises an exception without a message."""
+        runtime = self._runtime()
+        transport = EncoderParallelBatchTransport(runtime=runtime)
+        broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
+        batch = dict(self.batch, extra=lambda: None)
+        with patch.object(self.bridge, "parse_images", side_effect=NotImplementedError()), \
+                patch.object(broadcaster, "broadcast", wraps=broadcaster.broadcast) as broadcast:
+            with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: NotImplementedError"):
+                transport(batch, broadcaster)
+        self.assertTrue(set(batch).isdisjoint(broadcast.call_args.args[0]))
         runtime.finalize_plan.assert_not_called()
 
     def test_inactive_batch_has_no_patch_allocation(self) -> None:

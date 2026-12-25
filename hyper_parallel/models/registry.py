@@ -122,9 +122,7 @@ _FAMILY_DIR_ALIASES = {
     # identity while HyperParallel owns it under ``models/deepseek_v41/``.
     "deepseekv4": "deepseek_v41",
     "qwen35text": "qwen3_5",
-    # Published model names differ from the HF configuration identities.
-    "qwen4exp": "qwen3_8_flash_next",
-    "qwen4exptext": "qwen3_8_flash_next",
+    "qwen4exptext": "qwen4_exp",
     # Wan 2.1: checkpoints keep the upstream ``wan`` model_type while the
     # family lives under ``models/wan2_1/``. The architecture spelling does
     # not strip to the model_type, so it needs its own discovery alias.

@@ -281,7 +281,7 @@ class EncoderParallelRuntime:
         if missing:
             raise ValueError(f"encoder bridge does not support requested execution options: missing={missing}")
         validate_encoder_execution_options(
-            {**execution_options, "loss_parallel": mesh_context.loss_parallel}, self.bridge,
+            {**execution_options, "loss_parallel": mesh_context.loss_parallel, "overlap": config.overlap}, self.bridge,
         )
         parent_size = mesh_context.cp_size * mesh_context.tp_size
         if mesh_context.pp_size != 1:
