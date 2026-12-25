@@ -16,6 +16,9 @@
 
 import json
 import math
+import os
+import time
+from collections import Counter
 from contextlib import ExitStack
 from importlib.resources import files
 from pathlib import Path
@@ -40,6 +43,7 @@ from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.trainer.text_trainer import TextTrainer
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
+from tests.torch.compile._fsdp_replay import ReplayCommunication, compare_windows, expected_events
 
 
 _TRAIN_STEPS = 2
@@ -138,7 +142,8 @@ def _write_packing_inputs(directory: Path) -> Path:
     return data_path
 
 
-def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) -> TrainerConfig:
+def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False,
+                  accumulation: Optional[tuple[int, str, str]] = None) -> TrainerConfig:
     """Use the packaged recipe with a small workload for text and image training."""
     model_config = _write_model_assets(directory)
     data_path = _write_packing_inputs(directory)
@@ -154,7 +159,14 @@ def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) ->
     config["dataset"]["data_config"].update(max_seq_len=_SEQUENCE_LENGTH, cache_dir=str(directory / "cache"))
     config["dataloader"]["min_buffered_samples"] = 8
     config["accelerator"]["cp_size"] = cp_size
-    if cp_size == 1:
+    if accumulation is not None:
+        count, policy, backend = accumulation
+        graph = backend == "graph"
+        config["training"].update(global_batch_size=4 * count, enable_full_determinism=True)
+        config["compile"].update(enabled=graph, use_joint_graph=graph, dynamic=graph)
+        config["fsdp_config"].update(requires_grad_sync=policy == "default", reshard_after_backward=policy == "default",
+                                     mix_precision={"reduce_dtype": "float32"})
+    elif cp_size == 1:
         # Preserve the original smoke test. CP uses the recipe's BF16 and router loss.
         config["model_init_dtype"] = "float32"
         config["model"]["torch_dtype"] = "float32"
@@ -393,3 +405,140 @@ def test_deepseek_v41_vlm_graph_training(tmp_path: Path) -> None:
         trainer.train()
     step = trainer.base.state.global_step
     assert step == _TRAIN_STEPS and observer.graph is not None, f"Expected {_TRAIN_STEPS} graph steps, got {step}"
+
+
+def _snapshot(value: torch.Tensor) -> torch.Tensor:
+    local = value.to_local() if hasattr(value, "to_local") else value
+    return local.detach().cpu().clone()
+
+
+class _AccumulationTrainer(TextTrainer):
+    """Record the backward loss before the Trainer applies step normalization."""
+
+    def __init__(self, config: TrainerConfig) -> None:
+        super().__init__(config)
+        self.micro_losses = []
+
+    def forward_backward_step(self, data_iterator: Any) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Keep the real Trainer path for both eager and joint graph execution."""
+        loss, metrics = super().forward_backward_step(data_iterator)
+        self.micro_losses.append(_snapshot(loss))
+        return loss, metrics
+
+
+class _AccumulationObserver(_TrainingObserver):
+    """Compare local optimizer shards while training groups are still active."""
+
+    def __init__(self, trainer: BaseTrainer, stack: ExitStack) -> None:
+        super().__init__(trainer)
+        self.stack = stack
+        self.graph = None
+        self.trace = None
+        self.windows = []
+        self.rows = []
+        self.weights = {name: param for name, param in trainer.model.named_parameters()
+                        if ".indexer." in name and param.ndim == 2 and param.requires_grad}
+        assert self.weights and any(p.dtype == torch.bfloat16 for p in self.weights.values())
+        self.start = 0.0
+        self.previous = self._weights()
+        self.rows.append(self.previous)
+
+    def _weights(self) -> dict:
+        return {name: _snapshot(param) for name, param in self.weights.items()}
+
+    def on_step_begin(self, state: TrainerState, **kwargs: Any) -> None:
+        """Time complete synchronized updates including diagnostic overhead."""
+        torch.npu.synchronize()
+        torch.npu.reset_peak_memory_stats()
+        self.start = time.perf_counter()
+
+    def on_micro_step_begin(self, state: TrainerState, micro_batch: dict[str, Any], **kwargs: Any) -> None:
+        """Require distinct rank data and record the exact packed token sequence."""
+        super().on_micro_step_begin(state, micro_batch, **kwargs)
+        tokens = micro_batch["input_ids"].contiguous()
+        peers = [torch.empty_like(tokens) for _ in range(dist.get_world_size())]
+        dist.all_gather(peers, tokens)
+        assert any(not torch.equal(peers[0], peer) for peer in peers[1:])
+        self.rows.append(_snapshot(tokens))
+        compiler = self.trainer.graph_compiler
+        if compiler is not None:
+            compiler.add_post_compile_hook(self._begin_execution)
+
+    def _begin_execution(self) -> None:
+        # Exclude tracing and pass-time collectives even on the lazy first call.
+        self.trace = self.stack.enter_context(ReplayCommunication())
+
+    def on_micro_step_end(self, state: TrainerState, loss_dict: dict[str, Any], **kwargs: Any) -> None:
+        """Check reduction timing and save named metrics and local gradients."""
+        self.stack.close()
+        compiler = self.trainer.graph_compiler
+        count = self.trainer.num_micro_batches
+        micro = (self.checked_batches - 1) % count
+        config = self.trainer.config.fsdp_config
+        sync = config.requires_grad_sync or micro == count - 1
+        if compiler is not None:
+            assert compiler.is_compiled
+            if self.graph is None:
+                self.graph = compiler.joint_graph
+            else:
+                assert compiler.joint_graph is self.graph
+            gather = config.reshard_after_backward or micro == 0
+            launches = self.trace.verify(expected_events(compiler, gather, sync))
+            if micro == 0:
+                self.windows.append(Counter())
+            self.windows[-1].update(launches)
+            print(f"rank={dist.get_rank()} step={state.global_step} micro={micro} waited={launches}")
+        grads = {name: _snapshot(param.grad) for name, param in self.weights.items() if param.grad is not None}
+        assert bool(grads) == sync
+        assert all(torch.isfinite(grad).all() for grad in grads.values())
+        self.rows.append(({name: _snapshot(value) for name, value in loss_dict.items()}, grads))
+
+    def on_step_end(self, state: TrainerState, loss: float, grad_norm: float, **kwargs: Any) -> None:
+        """Require a real update and report memory and post-warmup timing."""
+        torch.npu.synchronize()
+        elapsed = time.perf_counter() - self.start
+        print(f"step={state.global_step} seconds={elapsed} peak_bytes={torch.npu.max_memory_allocated()}")
+        assert math.isfinite(loss) and math.isfinite(grad_norm)
+        for parameter in self.weights.values():
+            if parameter.grad is not None:
+                assert not torch.count_nonzero(_snapshot(parameter.grad))
+        updated = self._weights()
+        assert any(not torch.equal(value, self.previous[name]) for name, value in updated.items())
+        self.rows.append((loss, updated))
+        self.previous = updated
+
+    def on_train_end(self, state: TrainerState, **kwargs: Any) -> None:
+        """Verify optimizer ownership and graph scheduling before teardown."""
+        if self.trainer.graph_compiler is not None:
+            super().on_train_end(state, **kwargs)
+
+
+@pytest.mark.parametrize("backend", ["eager", "graph"])
+@pytest.mark.parametrize("policy", ["default", "retain"])
+@pytest.mark.parametrize("count", [1, 2])
+def test_deepseek_v41_fsdp_gradient_accumulation(tmp_path: Path, count: int, policy: str, backend: str) -> None:
+    """Replay identical packed rows and compare per-rank BF16 sharded training."""
+    trainer = _AccumulationTrainer(_build_config(tmp_path, accumulation=(count, policy, backend)))
+    assert (trainer.base.graph_compiler is not None) == (backend == "graph")
+    assert trainer.base.num_micro_batches == count
+    path = Path(os.environ["HP_ACCUMULATION_RESULTS"]) / f"{count}-{policy}-{dist.get_rank()}.pt"
+    communication = path.with_name(f"{count}-communication-{dist.get_rank()}.pt")
+    with ExitStack() as stack:
+        observer = _AccumulationObserver(trainer.base, stack)
+        trainer.base._callbacks.append(observer)  # pylint: disable=protected-access
+        trainer.train()
+    assert trainer.base.state.global_step == _TRAIN_STEPS
+    assert observer.checked_batches == len(trainer.micro_losses) == count * _TRAIN_STEPS
+    observer.rows.append(trainer.micro_losses)
+    if backend == "eager":
+        torch.save(observer.rows, path)
+    else:
+        assert len(observer.windows) == _TRAIN_STEPS
+        assert all(window == observer.windows[0] for window in observer.windows)
+        if policy == "default":
+            torch.save([dict(window) for window in observer.windows], communication)
+        else:
+            compare_windows(torch.load(communication, weights_only=True), observer.windows, count)
+        reference = torch.load(path, weights_only=True)
+        torch.testing.assert_close(observer.rows[0], reference[0], atol=0, rtol=0)
+        torch.testing.assert_close(observer.rows, reference)

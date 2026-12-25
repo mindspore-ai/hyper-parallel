@@ -57,6 +57,7 @@ from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.trainer.base import BaseTrainer
+from tests.torch.compile._fsdp_gradient import ViewGradient
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -2934,6 +2935,216 @@ class TestGraphCompilerMicroBatches(unittest.TestCase):
         joint.input_guards.validate.assert_not_called()
         run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)})
         joint.input_guards.validate.assert_called_once()
+
+
+class TestJointGradientAccumulation(unittest.TestCase):
+    """Exercise real FX replay through the Trainer microbatch boundary."""
+
+    def test_gradient_view_write(self) -> None:
+        """Both consumers must see the completed write through the second gradient."""
+        def loss_fn(module, x):
+            return ViewGradient.apply(module.weight, module.bias, x)
+
+        for sync in (True, False):
+            with self.subTest(sync=sync):
+                model = nn.LayerNorm(2)
+                reference = nn.LayerNorm(2)
+                config = SimpleNamespace(fsdp_config=FSDP2Config(requires_grad_sync=sync))
+                compiler = GraphCompiler(model, loss_fn, PassConfig(), device=torch.device("cpu"), trainer_config=config)
+                optimizers = [torch.optim.SGD(module.parameters(), lr=0.125, foreach=False, fused=False)
+                              for module in (model, reference)]
+                for step in range(2):
+                    for micro in range(2):
+                        x = torch.tensor([1., 2.]) * (1 + micro + 2 * step)
+                        expected = loss_fn(reference, x)
+                        expected.backward()
+                        compiler.set_microbatch(micro, 2)
+                        actual, _ = compiler.forward_backward(x=x)
+                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                        for index, (param, ref) in enumerate(zip(model.parameters(), reference.parameters())):
+                            if sync or micro:
+                                grad = param.grad
+                            else:
+                                self.assertIsNone(param.grad)
+                                grad = compiler._gradient_window.full[index]
+                            torch.testing.assert_close(grad, ref.grad, atol=0, rtol=0)
+                    for optimizer in optimizers:
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                    for param, ref in zip(model.parameters(), reference.parameters()):
+                        torch.testing.assert_close(param, ref, atol=0, rtol=0)
+                nodes = list(compiler.joint_graph.graph_module.graph.nodes)
+                write = next(node for node in nodes if node.target == torch.ops.aten.copy_.default)
+                consumers = [node for node in nodes if node.target == ("write_gradient" if sync else "accumulate_full")]
+                self.assertEqual(len(consumers), 2)
+                self.assertTrue(all(nodes.index(write) < nodes.index(node) for node in consumers))
+
+    def test_restart_deferred_replica_window(self) -> None:
+        """Discard an abandoned shard without losing contributions within the next windows."""
+        model = nn.Linear(1, 1, bias=False)
+        passes = PassConfig(fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2, dp_replicate_degree=2)
+        compiler = GraphCompiler(model, lambda module, x: module(x).sum(), passes, device=torch.device("cpu"))
+        compiler.set_requires_replica_sync(False)
+        compiler.compile(x=torch.ones(1, 1))
+        compiler.joint_graph.graph_module.meta["deferred_replica_gradients"] = {0: ("replica", "sum")}
+        compiler._init_replica_gradients()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.25, foreach=False, fused=False)
+        with patch.object(compiler._replica_gradients._graph, "forward", side_effect=lambda *args: args) as reduce:
+            for count in (1, 3):
+                compiler.set_microbatch(0, 2)
+                compiler.set_requires_replica_sync(False)
+                compiler.forward_backward(x=torch.full((1, 1), 9.0))
+                self.assertIsNone(model.weight.grad)
+                optimizer.zero_grad(set_to_none=True)
+                for _ in range(2):
+                    before = model.weight.detach().clone()
+                    for index in range(count):
+                        compiler.set_microbatch(index, count)
+                        compiler.set_requires_replica_sync(index == count - 1)
+                        compiler.forward_backward(x=torch.full((1, 1), float(index + 1)))
+                        if index < count - 1:
+                            reduce.assert_not_called()
+                            self.assertIsNone(model.weight.grad)
+                    reduce.assert_called_once()
+                    expected = torch.full_like(before, sum(range(1, count + 1)))
+                    torch.testing.assert_close(reduce.call_args.args[0], expected, atol=0, rtol=0)
+                    torch.testing.assert_close(model.weight.grad, expected, atol=0, rtol=0)
+                    optimizer.step()
+                    torch.testing.assert_close(model.weight, before - 0.25 * expected)
+                    optimizer.zero_grad(set_to_none=True)
+                    reduce.reset_mock()
+
+    def test_custom_main_gradient_precision(self) -> None:
+        """Match eager per-parameter reduction rounding in FX and Python writeback."""
+        def loss_fn(module, x):
+            return (module(torch.ones_like(x)) * x).sum()
+
+        for passes in (PassConfig(), None):
+            model = nn.Sequential(nn.Linear(1, 1)).bfloat16()
+            precision = FSDP2MixedPrecisionConfig(
+                param_dtype="float32", reduce_dtype="float32", custom_params={"0.weight": {"reduce_dtype": "bfloat16"}},
+            )
+            config = SimpleNamespace(fsdp_config=FSDP2Config(wrapper_class=["Linear"], mix_precision=precision),
+                                     optimizer=SimpleNamespace(fp32_main_params=True))
+            compiler = GraphCompiler(model, loss_fn, passes, device=torch.device("cpu"), trainer_config=config)
+            eager = nn.Linear(1, 1)
+            eager.load_state_dict(model[0].state_dict())
+            expected = [torch.zeros_like(model[0].weight), torch.zeros_like(eager.bias)]
+            for index, value in enumerate((1., 0.00390625)):
+                x = torch.tensor([[value]])
+                gradients = torch.autograd.grad(loss_fn(eager, x), tuple(eager.parameters()))
+                compiler.set_microbatch(index, 2)
+                compiler.forward_backward(x=x)
+                self.assertEqual(compiler._gradient_window is not None, passes is not None)
+                for parameter, grad, reference in zip(model.parameters(), gradients, expected):
+                    reference.add_(grad.to(reference.dtype))
+                    torch.testing.assert_close(parameter.main_grad, reference, rtol=0, atol=0)
+            self.assertEqual(expected[0].item(), 1.)
+            self.assertEqual(expected[1].item(), 1.00390625)
+            with torch.no_grad():
+                for parameter, master, grad in zip(model.parameters(), eager.parameters(), expected):
+                    master.add_(grad.float(), alpha=-0.25)
+                    parameter.copy_(parameter.float() - 0.25 * parameter.main_grad.float())
+                    torch.testing.assert_close(parameter, master.bfloat16(), rtol=0, atol=0)
+
+    def test_window_replay(self) -> None:
+        """Check shared non-contiguous weights, named losses and both zeroing modes."""
+        for sync in (True, False):
+            model = nn.Module()
+            model.weight = nn.Parameter(torch.arange(12.).reshape(4, 3).T)
+            model.alias = model.weight
+            model.extra = nn.Parameter(torch.ones(()))
+            model.frozen = nn.Parameter(torch.ones(()), requires_grad=False)
+
+            def loss_fn(module, x):
+                value = ((module.weight + module.alias) * x).sum()
+                return value, {"metric": value.detach() * 2}
+
+            config = FSDP2Config(dp_shard_size=2, requires_grad_sync=sync)
+            compiler = GraphCompiler(model, loss_fn, PassConfig(), device=torch.device("cpu"),
+                                     trainer_config=SimpleNamespace(fsdp_config=config))
+            trainer = SimpleNamespace(graph_compiler=compiler, config=SimpleNamespace(fsdp_config=config),
+                                      mesh=SimpleNamespace(dp_replicate_size=1), hsdp_model_parts=[])
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.25, foreach=False, fused=False)
+            with patch.object(compiler, "_accumulate_grads", side_effect=AssertionError("Python writeback")):
+                for count in (3, 1, 3):
+                    expected = torch.zeros_like(model.weight)
+                    for index in range(count):
+                        BaseTrainer._configure_fsdp_gradient_sync(trainer, index, count)
+                        x = torch.full((4, 3), float(index + count)).T
+                        reference, metrics = loss_fn(model, x)
+                        loss, actual = compiler.forward_backward(x=x)
+                        torch.testing.assert_close(loss, reference)
+                        torch.testing.assert_close(actual, metrics)
+                        expected.add_(2 * x)
+                        if sync or index == count - 1:
+                            torch.testing.assert_close(model.weight.grad, expected)
+                            self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+                        else:
+                            self.assertIsNone(model.weight.grad)
+                        self.assertIsNone(model.extra.grad)
+                        self.assertIsNone(model.frozen.grad)
+                    updated = model.weight.detach() - 0.25 * expected
+                    optimizer.step()
+                    torch.testing.assert_close(model.weight, updated)
+                    optimizer.zero_grad(set_to_none=count == 1)
+                    if count != 1:
+                        torch.testing.assert_close(model.weight.grad, torch.zeros_like(expected))
+                        optimizer.zero_grad(set_to_none=True)
+            output = next(node for node in compiler.joint_graph.graph_module.graph.nodes if node.op == "output")
+            self.assertEqual(len(output.args[0]), 2)
+
+    def test_reduction_rounding_and_main_grad(self) -> None:
+        """Distinguish BF16 per-contribution rounding from a single final cast."""
+        for sync, main in ((True, False), (False, False), (True, True), (False, True)):
+            model = nn.Sequential(nn.Linear(1, 1, bias=False)).bfloat16()
+            weight = model[0].weight
+            fsdp = FSDP2Config(
+                wrapper_class=["Linear"], requires_grad_sync=sync,
+                mix_precision=FSDP2MixedPrecisionConfig(param_dtype="float32", reduce_dtype="float32"),
+            )
+            config = SimpleNamespace(fsdp_config=fsdp, optimizer=SimpleNamespace(fp32_main_params=main))
+            compiler = GraphCompiler(model, lambda module, x: module(x).sum(), PassConfig(),
+                                     trainer_config=config, dynamic=True)
+            contributions = (torch.tensor([[1.001]]), torch.tensor([[0.003]]))
+            for _ in range(2):
+                for index, x in enumerate(contributions):
+                    compiler.set_microbatch(index, 2)
+                    compiler.forward_backward(x=x)
+                    if not sync and index == 0:
+                        self.assertIsNone(getattr(weight, "main_grad" if main else "grad", None))
+                expected = sum(contributions)
+                if main:
+                    self.assertIsNone(weight.grad)
+                    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+                    weight.main_grad = None
+                else:
+                    rounded = sum(x.bfloat16() for x in contributions)
+                    self.assertFalse(torch.equal(rounded, expected.bfloat16()))
+                    torch.testing.assert_close(weight.grad, rounded if sync else expected.bfloat16(), rtol=0, atol=0)
+                    model.zero_grad(set_to_none=True)
+
+    def test_invalid_and_abandoned_windows(self) -> None:
+        """Reject unsupported schedules before partitioning and discard partial sums on restart."""
+        config = SimpleNamespace(fsdp_config=FSDP2Config(requires_grad_sync=False))
+        model = _make_model()
+
+        def loss_fn(module, x):
+            return module(x).sum()
+
+        for passes in (PassConfig(fsdp_enabled=False), PassConfig(pp_enabled=True, pp_degree=2),
+                       PassConfig(aclgraph_mode="static")):
+            compiler = GraphCompiler(model, loss_fn, passes, trainer_config=config)
+            with self.assertRaisesRegex(ValueError, "non-PP FSDP FX"):
+                compiler.compile(x=torch.ones(1, 4))
+        compiler = GraphCompiler(model, loss_fn, PassConfig(), trainer_config=config)
+        with self.assertRaisesRegex(ValueError, "micro_step"):
+            compiler.set_microbatch(2, 2)
+        compiler.set_microbatch(0, 2)
+        compiler.forward_backward(x=torch.full((1, 4), 9.))
+        compiler.set_microbatch(0, 1)
+        compiler.forward_backward(x=torch.ones(1, 4))
+        torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight))
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ inserted as FX nodes only, so ``torch.distributed`` is mocked throughout.
 
 import unittest
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Iterator
 from unittest.mock import MagicMock, call, patch
 
@@ -52,6 +53,7 @@ from unittest.mock import MagicMock, call, patch
 import torch
 from torch import fx, nn
 from torch._subclasses import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
@@ -70,6 +72,7 @@ from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
+from tests.torch.compile._fsdp_replay import ReplayCommunication, compare_windows, expected_events
 
 _DIST_PATH = "hyper_parallel.compile.passes.parallel.fsdp_pass.dist"
 _RESOLVE_PG_PATH = (
@@ -364,6 +367,44 @@ class TestFSDPPassRunGuards(unittest.TestCase):
 
 class TestFSDPPassRunSharding(unittest.TestCase):
     """``FSDPPass.run`` shards the live model and inserts collectives."""
+
+    def test_replay_communication_checks_each_launch_and_wait(self) -> None:
+        """Reject extra, omitted or unwaited collectives even when both groups are active."""
+        class LocalCollectives(TorchDispatchMode):
+            """Simulate two identical ranks without initializing a process group."""
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops._c10d_functional.all_gather_into_tensor.default:
+                    return torch.cat([args[0], args[0]])
+                if func == torch.ops._c10d_functional.reduce_scatter_tensor.default:
+                    return args[0].chunk(2)[0].clone()
+                if func == torch.ops._c10d_functional.wait_tensor.default:
+                    return args[0]
+                return func(*args, **(kwargs or {}))
+
+        model = nn.Linear(4, 4)
+        graph = _linear_joint_graph()
+        plan = FsdpPlan({"bias": FsdpParamSpec("fsdp_expert", 2)})
+        with _patch_dist():
+            FSDPPass().run(graph, PassConfig(fsdp_degree=2, fsdp_reshard_after_forward=False),
+                           model=model, fsdp_plan=plan, fsdp_group_name="fsdp")
+        joint = SimpleNamespace(graph_module=graph, param_names=graph.state_fqns, unused_params=set())
+        compiler = SimpleNamespace(model=model, joint_graph=joint, _parameter_groups={"bias": ("fsdp_expert", 2)})
+        groups = {"fsdp": [0, 1], "fsdp_expert": [0, 2]}
+        with patch("tests.torch.compile._fsdp_replay._resolve_process_group", side_effect=groups.get), \
+                patch("torch.distributed.get_process_group_ranks", side_effect=lambda group: group):
+            expected = expected_events(compiler, True, True)
+            with LocalCollectives(), ReplayCommunication() as trace:
+                graph(model.weight, model.bias, torch.ones(4), torch.ones(4, 4), torch.ones(4))
+        launches = trace.verify(expected)
+        self.assertEqual(len(launches), 4)
+        compare_windows([launches + launches], [launches], 2)
+        with self.assertRaises(AssertionError):
+            compare_windows([launches + launches], [launches + launches], 2)
+        for corrupted in (expected[:-2], expected + expected[-2:], expected[:-1]):
+            trace.events = corrupted
+            with self.assertRaises(AssertionError):
+                trace.verify(expected)
 
     def test_run_shards_params_and_inserts_all_gather_and_reduce_scatter(self):
         """Test the happy path: shards params + inserts collectives."""

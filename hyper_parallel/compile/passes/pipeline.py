@@ -39,6 +39,8 @@ Execution Order:
      breaking its grad-index contract.
 4. Communication-compute overlap: AutoOverlapPass, then FsdpOverlapPass
    (independent FSDP all-gather prefetch and gradient overlap).
+   For non-PP FSDP FX, GraphCompiler appends GradientAccumulationPass
+   here so it consumes the final scheduled and waited gradient edges.
 5. Pipeline split: PpPass runs last among the graph-level passes, after
    every graph-level pass. It replaces the joint graph with a schedule stub,
    moving the collectives into the schedule's per-stage submodules where a
@@ -59,6 +61,7 @@ __all__ = ["PassPipeline"]
 
 from typing import TYPE_CHECKING, Any, List
 
+from ..gradient_accumulation import GradientWindow, mark_full_gradients
 from ..pass_config import PassConfig
 from .activation_checkpoint import ActivationCheckpointPass
 from .base import GraphPass
@@ -157,6 +160,8 @@ class PassPipeline:
         """
         config = self.config
         for graph_pass in self.passes:
+            if isinstance(graph_pass, FSDPPass) and "delay_gradient_sync" in kwargs:
+                mark_full_gradients(graph_module, delay=kwargs["delay_gradient_sync"])
             graph_module = graph_pass.run(graph_module, config, **kwargs)
         return graph_module
 
@@ -171,6 +176,25 @@ class PassPipeline:
             The built pipeline, ready to ``run``.
         """
         return cls(config).build()
+
+
+class GradientAccumulationPass(GraphPass):
+    """Consume final gradient edges after all communication scheduling passes."""
+
+    name = "gradient_accumulation"
+
+    def __init__(self, names: list[str], unused: set[str], delay: bool, retain: bool, use_main: bool) -> None:
+        self.names = names
+        self.unused = unused
+        self.delay = delay
+        self.retain = retain
+        self.use_main = use_main
+        self.window = None
+
+    def run(self, graph_module: "fx.GraphModule", pass_config: PassConfig, **kwargs: Any) -> "fx.GraphModule":
+        """Build replay variants once from the scheduled FX module."""
+        self.window = GradientWindow(graph_module, self.names, self.unused, self.delay, self.retain, self.use_main)
+        return graph_module
 
 
 class DeadCodeEliminationPass(GraphPass):

@@ -16,6 +16,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 
@@ -54,3 +56,20 @@ def test_deepseek_v41_cp_training() -> None:
     """Check that both unsharded CP replicas stay synchronized after each update."""
     worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
     torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_graph_training[2]", num_proc=2)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level0",
+    card_mark="allcards",
+    essential_mark="essential",
+)
+def test_deepseek_v41_fsdp_gradient_accumulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare isolated eager and FX workers on the same deterministic BF16 recipe."""
+    worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
+    monkeypatch.setenv("HP_ACCUMULATION_RESULTS", str(tmp_path))
+    for count in (1, 2):
+        for policy in ("default", "retain"):
+            for backend in ("eager", "graph"):
+                case = f"test_deepseek_v41_fsdp_gradient_accumulation[{count}-{policy}-{backend}]"
+                torchrun_case(file_name=str(worker), case_name=case, num_proc=8)
