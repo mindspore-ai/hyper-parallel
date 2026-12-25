@@ -16,18 +16,23 @@
 # pylint: disable=protected-access
 
 from collections import defaultdict
-from typing import Any, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Mapping, Optional, Union
 
 import torch
 from torch import nn
 
 from hyper_parallel.tools.logging import get_logger
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     _get_param_module_infos,
 )
 from hyper_parallel.core.fully_shard.utils import (
     CPUOffloadPolicy,
+    CommFusionPolicy,
+    MixedPrecisionPolicy,
+    OffloadPolicy,
     DDPMeshInfo,
     FSDPMeshInfo,
     HSDPMeshInfo,
@@ -36,6 +41,9 @@ from hyper_parallel.core.fully_shard.utils import (
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, FusedGradientReduction, HSDPParamGroup
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
+
+if TYPE_CHECKING:
+    from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext
 
 logger = get_logger("FSDP")
 
@@ -61,18 +69,18 @@ class HSDPStateV2:
 
     def __init__(
         self,
-        cell,
-        mesh,
-        shard_placement_fn,
-        comm_fusion_policy,
-        mp_policy,
-        offload_policy,
-        raw_ignored_params,
-        raw_replicate_params,
-        scheduler_ctx,
-        device,
+        cell: Union[nn.Module, tuple[nn.Module, ...]],
+        mesh: DeviceMesh,
+        shard_placement_fn: Optional[Callable[[nn.Parameter], Optional[Shard]]],
+        comm_fusion_policy: CommFusionPolicy,
+        mp_policy: MixedPrecisionPolicy,
+        offload_policy: Optional[OffloadPolicy],
+        raw_ignored_params: Optional[Iterable[nn.Parameter]],
+        raw_replicate_params: Optional[Iterable[nn.Parameter]],
+        scheduler_ctx: "HSDPSchedulerContext",
+        device: torch.device,
         source_shard_infos: Optional[Mapping[torch.nn.Parameter, SourceShardMetaInfo]] = None,
-    ):
+    ) -> None:
         """
         Initialize HSDPStateV2.
 
@@ -210,6 +218,7 @@ class HSDPStateV2:
                     offload_policy=self.offload_policy,
                     device=self.device,
                     source_shard_info=self._build_param_source_shard_info(param),
+                    comm_fusion=self.comm_fusion_policy.enable_comm_fusion,
                 )
             )
 
@@ -254,7 +263,7 @@ class HSDPStateV2:
                 f"{[(p._param_fqn, p.sharded_param.device) for p in hsdp_params_not_on_cpu]}\n"
             )
 
-    def lazy_init(self):
+    def lazy_init(self) -> None:
         """Deferred initialization: reset sharded params, validate devices, and set mixed-precision dtypes."""
         if self.is_shard and not self._reset_sharded_params:
             for hsdp_param in self.hsdp_params:
@@ -278,7 +287,7 @@ class HSDPStateV2:
                 "call module.reset_parameters() on each module to initialize values."
             )
 
-    def post_backward_for_comm_fusion(self):
+    def post_backward_for_comm_fusion(self) -> None:
         """post_backward_for_comm_fusion."""
         logger.debug("post_backward module=%s mode=comm_fusion enter", self)
         # Fused gradient reduction path: first apply any pending async reduction
@@ -719,7 +728,7 @@ class HSDPStateV2:
                 param.wait_for_unshard()
         self.is_shard = False
 
-    def set_gradient_scaling_factor(self, factor):
+    def set_gradient_scaling_factor(self, factor: Optional[Union[float, int, torch.Tensor]]) -> None:
         """Propagate the gradient scaling factor to the layer that applies it.
 
         The factor is consumed on the reduce input: ``param_group.foreach_reduce``

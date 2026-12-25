@@ -323,6 +323,11 @@ class TensorRedistribution:
             return padded.new_empty(output_shape)
         group = _utils.create_group(rank_list)
         group_ranks = dist.get_process_group_ranks(group)
+        # In rank order, equal leading slices already form the final compact export.
+        if tensor_dim == 0 and min(sizes) == max_size and list(rank_list) == group_ranks:
+            output = padded.new_empty((sum(sizes), *padded.shape[1:]))
+            dist.all_gather_into_tensor(output, padded, group=group)
+            return output
         gathered = [torch.empty_like(padded) for _ in group_ranks]
         dist.all_gather(gathered, padded, group=group)
         group_indices = {rank: index for index, rank in enumerate(group_ranks)}

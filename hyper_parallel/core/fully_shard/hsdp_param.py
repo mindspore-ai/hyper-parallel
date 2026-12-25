@@ -35,7 +35,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
     apply_gradient_scaling_factor,
 )
 from hyper_parallel.core.fully_shard.extension import (
-    FSDPGatherContext, fsdp_pre_all_gather, fsdp_post_all_gather, validate_fsdp_local_tensor_extension,
+    FSDPGatherContext, PaddedGradient, fsdp_pre_all_gather, fsdp_post_all_gather, validate_fsdp_local_tensor_extension,
 )
 from hyper_parallel.core.fully_shard.utils import (
     CPUOffloadPolicy,
@@ -138,6 +138,8 @@ class HSDPParamV2:
     HSDP parameter.
     """
 
+    _padded_gradient: Optional[PaddedGradient] = None
+
     def __repr__(self) -> str:
         """Stable debug name used in log lines.
 
@@ -163,6 +165,7 @@ class HSDPParamV2:
         offload_policy: Optional[OffloadPolicy] = None,
         device: Optional[torch.device] = None,
         source_shard_info: Optional[SourceShardMetaInfo] = None,
+        comm_fusion: bool = False,
     ) -> None:
         """
         Initialize HSDPParamV2 and shard the parameter.
@@ -179,6 +182,7 @@ class HSDPParamV2:
             source_shard_info (SourceShardMetaInfo, optional): Source TP/EP layout metadata, built by
                 the owning ``HSDPStateV2``. Must be supplied (with ``origin_is_dtensor=True``)
                 whenever ``param`` is a native DTensor, and omitted otherwise.
+            comm_fusion: Whether a parameter group owns the reduction input.
 
         Raises:
             ValueError: If ``source_shard_info.origin_is_dtensor`` disagrees with whether
@@ -221,6 +225,10 @@ class HSDPParamV2:
         self._spmd_shard_mesh_dim = self.mesh_info.shard_mesh_dim
         self._spmd_replicate_mesh_dim = self.mesh_info.replicate_mesh_dim
         self._init_sharded_param(param, shard_placement_fn)
+        if not comm_fusion and self.hsdp_placement.dim == 0 and self.shard_world_size > 1:
+            capacity = self.padded_sharded_param_size.numel() * self.shard_world_size
+            if capacity > self._orig_size.numel():
+                self._padded_gradient = PaddedGradient(self._orig_size, capacity)
         self.unsharded_accumulated_grad = None
         self._param_fqn: Optional[str] = None
         self.unsharded_param_buffers: List[torch.Tensor] = []
@@ -459,7 +467,9 @@ class HSDPParamV2:
         """
         if self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None:
             self.reduce_scatter_comm_ctx.reduce_scatter_handle.wait()
-            self._grad.untyped_storage().resize_(0)
+            # An autograd hook can still hold the logical view of a producer output.
+            if self._padded_gradient is None:
+                self._grad.untyped_storage().resize_(0)
             self._grad = None
             self.reduce_scatter_comm_ctx.reduce_scatter_handle = None
 
@@ -820,6 +830,15 @@ class HSDPParamV2:
             unsharded_param,
             requires_grad=self.sharded_param.requires_grad,
         )
+        self._bind_gradient_buffer()
+
+    def _bind_gradient_buffer(self) -> None:
+        """Offer direct output only to independent dense weights in the reduction dtype."""
+        if self._padded_gradient is None or self._orig_param_is_dtensor:
+            return
+        if self._module_info.shared_modules or self.reduce_dtype not in (None, self._unsharded_param.dtype):
+            return
+        self._unsharded_param._hp_gradient_buffer = self._padded_gradient
 
     def to_sharded(self) -> None:
         """Install the sharded parameter on managed modules and update state."""
@@ -876,14 +895,16 @@ class HSDPParamV2:
             return
         # Keep local gradients alive across no-sync / delayed-sync steps even
         # after the parameter transitions back to the sharded view.
-        unsharded_grad = self._unsharded_param.grad
+        if self.unsharded_accumulated_grad is not None:
+            self.accumulate_unsharded_grad_if_needed()
+            return
+        unsharded_grad = self.unsharded_grad_data
         self._unsharded_param.grad = None
-        if self.reduce_dtype is not None and unsharded_grad.dtype != self.reduce_dtype:
+        if self._padded_gradient is not None:
+            unsharded_grad = self._padded_gradient.prepare(unsharded_grad, self.reduce_comm_dtype(unsharded_grad))
+        elif self.reduce_dtype is not None and unsharded_grad.dtype != self.reduce_dtype:
             unsharded_grad = unsharded_grad.to(self.reduce_dtype)
-        if self.unsharded_accumulated_grad is None:
-            self.unsharded_accumulated_grad = unsharded_grad
-        else:
-            self.unsharded_accumulated_grad += unsharded_grad
+        self.unsharded_accumulated_grad = unsharded_grad
 
     def accumulate_unsharded_grad_if_needed(self) -> None:
         """Add the current unsharded gradient to an existing accumulation buffer."""
@@ -893,7 +914,7 @@ class HSDPParamV2:
             self.unsharded_accumulated_grad is not None
             and self.unsharded_param.grad is not None
         ):
-            grad = self.unsharded_param.grad
+            grad = self.unsharded_grad_data
             if self.reduce_dtype is not None and grad.dtype != self.reduce_dtype:
                 grad = grad.to(self.reduce_dtype)
             self.unsharded_param.grad = None
@@ -966,7 +987,10 @@ class HSDPParamV2:
         """
         Get the unsharded gradient data as a local tensor.
         """
-        return self._unsharded_param.grad
+        grad = self._unsharded_param.grad
+        if self._padded_gradient is not None and isinstance(grad, DTensor):
+            return grad.to_local()
+        return grad
 
     @property
     def unsharded_accumulated_grad_data(self) -> torch.Tensor:
@@ -1231,6 +1255,18 @@ class HSDPParamV2:
         self._assert_in_states(ShardedState.UNSHARDED)
         self.to_sharded()
 
+    def _prepare_reduce_input(self, grad: torch.Tensor) -> torch.Tensor:
+        """Pack a parameter gradient directly in its communication dtype."""
+        dtype = self.reduce_comm_dtype(grad)
+        if self._padded_gradient is not None:
+            return self._padded_gradient.reduce_input(grad, dtype, self.gradient_scaling_factor)
+        grad = grad.to(dtype)
+        if self.shard_world_size > 1 and self.hsdp_placement.dim != 0:
+            grad = torch.cat(grad.chunk(self.shard_world_size, dim=self.hsdp_placement.dim), dim=0)
+        flat = grad.contiguous().view(-1)
+        apply_gradient_scaling_factor(flat, self.gradient_scaling_factor)
+        return flat
+
     def reduce_scatter_grad(
         self,
         async_op: bool = True,
@@ -1266,23 +1302,7 @@ class HSDPParamV2:
             self._grad = torch.zeros(
                 local_param.shape, dtype=local_param.dtype, device=local_param.device
             )
-        self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
-        shard_dim = self.hsdp_placement.dim
-        if self.shard_world_size <= 1:
-            self._grad = self._grad.contiguous().view(-1)
-        elif shard_dim != 0:
-            grad_chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
-            self._grad = torch.cat(grad_chunks, dim=0).contiguous().view(-1)
-            grad_chunks = None
-        else:
-            padded_unsharded_dim0 = self.padded_sharded_param_size[0] * self.shard_world_size
-            if self._grad.size(0) != padded_unsharded_dim0:
-                padded_unsharded_size = torch.Size((padded_unsharded_dim0, *self._grad.shape[1:]))
-                padded_grad = self._grad.new_zeros(padded_unsharded_size)
-                padded_grad.narrow(0, 0, self._grad.size(0)).copy_(self._grad)
-                self._grad = padded_grad
-            self._grad = self._grad.contiguous().view(-1)
-        apply_gradient_scaling_factor(self._grad, self.gradient_scaling_factor)
+        self._grad = self._prepare_reduce_input(self._grad)
 
         shard_process_group = self.mesh_info.shard_process_group if isinstance(self.mesh_info, FSDPMeshInfo) else None
         if shard_process_group is None or self.shard_world_size <= 1:

@@ -38,6 +38,7 @@ from hyper_parallel.components.quantization.modules import LowPrecisionLinear as
 from hyper_parallel.components.quantization.modules.replacement import replace_linear
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.core.fully_shard.extension import PaddedGradient
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
 from hyper_parallel.distributed.plan import ModuleShardingSpec
@@ -51,6 +52,119 @@ from tests.common.qat_family import install_family
 
 class TestLinearFamily(unittest.TestCase):
     """Only isolate the runtime probe; selection and parameter reuse remain real."""
+
+    def test_direct_weight_gradient_survives_autograd(self) -> None:
+        """An ordinary dense backward can hand its output storage directly to reduction."""
+        for shape in ((4,), (2, 3, 4), (2, 0, 4)):
+            with self.subTest(shape=shape):
+                reference = nn.Linear(4, 5)
+                model = Linear(module=copy.deepcopy(reference))
+                buffer = PaddedGradient(model.weight.shape, 24)
+                model.weight._hp_gradient_buffer = buffer
+                inputs = torch.randn(shape, requires_grad=True)
+                expected_inputs = inputs.detach().clone().requires_grad_()
+                model(inputs).sum().backward()
+                reference(expected_inputs).sum().backward()
+                torch.testing.assert_close(inputs.grad, expected_inputs.grad)
+                torch.testing.assert_close(model.bias.grad, reference.bias.grad)
+                grad = model.weight.grad
+                torch.testing.assert_close(grad, reference.weight.grad)
+                wire = buffer.reduce_input(grad, grad.dtype, None)
+                if inputs.numel():
+                    self.assertEqual(wire.data_ptr(), grad.data_ptr())
+                torch.testing.assert_close(wire[20:], torch.zeros(4))
+
+    def test_direct_weight_gradient_preserves_higher_order_derivatives(self) -> None:
+        """Differentiable backward must bypass out= and retain input dependencies."""
+        model = Linear(module=nn.Linear(4, 5, bias=False))
+        model.weight._hp_gradient_buffer = PaddedGradient(model.weight.shape, 24)
+        inputs = torch.randn(3, 4, requires_grad=True)
+        grad, = torch.autograd.grad(model(inputs).sum(), model.weight, create_graph=True)
+        second, = torch.autograd.grad(grad.sum(), inputs)
+        torch.testing.assert_close(second, torch.full_like(inputs, 5))
+
+    @staticmethod
+    def _padded_linear() -> Linear:
+        model = Linear(module=nn.Linear(4, 5))
+        model.weight._hp_gradient_buffer = PaddedGradient(model.weight.shape, 24)
+        return model
+
+    def test_script_plain_linear(self) -> None:
+        """Scripting ordinary Linear must not inspect Python gradient buffers."""
+        model = Linear(module=nn.Linear(4, 5))
+        inputs = torch.randn(3, 4)
+        torch.testing.assert_close(torch.jit.script(model)(inputs), model(inputs))
+
+    def test_padded_linear_function_transforms(self) -> None:
+        """Use native derivatives for functional transforms and forward duals."""
+        model = self._padded_linear()
+        inputs = torch.randn(3, 4)
+        grad = torch.func.grad(lambda x: model(x).sum())(inputs)
+        torch.testing.assert_close(grad, model.weight.sum(0).expand_as(inputs))
+        jacobian = torch.func.jacrev(model)(inputs[0])
+        torch.testing.assert_close(jacobian, model.weight)
+        tangent = torch.randn_like(inputs)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(inputs, tangent)
+            actual = torch.autograd.forward_ad.unpack_dual(model(dual)).tangent
+        torch.testing.assert_close(actual, tangent @ model.weight.t())
+
+    def test_padded_linear_batched_vjp(self) -> None:
+        """Batched VJPs have no single destination for the weight gradient."""
+        model = self._padded_linear()
+        inputs = torch.randn(3, 4, requires_grad=True)
+        vectors = torch.randn(2, 3, 5)
+        dx, dw = torch.autograd.grad(model(inputs), (inputs, model.weight), vectors, is_grads_batched=True)
+        torch.testing.assert_close(dx, vectors @ model.weight)
+        expected = vectors.transpose(1, 2) @ inputs
+        torch.testing.assert_close(dw, expected)
+        output = model(inputs)
+        mapped = torch.vmap(lambda v: torch.autograd.grad(output, model.weight, v)[0])(vectors)
+        torch.testing.assert_close(mapped, expected)
+
+    def test_padded_linear_saved_tensors_without_input_gradient(self) -> None:
+        """Updating a weight unused by backward must not invalidate the graph."""
+        model = self._padded_linear()
+        inputs = torch.randn(3, 4)
+        saved = []
+
+        def pack(tensor):
+            saved.append(tensor.shape)
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            model(inputs)
+        self.assertEqual(saved, [inputs.shape])
+        loss = model(inputs).sum()
+        with torch.no_grad():
+            model.weight.add_(1)
+        loss.backward()
+        torch.testing.assert_close(model.weight.grad, inputs.sum(0).expand_as(model.weight))
+
+    def test_padded_linear_late_hook_preserves_unscaled_gradient(self) -> None:
+        """Hooks registered after forward can retain a detached gradient across reduction."""
+        model = self._padded_linear()
+        inputs = torch.randn(3, 4, requires_grad=True)
+        loss = model(inputs).sum()
+        seen = []
+        model.weight.register_hook(lambda grad: seen.append(grad.detach()))
+        loss.backward()
+        grad = model.weight.grad
+        wire = model.weight._hp_gradient_buffer.reduce_input(grad, grad.dtype, 0.25)
+        expected = inputs.sum(0).expand_as(model.weight)
+        torch.testing.assert_close(seen[0], expected)
+        torch.testing.assert_close(wire[:20].view_as(grad), expected * 0.25)
+        torch.testing.assert_close(wire[20:], torch.zeros(4))
+
+    def test_padded_linear_strided_input_uses_native_backward(self) -> None:
+        """Avoid flattening non-contiguous activations into a different GEMM layout."""
+        model = self._padded_linear()
+        inputs = torch.randn(2, 3, 4, requires_grad=True).transpose(0, 1)
+        buffer = model.weight._hp_gradient_buffer
+        with patch.object(buffer, "request_output", wraps=buffer.request_output) as request:
+            model(inputs).sum().backward()
+        request.assert_not_called()
+        torch.testing.assert_close(model.weight.grad, inputs.sum((0, 1)).expand_as(model.weight))
 
     def test_baseline_preserves_computation_and_parameters(self) -> None:
         """
