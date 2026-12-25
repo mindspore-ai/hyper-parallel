@@ -201,11 +201,16 @@ class _PikLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
-        """Gather disjoint SP dY, then evaluate conventional local dX/dW/dB."""
+        """Assemble the full output derivative before computing local gradients."""
         x, weight = ctx.saved_tensors
         context = ctx.context
-        if context.sequence_parallel and context.world_size > 1:
-            gradient = gather_sequence_gradient(gradient, context.group, context.world_size, ctx.axis)
+        if context.world_size > 1:
+            if context.sequence_parallel:
+                gradient = gather_sequence_gradient(gradient, context.group, context.world_size, ctx.axis)
+            else:
+                # All-reduce writes in place. The incoming gradient may alias another autograd branch.
+                gradient = gradient.clone(memory_format=torch.contiguous_format)
+                dist.all_reduce(gradient, group=context.group)
         dy = gradient.reshape(-1, weight.shape[0]).contiguous()
         flat_x = x.reshape(-1, x.shape[-1])
         dx = (dy @ weight).reshape(x.shape) if ctx.needs_input_grad[0] else None
@@ -218,9 +223,9 @@ def pik_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None 
                *, context: PikContext) -> torch.Tensor:
     """Compute fixed-tree X@W.T using local K shards and a prepared static context.
 
-    SP returns this rank's slice along context.sequence_dim. Its backward gathers dY;
-    replicated output backward expects the same full dY on TP ranks. Bias gradient is
-    already complete and must not be summed across TP again. Gradients follow usual
+    SP backward gathers disjoint dY slices along context.sequence_dim. For replicated
+    output each rank contributes its local dY, summed once over the TP group. Do not
+    pre-reduce dY or reduce the resulting bias gradient again. Gradients follow usual
     first-order rounded-linear semantics; no cross-TP gradient-bit guarantee is made.
     All ranks must call with compatible shapes and ordering; no CPU agreement occurs
     here. Prepare, policy checks, kernel warmup and process-group lifecycle are outside

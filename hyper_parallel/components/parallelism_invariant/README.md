@@ -22,5 +22,11 @@ For sequence-parallel output, pass `sequence_parallel=True` and the token axis a
 Preparation initializes the process-wide Level 3 policy before graph capture. The forward supports
 first-order autograd. Backward across TP sizes is checked for correctness without a bitwise guarantee.
 
+For a replicated output, pass each rank's contribution to the loss gradient.
+PIK sums these contributions over the TP group before computing the local input and
+weight gradients and the complete bias gradient. Supplying the same full gradient
+on all ranks would scale it by the TP size. Sequence-parallel ranks instead supply
+disjoint slices, which PIK gathers in sequence order. TP1 needs no communication.
+
 For inference, `pik_linear_inference` uses a BF16 all-reduce with gradients disabled, TP=2, two strided
 leaves and the `all_gather` plan. Other configurations and gradient-enabled calls use `pik_linear`.
