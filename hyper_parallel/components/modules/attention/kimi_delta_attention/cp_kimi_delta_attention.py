@@ -54,6 +54,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .kimi_delta_attention import KimiDeltaAttentionModule
+from .cp_head_scan import HeadScan
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 
 
@@ -141,6 +142,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         """Inject states inside backend autograd, reusing the local path at state degree one."""
         if self.state_size == 1:
             return self.run_local_core(operands, info, a_log, dt_bias)
+        if getattr(self.state_cp, "protocol", None) == "head_scan":
+            if info is not None or self.state_backend != "ascendc":
+                raise NotImplementedError("head_scan requires dense Ascend C KDA")
         size, rank = self.state_size, self.state_mesh.get_local_rank()
         if self.state_backend == "ascendc":
             # FSDP may expose BF16 compute weights; native gates require FP32, as in the local core.
@@ -265,13 +269,13 @@ def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: in
 
     Args:
         mesh: One-dimensional mesh ordered along the state sequence.
-        protocol: p2p, allgather, alltoallv, grouped_allgather_p2p, or recursive_doubling.
+        protocol: p2p, head_scan, allgather, alltoallv, grouped_allgather_p2p, or recursive_doubling.
         allgather_group_size: Consecutive ranks per local gather, only for the grouped protocol.
 
     Returns:
         State executor with an invocation-owned cache, or None for the P2P/local path.
     """
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+    if protocol not in ("p2p", "head_scan", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
         raise ValueError(f"Unknown KDA state_cp_method: {protocol!r}.")
     if not isinstance(allgather_group_size, int) or isinstance(allgather_group_size, bool) or allgather_group_size < 1:
         raise ValueError("KDA allgather_group_size must be a positive integer.")
@@ -281,6 +285,9 @@ def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: in
         return None
     ranks = tuple(mesh.rank_list)
     rank, size = mesh.get_local_rank(), mesh.size()
+    if protocol == "head_scan":
+        _validate_mesh_order(mesh)
+        return HeadScan(mesh.get_group(), size) if size > 1 else None
     if protocol == "recursive_doubling":
         return KDAStateRecursiveDoubling(mesh.get_group(), rank, ranks) if size > 1 else None
     if protocol in ("allgather", "alltoallv"):
