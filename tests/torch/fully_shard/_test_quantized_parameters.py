@@ -44,6 +44,7 @@ from hyper_parallel.components.quantization.functional.hifloat8_linear_func impo
 from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXFP8GroupedLinear
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.functional.w4a8_gmm_func import W4A8GroupedLinear
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.activation_memory import checkpoint_wrapper
@@ -75,7 +76,10 @@ class ExpertModel(nn.Module):
         """Construct expert parameters with a replacement-selected compute recipe."""
         super().__init__()
         self.experts = QuantizedGroupedExperts(
-            config=GroupedExpertsConfig(num_experts=experts, hidden_size=64, intermediate_size=128), strategy=strategy,
+            config=GroupedExpertsConfig(
+                num_experts=experts, hidden_size=64, intermediate_size=128, num_layers=1, routing_weight_mode="output",
+            ),
+            strategy=strategy,
         )
         nn.init.normal_(self.experts.gate_up_proj, std=0.02)
         nn.init.normal_(self.experts.down_proj, std=0.02)
@@ -86,7 +90,7 @@ class ExpertModel(nn.Module):
         Args:
             inputs: Current input activations.
         """
-        counts = torch.full((self.experts.num_experts,), 2, dtype=torch.int64, device=inputs.device)
+        counts = torch.full((self.experts.config.num_experts,), 2, dtype=torch.int64, device=inputs.device)
         return self.experts.forward_expert_major(inputs, counts)
 
 
@@ -98,14 +102,20 @@ def _build(mesh, recipe: str, experts: Optional[int], fp32_main_params: bool, dt
         "mxfp8": MXFP8GroupedLinear, "fake_w4a8": FakeW4A8GroupedLinear,
         "w4a8": W4A8GroupedLinear, "hif8": HiFloat8GroupedLinear,
     }
-    if experts is None:
+    if recipe == "mxfp8_2d":
+        quantizer = MXFP8Quantizer(enable_2d_quantization=True)
+        strategy = MXFP8LinearStrategy(quantizer) if experts is None else MXFP8GroupedLinear(quantizer)
+    elif experts is None:
         strategy = HiFloat8LinearStrategy() if recipe == "hif8" else MXFP8LinearStrategy()
+    else:
+        strategy = strategies[recipe]()
+    if experts is None:
         # HiF8 deliberately splits an unaligned matrix and must share its scale.
         rows = 129 if recipe == "hif8" else 128
         model = nn.Sequential(LowPrecisionLinear(64, rows, strategy=strategy))
         tokens = 8
     else:
-        model = ExpertModel(strategies[recipe](), experts)
+        model = ExpertModel(strategy, experts)
         tokens = experts * 2
     model = model.to(device="npu", dtype=dtype)
     for parameter in model.parameters():
@@ -133,11 +143,14 @@ def _train_and_resume(mesh, recipe: str, experts: Optional[int], fp32_main_param
                   if isinstance(parameter.to_local(), QuantizedTensor)]
     local_weights = [parameter.to_local() for parameter in parameters]
     assert all(weight.dtype == torch.bfloat16 for weight in local_weights)
+    if recipe == "mxfp8_2d":
+        assert local_weights
+        assert all(weight.row_data is weight.col_data for weight in local_weights)
     for parameter in parameters:
         assert parameter.requires_grad
         assert parameter.main_param is not parameter
         assert parameter.main_param.dtype == torch.float32
-        assert parameter.main_param.to_local().untyped_storage().nbytes() > 0 or not parameter.numel()
+        assert parameter.main_param.to_local().untyped_storage().nbytes() > 0 or not parameter.to_local().numel()
     before = [parameter.main_param.to_local().detach().clone() for parameter in parameters]
     for _ in range(2):
         optimizer.zero_grad()
@@ -163,6 +176,14 @@ def _train_and_resume(mesh, recipe: str, experts: Optional[int], fp32_main_param
                     assert all(buffer.untyped_storage().nbytes() == 0 for buffer in full._fsdp_gather_buffers)
         assert torch.isfinite(loss)
         optimizer.step()
+        if recipe == "mxfp8_2d":
+            for parameter in parameters:
+                weight = parameter.to_local()
+                assert weight.row_data is weight.col_data
+                reference = weight.quantizer.quantize_parameter(parameter.main_param.to_local().bfloat16())
+                for name in ("row_data", "row_scale", "col_scale"):
+                    actual = getattr(weight, name).view(torch.uint8)
+                    assert torch.equal(actual, getattr(reference, name).view(torch.uint8))
     for parameter, initial in zip(parameters, before):
         if initial.numel():
             assert not torch.equal(initial, parameter.main_param.to_local())
@@ -191,6 +212,9 @@ def _train_and_resume(mesh, recipe: str, experts: Optional[int], fp32_main_param
     ("mxfp8", experts, True, torch.bfloat16, reshard, replay)
     for experts in (None, 3)
     for reshard, replay in ((False, False), (True, True), (False, True))
+] + [
+    ("mxfp8_2d", experts, True, torch.bfloat16, reshard, replay)
+    for experts, reshard, replay in ((None, True, False), (1, True, False), (3, False, False), (3, True, True))
 ])
 def test_persistent_weights(
     fsdp_mesh: DeviceMesh, recipe: str, experts: Optional[int], fp32_main_params: bool, dtype: torch.dtype,

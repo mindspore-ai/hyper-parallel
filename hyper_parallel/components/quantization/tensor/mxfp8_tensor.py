@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from hyper_parallel.components.quantization.quantizers.mxfp8 import (
         MXFP8Quantizer,
     )
+    from hyper_parallel.core.fully_shard.extension import FSDPGatherContext
 
 
 class MXFP8TensorStorage(QuantizedTensorStorage):
@@ -109,8 +110,7 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
 
 
 class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
-    """Expose MXFP8 storage as a logical Tensor with the original dtype."""
-
+    """Expose MXFP8 storage with one shared data tensor for 2D weights."""
 
     @staticmethod
     def physical_shapes(shape: Sequence[int]) -> tuple[tuple[int, ...], ...]:
@@ -133,12 +133,17 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             dim0, dim1 = args[1:] if len(args) > 1 else (-2, -1)
             if {dim0 % tensor.ndim, dim1 % tensor.ndim} != {tensor.ndim - 2, tensor.ndim - 1}:
                 raise ValueError("MXFP8 transpose only supports its matrix dimensions")
+            row = None if tensor.col_data is None else tensor.col_data.transpose(-2, -1)
+            col = None
+            if tensor.row_data is not None:
+                col = row if tensor.is_2d_scaled and row is not None else tensor.row_data.transpose(-2, -1)
             return tensor._transpose_weight_view(type(tensor)(  # pylint: disable=protected-access
                 (*tensor.shape[:-2], tensor.shape[-1], tensor.shape[-2]), tensor.dtype,
                 quantizer=tensor.quantizer,
-                row_data=None if tensor.col_data is None else tensor.col_data.transpose(-2, -1),
+                is_2d_scaled=tensor.is_2d_scaled,
+                row_data=row,
                 row_scale=None if tensor.col_scale is None else tensor.col_scale.transpose(-3, -2),
-                col_data=None if tensor.row_data is None else tensor.row_data.transpose(-2, -1),
+                col_data=col,
                 col_scale=None if tensor.row_scale is None else tensor.row_scale.transpose(-3, -2),
             ))
         return super().__torch_dispatch__(func, types, args, kwargs)
@@ -153,12 +158,13 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         row_scale: Optional[torch.Tensor] = None,
         col_data: Optional[torch.Tensor] = None,
         col_scale: Optional[torch.Tensor] = None,
+        is_2d_scaled: bool = False,
         device: Optional[torch.device] = None,
         requires_grad: bool = False,
     ) -> "MXFP8Tensor":
         """Create an MXFP8 wrapper from at least one directional pair."""
 
-        del quantizer, row_scale, col_scale
+        del quantizer, row_scale, col_scale, is_2d_scaled
         physical_data = row_data if row_data is not None else col_data
         if physical_data is None:
             raise ValueError("MXFP8Tensor requires row_data or col_data.")
@@ -181,12 +187,14 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         row_scale: Optional[torch.Tensor] = None,
         col_data: Optional[torch.Tensor] = None,
         col_scale: Optional[torch.Tensor] = None,
+        is_2d_scaled: bool = False,
         device: Optional[torch.device] = None,
         requires_grad: bool = False,
     ) -> None:
         """Initialize directional storage after wrapper allocation."""
 
         del device, requires_grad
+        self.is_2d_scaled = is_2d_scaled
         QuantizedTensor.__init__(self)
         MXFP8TensorStorage.__init__(
             self,
@@ -210,16 +218,35 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         ) -> Optional[torch.Tensor]:
             return None if value is None else transform(value)
 
+        row = _transform_optional(self.row_data)
+        shared = self.is_2d_scaled and row is not None and self.col_data is not None
         return type(self)(
+            is_2d_scaled=self.is_2d_scaled,
             shape=self.shape,
             dtype=self.dtype,
             quantizer=self.quantizer,
-            row_data=_transform_optional(self.row_data),
+            row_data=row,
             row_scale=_transform_optional(self.row_scale),
-            col_data=_transform_optional(self.col_data),
+            col_data=row if shared else _transform_optional(self.col_data),
             col_scale=_transform_optional(self.col_scale),
             requires_grad=requires_grad,
         )
+
+    def fsdp_gather_names(self, context: "FSDPGatherContext") -> tuple[str, ...]:
+        """Send the shared payload once when both directions are requested."""
+        names = super().fsdp_gather_names(context)
+        if self.is_2d_scaled and "row_data" in names and "col_data" in names:
+            return tuple(name for name in names if name != "col_data")
+        return names
+
+    def _gathered_payloads(self, payloads: dict, out: Optional[QuantizedTensor]) -> dict:
+        """Restore aliases on both initial gather and subsequent buffer reuse."""
+        if self.is_2d_scaled:
+            if out is None:
+                payloads["is_2d_scaled"] = True
+            if "row_data" in payloads and "col_scale" in payloads:
+                payloads["col_data"] = payloads["row_data"]
+        return payloads
 
     def __repr__(self) -> str:
         """Return logical shape and directional storage state."""

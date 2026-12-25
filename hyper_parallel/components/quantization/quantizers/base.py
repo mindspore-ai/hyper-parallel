@@ -110,8 +110,12 @@ class Quantizer(ABC):
             source: BF16 update shard without communication padding.
         """
         result = self.quantize_parameter(source, context=destination.weight_quantization_context)
+        updated = set()
         for name in destination.fsdp_payload_names:
-            getattr(destination, name).copy_(getattr(result, name))
+            buffer = getattr(destination, name)
+            if id(buffer) not in updated:
+                buffer.copy_(getattr(result, name))
+                updated.add(id(buffer))
 
     @abstractmethod
     def quantize(

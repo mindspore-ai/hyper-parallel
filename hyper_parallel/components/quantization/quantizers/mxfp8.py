@@ -44,10 +44,18 @@ class MXFP8Quantizer(Quantizer):
         quant_dtype: Optional[torch.dtype] = None,
         *,
         npu_ops: Optional[MXFP8NpuOps] = None,
+        enable_2d_quantization: bool = False,
     ) -> None:
-        """Create a quantizer with lazy NPU operator resolution."""
+        """Create a quantizer with lazy NPU operator resolution.
+
+        Args:
+            quant_dtype: FP8 payload dtype, defaulting to E4M3FN.
+            npu_ops: Optional operator adapter for testing.
+            enable_2d_quantization: Share 32x32 data across weight directions.
+        """
 
         self.quant_dtype = quant_dtype or torch.float8_e4m3fn
+        self.enable_2d_quantization = enable_2d_quantization
         self._npu_ops = npu_ops
 
     @property
@@ -166,5 +174,18 @@ class MXFP8Quantizer(Quantizer):
         """
         del context
         if tensor.numel() == 0:
-            return empty_parameter(MXFP8Tensor, tensor, self, data_dtype=self.quant_dtype)
+            weight = empty_parameter(MXFP8Tensor, tensor, self, data_dtype=self.quant_dtype)
+            if self.enable_2d_quantization:
+                weight.col_data = weight.row_data
+                weight.is_2d_scaled = True
+            return weight
+
+        if self.enable_2d_quantization:
+            data, row_scale, col_scale = self.npu_ops.dynamic_block_mx_quant(
+                tensor, quant_dtype=self.quant_dtype,
+            )
+            return MXFP8Tensor(
+                tensor.shape, tensor.dtype, quantizer=self, is_2d_scaled=True,
+                row_data=data, row_scale=row_scale, col_data=data, col_scale=col_scale,
+            )
         return self.quantize(tensor, rowwise=True, colwise=True)
