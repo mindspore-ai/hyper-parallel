@@ -17,17 +17,21 @@
 import importlib
 import sys
 import unittest
+from collections.abc import Iterator
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
 from hyper_parallel.data.batching import FixedBatchDataLoader, TokenBatchLoader, build_online_text_collate_fn
+from hyper_parallel.data.distributed import DistributedDataLoader
+from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.config.data import ModelAssetsConfig
 from hyper_parallel.trainer.config.monitor import DatasetMonitorConfig, MonitorConfig
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
+from tests.common.offline_trainer_plan import OfflineTrainerPlan
 
 
 def _load_text_trainer() -> type:
@@ -51,6 +55,102 @@ TextTrainer = _load_text_trainer()
 
 class TestTextTrainer(unittest.TestCase):
     """Verify text training streams prepared batches into callbacks."""
+
+    @staticmethod
+    def _train_until(loader, limit: int, state: TrainerState, *, plan=None, epoch_ends=0) -> list[int]:
+        """Exercise the training loop and check the end hooks for this invocation."""
+        trainer = TextTrainer.__new__(TextTrainer)
+        if plan is None:
+            plan = Mock(train_steps=43, train_epochs=(limit + 42) // 43)
+            plan.train_steps_is_fallback = False
+        trainer.base = Mock(state=state, train_dataloader=loader, train_iters=limit,
+                            train_steps=plan.train_steps, train_epochs=plan.train_epochs)
+        trainer.base.train_steps_is_fallback = plan.train_steps_is_fallback
+        samples = []
+
+        def update(iterator: Iterator[torch.Tensor]) -> None:
+            """Consume one batch before counting an optimizer step."""
+            samples.append(next(iterator).item())
+            state.global_step += 1
+
+        trainer.train_step = update
+        with (
+            patch("hyper_parallel.trainer.text_trainer.memory_profiler"),
+            patch("hyper_parallel.trainer.text_trainer.print_device_mem_info"),
+            patch("hyper_parallel.trainer.text_trainer.synchronize"),
+        ):
+            trainer.train()
+        trainer.base.on_train_end.assert_called_once()
+        if epoch_ends:
+            trainer.base.on_epoch_end.assert_called_once()
+        else:
+            trainer.base.on_epoch_end.assert_not_called()
+        return samples
+
+    def test_resume_unsized_offline_loader(self) -> None:
+        """Feature: Offline training without a known epoch length.
+        Description: Recompute the fallback plan and restore the loader between runs.
+        Expectation: Only actual exhaustion advances the epoch and triggers its end hook.
+        """
+        class UnsizedLoader(FixedBatchDataLoader):
+            """Keep the real stateful cursor but expose no batch count."""
+
+            __len__ = None
+
+        state = TrainerState()
+        cursor = None
+        samples = []
+        for limit, expected in ((3, (0, 3)), (4, (0, 4)), (6, (1, 5))):
+            loader = UnsizedLoader(range(1, 6), batch_size=1)
+            if cursor is not None:
+                loader.load_state_dict(cursor)
+            plan = OfflineTrainerPlan.build(loader, limit)
+            self.assertEqual(plan.train_steps, limit)
+            samples.extend(self._train_until(loader, limit, state, plan=plan, epoch_ends=expected[0]))
+            self.assertEqual((state.epoch, state.global_step), expected)
+            cursor = loader.state_dict()
+        self.assertEqual(samples, [1, 2, 3, 4, 5])
+
+    def test_resume_after_partial_epoch(self) -> None:
+        """Feature: Resume ordinary training after a partial epoch.
+        Description: Restore step three and the loader cursor into a fresh run targeting step four.
+        Expectation: The fourth sample is consumed once and the epoch remains zero.
+        """
+        loader = FixedBatchDataLoader(range(1, 44), batch_size=1)
+        state = TrainerState()
+        samples = self._train_until(loader, 3, state)
+        self.assertEqual((state.epoch, state.global_step), (0, 3))
+        restored = FixedBatchDataLoader(range(1, 44), batch_size=1)
+        restored.load_state_dict(loader.state_dict())
+        resumed = TrainerState(epoch=state.epoch, global_step=state.global_step)
+        samples.extend(self._train_until(restored, 4, resumed))
+        continuous = self._train_until(FixedBatchDataLoader(range(1, 44), batch_size=1), 4, TrainerState())
+        self.assertEqual(samples, continuous)
+        self.assertEqual(samples, [1, 2, 3, 4])
+        self.assertEqual((resumed.epoch, resumed.global_step), (0, 4))
+
+    def test_epoch_progress_at_step_and_source_boundaries(self) -> None:
+        """Feature: Epoch transitions for ordinary and balanced loaders.
+        Description: Stop at a full epoch, in the next epoch, or when the source runs out.
+        Expectation: Only source exhaustion or a complete ordinary epoch advances the cursor.
+        """
+        for balanced, available, limit, expected in (
+                (False, 43, 43, (1, 43)),
+                (False, 43, 46, (1, 46)),
+                (False, 2, 5, (1, 2)),
+                (True, 43, 3, (0, 3)),
+                (True, 3, 5, (1, 5)),
+                (True, 50, 43, (0, 43)),
+        ):
+            with self.subTest(balanced=balanced, available=available, limit=limit):
+                if balanced:
+                    loader = MagicMock(spec=DistributedDataLoader)
+                    loader.__iter__.return_value = torch.arange(available)
+                else:
+                    loader = FixedBatchDataLoader(range(available), batch_size=1)
+                state = TrainerState()
+                self._train_until(loader, limit, state, epoch_ends=expected[0])
+                self.assertEqual((state.epoch, state.global_step), expected)
 
     def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
         """Feature: Online mapping data with native sampler balancing.

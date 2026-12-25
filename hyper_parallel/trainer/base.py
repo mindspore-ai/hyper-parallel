@@ -632,8 +632,12 @@ class BaseTrainer(Stateful, ABC):
             model_assets=tuple(self.model_assets),
         )
 
+    # Explicit step plans define an epoch unless an unsized loader needs a fallback.
+    train_steps_is_fallback = False
+
     def _compute_train_iters(self) -> None:
         """Normalize configured limits into total steps, steps per epoch, and epoch count."""
+        self.train_steps_is_fallback = False
         source_type = self._get_data_source_type()
 
         if source_type == "online":
@@ -686,6 +690,22 @@ class BaseTrainer(Stateful, ABC):
         train_steps = training.max_steps
         return train_iters, train_steps
 
+    def _offline_micro_batches_per_epoch(self) -> int:
+        """Use the TP source's loader length, or zero for an unknown epoch size."""
+        try:
+            count = len(self.train_dataloader)
+        except TypeError:
+            count = 0
+
+        # TP peers can receive batches without owning a loader. Share the count
+        # before deriving both the optimizer-step boundary and its fallback flag.
+        context = self.dataloader_context
+        if context is not None and context.tp_world_size > 1 and context.tp_source_rank is not None:
+            size = torch.tensor([count], dtype=torch.int64, device=self.device)
+            dist.broadcast(size, group=context.tp_group, group_src=context.tp_source_rank)
+            count = int(size.item())
+        return count
+
     def _compute_offline_train_iters(self) -> tuple[int, int]:
         """Convert Offline train_iters/train_samples into optimizer-step limits.
 
@@ -718,10 +738,7 @@ class BaseTrainer(Stateful, ABC):
         if train_iters <= 0:
             raise ValueError("training configuration must produce at least one train iteration")
 
-        try:
-            micro_batches_per_epoch = len(self.train_dataloader)
-        except TypeError:
-            micro_batches_per_epoch = 0
+        micro_batches_per_epoch = self._offline_micro_batches_per_epoch()
 
         if micro_batches_per_epoch:
             train_steps = micro_batches_per_epoch // self.num_micro_batches
@@ -731,6 +748,7 @@ class BaseTrainer(Stateful, ABC):
 
         else:
             # Preserve the legacy plan for loaders whose length is not known.
+            self.train_steps_is_fallback = True
             train_steps = train_iters
 
         return train_iters, train_steps

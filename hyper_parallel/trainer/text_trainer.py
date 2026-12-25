@@ -366,7 +366,7 @@ class TextTrainer:
         return iter(loader) if loader is not None else None
 
     def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
-        """Consume complete optimizer steps and report whether the source epoch ended."""
+        """Report whether the loader ran out or a full ordinary epoch completed."""
         data_iterator = self._create_data_iterator()
         start_step = self.base.state.global_step - epoch * self.base.train_steps
         train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
@@ -389,7 +389,11 @@ class TextTrainer:
                 )
                 return True
 
-        return False
+        return (
+            not balanced_loader
+            and self.base.state.global_step >= (epoch + 1) * self.base.train_steps
+            and not self.base.train_steps_is_fallback
+        )
 
     @recovery_train_loop
     def train(self) -> None:
@@ -420,13 +424,14 @@ class TextTrainer:
                 self.base.state.epoch = epoch
                 self.on_epoch_begin()
                 epoch_start_step = self.base.state.global_step
-                epoch_exhausted = self._train_epoch(epoch, balanced_loader)
+                epoch_completed = self._train_epoch(epoch, balanced_loader)
 
                 if balanced_loader and epoch != start_epoch and self.base.state.global_step == epoch_start_step:
                     raise ValueError("Offline source epoch cannot provide one complete optimizer step")
 
-                self.on_epoch_end()
-                self.base.state.epoch = epoch + 1 if not balanced_loader or epoch_exhausted else epoch
+                if epoch_completed:
+                    self.on_epoch_end()
+                    self.base.state.epoch = epoch + 1
                 print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
 
                 if self.base.state.global_step >= self.base.train_iters:
