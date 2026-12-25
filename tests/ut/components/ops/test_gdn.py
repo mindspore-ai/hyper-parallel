@@ -16,9 +16,11 @@
 """Native gdn forward and gradient precision contracts."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.components.ops._linear_attention import gated_delta_net as gdn
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
@@ -32,3 +34,31 @@ class TestGdnPrecision(unittest.TestCase):
             for case in precision_cases("gdn", dtype):
                 with self.subTest(dtype=dtype, variant=case.variant, case=case.name):
                     check_case(case)
+
+
+class TestGdnAvailability(unittest.TestCase):
+    """Keep tensor checks independent of the cached dependency probe."""
+
+    def setUp(self) -> None:
+        clear = gdn._triton_gdn_dependencies_available.cache_clear
+        clear()
+        self.addCleanup(clear)
+
+    def test_cached_dependencies_still_validate_inputs(self) -> None:
+        """Reject invalid calls even after a successful environment check."""
+        with patch.object(gdn, "importlib") as deps:
+            deps.metadata.version.return_value = "3.6.0.post2"
+            self.assertTrue(gdn.is_triton_gdn_available())
+            self.assertTrue(gdn.is_triton_gdn_available())
+            self.assertFalse(gdn.is_triton_gdn_available(chunk_size=32))
+            self.assertFalse(gdn.is_triton_gdn_available(query=torch.empty(1)))
+            deps.metadata.version.assert_called_once_with("triton-ascend")
+
+    def test_unsupported_version(self) -> None:
+        """Cache a failed version check without importing Triton."""
+        with patch.object(gdn, "importlib") as deps:
+            deps.metadata.version.return_value = "3.5.0"
+            self.assertFalse(gdn.is_triton_gdn_available())
+            self.assertFalse(gdn.is_triton_gdn_available())
+            deps.metadata.version.assert_called_once_with("triton-ascend")
+            deps.import_module.assert_not_called()
