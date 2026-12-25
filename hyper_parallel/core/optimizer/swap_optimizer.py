@@ -19,7 +19,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
-from hyper_parallel.core.optimizer.swap_optimizer_base import validate_state_keys
+from hyper_parallel.core.optimizer.swap_optimizer_base import (
+    ParameterBindingMetadata,
+    ParameterSwapBinding,
+    ParameterSwapSlot,
+    PlaceholderStorage,
+    validate_state_keys,
+)
+
+__all__ = [
+    "ParameterBindingMetadata",
+    "ParameterSwapBinding",
+    "ParameterSwapSlot",
+    "PlaceholderStorage",
+    "SwapOptimizer",
+    "SwapOptimizerConfig",
+    "is_muon_optimizer",
+    "is_swap_optimizer",
+    "swap_optimizer",
+]
 
 
 @dataclass(frozen=True)
@@ -33,16 +51,20 @@ class SwapOptimizerConfig:
         state_keys: Logical optimizer state keys to swap. ``None`` uses the
             defaults of the adapter matching the wrapped optimizer; an explicit
             value must only name keys that optimizer family actually owns.
-        min_numel: Tensor states smaller than this element count are not swapped.
+        min_numel: State and main-parameter local tensors smaller than this
+            element count are not swapped.
         packed_swap: Whether to use two packed A/B staging buffers. Defaults to
             ``True``; when ``False``, optimizer states are swapped tensor by
             tensor.
+        fp32_main_offload: Whether explicitly registered independent FP32 main
+            parameters may be offloaded by the swap wrapper.
     """
 
     swap_times: int = 16
     state_keys: Optional[Sequence[str]] = None
     min_numel: int = 1024
     packed_swap: bool = True
+    fp32_main_offload: bool = False
 
     def __post_init__(self) -> None:
         if self.swap_times <= 0:
@@ -55,11 +77,22 @@ class SwapOptimizerConfig:
 class SwapOptimizer:
     """Core facade that creates the Torch optimizer-state swap wrapper."""
 
-    def __new__(cls, optimizer: Any, config: Optional[SwapOptimizerConfig] = None):
-        return swap_optimizer(optimizer, config)
+    def __new__(
+            cls,
+            optimizer: Any,
+            config: Optional[SwapOptimizerConfig] = None,
+            *,
+            parameter_bindings: Optional[Sequence[ParameterSwapBinding]] = None,
+    ):
+        return swap_optimizer(optimizer, config, parameter_bindings=parameter_bindings)
 
 
-def swap_optimizer(optimizer: Any, config: Optional[SwapOptimizerConfig] = None) -> Any:
+def swap_optimizer(
+        optimizer: Any,
+        config: Optional[SwapOptimizerConfig] = None,
+        *,
+        parameter_bindings: Optional[Sequence[ParameterSwapBinding]] = None,
+) -> Any:
     """Wrap a supported optimizer with optimizer-state swap.
 
     Public dispatcher: it resolves the optimizer family and defers to that
@@ -71,6 +104,10 @@ def swap_optimizer(optimizer: Any, config: Optional[SwapOptimizerConfig] = None)
         optimizer: Base optimizer instance.
         config: Swap optimizer configuration. When omitted, every supported
             optimizer family uses packed transfers.
+        parameter_bindings: Explicit main-to-model bindings for this leaf.
+            Required when ``config.fp32_main_offload`` is enabled. The wrapper
+            registers eligible slots but does not release storage until
+            ``offload_initial_parameter_slots`` is called after final layouts.
 
     Returns:
         Swap optimizer wrapper.
@@ -79,16 +116,20 @@ def swap_optimizer(optimizer: Any, config: Optional[SwapOptimizerConfig] = None)
         ValueError: If the optimizer type is unsupported.
     """
     resolved_config = config or SwapOptimizerConfig()
+    if resolved_config.fp32_main_offload and parameter_bindings is None:
+        raise ValueError(
+            "FP32 main parameter offload requires explicit parameter_bindings for each optimizer leaf."
+        )
     if is_muon_optimizer(optimizer):
         from hyper_parallel.core.optimizer.swap_muon import (  # pylint: disable=import-outside-toplevel
             swap_muon,
         )
-        return swap_muon(optimizer, resolved_config)
+        return swap_muon(optimizer, resolved_config, parameter_bindings=parameter_bindings)
 
     from hyper_parallel.core.optimizer.swap_adam import (  # pylint: disable=import-outside-toplevel
         swap_adam,
     )
-    return swap_adam(optimizer, resolved_config)
+    return swap_adam(optimizer, resolved_config, parameter_bindings=parameter_bindings)
 
 
 def is_swap_optimizer(optimizer: Any) -> bool:

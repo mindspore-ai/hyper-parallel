@@ -171,6 +171,11 @@ class TrainerConfig:
             )
         self._validate_hyper_offload()
         self._validate_pipeline()
+        if (self.optimizer.swap.enabled and self.optimizer.swap.fp32_main_offload
+                and not self.optimizer.fp32_main_params):
+            raise ValueError(
+                "optimizer.swap.fp32_main_offload=true requires optimizer.fp32_main_params=true"
+            )
         reduce_dtype = self.fsdp_config.mix_precision.reduce_dtype
         if self.optimizer.fp32_main_params and reduce_dtype != "float32":
             raise ValueError(

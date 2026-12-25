@@ -169,6 +169,7 @@ def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfi
         # config declares ``packed_swap: bool = True``, so pass that default
         # through rather than letting ``None`` read as a hard False.
         packed_swap=True if config.packed_swap is None else config.packed_swap,
+        fp32_main_offload=config.fp32_main_offload if config.enabled else False,
     )
 
 
@@ -192,14 +193,32 @@ def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
     swap_config = _to_swap_optimizer_config(config)
     chained = optimizer.optimizer if isinstance(optimizer, MixedPrecisionOptimizer) else optimizer
     if not isinstance(chained, ChainedOptimizer):
+        if swap_config.fp32_main_offload:
+            raise ValueError("FP32 main-parameter offload requires a mixed-precision ChainedOptimizer.")
         return swap_optimizer(optimizer, swap_config)
 
     names = list(chained.optimizers_dict)
-    leaves = [swap_optimizer(chained.optimizers_dict[name], swap_config) for name in names]
+    bindings_by_leaf = None
+    if swap_config.fp32_main_offload:
+        if not isinstance(optimizer, Float16OptimizerWithFloat16Params):
+            raise ValueError("FP32 main-parameter offload requires fp32_main_params=true.")
+        bindings_by_leaf = optimizer.parameter_bindings_by_leaf()
+        if len(bindings_by_leaf) != len(names):
+            raise RuntimeError("Main-parameter bindings do not match optimizer leaf count.")
+    leaves = [
+        swap_optimizer(
+            chained.optimizers_dict[name],
+            swap_config,
+            **({"parameter_bindings": bindings_by_leaf[index]} if bindings_by_leaf is not None else {}),
+        )
+        for index, name in enumerate(names)
+    ]
     # In place: the fp32 main-parameter wrapper aliases both containers.
     chained.chained_optimizers[:] = leaves
     for name, leaf in zip(names, leaves):
         chained.optimizers_dict[name] = leaf
+    if swap_config.fp32_main_offload:
+        optimizer.offload_initial_parameter_slots()
     return optimizer
 
 

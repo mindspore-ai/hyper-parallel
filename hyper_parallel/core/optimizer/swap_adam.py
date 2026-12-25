@@ -21,11 +21,12 @@ from __future__ import annotations
 import inspect
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, NamedTuple, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
+    ParameterSwapBinding,
     StateSwapAdapter,
     SwapOptimizer as CoreSwapOptimizer,
     SwapSlot,
@@ -62,6 +63,8 @@ class AdamUpdateUnit:
 
 class AdamSwapAdapter(StateSwapAdapter):
     """Adam/AdamW optimizer-state swap adapter."""
+
+    supports_parameter_batch_lifecycle = True
 
     functional_name = "adam"
     decoupled_weight_decay = False
@@ -308,13 +311,15 @@ class AdamSwapAdapter(StateSwapAdapter):
         if group.get("amsgrad", False):
             state_keys.append("max_exp_avg_sq")
         configured_keys = set(self._configured_state_keys())
+        parameter_slot = getattr(self, "parameter_slots", {}).get(id(param))
+        parameter_swap_eligible = parameter_slot is not None and parameter_slot.swap_eligible
         for key in state_keys:
             if key in state or (id(param), key) in self._slots:
                 continue
             if (
                     key in configured_keys
                     and not self.runtime.packed_enabled
-                    and self.runtime.is_swappable_tensor(param, self.config.min_numel)
+                    and (parameter_swap_eligible or self.runtime.is_swappable_tensor(param, self.config.min_numel))
             ):
                 cpu_tensor = self.runtime.make_zero_cpu_tensor_like(param)
                 device_tensor = torch.empty_like(param, memory_format=torch.preserve_format)
@@ -325,8 +330,14 @@ class AdamSwapAdapter(StateSwapAdapter):
                 self._slots[(id(param), key)] = slot
                 self.runtime.release_device_storage(slot)
                 continue
-            if key in configured_keys and self.runtime.is_packable_template(param, self.config.min_numel):
-                self._slots[(id(param), key)] = self._make_slot(key, None, template=param)
+            if key in configured_keys and (
+                    parameter_swap_eligible or self.runtime.is_packable_template(param, self.config.min_numel)
+            ):
+                slot = self._make_slot(key, None, template=param)
+                if parameter_swap_eligible:
+                    slot.swappable = True
+                    slot.packed = self.runtime.packed_enabled
+                self._slots[(id(param), key)] = slot
                 continue
             state[key] = torch.zeros_like(param, memory_format=torch.preserve_format)
 
@@ -423,12 +434,18 @@ def build_adam_swap_adapter(optimizer: Any, config: Any, runtime: Any) -> AdamSw
     )
 
 
-def swap_adam(optimizer: Any, config: Any) -> Any:
+def swap_adam(
+        optimizer: Any,
+        config: Any,
+        *,
+        parameter_bindings: Optional[Sequence[ParameterSwapBinding]] = None,
+) -> Any:
     """Wrap an Adam/AdamW optimizer with optimizer-state swap.
 
     Args:
         optimizer: Supported Adam/AdamW optimizer instance.
         config: Resolved ``SwapOptimizerConfig``.
+        parameter_bindings: Optional explicit main-to-model bindings for this leaf.
 
     Returns:
         The shared core swap-optimizer wrapper.
@@ -437,4 +454,5 @@ def swap_adam(optimizer: Any, config: Any) -> Any:
         optimizer,
         config,
         adapter_factory=build_adam_swap_adapter,
+        parameter_bindings=parameter_bindings,
     )
