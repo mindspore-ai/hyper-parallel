@@ -1,7 +1,7 @@
 # MiniCPM-o 4.5
 
 本目录是 HyperParallel 对 [`openbmb/MiniCPM-o-4_5`](https://huggingface.co/openbmb/MiniCPM-o-4_5)
-的训练接入，参照 LlamaFactory 的 `minicpm_o` 训练模板与 `MiniCPMVPlugin` 多模态处理流程迁移。
+的训练接入，
 训练入口使用 HP 注册的本地 `MiniCPMO`（`model_type=minicpmo`，`architectures=["MiniCPMO"]`），
 复用模型自带的 Qwen3 文本解码器、SigLIP 视觉编码器、感知机 Resampler、Whisper 音频编码器与
 TTS 分支。
@@ -25,13 +25,14 @@ hyper_parallel/models/minicpm_o_4_5/
 │   ├── chat_transform.py                # MiniCPM ChatML 模板展开与多模态编码
 │   ├── transform_fn.py                  # OmniDataTransform 适配与相对路径解析
 │   ├── collate_fn.py                    # 逐样本媒体列表 + 音频特征对齐
-│   ├── duplex_transform.py              # EmiliaDuplex 全双工 80ms -> 100ms 时间线转换
+│   ├── duplex_json_transform.py         # EmiliaDuplex 全双工时间线转换
 │   ├── duplex_collate_fn.py             # 全双工输入/标签/yield 对齐
 │   └── duplex_dataset.py                # parquet 行组懒加载数据集
+|   └── prepare_emilia_duplex_stream_minicpmo_data.py # EmiliaDuplex数据集离线转换处理脚本
 └── recipes/
     ├── train.yaml                       # 单机 8 卡 FSDP SFT 配置
     ├── run.sh                           # 单机启动脚本
-    ├── train_duplex.yaml                # EmiliaDuplex 全双工音频训练配置
+    ├── train_duplex_interleaved.yaml    # EmiliaDuplex 全双工音频训练配置
     └── run_duplex.sh                    # 全双工训练启动脚本
 ```
 
@@ -90,7 +91,7 @@ Qwen3 文本解码器沿用通用 planner 命名规则；多模态外围子树�
 字段原样交给 `MiniCPMO.forward`；`BaseTrainer.preforward` 对嵌套 list/tuple 的设备搬运保证
 逐样本的视觉 slice 列表也会移动到训练设备。
 
-## 单机训练
+## 一般多模态训练
 
 准备本地 HF checkpoint（包含上游 remote-code 文件、processor 和全部权重）以及包含
 `messages`、可选 `images`/`audios`/`videos` 的 JSON/JSONL SFT 数据。将
@@ -108,73 +109,23 @@ bash hyper_parallel/models/minicpm_o_4_5/recipes/run.sh
 
 ## 全双工音频训练（EmiliaDuplex）
 
-`data/duplex_transform.py` 面向 `EmiliaDuplex/data/qa/p000/training-*.parquet` 的数据结构：
-
-- 每行 `audio` 是 16 kHz 双声道 FLAC，左声道为用户音频、右声道为助手音频；训练输入取左声道
-  （`audio_channel: 0`）。解码 FLAC 需要可选依赖 `soundfile`（`pip install soundfile`）。
-- `turns[].assistant_text` 与 `reply_decision_frame` / `assistant_start_sample` /
-  `assistant_end_sample` 给出助手回合的文本和 80 ms 时间轴；`timeline_slots` 的原始
-  `token_id` 属于 AmphionLive tokenizer，本实现不会直接喂给 MiniCPM-o，而是用 MiniCPM-o
-  tokenizer 重新编码 prompt 与助手文本。
-- MiniCPM-o 的 Whisper + projector 输出 10 Hz（每 100 ms 一个）音频 token。助手 token 按其
-  时间戳映射到音频 token step；80 ms 的 `yield_labels` 重采样到 100 ms 网格（窗口内任一帧为
-  `1` 则目标为 `1`，全部为 `-1` 时 mask 掉），无法覆盖的尾帧保持 masked。
-- 每个样本被序列化为 `prompt + (audio_token, output_tokens) *`；文本 token 用标准因果
-  next-token CE（支持逐 token `duplex_frame_weights` 加权），每个音频 token 位置的 LLM
-  hidden state 用现有词表的 `<|listen|>` / `<|speak|>` 两行 logits 之差作为 yield 决策
-  logit，与重采样后的 yield 标签做带 `duplex_yield_pos_weight` 的 BCE。
-- 默认按 `duplex_chunk_size: 128` 分块执行流式 forward，跨块携带
-  `_ChunkSnapshotCache` 中的 KV cache，并按 `duplex_bptt: 4` 窗口做 truncated BPTT
-  （窗口边界 detach cache 与上一步 hidden，同时保留 cache 历史值）；文本损失按
-  window mean 与 token 数加权聚合。`duplex_streaming: false` 可回退整序列单次 forward
-  便于对比。`duplex_yield_loss_weight: 0.1` 控制 yield 损失权重，这些值通过
-  `config_overrides` 进入模型配置。
-
-启动：
-
-```bash
-bash hyper_parallel/models/minicpm_o_4_5/recipes/run_duplex.sh
-```
-
-将 `recipes/train_duplex.yaml` 中的 checkpoint、processor 和 `data_path` 占位符替换为本地
-路径。该配方复用单机 FSDP2（TP=CP=EP=PP=1），并按 duplex_stream 对齐使用 FP32 初始化、
-关闭参数 offload、开启 `comm_fusion`、weight decay 0.01、warmup 1；`max_steps: 16` 为短流程
-bring-up。
-`duplex_dataset.py` 仅索引对齐样本（`timing_status=training_aligned`、非零
-`sampling_weight`），按 parquet 行组懒加载，不会一次性把整份 FLAC 音频载入内存。
-当前 p000 数据的监督族为 assistant 文本 CE 与 yield 决策 BCE（逐 token 支持
-`duplex_frame_weights`）；p000 的 `timeline_slots` 不含 audio-code 目标，因此未启用
-audio-code 监督族。
-
-## 验证说明
-
-已通过 CPU 上的小配置单元测试：
-
-- spec 在 `minicpmo` / `MiniCPMO` 身份下均可解析，provider 契约成立；
-- 本地 `MiniCPMO` 模型的扁平批次前向/反向、视觉/音频/文本梯度路径可用；
-- `HyperAutoModelForMultimodalLM.from_config` 能构建注册的本地模型并重建派生 buffer；
-- 数据 transform 的 assistant-only label 掩码与 padding、collator 的逐样本列表和变长音频对齐。
-- 全双工 transform / collator 的 80ms→100ms 时间线、yield 重采样和 padding；
-- 全双工流式 chunk（含 KV cache/BPTT detach）前向/反向，以及与整序列 forward 的损失
-  等价性；
-- 全双工前向/反向能同时训练 LLM、音频编码器以及 `<|listen|>`/`<|speak|>` yield 控制行。
-
-未在真实 9B checkpoint 与 8 卡 Ascend NPU 上运行精度/性能对比；完整模型数值验收与
-checkpoint 恢复验收需按 `docs/guide/trainer/model_integration_validation.zh.md` 另行执行。
-
-## 全双工音频训练数据准备
+把EmiliaDuplex数据集预处理成schema json+audio训练文件格式:
 ```
  python \
-    hyper_parallel/models/minicpm_o_4_5/recipes/prepare_emilia_duplex_stream_minicpmo_data.py \
-    --source /disk0/z30015122/dataset/EmiliaDuplex_qa/data/qa \
-    --tokenizer-model-path /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5 \
-    --output-json /disk0/z30015122/dataset/data_duplex_stream/data_minicpmo_v2.json \
+    hyper_parallel/models/minicpm_o_4_5/data/prepare_emilia_duplex_stream_minicpmo_data.py \
+    --source /disk0/dataset/EmiliaDuplex_qa/data/qa \
+    --tokenizer-model-path /disk2/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5 \
+    --output-json /disk0/dataset/EmiliaDuplex_qa_duplex_stream/data_minicpmo.json \
     --augment-mid-turn-speak \
     --reuse-audio
 ```
-  --source（默认 /disk0/.../EmiliaDuplex_qa/data/qa）和 --tokenizer-model-path（默认 MiniCPM-o-4_5 checkpoint）走默认值。
+  --source 下载的EmiliaDuplex数据集qa子集路径；下载地址：https://hf-mirror.com/datasets/AmphionLive/EmiliaDuplex/tree/main/data/qa
 
-  prep 脚本逐步做的事
+  --tokenizer-model-path 下载的MiniCPM-o-4_5 checkpoint路径。
+
+  --output-json 为转换后的数据集schema json路径，会在同级目录下生成audio文件
+
+  prepare 脚本逐步做的事情
 
   1. 过滤：只留 timing_status == "training_aligned" 且 alignment_issue is None 的行 → 1054/1054 全过。
 
@@ -207,3 +158,23 @@ checkpoint 恢复验收需按 `docs/guide/trainer/model_integration_validation.z
       ...
     ]
   }
+
+
+启动：
+
+```bash
+bash hyper_parallel/models/minicpm_o_4_5/recipes/run_duplex.sh
+```
+
+将 `recipes/train_duplex_interleaved.yaml` 中的 checkpoint、processor 和 `data_path` 占位符替换为本地
+路径。该配方复用单机 FSDP2（TP=CP=EP=PP=1），并按 duplex_stream 对齐使用 FP32 初始化、
+关闭参数 offload、开启 `comm_fusion`、weight decay 0.01、warmup 1；`max_steps: 16` 为短流程
+bring-up。
+`duplex_dataset.py` 仅索引对齐样本（`timing_status=training_aligned`、非零
+`sampling_weight`），按 parquet 行组懒加载，不会一次性把整份 FLAC 音频载入内存。
+当前 p000 数据的监督族为 assistant 文本 CE 与 yield 决策 BCE（逐 token 支持
+`duplex_frame_weights`）；p000 的 `timeline_slots` 不含 audio-code 目标，因此未启用
+audio-code 监督族。
+
+## 验证说明
+

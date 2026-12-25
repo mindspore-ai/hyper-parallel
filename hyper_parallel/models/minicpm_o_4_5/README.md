@@ -26,7 +26,7 @@ hyper_parallel/models/minicpm_o_4_5/
 └── recipes/
     ├── train.yaml                       # single-node, 8-device FSDP SFT recipe
     ├── run.sh
-    ├── train_duplex.yaml                # EmiliaDuplex full-duplex audio recipe
+    ├── train_duplex_interleaved.yaml    # EmiliaDuplex full-duplex audio recipe
     └── run_duplex.sh
 ```
 

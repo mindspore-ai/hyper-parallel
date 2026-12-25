@@ -6,7 +6,7 @@
 
 model:
   _target_: hyper_parallel.models._transformers.HyperAutoModelForMultimodalLM.from_pretrained
-  pretrained_model_name_or_path: /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
+  pretrained_model_name_or_path: /disk2/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
   torch_dtype: bfloat16
   attn_implementation: sdpa_gqa
   local_files_only: true
@@ -78,14 +78,14 @@ compile:
 dataset:
   training_mode: sft
   _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
-  data_path: /disk0/z30015122/dataset/data_duplex_stream/data_minicpmo_v2.json
+  data_path: /disk0/dataset/EmiliaDuplex_qa_duplex_stream/data_minicpmo.json
   data_config:
     max_seq_len: 2048
     filter_trainable: false
     shuffle: false
   model_assets:
     _target_: hyper_parallel.data.omni.build_auto_processor
-    pretrained_model_name_or_path: /disk2/z30015122/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
+    pretrained_model_name_or_path: /disk2/MiniCPM-o-4_5/models/OpenBMB/MiniCPM-o-4_5
     local_files_only: true
   data_transform:
     _target_: hyper_parallel.models.minicpm_o_4_5.data.duplex_json_transform.build_minicpm_o_duplex_json_transform
@@ -115,10 +115,10 @@ lr_scheduler:
     min_lr: 0.0
 
 memory:
-  enable: true
+  enable: false
   start_step: 1
   end_step: 3
-  save_path: /disk0/z30015122/output/minicpm_duplex/memory_snapshot
+  save_path: /disk0/output/minicpm_duplex/memory_snapshot
   dump_ranks: [5]
   stacks: python
   mem_info: true
