@@ -32,7 +32,7 @@ def main() -> None:
         # The real branch below starts the codegen sidecar, so the dry run does too.
         run_dry_run(config, trainer="vlm", start_codegen_sidecar=True)
         return
-    # Imported after the dry-run branch so the real trainer loads only for real runs.
+    # Imported after the dry-run branch: level 1 loads the trainer inside dry_run_patches().
     from hyper_parallel.trainer.vlm_trainer import VLMTrainer  # pylint: disable=C0415
 
     start_codegen_sidecar(config._yaml_path, sys.argv[2:])  # pylint: disable=protected-access

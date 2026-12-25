@@ -277,12 +277,13 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
             self._config(pp_size=2)
         self.assertIn("pp_size == 1", str(ctx.exception))
 
-    def test_encoder_parallelism_is_refused(self):
-        # The encoder batch transport exchanges batches through peers a single
-        # fake process cannot supply.
-        with self.assertRaises(ValueError) as ctx:
-            self._config(encoder_parallel=True)
-        self.assertIn("encoder_parallel.enabled", str(ctx.exception))
+    def test_encoder_parallelism_is_accepted_at_level_one(self):
+        # Level-1 encoder patches fill peer all-gather slots with zeros, pack
+        # each rank's own patches, and take the largest local bucket as the
+        # projector call count; the recipe is no longer refused at parse time.
+        config = self._config(encoder_parallel=True)
+        self.assertTrue(config.accelerator.encoder_parallel.enabled)
+        self.assertEqual(config.training.backend, "fake")
 
     def test_level_zero_keeps_its_original_config_validation(self):
         """Level 0 accepts settings that level 1 refuses at config time."""

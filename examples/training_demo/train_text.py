@@ -30,7 +30,7 @@ def main() -> None:
         # run leaves it off too.
         run_dry_run(config)
         return
-    # Imported after the dry-run branch so the real trainer loads only for real runs.
+    # Imported after the dry-run branch: level 1 loads the trainer inside dry_run_patches().
     from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
 
     trainer = TextTrainer(config)

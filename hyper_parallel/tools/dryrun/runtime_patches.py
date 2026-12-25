@@ -181,6 +181,66 @@ def _dry_run_auto_deduce_replica_count(self) -> None:
     del self
 
 
+def _dry_run_variable_all_gather(input_tensor, output_splits, group):
+    """Fill this rank's shard slot locally and zero the peer slots.
+
+    The output keeps the real total row count (``sum(output_splits)``), so
+    downstream shapes and the ``ceil(sequence_length / encoder_cp_size)``
+    padding stay identical. Only this rank's rows are real; peer rows are
+    zeros because no peer wrote them, so values are not a real run's.
+    """
+    import torch  # pylint: disable=C0415
+    import torch.distributed as dist  # pylint: disable=C0415
+
+    if input_tensor.ndim == 0:
+        raise ValueError("variable all-gather input must have at least one dimension")
+    splits = tuple(output_splits)
+    if not splits:
+        raise ValueError("output_splits must contain at least one group rank")
+    if any(not isinstance(rows, int) or isinstance(rows, bool) or rows < 0 for rows in splits):
+        raise ValueError(f"output_splits must contain non-negative integers, got {splits!r}")
+    group_rank = int(dist.get_rank(group=group))
+    if group_rank < 0 or group_rank >= len(splits):
+        raise ValueError(f"group rank must be in [0, {len(splits)}), got {group_rank}")
+    if input_tensor.shape[0] != splits[group_rank]:
+        raise ValueError(
+            "variable all-gather local rows must match output_splits at the group rank, "
+            f"got local_rows={input_tensor.shape[0]}, group_rank={group_rank}, "
+            f"output_splits={splits!r}"
+        )
+    feature_shape = tuple(input_tensor.shape[1:])
+    parts = [
+        input_tensor if rank == group_rank else input_tensor.new_zeros((rows, *feature_shape))
+        for rank, rows in enumerate(splits)
+    ]
+    return torch.cat(parts, dim=0)
+
+
+def _dry_run_transport_patches(self, batch, plan, dtype, broadcaster):
+    """Pack only this rank's patch segments from its own batch.
+
+    Every dry-run rank already read the complete batch, so the TP broadcast
+    loop is unnecessary: the returned tensor has the same shape and dtype as
+    the real ``local`` buffer, filled with this rank's real CPU patches.
+    """
+    del dtype
+    if batch is None:
+        raise ValueError(
+            "dry-run encoder transport requires a local batch on every rank; "
+            "the data pipeline must read the batch on this rank"
+        )
+    return self.runtime.bridge.pack_payload(
+        batch, plan.local_segments, device=broadcaster.device)
+
+
+def _dry_run_projector_call_count(self, buckets, device):
+    """Use the largest local bucket as the projector slot count."""
+    del device
+    if self.config.projector_mode != "leader":
+        return 1
+    return max(1, max((len(bucket) for bucket in buckets), default=0))
+
+
 class _Patcher:
     """Record and restore attribute replacements, including imported aliases."""
 
@@ -261,9 +321,14 @@ def _install(patcher: _Patcher) -> None:
     # Imported lazily so importing this module stays torch-free.
     from hyper_parallel.core.distributed_checkpoint import utils as dcp_utils  # pylint: disable=C0415
     from hyper_parallel.core.optimizer import optimizer  # pylint: disable=C0415
+    from hyper_parallel.core.utils import communication  # pylint: disable=C0415
     from hyper_parallel.data.offline import build_dataset  # pylint: disable=C0415
     from hyper_parallel.data.parallel import dataloader_parallel  # pylint: disable=C0415
     from hyper_parallel.data.tools import io  # pylint: disable=C0415
+    from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime  # pylint: disable=C0415
+    from hyper_parallel.distributed.encoder_parallel.transport import (  # pylint: disable=C0415
+        EncoderParallelBatchTransport,
+    )
     from hyper_parallel.distributed.expert_parallel import collectives, ep_context, experts  # pylint: disable=C0415
 
     patcher.patch(
@@ -286,6 +351,16 @@ def _install(patcher: _Patcher) -> None:
     patcher.patch(collectives, "ep_all_to_all_async", _make_dry_run_all_to_all(), aliases=True)
     patcher.patch(ep_context.EPContext, "_local_expert_ids", _dry_run_ep_local_expert_ids)
     patcher.patch(experts, "_local_expert_indices", _dry_run_local_expert_indices, aliases=True)
+    patcher.patch(
+        communication,
+        "differentiable_variable_all_gather",
+        _dry_run_variable_all_gather,
+        aliases=True,
+    )
+    patcher.patch(
+        EncoderParallelBatchTransport, "_transport_patches", _dry_run_transport_patches)
+    patcher.patch(
+        EncoderParallelRuntime, "_projector_call_count", _dry_run_projector_call_count)
 
 
 @contextmanager

@@ -78,15 +78,19 @@ The trainer is declared by the entry point: `run_dry_run(config,
 trainer="text")` (the default) runs `TextTrainer`, and `run_dry_run(config,
 trainer="vlm")` runs `VLMTrainer`. Level 1 supports both; level 0 only
 supports `trainer="text"` and rejects the rest. For VLM, level 1 supports
-`pp_size == 1` and `encoder_parallel.enabled=false` recipes; the remaining
-refusals (`checkpoint.is_async`, `dataloader.load_balance`,
-`checkpoint.restore_from`) are shared with text.
+`pp_size == 1` recipes; `encoder_parallel.enabled=true` is supported too,
+because the level-1 encoder patches fill peer all-gather slots with zeros,
+pack each rank's own patches locally and use the largest local bucket as the
+projector call count. Encoder shapes and memory match one rank; encoder values
+are not a real run's. The remaining refusals (`checkpoint.is_async`,
+`dataloader.load_balance`, `checkpoint.restore_from`) are shared with text.
 
 Level 1 keeps the real loop: only the steps whose value needs peers are
 patched inside `run_dry_run`
 (`hyper_parallel.tools.dryrun.runtime_patches.dry_run_patches`) and restored
 afterwards, namely collectives the fake backend leaves unwritten, the index
-cache download owned by a rank-0 peer, and expert-ID mapping. Collection
+cache download owned by a rank-0 peer, and expert-ID mapping, plus the
+encoder variable all-gather, batch transport and projector call count.
 behavior the fake backend already answers (gather duplicates, no-op barriers
 and broadcasts) is left untouched. For level 1, `checkpoint.is_async`,
 `dataloader.load_balance` and `checkpoint.restore_from` need peers and are
