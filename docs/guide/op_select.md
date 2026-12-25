@@ -38,7 +38,7 @@ PyTorch device types are `npu`, `cuda`, and `cpu`. OpSelect resolves against the
 
 ### Confirm the selected backend
 
-After the first global training step completes, the Trainer uses `ops.used_backends()` to collect the `(Op, Variant, Backend)` triples selected across ranks since the current configuration was set. Global rank 0 deduplicates, sorts, and prints them to `stderr` regardless of the logging level. If a variant uses multiple backends during the step, each appears on its own row. [First-step reporting](../../hyper_parallel/trainer/base.py)
+After the first global training step completes, the Trainer uses `ops.used_backends()` to collect the `(Op, Variant, Backend)` triples selected across ranks since the current configuration was set. Global rank 0 deduplicates, sorts, and logs them at `INFO` through the Trainer logger. The table follows the configured log level and output handlers. If a variant uses multiple backends during the step, each appears on its own row. [First-step reporting](../../hyper_parallel/trainer/base.py)
 
 ```text
 Fused operator backends used in training step 1

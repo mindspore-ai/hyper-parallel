@@ -12,14 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Report host metrics directly to the selected SDKs on one configured rank."""
+"""Write rank-local diagnostics and forward selected metrics to SDKs."""
 
 import importlib
+import json
 import logging
+import math
+import os
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def _finite_values(value: Any) -> Any:
+    """Replace non-finite numbers with null when strict JSON encoding fails."""
+    if isinstance(value, dict):
+        return {key: _finite_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_values(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 class OutputWriter:
@@ -34,12 +48,53 @@ class OutputWriter:
         self.directory = Path(config.output_dir) / run_id
         self.failed_sinks = set()
         self.closed = False
+        self.jsonl = None
+        self.detail_sources = {}
+        if "jsonl" in config.report_to:
+            attempt = int(os.getenv("TORCHELASTIC_RESTART_COUNT", "0"))
+            path = self.directory / f"attempt_{attempt}" / f"rank_{rank}.jsonl"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.jsonl = path.open("a", encoding="utf-8")
+                logger.info("Training diagnostics enabled | Path: %s", path)
+            except OSError as exc:
+                self._sink_failure("jsonl", exc)
         self.wandb, self.run, self.tensorboard = None, None, None
         if rank == self.report_rank and set(config.report_to) & {"wandb", "tensorboard"}:
             self.wandb, self.run, self.tensorboard = self._open_sinks()
 
+    def _compact_details(self, record: dict) -> None:
+        """Reference unchanged metadata within this rank and attempt only."""
+        for domain, key in (("performance", "flops_blocks"), ("optimizer", "ns_norm_matrix_owners")):
+            fields = record.get(domain, {})
+            if key not in fields:
+                continue
+            source, previous = self.detail_sources.get(key, (None, None))
+            if previous == fields[key]:
+                record[domain] = fields.copy()
+                del record[domain][key]
+                record[domain][key + "_step"] = source
+            else:
+                self.detail_sources[key] = (record["step"], fields[key])
+
+    def write_step(self, step: int, epoch: int, diagnostics: dict) -> None:
+        """Append one buffered JSON record per sampled step on every rank."""
+        if self.closed or self.jsonl is None or "jsonl" in self.failed_sinks:
+            return
+        record = {"step": step, "epoch": epoch, "rank": self.rank, **diagnostics}
+        self._compact_details(record)
+        try:
+            try:
+                line = json.dumps(record, allow_nan=False, ensure_ascii=False)
+            except ValueError:
+                logger.warning("Non-finite diagnostic values replaced with null | Step %s | Rank %s", step, self.rank)
+                line = json.dumps(_finite_values(record), allow_nan=False, ensure_ascii=False)
+            self.jsonl.write(line + "\n")
+        except (OSError, ValueError, TypeError) as exc:
+            self._sink_failure("jsonl", exc)
+
     def emit(self, event: dict) -> None:
-        """Deliver an already-decoded host record; no local metric files are created."""
+        """Deliver a host record to the selected SDKs."""
         if self.closed or self.rank != self.report_rank:
             return
         record = {"run_id": self.run_id, "rank": self.rank, **event}
@@ -137,7 +192,7 @@ class OutputWriter:
         if self.closed:
             return
         self.closed = True
-        for name, sink in (("wandb", self.run), ("tensorboard", self.tensorboard)):
+        for name, sink in (("wandb", self.run), ("tensorboard", self.tensorboard), ("jsonl", self.jsonl)):
             if sink is not None:
                 try:
                     if name == "wandb":

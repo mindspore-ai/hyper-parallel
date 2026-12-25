@@ -24,6 +24,7 @@ __all__ = [
 import gc
 import logging
 import os
+import time
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -354,10 +355,12 @@ class DistributedCheckpointer(CheckpointerBase):
     """
 
     def __init__(self, extra_state_per_rank: bool = True, *, use_gloo: bool = False,
-                 enable_consistency_check: bool = False, partial_load_mode: str = "none") -> None:
+                 enable_consistency_check: bool = False, partial_load_mode: str = "none",
+                 log_save_progress: bool = True) -> None:
         """Select the extra-state layout and asynchronous coordination mode.
 
         Args:
+            log_save_progress: Report synchronous completion when no outer callback owns progress.
             extra_state_per_rank: Save extra state in a separate file per rank.
             use_gloo: Use Gloo for asynchronous cross-rank coordination. False
                 exchanges plans and write results through shared checkpoint storage.
@@ -368,6 +371,7 @@ class DistributedCheckpointer(CheckpointerBase):
                 "none" requires complete requested state by default.
         """
         _validate_partial_load_mode(partial_load_mode)
+        self.log_save_progress = log_save_progress
         self.partial_load_mode = partial_load_mode
         self.extra_state_per_rank = extra_state_per_rank
         self.use_gloo = use_gloo
@@ -515,9 +519,9 @@ class DistributedCheckpointer(CheckpointerBase):
 
         rank = _get_rank()
         try:
-            logger.info("[rank %s] waiting for async DCP save to finish...", rank)
+            logger.debug("[rank %s] waiting for async DCP save to finish...", rank)
             self._async_save_response.persist_completion.result()
-            logger.info("[rank %s] async DCP save has been finished...", rank)
+            logger.debug("[rank %s] async DCP save has been finished...", rank)
         except Exception:  # pylint: disable=broad-except
             logger.exception("[rank %s] async DCP save failed", rank)
             raise
@@ -555,7 +559,7 @@ class DistributedCheckpointer(CheckpointerBase):
         self._async_save_response = None
         response.persist_completion.result()
 
-    def _publish_latest(self, save_dir: str, step: int) -> None:
+    def _publish_latest(self, save_dir: str, step: int, started: Optional[float] = None) -> None:
         """Point the latest-checkpoint file at a checkpoint that is fully on disk.
 
         Deliberately collective-free: the async path calls this from its persist
@@ -569,11 +573,11 @@ class DistributedCheckpointer(CheckpointerBase):
         if _get_rank() == 0:
             self._write_latest_pointer(os.path.dirname(save_dir), step)
 
-        logger.info(
-            "Distributed checkpoint saved successfully: global_step=%s, dir=%s",
-            step,
-            save_dir,
-        )
+        if started is not None:
+            logger.info("Async DCP checkpoint persisted | Step %s | %.2f ms | Path: %s",
+                        step, (time.perf_counter() - started) * 1000, save_dir)
+        elif self.log_save_progress:
+            logger.info("Distributed checkpoint saved successfully: global_step=%s, dir=%s", step, save_dir)
 
     def _finalize_checkpoint(self, save_dir: str, step: int) -> None:
         """Publish a synchronously written checkpoint as the newest one.
@@ -632,13 +636,14 @@ class DistributedCheckpointer(CheckpointerBase):
                 payload,
                 checkpoint_id=path,
                 use_gloo=self.use_gloo,
-                callback=partial(self._publish_latest, path, global_step),
+                callback=partial(self._publish_latest, path, global_step, time.perf_counter()),
                 enable_consistency_check=self.enable_consistency_check,
             )
-            logger.info("Async DCP save dispatched: %s", path)
+            if self.log_save_progress:
+                logger.info("Async DCP save dispatched: %s", path)
         else:
             dcp_save(payload, checkpoint_id=path, enable_consistency_check=self.enable_consistency_check)
-            logger.info("Sync DCP save completed: %s", path)
+            logger.debug("Sync DCP save completed: %s", path)
 
         _empty_cache()
 

@@ -23,6 +23,7 @@ resolution lives in ``rule_resolver.py``; parameter sharding lives in
 
 import importlib.metadata
 import logging
+from functools import partial
 
 import numpy as np
 
@@ -198,33 +199,30 @@ def _preflight_compute_injection(plan, mesh, model=None):
     _validate_ep_compute_injections(plan, model)
 
 
-def _log_injection_choice(module_fqn, spec):
-    """Observability enhancement: the resolution chosen for an injection
-    boundary is immediately visible (one INFO line per boundary), closing
-    the "declare → see the consequence" feedback loop. Must be called after
-    _require_region_dispatch (the injection + region_dispatch combination is
-    already validated as legal at this point)."""
-    rd = getattr(spec, "region_dispatch", None)
-    has_fn = getattr(spec, "local_compute_fn", None) is not None
-    has_wrap = getattr(spec, "inner_wrapper", None) is not None
-    if not (has_fn or has_wrap or rd is not None):
-        return   # ordinary boundary: no injection, axiomatic default dispatch-through — do not spam the log
-    candidates = (("local_compute_fn", has_fn), ("inner_wrapper", has_wrap))
-    enabled = []
-    for name, is_enabled in candidates:
-        if is_enabled:
-            enabled.append(name)
-    what = "+".join(enabled) or "the module's own forward (no fn injected, region_dispatch=False declared)"
-    if rd is True:
-        effect = ("validate dispatch-through true validation enabled "
-                  "(in-region strategy propagation + true out_src "
-                  "validation)")
-    else:  # False (None + injection was already intercepted by _require_region_dispatch)
-        effect = ("black-box hosting (local execution inside the region, "
-                  "propagation checks skipped, declarative rewrap)")
-    logger.info(
-        "boundary %s: injection[%s], region_dispatch=%s → %s",
-        module_fqn, what, rd, effect)
+def _implementation_name(implementation):
+    """Resolve both configured factories and direct callables without memory addresses."""
+    target = getattr(implementation, "_target_", implementation)
+    if isinstance(target, str):
+        return target
+    if isinstance(target, partial):
+        target = target.func
+    return getattr(target, "__qualname__", type(target).__qualname__).rsplit(".<locals>.", 1)[-1]
+
+
+def _record_transformations(changes, module_fqn, module, spec, compute_fn, owned):
+    """Group successful operations by implementation and execution mode."""
+    dispatch = getattr(spec, "region_dispatch", None)
+    original = f"{type(module).__qualname__}.forward"
+    if not owned and spec.inner_wrapper is not None:
+        target = original if spec.inner_target == "self" else f"{type(module).__name__}.{spec.inner_target}.forward"
+        action = f"Wrapped {target} with {_implementation_name(spec.inner_wrapper)}"
+        changes.setdefault((action, dispatch), []).append(module_fqn)
+    if not owned and spec.local_compute_fn is not None:
+        action = (f"Replaced {original} with {_implementation_name(compute_fn)} "
+                  f"via {_implementation_name(spec.local_compute_fn)}")
+        changes.setdefault((action, dispatch), []).append(module_fqn)
+    elif dispatch is False and compute_fn is not None:
+        changes.setdefault((f"Using original {original} on local tensors", dispatch), []).append(module_fqn)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -381,6 +379,7 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
         if validate_mode
         else create_tp_collective_lowerer(mesh, mesh_dim_names)
     )
+    changes = {}
     for module_fqn, spec in sorted(
             plan.modules.items(), key=_boundary_post_order_key):
         if not spec.is_boundary:
@@ -403,10 +402,6 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
         # Injection discipline: a declared injection requires an explicit
         # region_dispatch; declaring True without any injection is redundant
         _require_region_dispatch(spec, source=f"boundary {module_fqn!r}")
-        # Observability: the injection choice is immediately visible (the
-        # "declare → consequence" feedback loop)
-        _log_injection_choice(module_fqn, spec)
-
         # Step 0.5 (D-22): rowwise bias defer — install the bias-free region
         # forward BEFORE inner-wrap/forward wrapping, in BOTH modes (the
         # in-region computation stays instruction-for-instruction identical).
@@ -462,7 +457,7 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
             if nested:
                 # E5 (accuracy_fix_plan.md §3): make the nested-boundary call
                 # contract visible at apply time
-                logger.info(
+                logger.debug(
                     "local-region boundary %s: nested boundaries "
                     "(communication_owner: nested_boundary): %s — their "
                     "return values are already in the declared out_dst "
@@ -492,3 +487,8 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
                 spec,
                 keep_output_dtensor=_keep_loss_parallel_output(plan, spec),
             )
+        _record_transformations(changes, module_fqn, module, spec, compute_fn, owned)
+
+    for (action, dispatch), paths in changes.items():
+        logger.info("%s, count=%d, modules=[%s]", action, len(paths), ", ".join(paths))
+        logger.debug("%s, region_dispatch=%s", action, dispatch)

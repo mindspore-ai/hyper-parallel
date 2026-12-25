@@ -110,7 +110,7 @@ class MonitorConfig:
     datasets: DatasetMonitorConfig = field(default_factory=DatasetMonitorConfig)
 
     def __post_init__(self) -> None:
-        allowed = {"console", "tensorboard", "wandb"}
+        allowed = {"console", "jsonl", "tensorboard", "wandb"}
         if set(self.report_to) - allowed or len(self.report_to) != len(set(self.report_to)):
             raise ValueError("monitor.report_to must contain unique supported destinations")
         if self.report_rank is not None and (

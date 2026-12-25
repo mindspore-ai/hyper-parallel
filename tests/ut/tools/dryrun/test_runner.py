@@ -804,7 +804,7 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
 
         cfg = _config()
         cfg.accelerator.tp_size = 3
-        with self.assertRaisesRegex(ValueError, "not divisible by TP\\*CP\\*PP"):
+        with self.assertRaisesRegex(ValueError, "should be divisible by TP\\*CP\\*PP"):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
         cfg = _config()

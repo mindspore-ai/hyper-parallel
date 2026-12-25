@@ -38,7 +38,7 @@ Torch 设备类型使用 `npu`、`cuda` 和 `cpu`。解析时只使用公共函�
 
 ### 确认实际后端
 
-第 1 个全局训练步完成后，Trainer 通过 `ops.used_backends()` 汇总各 rank 当前配置生效后已用的 `(Op, Variant, Backend)`，由全局 rank 0 去重、排序并打印到 `stderr`。这张表独立于日志级别，同一变体本步使用了多个后端时会分行列出。[首步输出实现](../../hyper_parallel/trainer/base.py)
+第 1 个全局训练步完成后，Trainer 通过 `ops.used_backends()` 汇总各 rank 当前配置生效后已用的 `(Op, Variant, Backend)`，由全局 rank 0 去重、排序，并通过 Trainer 的 logger 以 `INFO` 级别记录。表格遵循日志级别和输出配置。同一变体本步使用了多个后端时会分行列出。[首步输出实现](../../hyper_parallel/trainer/base.py)
 
 ```text
 Fused operator backends used in training step 1

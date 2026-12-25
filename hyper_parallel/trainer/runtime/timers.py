@@ -21,6 +21,8 @@ import os
 import time
 from typing import Callable
 
+from hyper_parallel.core.dtensor import _utils
+
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +60,7 @@ class Timers:
         """Keep process-local timers gated by the monitor master switch."""
         self.enabled = enabled
         self.timers = {}
+        self.reused_groups = set()
         self.step = 0
         self.rank = int(os.environ.get("RANK", "0"))
 
@@ -68,11 +71,32 @@ class Timers:
         return self.timers[name]
 
     def _record(self, name: str, duration: float) -> None:
-        self._log(name, duration, self.step)
+        label = {
+            "distributed_init": "Distributed initialization",
+            "process_groups": "Parallel topology setup",
+            "data_build": "Data pipeline initialization",
+            "pretrained_weights_load": "Pretrained weights loading",
+        }.get(name, name.replace("_", " ").capitalize())
+        logger.info("timing: %s completed in %s (rank=%d step=%d)", label, _elapsed(duration), self.rank, self.step)
 
-    def _log(self, name: str, duration: float, step: int, outcome: str = "ok") -> None:
-        logger.info("timing: rank=%s step=%s phase=%s duration_seconds=%.6f outcome=%s",
-                    self.rank, step, name, duration, outcome)
+
+def _elapsed(seconds: float) -> str:
+    return f"{seconds:.3f}s" if seconds >= 1 else f"{seconds * 1000:.3f}ms"
+
+
+def _log_group(axis: str | None, ranks: list[int], duration: float, created: int | None) -> None:
+    """Distinguish a single new_group call from the entire mesh-axis split."""
+    label = (axis or "unnamed").upper()
+    if created is None:
+        logger.debug("Created %s group ranks=%s in %s", label, ranks, _elapsed(duration))
+    elif created:
+        logger.info("Created %s groups in %s (new=%d, local size=%d, ranks=%s)",
+                    label, _elapsed(duration), created, len(ranks), ranks)
+    else:
+        key = (label, tuple(ranks))
+        if key not in _TIMERS.reused_groups:
+            _TIMERS.reused_groups.add(key)
+            logger.info("Reused %s group (size=%d, ranks=%s)", label, len(ranks), ranks)
 
 
 _TIMERS = Timers()
@@ -85,8 +109,10 @@ def get_timers() -> Timers:
 
 def configure_timers(enabled: bool) -> Timers:
     """Reset timers at Trainer setup using monitor.enabled."""
+    _utils.group_timing_observer = _log_group if enabled else None
     _TIMERS.enabled = enabled
     _TIMERS.timers.clear()
+    _TIMERS.reused_groups.clear()
     _TIMERS.step = 0
     _TIMERS.rank = int(os.environ.get("RANK", "0"))
     return _TIMERS

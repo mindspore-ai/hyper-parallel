@@ -43,10 +43,12 @@ class TestExternalHFTargets(unittest.TestCase):
                     model.external = nn.Embedding(4, 2)
                     with torch.no_grad():
                         model.external.weight.fill_(7)
-                    report = HuggingFaceCheckpointer(loader=loader, weights_mapping=[]).load(
-                        directory, {"model": model}, external_target_fqns=frozenset({"external.weight"}),
-                        claimed_source_keys=frozenset({"external.weight", "manifest_only_key"}),
-                    )["load_report"]
+                    with self.assertLogs("hyper_parallel.components.checkpoint.huggingface_checkpointer") as logs:
+                        report = HuggingFaceCheckpointer(loader=loader, weights_mapping=[]).load(
+                            directory, {"model": model}, external_target_fqns=frozenset({"external.weight"}),
+                            claimed_source_keys=frozenset({"external.weight", "manifest_only_key"}),
+                        )["load_report"]
+                    self.assertEqual(logs.records[0].getMessage(), f"Loading pretrained weights from {directory}")
                     self.assertEqual(report.loaded_keys, ("weight",))
                     self.assertEqual(report.missing_keys, ())
                     self.assertEqual(report.unexpected_keys, ())

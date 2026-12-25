@@ -47,6 +47,7 @@ class TrainingConfig:
     eval_steps: int = 0
     eval_epochs: int = 0
     logging_steps: int = 1
+    log_dir: Optional[str] = None
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
 
     def __post_init__(self) -> None:

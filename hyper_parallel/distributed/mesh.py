@@ -70,13 +70,31 @@ def _vocab_replicate_size(stage_size: int, pp_size: int, vp_size: int, vdp_shard
     if vp_size == 1:
         return 1
     vdp_size, remainder = divmod(stage_size, vp_size)
-    if remainder or vdp_size % vdp_shard_size:
+    if remainder:
         raise ValueError(
-            f"Invalid vp_size={vp_size}, vdp_shard_size={vdp_shard_size} for "
-            f"N={stage_size}, VDP={vdp_size}, PP={pp_size}: require N % vp_size == 0 "
-            "and VDP % vdp_shard_size == 0"
+            f"stage size should be divisible by vp_size, but {stage_size} (PP={pp_size}) % {vp_size} != 0."
+        )
+    if vdp_size % vdp_shard_size:
+        raise ValueError(
+            f"VDP size should be divisible by vdp_shard_size, but {vdp_size} "
+            f"(stage size={stage_size}, VP={vp_size}, PP={pp_size}) % {vdp_shard_size} != 0."
         )
     return vdp_size // vdp_shard_size
+
+
+def _expert_data_parallel_size(domain_size: int, ep_size: int, edp_shard_size: int) -> int:
+    """Validate the expert layout for both planning and mesh construction."""
+    if domain_size % ep_size:
+        raise ValueError(
+            f"expert domain size should be divisible by ep_size, but {domain_size} % {ep_size} != 0."
+        )
+    edp_size = domain_size // ep_size
+    if edp_size % edp_shard_size:
+        raise ValueError(
+            f"expert data-parallel size should be divisible by edp_shard_size, but {edp_size} "
+            f"(expert domain size={domain_size}, EP={ep_size}) % {edp_shard_size} != 0."
+        )
+    return edp_size
 
 
 @dataclass(frozen=True)
@@ -155,29 +173,18 @@ def resolve_parallel_layout(
     non_dp_size = spec.tp_size * spec.cp_size * spec.pp_size
     if world_size % non_dp_size != 0:
         raise ValueError(
-            f"world_size {world_size} is not divisible by TP*CP*PP (non-DP size) "
-            f"{non_dp_size}"
+            f"world_size should be divisible by TP*CP*PP, but {world_size} % {non_dp_size} "
+            f"(TP={spec.tp_size}, CP={spec.cp_size}, PP={spec.pp_size}) != 0."
         )
     dp_size = world_size // non_dp_size
     fsdp_data_parallel_size = dp_size * spec.cp_size
     if fsdp_data_parallel_size % spec.dp_shard_size != 0:
         raise ValueError(
-            "DP+CP size "
-            f"{fsdp_data_parallel_size} is not divisible by dp_shard_size "
-            f"{spec.dp_shard_size}"
+            f"DP*CP size should be divisible by dp_shard_size, but {fsdp_data_parallel_size} "
+            f"(DP={dp_size}, CP={spec.cp_size}) % {spec.dp_shard_size} != 0."
         )
     dense_world_size = dp_size * spec.cp_size * spec.tp_size
-    if dense_world_size % spec.ep_size != 0:
-        raise ValueError(
-            f"expert domain size ({dense_world_size}) must be divisible by "
-            f"ep_size ({spec.ep_size})"
-        )
-    expert_data_parallel_size = dense_world_size // spec.ep_size
-    if expert_data_parallel_size % spec.edp_shard_size != 0:
-        raise ValueError(
-            f"expert data-parallel size ({expert_data_parallel_size}) must be "
-            f"divisible by edp_shard_size ({spec.edp_shard_size})"
-        )
+    _expert_data_parallel_size(dense_world_size, spec.ep_size, spec.edp_shard_size)
     _vocab_replicate_size(dense_world_size, spec.pp_size, spec.vp_size, spec.vdp_shard_size)
     return ParallelLayout(
         spec=spec,
@@ -468,17 +475,7 @@ class MeshContext:
         if self.ep_size <= 1:
             return
         expert_domain_size = math.prod(self.device_mesh.mesh_shape)
-        if expert_domain_size % self.ep_size != 0:
-            raise ValueError(
-                f"expert domain size ({expert_domain_size}) must be divisible by "
-                f"ep_size ({self.ep_size})"
-            )
-        edp_size = expert_domain_size // self.ep_size
-        if edp_size % self.edp_shard_size != 0:
-            raise ValueError(
-                f"expert data-parallel size ({edp_size}) must be divisible by "
-                f"edp_shard_size ({self.edp_shard_size})"
-            )
+        edp_size = _expert_data_parallel_size(expert_domain_size, self.ep_size, self.edp_shard_size)
         edp_replicate_size = edp_size // self.edp_shard_size
         expert_mesh_shape = (
             (edp_replicate_size, self.edp_shard_size, self.ep_size)

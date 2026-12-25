@@ -22,17 +22,20 @@ __all__ = [
     "create_logger",
     "disable_warning",
     "enable_third_party_logging",
+    "finish_config_logging",
     "setup_logging",
 ]
 
 import logging as builtin_logging
 import os
-import sys
 import warnings
+from pathlib import Path
 
 import torch.distributed as dist
 import transformers
 
+
+LOG_FORMAT = "%(asctime)s - %(levelname)s - %(name)s:%(lineno)d: %(message)s"
 
 logger = builtin_logging.getLogger(__name__)
 
@@ -44,12 +47,42 @@ def _is_rank_0() -> bool:
     return True
 
 
-def setup_logging() -> None:
-    """Setup logging with rank filter."""
-    builtin_logging.basicConfig(
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        level=builtin_logging.INFO,
-    )
+def _rank_log_path(root: Path, rank: int) -> Path:
+    """Use the elastic agent's shared attempt directory for static rendezvous."""
+    run = os.getenv("TORCHELASTIC_RUN_ID", "none")
+    error_file = Path(os.getenv("TORCHELASTIC_ERROR_FILE", ""))
+    if run in ("", ".", "..", "none") or Path(run).name != run:
+        run = error_file.parent.parent.parent.name or "local"
+    attempt = int(os.getenv("TORCHELASTIC_RESTART_COUNT", "0"))
+    return root / run / f"attempt_{attempt}" / f"rank_{rank}.log"
+
+
+def setup_logging(log_dir: str | None = None, checkpoint_dir: str = "./checkpoints") -> None:
+    """Install rank-local logging before distributed initialization."""
+    root = builtin_logging.getLogger()
+    rank = int(os.getenv("RANK", "0"))
+    for handler in root.handlers[:]:
+        if handler.name in ("trainer.console", "trainer.file"):
+            root.removeHandler(handler)
+            handler.close()
+
+    handlers = []
+    if rank == 0 and not any(type(handler) is builtin_logging.StreamHandler for handler in root.handlers):
+        console = builtin_logging.StreamHandler()
+        console.name = "trainer.console"
+        handlers.append(console)
+    if log_dir or "RANK" in os.environ:
+        directory = Path(log_dir) if log_dir else Path(checkpoint_dir).parent / "logs"
+        path = _rank_log_path(directory, rank)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        output = builtin_logging.FileHandler(path, encoding="utf-8")
+        output.name = "trainer.file"
+        handlers.append(output)
+
+    root.setLevel(builtin_logging.INFO)
+    for handler in handlers:
+        handler.setFormatter(builtin_logging.Formatter(LOG_FORMAT))
+        root.addHandler(handler)
 
 
 def _info_rank0(message: str) -> None:
@@ -58,29 +91,51 @@ def _info_rank0(message: str) -> None:
         logger.info(message)
 
 
-def create_logger(name: str | None = None) -> "builtin_logging._Logger":
-    """
-    Creates a pretty logger for the third-party program.
-    """
-    new_logger = builtin_logging.getLogger(name)
-    formatter = builtin_logging.Formatter(
-        fmt="[%(levelname)s|%(pathname)s:%(lineno)s] %(asctime)s >> %(message)s", datefmt="%m/%d/%Y %H:%M:%S"
-    )
-    handler = builtin_logging.StreamHandler(sys.stdout)
-    handler.setFormatter(formatter)
-    new_logger.addHandler(handler)
-    new_logger.setLevel(builtin_logging.INFO)
-    new_logger.propagate = False
-    return new_logger
+def create_logger(name: str | None = None) -> builtin_logging.Logger:
+    """Use the common Trainer handler, including for loggers created at import time."""
+    return builtin_logging.getLogger(name)
 
 
-def enable_third_party_logging() -> None:
-    """
-    Enables explicit logger of the third-party libraries.
-    """
-    transformers.logging.set_verbosity_info()
-    transformers.logging.enable_default_handler()
-    transformers.logging.enable_explicit_format()
+class _ConfigLoadFilter(builtin_logging.Filter):
+    """Model and tokenizer construction can independently read the same HF config."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen = set()
+
+    def filter(self, record: builtin_logging.LogRecord) -> bool:
+        if record.levelno != builtin_logging.INFO:
+            return True
+        message = record.getMessage()
+        # BaseTrainer logs the resolved model config after applying training overrides.
+        if message.startswith("Model config "):
+            return False
+        if not message.startswith("loading configuration file "):
+            return True
+        if message in self.seen:
+            return False
+        self.seen.add(message)
+        return True
+
+
+def finish_config_logging() -> None:
+    """Release startup-only filters so later reloads remain visible."""
+    config_logger = builtin_logging.getLogger("transformers.configuration_utils")
+    for existing in config_logger.filters[:]:
+        if isinstance(existing, _ConfigLoadFilter):
+            config_logger.removeFilter(existing)
+
+
+def enable_third_party_logging(verbose: bool = True) -> None:
+    """Route Transformers through the Trainer, preserving warnings on all ranks."""
+    finish_config_logging()
+    if verbose:
+        builtin_logging.getLogger("transformers.configuration_utils").addFilter(_ConfigLoadFilter())
+        transformers.logging.set_verbosity_info()
+    else:
+        transformers.logging.set_verbosity_warning()
+    transformers.logging.disable_default_handler()
+    transformers.logging.enable_propagation()
 
 
 def disable_warning() -> None:
