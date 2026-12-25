@@ -287,7 +287,7 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
 
     def test_level_one_does_not_inherit_level_zero_refusals(self):
         """Level 1 does not inherit the level-0 compile and PEFT refusals."""
-        # The FakeTensor runner rejects compile, PEFT and hyper_offload because
+        # The FakeTensor runner rejects compile, PEFT and auto_offload because
         # its own patch stack cannot execute them. Level 1 runs real compute
         # under its runtime patches, so those level-0-only checks must not fire.
         from dataclasses import replace

@@ -98,7 +98,7 @@ This document records HyperParallel's supported and planned model and system cap
 - [x] Multicore optimization of MoE compute-communication overlap
 - [ ] Multicore optimization of PP 1F1B compute-communication overlap
 
-## HyperOffload
+## AutoOffload
 
 - [x] Activation Checkpoint(checkpoint / checkpoint_wrapper / CheckpointPolicy)
 - [x] Activation Swap(swap / swap_wrapper / swap_tensor_wrapper / SwapManager)
@@ -107,7 +107,7 @@ This document records HyperParallel's supported and planned model and system cap
 - [ ] SAS(Selective Activation Swap)
 - [ ] SPO(Selective Parameter/Gradient/Optimizer Offload)
 - [ ] Offload based on memory semantics
-- [ ] Automatic Activation Swap policy generation
+- [x] Automatic Activation Swap policy generation via `PeakResidencyPlanner`
 
 ## Optimizer
 

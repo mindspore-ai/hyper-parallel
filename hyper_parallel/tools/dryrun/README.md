@@ -77,7 +77,7 @@ and broadcasts) is left untouched. For level 1, `checkpoint.is_async`,
 rejected at configuration time; level 0 keeps its original validation in
 `HyperModelsDryRunRunner`. Validation is level-scoped: level 1 never inherits
 the FakeTensor runner's refusals (for example `compile`, PEFT or
-`hyper_offload`), and level 0 never inherits the level-1 refusals.
+`auto_offload`), and level 0 never inherits the level-1 refusals.
 
 For level 0, `memory.enable: true` with the simulated rank in
 `memory.dump_ranks` writes `<memory.save_path>/rank_{rank}/memory.pickle`, and
