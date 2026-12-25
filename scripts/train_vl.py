@@ -19,12 +19,22 @@ import sys
 from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar
 from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.config.parser import parse_training_args
-from hyper_parallel.trainer.vlm_trainer import VLMTrainer
 
 
 def main() -> None:
     """Resolve configured components and execute vision-language training."""
     config: TrainerConfig = parse_training_args()
+    if getattr(config, "dry_run", None) is not None:
+        # Same recipe, same command as a real run; a dry_run block turns it into
+        # a simulation. Dispatching here keeps one python entry point for both.
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
+
+        # The real branch below starts the codegen sidecar, so the dry run does too.
+        run_dry_run(config, trainer="vlm", start_codegen_sidecar=True)
+        return
+    # Imported after the dry-run branch so the real trainer loads only for real runs.
+    from hyper_parallel.trainer.vlm_trainer import VLMTrainer  # pylint: disable=C0415
+
     start_codegen_sidecar(config._yaml_path, sys.argv[2:])  # pylint: disable=protected-access
     trainer = VLMTrainer(config)
     trainer.train()

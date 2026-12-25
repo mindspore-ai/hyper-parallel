@@ -192,6 +192,14 @@ class TrainerConfig:
                 f"(got accelerator.pp_size={self.accelerator.pp_size}). "
                 "Pipeline-parallel questions need a real distributed run."
             )
+        if self.accelerator.encoder_parallel.enabled:
+            # The encoder batch transport exchanges batches through peers a
+            # single fake process cannot supply; non-source buffers stay empty.
+            raise ValueError(
+                "accelerator.encoder_parallel.enabled=true is not supported with "
+                "dry_run: the encoder batch transport needs peers; set "
+                "encoder_parallel.enabled=false to simulate."
+            )
         # Both settings ask for peers a dry run does not have: the async persist
         # child waits for one plan file per rank, and load balancing coordinates
         # the data pipeline across ranks.

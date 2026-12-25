@@ -27,7 +27,8 @@ def main() -> None:
         # a simulation. Dispatching here keeps one python entry point for both.
         from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
 
-        run_dry_run(config)
+        # The real branch below starts the codegen sidecar, so the dry run does too.
+        run_dry_run(config, start_codegen_sidecar=True)
         return
     # Imported after the dry-run branch so the real trainer loads only for real runs.
     from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415

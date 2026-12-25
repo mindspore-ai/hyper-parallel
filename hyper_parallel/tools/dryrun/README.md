@@ -66,6 +66,22 @@ is refused; start the run with `python`. The simulated identity is written to
 checkpoint directory gets a per-rank `rank_{n}` suffix so simulations of
 different ranks started against one recipe do not overwrite each other.
 
+The codegen sidecar follows the real entry point: `scripts/train_lm.py` and
+`scripts/train_vl.py` start it in a real run, so their dry-run branches call
+`run_dry_run(config, ..., start_codegen_sidecar=True)`;
+`examples/training_demo/train_text.py` does not start it in a real run, so its
+dry run leaves it off. `python -m hyper_parallel.tools.dryrun` does not mirror
+a specific entry point and leaves the sidecar off unless started through an
+entry point that starts it. Level 0 never starts the sidecar.
+
+The trainer is declared by the entry point: `run_dry_run(config,
+trainer="text")` (the default) runs `TextTrainer`, and `run_dry_run(config,
+trainer="vlm")` runs `VLMTrainer`. Level 1 supports both; level 0 only
+supports `trainer="text"` and rejects the rest. For VLM, level 1 supports
+`pp_size == 1` and `encoder_parallel.enabled=false` recipes; the remaining
+refusals (`checkpoint.is_async`, `dataloader.load_balance`,
+`checkpoint.restore_from`) are shared with text.
+
 Level 1 keeps the real loop: only the steps whose value needs peers are
 patched inside `run_dry_run`
 (`hyper_parallel.tools.dryrun.runtime_patches.dry_run_patches`) and restored

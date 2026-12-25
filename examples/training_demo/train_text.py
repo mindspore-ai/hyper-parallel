@@ -26,6 +26,8 @@ def main() -> None:
         # point serves real, level-0 and level-1 runs so scripts stay one file.
         from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
 
+        # The real branch below does not start the codegen sidecar, so the dry
+        # run leaves it off too.
         run_dry_run(config)
         return
     # Imported after the dry-run branch so the real trainer loads only for real runs.
