@@ -146,6 +146,30 @@ def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
     return [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
 
 
+def _vlm_layer_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
+    """Fuse each dense decoder parent while keeping routed experts independently sharded."""
+    plan = _vlm_fsdp_plan(model)
+    nested: list[FSDPUnitSpec] = []
+    emitted_parents: set[str] = set()
+    for unit in plan:
+        if unit.role not in ("attention", "shared_experts", "router", "experts"):
+            nested.append(unit)
+            continue
+        if ".layers." not in unit.fqn:
+            nested.append(unit)
+            continue
+        if ".mlp." in unit.fqn:
+            parent_fqn = unit.fqn.rsplit(".mlp.", 1)[0]
+        else:
+            parent_fqn = unit.fqn.rsplit(".", 1)[0]
+        if parent_fqn not in emitted_parents:
+            emitted_parents.add(parent_fqn)
+            nested.append(FSDPUnitSpec(parent_fqn, "decoder_layer", unit.scope, comm_fusion=True))
+        if unit.role == "experts":
+            nested.append(unit)
+    return nested
+
+
 QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
     fsdp_plan=shared_first_fsdp_plan,
     checkpoint_export=_export_text_checkpoint,
@@ -163,6 +187,7 @@ QWEN3_5_MOE_SPEC = ModelAdapterSpec(
     encoder_parallel=_load_encoder_parallel,
     sharding_rules=_load_sharding_rules,
     fsdp_plan=_vlm_fsdp_plan,
+    layer_fsdp_plan=_vlm_layer_fsdp_plan,
     validation=_load_validation,
 )
 

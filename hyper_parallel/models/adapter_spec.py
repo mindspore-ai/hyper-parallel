@@ -68,6 +68,7 @@ class ModelAdapterSpec:
             before the default naming rules in Phase 1 (e.g. DeepSeek MLA's
             replicated down-projections). Lives here so the generic planner
             never carries per-family knowledge.
+        layer_fsdp_plan: Optional alternative that groups dense decoder parameters by layer.
         fsdp_plan: provider returning the complete ordered sequence of FSDPUnitSpec
             child calls. The root owns all remaining parameters.
         activation_checkpointing: optional post-install provider for model-specific
@@ -121,3 +122,4 @@ class ModelAdapterSpec:
     pipeline_parallel: Optional[Callable[..., Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
     stock_model_patches: Optional[Callable[[], None]] = None
+    layer_fsdp_plan: Optional[Callable[[Any], Sequence[FSDPUnitSpec]]] = None

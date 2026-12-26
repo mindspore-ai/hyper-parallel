@@ -541,6 +541,24 @@ class TestAllGatherBuckets(unittest.TestCase):
                     torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16),
                 )
 
+    def test_copy_out_refreshes_replaced_buffers(self):
+        """Cached views must not write into a previous unsharded buffer."""
+        param = _fake_param([1.0, 2.0])
+        group = HSDPParamGroup([param], device=torch.device("cpu"), enable_zero_copy=True)
+        group._init_all_gather_buckets()
+        bucket = group.all_gather_buckets[0]
+        bucket.init_flat_param_buffer(group.device)
+        self.assertIsNotNone(bucket.flat_param_buffer)
+        for fill in (1.0, 2.0, 3.0):
+            packed = torch.full((2, 128), fill)
+            if fill == 3.0:
+                old = param.unsharded_param_buffers[0]
+                param.unsharded_param_buffers = []
+            bucket.all_gather_result = AllGatherResult(packed[0], packed.flatten(), None)
+            bucket.copy_out()
+            torch.testing.assert_close(param.unsharded_param_buffers[0], torch.full((4,), fill))
+        torch.testing.assert_close(old, torch.full((4,), 2.0))
+
     def test_copy_out_preserves_stable_buffer_version(self):
         """All-gather copy-out should preserve the persistent buffer version."""
         hsdp_param = _fake_param([1.0, 2.0])

@@ -42,7 +42,7 @@ import math
 import warnings
 from collections import defaultdict, namedtuple
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -470,11 +470,20 @@ def _per_tensor_norms(
     grads: List[torch.Tensor],
     norm_type: float,
     device: torch.device,
+    fast: bool = False,
 ) -> List[torch.Tensor]:
     """Return per-tensor norms as a list of scalar tensors on *device*."""
     if not grads:
         return []
 
+    if fast and _has_foreach_support is not None and hasattr(torch, "_foreach_norm"):
+        dev, dtype = grads[0].device, grads[0].dtype
+        if all(grad.device == dev and grad.dtype == dtype for grad in grads):
+            try:
+                per_norms = torch._foreach_norm(grads, norm_type)  # pylint: disable=W0212
+                return [norm.to(device=device) for norm in per_norms]
+            except RuntimeError:
+                pass
     if _group_tensors_by_device_and_dtype is None or not hasattr(torch, "_foreach_norm"):
         return [
             torch.linalg.vector_norm(g.detach(), norm_type).to(device=device)
@@ -577,6 +586,8 @@ def _get_total_norm(
     device: torch.device,
     norm_grads: List[torch.Tensor],
     key_per_grad: List[_GradGroupKey],
+    reduction_cache: Optional[Dict[str, Any]] = None,
+    fast_norms: bool = False,
 ) -> torch.Tensor:
     """Compute total gradient norm with per-group all-reduce.
 
@@ -604,6 +615,7 @@ def _get_total_norm(
     total_p = _total_norm_fsdp2_aligned(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,
+        reduction_cache=reduction_cache, fast_norms=fast_norms,
     )
     return total_p ** (1.0 / norm_type)
 
@@ -708,7 +720,7 @@ def _reduction_signature(grad_groups, mesh_cache):
 
 
 def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
-                              norm_grads, key_per_grad):
+                              norm_grads, key_per_grad, reduction_cache=None, fast_norms=False):
     """FSDP2-aligned norm for finite p-norms.
 
     Grads are bucketed by the *process group* they reduce over (see
@@ -741,9 +753,16 @@ def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
 
     Returns the global sum of p-th powers (caller takes p-th root).
     """
-    key_to_sig, sig_groups, sig_order = _reduction_signature(
-        grad_groups, mesh_cache,
-    )
+    cache_key = tuple(grad_groups.keys())
+    if reduction_cache is not None and reduction_cache.get("key") == cache_key:
+        key_to_sig, sig_groups, sig_order = reduction_cache["value"]
+    else:
+        key_to_sig, sig_groups, sig_order = _reduction_signature(
+            grad_groups, mesh_cache,
+        )
+        if reduction_cache is not None:
+            reduction_cache["key"] = cache_key
+            reduction_cache["value"] = (key_to_sig, sig_groups, sig_order)
 
     # Bucket norms by reduction signature, preserving global parameter order.
     sig_grads: Dict[Tuple, List[torch.Tensor]] = {sig: [] for sig in sig_order}
@@ -754,7 +773,7 @@ def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
     for sig in sig_order:
         grads = sig_grads[sig]
         if grads:
-            norms = _per_tensor_norms(grads, norm_type, device)
+            norms = _per_tensor_norms(grads, norm_type, device, fast=fast_norms)
             local_p = torch.linalg.vector_norm(
                 torch.stack(norms).to(torch.float32), norm_type,
             ) ** norm_type
@@ -1075,6 +1094,92 @@ def _check_finite_norm(total_norm: torch.Tensor, norm_type: float) -> None:
 # Public API
 # ---------------------------------------------------------------------------
 
+def _gradient_spans(gradients: Iterable[torch.Tensor]):
+    """Coalesce only adjacent, non-overlapping, homogeneous dense ranges.
+
+    Yields the original tensor for non-contiguous/empty leaves and flat views
+    for consecutive ranges sharing one storage and dtype.
+    """
+    by_storage = defaultdict(list)
+    for grad in gradients:
+        if grad.numel() and grad.is_contiguous():
+            by_storage[grad.untyped_storage()].append(grad)
+        else:
+            yield grad
+    for views in by_storage.values():
+        if len(views) == 1:
+            yield views[0]
+            continue
+        ordered = sorted(views, key=lambda tensor: tensor.storage_offset())
+        first = ordered[0]
+        start = first.storage_offset()
+        stop = start
+        for grad in ordered:
+            if grad.dtype != first.dtype or grad.storage_offset() != stop:
+                yield first.as_strided((stop - start,), (1,), start)
+                start = grad.storage_offset()
+                stop = start
+                first = grad
+            stop += grad.numel()
+        yield first.as_strided((stop - start,), (1,), start)
+
+
+@dataclass
+class GradClipCache:
+    """Layout and reduction metadata owned by a single trainer, without gradient storage."""
+
+    groups: dict = field(default_factory=dict)
+    reductions: dict = field(default_factory=dict)
+
+
+def _cached_grad_groups(state: GradClipCache, params: list[Any], parameter_layouts: Any):
+    """Return grad groups, reusing static grouping metadata while layouts match."""
+    if parameter_layouts is not None:
+        state.groups.clear()
+        state.reductions.clear()
+        return _build_grad_groups(params, parameter_layouts)
+    inputs = [_get_grad_obj(param) for param in params]  # pylint: disable=W0212
+    if any(grad is None or not _is_dtensor(grad) for grad in inputs):  # pylint: disable=W0212
+        state.groups.clear()
+        state.reductions.clear()
+        return _build_grad_groups(params)
+    tag = tuple((id(param), id(grad._layout)) for param, grad in zip(params, inputs, strict=True))
+    if tag != state.groups.get("key"):
+        state.groups.clear()
+        state.reductions.clear()
+        values = _build_grad_groups(params)
+        if any(_get_param_mesh_info(param)[2] for param in params):  # pylint: disable=W0212
+            return values
+        _, all_grads, norms, keys, meshes, device, is_dtensor = values
+        if len(all_grads) == len(params) and all(a is b for a, b in zip(all_grads, norms, strict=True)):
+            state.groups.update(
+                key=tag, keys=keys, meshes=meshes, device=device, dt=is_dtensor,
+                layouts=tuple(grad._layout for grad in inputs),
+            )
+        return values
+    local_grads = [grad._local_tensor for grad in inputs]  # pylint: disable=W0212
+    mapping = defaultdict(list)
+    for key, grad in zip(state.groups["keys"], local_grads, strict=True):
+        mapping[key].append(grad)
+    return _GradGroups(  # pylint: disable=W0212
+        mapping, local_grads, local_grads, state.groups["keys"], state.groups["meshes"],
+        state.groups["device"], state.groups["dt"],
+    )
+
+
+def _scale_and_clip(all_grads: list[torch.Tensor], max_norm: float,
+                    total_norm: torch.Tensor, divisor: Any) -> None:
+    """Scale gradients once with the normalized clip coefficient."""
+    compact = list(_gradient_spans(all_grads))
+    coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.) / divisor
+    factors: dict[tuple, torch.Tensor] = {}
+    for grad in compact:
+        key = (grad.device, grad.dtype)
+        if key not in factors:
+            factors[key] = coef.to(device=key[0], dtype=key[1])
+        grad.mul_(factors[key])
+
+
 @torch.no_grad()
 def clip_grad_norm_(
     parameters: Union[
@@ -1087,6 +1192,8 @@ def clip_grad_norm_(
     *,
     parameter_layouts: Optional[Mapping[torch.nn.Parameter, "Layout"]] = None,
     pp_group: Optional[Any] = None,
+    cache: Optional[GradClipCache] = None,
+    gradient_divisor: Optional[float] = None,
 ) -> torch.Tensor:
     """Compute and clip gradient norm for distributed models.
 
@@ -1127,6 +1234,8 @@ def clip_grad_norm_(
             precedence and must agree with explicit metadata. Local trainable
             parameters must be fully covered; frozen parameters are ignored.
         pp_group: Process group joining corresponding ranks in disjoint stages.
+        cache: Optional per-model grouping cache for stable DTensor layouts.
+        gradient_divisor: Normalize the norm and combine normalization with clipping in one writeback.
 
     Returns:
         The total (unclipped) gradient norm as a scalar tensor,
@@ -1141,11 +1250,14 @@ def clip_grad_norm_(
         if foreach is None:
             foreach = False
 
-    (
-        grad_groups, all_grads, norm_grads, key_per_grad,
-        mesh_cache, device, has_dtensor_grad,
-    ) = (_build_grad_groups(params) if parameter_layouts is None
-         else _build_grad_groups(params, parameter_layouts))
+    if gradient_divisor is not None and (pp_group is not None or not gradient_divisor > 0):
+        raise ValueError("Fused clipping requires a positive divisor and no pipeline group")
+    if cache is not None:
+        groups = _cached_grad_groups(cache, params, parameter_layouts)
+    else:
+        groups = (_build_grad_groups(params) if parameter_layouts is None
+                  else _build_grad_groups(params, parameter_layouts))
+    grad_groups, all_grads, norm_grads, key_per_grad, mesh_cache, device, has_dtensor_grad = groups
 
     # -- Norm + clip (all ranks participate) --------------------------------
     # _compute_local_norm returns identity elements for empty groups,
@@ -1153,7 +1265,11 @@ def clip_grad_norm_(
     total_norm = _get_total_norm(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,
+        reduction_cache=cache.reductions if cache is not None else None,
+        fast_norms=cache is not None,
     )
+    if gradient_divisor is not None:
+        total_norm = total_norm / gradient_divisor
 
     if pp_group is not None:
         total_norm = _reduce_pipeline_norm(total_norm, norm_type, pp_group)
@@ -1164,9 +1280,12 @@ def clip_grad_norm_(
     if all_grads:
         # Disable foreach for dtensor-backed grads to avoid dispatch issues.
         effective_foreach = False if has_dtensor_grad and foreach is None else foreach
-        _clip_grads_with_norm_(
-            all_grads, max_norm, total_norm, effective_foreach,
-        )
+        if gradient_divisor is not None:
+            _scale_and_clip(all_grads, max_norm, total_norm, gradient_divisor)
+        else:
+            _clip_grads_with_norm_(
+                all_grads, max_norm, total_norm, effective_foreach,
+            )
 
     # Promote return dtype to match gradient dtypes (FSDP1 convention).
     # When this rank has no gradients, return in the default FP32 dtype

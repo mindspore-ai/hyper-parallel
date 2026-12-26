@@ -53,6 +53,14 @@ class TestGroupedExpertsFamily(unittest.TestCase):
             device_check.start()
             self.addCleanup(device_check.stop)
 
+    def test_count_exchange_is_scoped_to_selected_experts(self) -> None:
+        """Propagate an explicit transport option through the family and binding."""
+        for enabled in (True, False):
+            model = TinyMoE()
+            replace_experts(model, family_config(exchange_expert_counts=enabled), context={"ep_size": 2})
+            options = model.mlp.experts.parallel_module_spec().options
+            self.assertIs(options["exchange_expert_counts"], enabled)
+
     def test_selection_and_canonical_layout(self) -> None:
         """
         Feature: Unified GroupedExperts Family.

@@ -59,7 +59,7 @@ class EPGroupedExperts(GroupedExpertsModule):
     def __init__(
         self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
         module_fqn: str = "", context: Mapping[str, Any] | None = None,
-        overlap_shared_expert: bool = True,
+        overlap_shared_expert: bool = True, exchange_expert_counts: bool = False,
         activation_dtype: str = "input", swiglu_limit: float | None = None,
     ) -> None:
         """Construct canonical parameters without acquiring communication resources.
@@ -70,6 +70,7 @@ class EPGroupedExperts(GroupedExpertsModule):
             module_fqn: Source module path used in diagnostics.
             context: Job facts and source/ancestor configuration.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
+            exchange_expert_counts: Reconstruct sorted slots from counts.
             activation_dtype: SwiGLU precision when adopting a packed source without a canonical config.
             swiglu_limit: Clamp override when adopting a packed source without a canonical config.
         """
@@ -77,6 +78,7 @@ class EPGroupedExperts(GroupedExpertsModule):
                          activation_dtype=activation_dtype, swiglu_limit=swiglu_limit)
         self.ep_context: EPContext | None = None
         self.overlap_shared_expert = overlap_shared_expert
+        self.exchange_expert_counts = exchange_expert_counts
 
     def bind_parallel(self, binding: ParallelBinding) -> None:
         """Borrow the common binder's EP context, rejecting missing or conflicting resources.
@@ -144,5 +146,6 @@ class EPGroupedExperts(GroupedExpertsModule):
                 "combine": ("values", "send_splits", "recv_splits", "recv_inverse"),
             },
             validate=validate_ep_layout,
-            options={"num_experts": self.config.num_experts, "overlap_shared_expert": self.overlap_shared_expert},
+            options={"num_experts": self.config.num_experts, "overlap_shared_expert": self.overlap_shared_expert,
+                     "exchange_expert_counts": self.exchange_expert_counts},
         )

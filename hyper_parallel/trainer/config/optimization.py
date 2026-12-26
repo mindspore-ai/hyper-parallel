@@ -82,10 +82,13 @@ class OptimizerConfig:
     target: Target[Optimizer]
     fp32_main_params: bool = False
     swap: OptimizerSwapConfig = field(default_factory=OptimizerSwapConfig)
+    coalesce_adamw: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize optimizer options in their compact target YAML shape."""
         config = self.target.to_dict()
         config["fp32_main_params"] = self.fp32_main_params
+        if self.coalesce_adamw:
+            config["coalesce_adamw"] = True
         config["swap"] = _serialize_config_value(self.swap)
         return config

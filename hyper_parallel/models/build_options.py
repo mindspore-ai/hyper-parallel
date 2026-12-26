@@ -307,6 +307,11 @@ def _normalize_comm_fusion_modules(selectors: list[str]) -> list[str]:
 class FSDP2Config:
     """FSDP2 strategy configuration (06 §4.1).
 
+    A model with a layer plan can group dense parameters by decoder layer.
+    Row-selective embedding communication requires one untied, evenly sharded
+    embedding lookup per training step. Local BF16 scaling is restricted to
+    unsharded gradients with a factor of 1/8 and no cross-rank reduction.
+
     ``wrapper_class`` selects child units by exact runtime class name. An empty
     list retains automatic decoder discovery; expert units are discovered in
     either mode.
@@ -338,9 +343,21 @@ class FSDP2Config:
     vdp_shard_size: int = 1
     comm_fusion_modules: list[str] = field(default_factory=list)
     reduce_comm_interval: Optional[int] = None
+    # Request a model-provided plan with one dense parent per decoder layer.
+    use_layer_plan: bool = False
+    # Maximum per-rank lookup size for a single, untied embedding. Zero disables it.
+    embedding_row_capacity: int = 0
+    scale_local_gradients_in_bf16: bool = False
 
     def __post_init__(self) -> None:
         """Validate topology sizes, communication selectors and wait depths."""
+        if not isinstance(self.use_layer_plan, bool) or not isinstance(self.scale_local_gradients_in_bf16, bool):
+            raise TypeError("use_layer_plan and scale_local_gradients_in_bf16 must be bool")
+        if self.use_layer_plan and self.wrapper_class:
+            raise ValueError("use_layer_plan and wrapper_class are mutually exclusive")
+        if (not isinstance(self.embedding_row_capacity, int) or isinstance(self.embedding_row_capacity, bool)
+                or self.embedding_row_capacity < 0):
+            raise ValueError("embedding_row_capacity must be a non-negative integer")
         self.comm_fusion_modules = _normalize_comm_fusion_modules(self.comm_fusion_modules)
         if self.reduce_comm_interval is not None:
             validate_reduce_comm_interval(self.reduce_comm_interval)

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Dict, Optional
 
@@ -195,6 +196,8 @@ def profiler_record(name: str):
     Returns:
         A context manager that records the region when the profiler is active.
     """
+    if not torch.autograd._profiler_enabled():
+        return nullcontext()
     return torch.profiler.record_function(name)
 
 

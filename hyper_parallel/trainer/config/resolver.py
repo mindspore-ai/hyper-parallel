@@ -833,6 +833,9 @@ def _resolve_optimizer_config(node: object, *, path: str) -> OptimizerConfig:
         raise ConfigResolutionError(path, "Optimizer configuration must be a YAML mapping")
 
     target_node = dict(node)
+    coalesce_adamw = normalize_value(
+        target_node.pop("coalesce_adamw", False), bool, path=f"{path}.coalesce_adamw",
+    )
     fp32_main_params = normalize_value(
         target_node.pop("fp32_main_params", False),
         bool,
@@ -846,6 +849,7 @@ def _resolve_optimizer_config(node: object, *, path: str) -> OptimizerConfig:
     return OptimizerConfig(
         target=_resolve_target(target_node, path=path),
         fp32_main_params=fp32_main_params,
+        coalesce_adamw=coalesce_adamw,
         swap=swap,
     )
 

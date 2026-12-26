@@ -29,6 +29,10 @@ from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all, ep_all_to_all_async, ep_exchange_counts, ep_split_sizes,
 )
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
+from hyper_parallel.core.utils.communication import (
+    differentiable_all_to_all_single,
+    differentiable_all_to_all_single_async,
+)
 
 
 def _validate_slot_inputs(hidden: Tensor, ids: Tensor, weights: Tensor | None) -> None:
@@ -47,12 +51,14 @@ def _validate_slot_inputs(hidden: Tensor, ids: Tensor, weights: Tensor | None) -
 class EPContext:
     """Contiguous expert ownership, slot transport and optional shared-expert overlap."""
 
-    def __init__(self, mesh: Any, *, num_experts: int, overlap_shared_expert: bool = True) -> None:
+    def __init__(self, mesh: Any, *, num_experts: int, overlap_shared_expert: bool = True,
+                 exchange_expert_counts: bool = False) -> None:
         """Borrow the EP mesh; never create a group or reduce parameter gradients.
 
         Args:
             mesh: Existing one-dimensional expert ownership mesh.
             num_experts: Global expert count divisible by the mesh size.
+            exchange_expert_counts: Reconstruct sorted slots from per-expert counts.
             overlap_shared_expert: Schedule bound shared stages during token exchange.
         """
         if mesh is None or mesh.ndim != 1:
@@ -61,6 +67,9 @@ class EPContext:
             raise ValueError("num_experts must be positive and divisible by EP size")
         if not isinstance(overlap_shared_expert, bool):
             raise ValueError("overlap_shared_expert must be bool")
+        if not isinstance(exchange_expert_counts, bool):
+            raise ValueError("exchange_expert_counts must be bool")
+        self.exchange_expert_counts = exchange_expert_counts
         self.overlap_shared_expert = overlap_shared_expert
         self._shared_expert = None
         self._shared_state: ContextVar | None = None
@@ -73,6 +82,9 @@ class EPContext:
         """Share one synchronous/lazy exchange entry between dispatch and combine."""
         if self.mesh.size() == 1:
             return tensor
+        if self.exchange_expert_counts:
+            exchange = differentiable_all_to_all_single_async if async_op else differentiable_all_to_all_single
+            return exchange(tensor, send, receive, self.mesh.get_group())
         if async_op:
             return ep_all_to_all_async(tensor, send, receive, self.mesh.get_group())
         return ep_all_to_all(tensor, send, receive, self.mesh.get_group())
@@ -229,6 +241,19 @@ class EPContext:
             raise ValueError("all EP ranks must agree on whether slot routing_weights are transported")
         return ep_split_sizes(counts), fields[::2]
 
+    def _exchange_counts(self, global_counts: Tensor, weighted: bool) -> tuple[Tensor, list[int], list[int]]:
+        """Exchange per-source per-expert counts and rebuild sorted local slots."""
+        sent = global_counts.view(self.mesh.size(), self.local_experts)
+        flag = sent.new_full((self.mesh.size(), 1), int(weighted))
+        metadata = torch.cat((sent, flag), dim=1)
+        received = ep_exchange_counts(metadata, self.mesh.get_group())
+        got = received[:, :self.local_experts]
+        sizes = torch.stack((sent.sum(1), got.sum(1), received[:, -1]))
+        send, receive, flags = sizes.tolist()
+        if any(value != int(weighted) for value in flags):
+            raise ValueError("all EP ranks must agree on whether slot routing_weights are transported")
+        return got, send, receive
+
     def dispatch(
         self, hidden_states: Tensor, expert_ids: Tensor, routing_weights: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None, list[int], list[int], Tensor]:
@@ -248,11 +273,25 @@ class EPContext:
         ids = expert_ids.to(torch.int64)
         # Fixed-size counting rejects invalid/drop IDs on device and retains empty experts.
         global_counts = ids.new_zeros(self.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
-        counts = global_counts.reshape(self.mesh.size(), self.local_experts).sum(dim=1)
-        send, receive = self._slot_split_sizes(counts, routing_weights is not None)
+        per_expert = None
+        if self.exchange_expert_counts and self.mesh.size() > 1:
+            per_expert, send, receive = self._exchange_counts(global_counts, routing_weights is not None)
+        else:
+            counts = global_counts.reshape(self.mesh.size(), self.local_experts).sum(dim=1)
+            send, receive = self._slot_split_sizes(counts, routing_weights is not None)
         # Ascending global IDs already group rows by rank under contiguous expert ownership.
         asynchronous = self._overlap_ready("fc1")
         hidden = self._exchange(hidden_states.contiguous(), send, receive, async_op=asynchronous)
+        if per_expert is not None and routing_weights is None:
+            if asynchronous:
+                self._run_overlap("fc1", hidden, None, None)
+            counts = per_expert.sum(0)
+            experts = torch.arange(self.local_experts, device=ids.device, dtype=torch.int32).repeat(self.mesh.size())
+            local_ids = torch.repeat_interleave(experts, per_expert.flatten(), output_size=sum(receive))
+            if not hidden.shape[0]:
+                return hidden, counts, None, send, receive, local_ids
+            hidden, _, inverse = moe_token_permute(hidden.contiguous(), local_ids.view(-1, 1))
+            return hidden, counts, None, send, receive, inverse.to(torch.int32)
         global_ids = self._exchange(ids[:, None].contiguous(), send, receive, async_op=asynchronous).reshape(-1)
         weights = None
         if routing_weights is not None:
