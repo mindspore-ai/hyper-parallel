@@ -19,16 +19,34 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from hyper_parallel.data.constants import ONLINE_SPLIT_COUNT
 from hyper_parallel.data.omni.omni_transform import (
     OmniDataTransform,
     _OmniTransformStrategy,
 )
 from hyper_parallel.data.online import (
+    IterableTransformDataset,
     MappingTransformDataset,
     OnlineDataPath,
+    build_online_iterable_source,
     build_online_mapping_source,
 )
+from hyper_parallel.data.parallel import DataLoaderParallelContext, create_dataloader_parallel_context
+
+
+def _online_omni_config(
+    data_config: Mapping[str, Any], transform: OmniDataTransform | None, training_config: Any,
+) -> dict[str, Any]:
+    """Validate the shared transform contract and use the training seed for source shuffling."""
+    if transform is None:
+        raise ValueError("Online Omni Dataset requires a data_transform")
+
+    if not isinstance(transform, OmniDataTransform):
+        raise TypeError("Online Omni Dataset transform must be an OmniDataTransform")
+
+    dataset_config = dict(data_config)
+    training_seed = training_config.seed if training_config is not None else None
+    dataset_config["random_seed"] = 42 if training_seed is None else int(training_seed)
+    return dataset_config
 
 
 def build_online_omni_mapping_dataset(
@@ -57,16 +75,7 @@ def build_online_omni_mapping_dataset(
         ValueError: If no Omni transform is configured.
     """
 
-    if transform is None:
-        raise ValueError("Online Omni Dataset requires a data_transform")
-
-    if not isinstance(transform, OmniDataTransform):
-        raise TypeError("Online Omni Dataset transform must be an OmniDataTransform")
-
-    dataset_config = dict(data_config)
-    training_seed = training_config.seed if training_config is not None else None
-    dataset_config["random_seed"] = 42 if training_seed is None else int(training_seed)
-
+    dataset_config = _online_omni_config(data_config, transform, training_config)
     sample_filter = transform.is_valid_sample
     source_dataset = build_online_mapping_source(
         data_path=data_path,
@@ -78,8 +87,45 @@ def build_online_omni_mapping_dataset(
     return transformed_dataset
 
 
-class _OmniMappingDataset(MappingTransformDataset):
-    """Retain the Omni encoding lifecycle around one Mapping source."""
+def build_online_omni_iterable_dataset(
+    *,
+    data_config: Mapping[str, Any],
+    data_path: OnlineDataPath | None = None,
+    transform: OmniDataTransform | None = None,
+    dataloader_context: DataLoaderParallelContext | None = None,
+    mesh_context: Any = None,
+    training_config: Any = None,
+) -> IterableTransformDataset | None:
+    """Stream Omni candidates and retain the encoding hooks used by the packing loader.
+
+    Args:
+        data_config: Online streaming options, including optional weighted sources.
+        data_path: Local files or Hub dataset ID for a single training source.
+        transform: Omni sample transform selected by the Trainer.
+        dataloader_context: Explicit DataLoader ownership and DP sharding policy.
+        mesh_context: Runtime mesh used when no explicit context is supplied.
+        training_config: Training plan providing the shuffle seed.
+
+    Returns:
+        An iterable Omni Dataset, or None on ranks that receive their batches via broadcast.
+    """
+    dataset_config = _online_omni_config(data_config, transform, training_config)
+    if dataloader_context is None and mesh_context is not None:
+        dataloader_context = create_dataloader_parallel_context(
+            mesh_context, shared_storage=not bool(dataset_config.get("no_shared_storage", False)),
+        )
+    source_dataset = build_online_iterable_source(
+        data_path=data_path,
+        data_config=dataset_config,
+        dataloader_context=dataloader_context,
+        sample_filter=transform.is_valid_sample,
+        include_source_path=True,
+    )
+    return _OmniIterableDataset.apply(source_dataset, transform)
+
+
+class _OmniEncodingMixin:
+    """Share candidate preparation and post-selection encoding across both access modes."""
 
     def __init__(self, source_dataset: Any, transform: OmniDataTransform) -> None:
         """Build the pre-selection strategy and retain post-selection hooks."""
@@ -87,39 +133,31 @@ class _OmniMappingDataset(MappingTransformDataset):
         self._transform_strategy = _OmniTransformStrategy.from_transform(transform)
         super().__init__(source_dataset, self._transform_strategy.prepare_samples)
 
-    @classmethod
-    def apply(cls, source_dataset: Any, transform: OmniDataTransform) -> Any:
-        """Wrap one Mapping source or each available train-valid-test split."""
-        if isinstance(source_dataset, tuple) and len(source_dataset) == ONLINE_SPLIT_COUNT:
-            transformed_splits = []
-            for split_dataset in source_dataset:
-                transformed_dataset = None
-                if split_dataset is not None:
-                    transformed_dataset = cls(split_dataset, transform)
-                transformed_splits.append(transformed_dataset)
-
-            mapping_splits = (
-                transformed_splits[0],
-                transformed_splits[1],
-                transformed_splits[2],
-            )
-            return mapping_splits
-
-        if source_dataset is None:
-            return None
-
-        mapping_dataset = cls(source_dataset, transform)
-        return mapping_dataset
-
     def encode_selected_sample(self, sample: Any) -> Any:
-        """Finish encoding one sample after packing selection."""
+        """Finish encoding one sample after packing selection.
+
+        Args:
+            sample: Selected candidate or fully encoded sample.
+        """
         encoded_sample = self._transform_strategy.encode_selected_sample(sample)
         return encoded_sample
 
     def encode_batch(self, batch: Any) -> Any:
-        """Apply the transform's final batch encoding hook."""
+        """Apply the transform's final batch encoding hook.
+
+        Args:
+            batch: Collated packed rows.
+        """
         encoded_batch = self.data_transform.encode_batch(batch)
         return encoded_batch
 
 
-__all__ = ["build_online_omni_mapping_dataset"]
+class _OmniMappingDataset(_OmniEncodingMixin, MappingTransformDataset):
+    """Apply Omni encoding to indexed records and optional dataset splits."""
+
+
+class _OmniIterableDataset(_OmniEncodingMixin, IterableTransformDataset):
+    """Apply Omni encoding while forwarding epoch and checkpoint state to the stream."""
+
+
+__all__ = ["build_online_omni_iterable_dataset", "build_online_omni_mapping_dataset"]

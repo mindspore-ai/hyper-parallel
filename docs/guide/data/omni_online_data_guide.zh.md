@@ -113,6 +113,35 @@ print(encoded_sample["input_ids"].shape, encoded_sample["labels"].shape)
 `max_seq_len` 同时限制每条 packed 序列长度，B 条 packed 序列组成一个 micro-batch。
 接入较长样本时，应在模型专用 transform 中明确实现截断及图像 patch/grid 同步处理，或提前清洗数据。
 
+### 流式读取训练数据
+
+保留上面的 processor、transform、collator、组批和 get-batch 配置，只替换 `dataset` 下的以下字段。
+启动时无需构建 Mapping 样本索引。
+
+```yaml
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_iterable_dataset
+  data_path: /data/train/*.jsonl
+  data_config:
+    max_seq_len: 512
+    shuffle: false
+```
+
+用 `next(iter(dataset))` 查看一个候选样本。采用延迟编码时，这一步返回组批所需的元数据。
+组批器选中样本后调用 `postencode_sample`，整理完微批后调用 `encode_batch`。
+
+- 支持单个训练流，也可以用 `data_config.sources` 配置加权混源。请去掉比例切分参数和 train/valid/test 路径字典。
+  数据源负责 DP 分片，只有负责加载数据的 rank 读取文件。
+  当 `blend_strategy: local_weighted` 且 `stopping_strategy: all_exhausted` 时，较短的数据源可能重复读取。
+  恢复后先从断点读完当前轮，该源再次被抽取时从首条记录开始。
+- 本地 JSONL 逐行解析，允许纯文本和图文记录的内容结构不同。本地 JSONL、JSON、Parquet、Arrow
+  记录保留来源文件路径，相对媒体路径按各自文件的目录解析。使用 `/data/train/**/*.jsonl` 可同时匹配根目录和各级子目录。
+  普通本地路径和 `file://` URI 可以与远程 URL 混用，本地媒体仍按各自来源文件的目录定位。
+  可用 `data_config.cache_dir` 指定可写的元数据和锁文件目录。Hub 数据请提供可访问的 URL、绝对路径或内嵌媒体。
+- 在各 rank 保存加载器状态，同时保留读取位置和未消费的候选样本。需要复现时，保持 DP 规模、worker 数量、
+  文件顺序和 transform 配置不变，使用 `shuffle: false`。开启缓冲区打乱时，仅恢复读取位置无法保证顺序完全一致。
+  跨 DP 规模恢复和 `save_by_idx: true` 需要可按索引重放的数据源。
+
 ### 固定 packing 后的输入长度
 
 只需用 `dataset.data_config.max_seq_len` 设置每条 packing 上限 S。
@@ -195,7 +224,7 @@ Qwen2-VL Causal LM 在计算 loss 时处理位移。transform 返回单条样本
    模型专用位置、mask 或图片映射，在 `dataloader.get_batch.runtime_input_adapter` 配置模型 adapter；
    普通 processor 字段无需该 hook。
 
-`build_online_omni_mapping_dataset()` 会检查 transform 是 `OmniDataTransform`，因此单独实现一个
+两个 Online Omni 入口都要求 transform 继承 `OmniDataTransform`，因此单独实现一个
 `__call__(record)` 的类不能直接替代它。可参考
 [`DeepseekV41OmniTransform`](../../../hyper_parallel/models/deepseek_v41/adapter/data/transform_fn.py)
 的模型专用实现。
