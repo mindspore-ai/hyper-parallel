@@ -14,7 +14,9 @@
 # ============================================================================
 """Step-level MoE monitoring, also callable from an independent training loop."""
 
-from typing import Any, Optional
+from contextlib import contextmanager
+from math import prod
+from typing import Any, Iterator, Optional
 
 import torch
 import torch.distributed as dist
@@ -22,7 +24,8 @@ from torch import nn
 
 from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
 from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
-from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_biases
+from hyper_parallel.components.modules.moe.moe_utils import capture_router_loads, sync_and_update_expert_biases
+from hyper_parallel.components.modules.moe.router import GateModule
 
 
 class MoEMonitorCallback:
@@ -88,6 +91,85 @@ class MoEMonitorCallback:
         self.dp_group = dp_group
         self.num_recomputations = num_recomputations
         self._hook_handle = None
+        self._pending_loads = []
+        self._bias_gates = tuple(
+            m for m in model.modules()
+            if isinstance(m, GateModule) and m.enable_expert_bias and m.expert_bias_update_groups
+        )
+
+    @property
+    def has_bound_bias(self) -> bool:
+        """Return whether this model has a public gate with a bound statistics group."""
+        return bool(self._bias_gates)
+
+    @contextmanager
+    def capture_final_loads(self) -> Iterator[None]:
+        """Start an asynchronous sum after the last eager microbatch forward.
+
+        Earlier microbatches have already written their backward counts. Keep
+        those counters untouched until the regular post-optimizer bias update.
+        """
+        self.discard_forward_loads()
+        with capture_router_loads() as loads:
+            yield
+        buckets = {}
+        for gate in self._bias_gates:
+            if (not gate.training or not gate.enable_expert_bias or gate.frozen_expert_bias
+                    or gate.expert_bias_update_rate == 0):
+                continue
+            groups = gate.expert_bias_update_groups
+            if not groups:
+                continue
+            # Bound Gate axes are orthogonal. Only the complete training world
+            # can replace the product of those axes with a single WORLD sum.
+            if len(groups) > 1 and groups == gate.dp_groups + gate.sequence_partition_groups:
+                width = prod(dist.get_world_size(group) for group in groups)
+                if width == dist.get_world_size():
+                    groups = (dist.group.WORLD,)
+                elif self.dp_group is not None and width == dist.get_world_size(self.dp_group):
+                    groups = (self.dp_group,)
+            counts = gate.tokens_per_expert
+            key = (tuple(groups), counts.device, counts.dtype)
+            buckets.setdefault(key, []).append(gate)
+
+        for (groups, _, _), gates in buckets.items():
+            # Batch the additions as well as the collective. The backward
+            # counters still belong to autograd until the step is consumed.
+            counters = [gate.tokens_per_expert for gate in gates]
+            local = torch.cat([value.reshape(-1) for value in counters])
+            current = [loads.get(id(value)) for value in counters]
+            if any(value is not None for value in current):
+                local.add_(torch.cat([
+                    (value if value is not None else torch.zeros_like(counter)).reshape(-1)
+                    for value, counter in zip(current, counters)
+                ]))
+            packed = local.clone()
+            for group in groups[:-1]:
+                dist.all_reduce(packed, group=group)
+            work = dist.all_reduce(packed, group=groups[-1], async_op=True)
+            self._pending_loads.append((work, gates, local, packed))
+
+    def discard_forward_loads(self) -> None:
+        """Drain outstanding work without applying a failed or abandoned step."""
+        while self._pending_loads:
+            work, _, _, _ = self._pending_loads.pop()
+            work.wait()
+
+    @torch.no_grad()
+    def _finish_forward_loads(self) -> set:
+        """Check the speculative counts against actual backward usage before committing."""
+        completed = set()
+        while self._pending_loads:
+            work, gates, local, packed = self._pending_loads.pop()
+            work.wait()
+            counters = [gate.tokens_per_expert for gate in gates]
+            observed = torch.cat([value.reshape(-1) for value in counters])
+            torch._assert_async((observed == local).all(), "Expert bias overlap requires all routed outputs in backward")
+            for gate, counts, reduced in zip(gates, counters, packed.split([v.numel() for v in counters])):
+                counts.copy_(reduced.view_as(counts))
+                gate.update_expert_bias(lr=gate.expert_bias_update_rate)
+                completed.add(id(gate))
+        return completed
 
     @torch.no_grad()
     def sync_aux_loss_metrics(self) -> None:
@@ -182,10 +264,12 @@ class MoEMonitorCallback:
         Auxiliary loss is read separately through ``last_mean_aux_loss`` so
         bias updates do not synchronize device scalars for logging each step.
         """
+        completed = self._finish_forward_loads()
         moes = [
             module
             for module in self.model.modules()
             if not isinstance(module, ActivationWrapper) and getattr(module, "enable_expert_bias", False)
+            and id(module) not in completed
         ]
         if moes:
             sync_and_update_expert_biases(

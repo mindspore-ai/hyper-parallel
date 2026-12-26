@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator, Optional
 
 import torch
 import torch.distributed as dist
@@ -110,6 +112,19 @@ class _AccumulateRouterLoad(torch.autograd.Function):
         return gradient, None, None
 
 
+_FORWARD_LOADS: ContextVar[dict | None] = ContextVar("forward_router_loads", default=None)
+
+
+@contextmanager
+def capture_router_loads() -> Iterator[dict]:
+    """Capture local loads for one original forward without changing backward accounting."""
+    loads = {}
+    token = _FORWARD_LOADS.set(loads)
+    try:
+        yield loads
+    finally:
+        _FORWARD_LOADS.reset(token)
+
 
 def accumulate_router_load(
         weights: torch.Tensor,
@@ -123,14 +138,19 @@ def accumulate_router_load(
         weights: Routing weights used by expert combination.
         selected_experts: Actual selected indices, shaped [T, K].
         token_mask: Boolean token mask; true tokens contribute.
-        accumulator: Integer [E] step counter.
+        accumulator: Integer [E] or [2, E] step counter, with flattened expert indices.
     """
     selected_experts = selected_experts.to(torch.int64)
     num_tokens, top_k = selected_experts.shape
     valid = selected_experts.new_ones(num_tokens) if token_mask is None else token_mask.reshape(-1).long()
-    counts = torch.zeros_like(accumulator).scatter_add(
+    counts = torch.zeros_like(accumulator).view(-1).scatter_add(
         0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    )
+    ).view_as(accumulator)
+    if not torch.compiler.is_compiling() and torch.is_grad_enabled():
+        loads = _FORWARD_LOADS.get()
+        if loads is not None:
+            key = id(accumulator)
+            loads[key] = counts if key not in loads else loads[key] + counts
     if torch.is_grad_enabled() and not weights.requires_grad:
         weights = weights.detach().requires_grad_()
     return _AccumulateRouterLoad.apply(weights, counts, accumulator)
