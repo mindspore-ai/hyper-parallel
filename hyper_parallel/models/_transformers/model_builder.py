@@ -646,7 +646,10 @@ def _validate_external_state_build(external: Any, compile_for_execution: bool,
     if expected_reduce_dtype is None:
         raise ValueError("External Host state requires float32 with fp32 main parameters "
                          "or bfloat16 without fp32 main parameters")
-    precision = getattr(getattr(fsdp2_manager, "config", None), "mix_precision", None)
+    # GraphCompiler consumes the strategy directly without installing eager FSDP hooks.
+    strategy = (fsdp2_manager.config if fsdp2_manager is not None
+                else getattr(distributed_setup, "strategy_config", None))
+    precision = getattr(strategy, "mix_precision", None)
     if (precision is None or precision.param_dtype != "bfloat16"
             or precision.reduce_dtype != expected_reduce_dtype
             or precision.cast_forward_inputs or precision.output_dtype is not None):

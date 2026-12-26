@@ -334,10 +334,11 @@ class TestBaseTrainerExternalState(unittest.TestCase):
     def test_clip_grad_norm_uses_external_norm(self) -> None:
         """
         Feature: Host external-state gradient clipping.
-        Description: Run clipping with external state present.
+        Description: Run eager clipping with external state present.
         Expectation: The external preparation drives after_clip and its global norm is returned.
         """
         trainer = MagicMock()
+        trainer.graph_compiler = None
         trainer.config.training.max_grad_norm = 1.0
         trainer.fsdp_runtime_diagnostics = None
         external = MagicMock()
@@ -349,6 +350,24 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         external.prepare_optimizer_step.assert_called_once_with(max_norm=1.0, gradient_divisor=1.0)
         trainer.model_integration.after_clip.assert_called_once_with(0.5)
 
+    def test_clip_grad_norm_passes_graph_layouts_to_external_state(self) -> None:
+        """Feature: Host external-state gradient clipping in a joint graph.
+        Description: Supply a graph layout for a dense parameter and a non-unit gradient divisor.
+        Expectation: External preparation receives the compiler's layout mapping and the divisor unchanged.
+        """
+        trainer = MagicMock()
+        trainer.config.training.max_grad_norm = 1.0
+        layouts = {torch.nn.Parameter(torch.ones(2)): object()}
+        trainer.graph_compiler = SimpleNamespace(parameter_layouts=layouts)
+        external = MagicMock()
+        external.prepare_optimizer_step.return_value = SimpleNamespace(post_clip_norm=0.5, global_norm=2.0)
+        with patch.object(base_module, "get_model_external_state", return_value=external):
+            result = base_module.BaseTrainer.clip_grad_norm(trainer, gradient_divisor=4.0)
+        self.assertEqual(result, 2.0)
+        external.prepare_optimizer_step.assert_called_once_with(
+            max_norm=1.0, gradient_divisor=4.0, parameter_layouts=layouts,
+        )
+        trainer.model_integration.after_clip.assert_called_once_with(0.5)
 
     def test_main_grad_normalizes_before_clipping(self) -> None:
         """Feature: FP32 main-gradient normalization.

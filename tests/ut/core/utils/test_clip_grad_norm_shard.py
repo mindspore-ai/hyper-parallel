@@ -52,6 +52,18 @@ class TestNormCoverage(unittest.TestCase):
         param = nn.Parameter(torch.zeros(2, 3))
         self.assertEqual(_norm_coverage(param), ((2, 3), ((0, 2), (0, 3))))
 
+    def test_graph_shard_uses_explicit_global_layout(self):
+        """Feature: Combined Host and dense norm.
+        Description: Describe a local graph shard whose logical shape spans two ranks.
+        Expectation: The shard covers half the global matrix, unlike a plain replica.
+        """
+        param = nn.Parameter(torch.zeros(2, 3))
+        layout = SimpleNamespace(rank_list=[0, 1], tensor_shape=(4, 3))
+        with patch("hyper_parallel.core.dtensor.layout.infer_slice_area_by_layout",
+                   return_value=((0, 2), (0, 3))) as infer:
+            self.assertEqual(_norm_coverage(param, layout), ((4, 3), ((0, 2), (0, 3))))
+            infer.assert_called_once_with(layout, 0, (4, 3))
+
     def test_dtensor_layout_slice_must_match_local_shape(self):
         """The layout slice must describe the exact local tensor shape."""
         param = SimpleNamespace(shape=(2, 2), layout=SimpleNamespace(rank_list=[0, 1]),
@@ -264,7 +276,10 @@ class TestDenseGradNormSqAndRefs(unittest.TestCase):
         self.assertEqual(refs, [])
 
     def test_mesh_axes_all_reduce_the_local_sum(self):
-        """Every multi-rank mesh axis reduces the local norm square."""
+        """Feature: Distributed gradient norm.
+        Description: Sum the local squared norm across a two-rank axis.
+        Expectation: The reduction uses SUM and the group for that axis.
+        """
         model = nn.Module()
         model.kept = nn.Parameter(torch.zeros(2))
         model.kept.grad = torch.ones(2)
@@ -283,6 +298,8 @@ class TestDenseGradNormSqAndRefs(unittest.TestCase):
 
         def all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
             """Emulate a two-rank SUM all-reduce by doubling in place."""
+            self.assertEqual(op, dist.ReduceOp.SUM)
+            self.assertEqual(group, axis.get_group())
             tensor.mul_(2)
 
         patches = (

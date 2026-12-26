@@ -15,7 +15,9 @@
 """Engram sequence alignment, Host row staging and sparse gradient synchronization."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
+
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
@@ -132,12 +134,16 @@ class HostRowsFn(torch.autograd.Function):
         return None, None, None
 
 
-def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
+def host_lookup(
+    table: Any, global_ids: torch.Tensor, *,
+    save_indices: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+) -> torch.Tensor:
     """Deduplicate requests, route by VP owner, and restore input order.
 
     Args:
         table: Owner-local Host Engram table.
         global_ids: Global Engram row IDs to look up.
+        save_indices: Optional joint graph callback retaining CPU IDs and the device inverse map.
     """
     partition = table.partition
     if partition is None:
@@ -150,7 +156,15 @@ def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
     table.lookup_unique_ids += unique_ids.numel()
 
     def lookup_owner_rows(local_ids: torch.Tensor) -> torch.Tensor:
-        owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table)
+        """Stage owner rows and reuse the CPU ID copy for graph replay.
+
+        Args:
+            local_ids: Validated indices within this owner's row shard.
+        """
+        cpu_ids = local_ids.to("cpu")
+        if save_indices is not None:
+            save_indices(cpu_ids, inverse)
+        owner_values = HostRowsFn.apply(table.weight, cpu_ids, table)
         transfer_values = owner_values.to(table.lookup_compute_dtype)
         value_bytes = transfer_values.numel() * transfer_values.element_size()
         table.host_to_device_bytes += value_bytes

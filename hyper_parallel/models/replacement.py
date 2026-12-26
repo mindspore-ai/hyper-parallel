@@ -860,6 +860,25 @@ def _request_matches(aliases: dict, request: ModuleReplacementRequest, cache: di
     return matches
 
 
+def _confirms_direct_selectors(module: nn.Module, request: ModuleReplacementRequest) -> bool:
+    """Allow an explicit selector to confirm a direct variant without replacing its parameters."""
+    direct = get_family_build_info(module).request
+    if request.target is not direct.target:
+        return False
+    # Trainer can supply the optional constructor default in addition to the selectors.
+    selectors = dict(request.kwargs)
+    if selectors.get("config") is None:
+        selectors.pop("config", None)
+    specs = get_module_family(direct.target).selector_specs
+    if not selectors or selectors.keys() != direct.kwargs.keys():
+        return False
+    for key, value in selectors.items():
+        actual_type = type(value)  # Match ModuleFamily's exact selector types, including bool vs int.
+        if key not in specs or actual_type is not specs[key].value_type or value != direct.kwargs[key]:
+            return False
+    return True
+
+
 def _compose_request_layer(aliases, requests, selected, direct_ids, cache, *, explicit):
     """Compose one precedence layer without allocating candidate modules."""
     current_ids = set()
@@ -867,14 +886,16 @@ def _compose_request_layer(aliases, requests, selected, direct_ids, cache, *, ex
         if not isinstance(request, ModuleReplacementRequest):
             raise TypeError("replacement providers must return ModuleReplacementRequest objects")
         for identity, (module, paths) in _request_matches(aliases, request, cache).items():
+            if identity in current_ids:
+                raise ValueError(f"duplicate {'user' if explicit else 'default'} replacement for aliases {paths}")
             if identity in direct_ids:
                 if explicit:
-                    raise ValueError(f"explicit replacement conflicts with directly constructed family at {paths}")
+                    if not _confirms_direct_selectors(module, request):
+                        raise ValueError(f"explicit replacement conflicts with directly constructed family at {paths}")
+                    current_ids.add(identity)
                 continue
             if any(id(child) in direct_ids for child in module.modules()):
                 raise ValueError(f"parent replacement at {paths} overlaps a directly constructed family")
-            if identity in current_ids:
-                raise ValueError(f"duplicate {'user' if explicit else 'default'} replacement for aliases {paths}")
             current_ids.add(identity)
             old = selected.get(identity)
             same_family = (explicit and old is not None and old[1].target is request.target

@@ -1149,11 +1149,11 @@ class FSDPPass(GraphPass):
 
         new_returned = list(returned)
         deferred = {}
-        # ``train_fn`` may append the traced ``loss_dict`` outputs AFTER the
-        # gradients (see ``trace_model_graph``); those are not gradients and
-        # must stay outside the reduce_scatter range.
-        num_loss_outputs = len(getattr(graph_module, "loss_dict_keys", []))
-        num_grads = len(new_returned) - 1 - num_loss_outputs  # index 0 is the loss
+        # The provider handles external gradients. Both those and named metrics
+        # follow the dense gradients and stay outside the reduce_scatter range.
+        num_aux_outputs = (len(getattr(graph_module, "loss_dict_keys", []))
+                           + graph_module.meta.get("num_external_grads", 0))
+        num_grads = len(new_returned) - 1 - num_aux_outputs  # index 0 is the loss
         if num_grads != len(trainable_state_indices):
             raise ValueError(
                 f"Gradient count ({num_grads}) does not match trainable "
@@ -1164,10 +1164,8 @@ class FSDPPass(GraphPass):
             )
 
         # Index 0 is the loss; gradients start at index 1. Gradient i+1
-        # corresponds to trainable parameter i, whose state_idx is
-        # trainable_state_indices[i]. The trailing loss_dict outputs are
-        # named loss values, not gradients.
-        for i in range(1, len(new_returned) - num_loss_outputs):
+        # corresponds to trainable parameter i at trainable_state_indices[i].
+        for i in range(1, len(new_returned) - num_aux_outputs):
             grad_node = new_returned[i]
             if not isinstance(grad_node, fx.Node):
                 continue
@@ -1894,8 +1892,9 @@ class SourceGradientReductionPass(GraphPass):
         trainable = self._trainable_state_indices(
             state_fqns, num_state_inputs, state_is_param, model
         )
-        num_loss_outputs = len(getattr(graph_module, "loss_dict_keys", []))
-        num_grads = len(returned) - 1 - num_loss_outputs
+        num_aux_outputs = (len(getattr(graph_module, "loss_dict_keys", []))
+                           + graph_module.meta.get("num_external_grads", 0))
+        num_grads = len(returned) - 1 - num_aux_outputs
         if num_grads != len(trainable):
             raise ValueError(
                 f"Gradient count ({num_grads}) does not match trainable "
@@ -1905,7 +1904,7 @@ class SourceGradientReductionPass(GraphPass):
             )
         new_returned = list(returned)
         changed = False
-        for i in range(1, len(new_returned) - num_loss_outputs):
+        for i in range(1, len(new_returned) - num_aux_outputs):
             grad_node = new_returned[i]
             if not isinstance(grad_node, fx.Node):
                 continue
