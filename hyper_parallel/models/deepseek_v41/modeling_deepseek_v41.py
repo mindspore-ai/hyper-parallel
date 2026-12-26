@@ -244,6 +244,8 @@ def _build_experts(
             routing_weight_mode="output", init_method_std=config.initializer_range,
         ),
         context=context, megakernel=options.use_mega_moe, dispatch_mode=options.expert_dispatch_mode,
+        # Graph EP dispatches before the expert call, so received rows can differ from the shared input length.
+        overlap_shared_expert=not (context or {}).get("graph_compiler", False),
     )
     shared = SharedExpert(
         config=SimpleNamespace(
