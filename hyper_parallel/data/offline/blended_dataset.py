@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from hyper_parallel.data.sample_layout import carry_layout
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.offline.data_config import GPTDatasetConfig
 
@@ -82,8 +83,8 @@ class BlendedDataset:
         """Read one sample from the Dataset selected by the blend indices."""
         dataset_id = int(self.dataset_index[index])
         sample_id = int(self.dataset_sample_index[index])
-        sample = {"dataset_id": dataset_id, **self.datasets[dataset_id][sample_id]}
-        return sample
+        sample = self.datasets[dataset_id][sample_id]
+        return carry_layout(sample, {"dataset_id": dataset_id, **sample})
 
     def _build_indices(self) -> tuple[np.ndarray, np.ndarray]:
         """Load or build the top-level blend index cache."""
@@ -178,8 +179,8 @@ class SimpleBlendedDataset:
     def __getitem__(self, index: int) -> Mapping[str, Any]:
         """Read one MR sample in interleaved or Dataset-contiguous order."""
         dataset_id, sample_id = self._locations[index]
-        sample = {"dataset_id": dataset_id, **self.datasets[dataset_id][sample_id]}
-        return sample
+        sample = self.datasets[dataset_id][sample_id]
+        return carry_layout(sample, {"dataset_id": dataset_id, **sample})
 
     def _build_locations(self) -> list[tuple[int, int]]:
         """Map blend positions to Dataset and sample indices."""

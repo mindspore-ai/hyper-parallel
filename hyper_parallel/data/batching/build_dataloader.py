@@ -35,7 +35,8 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _OmniPackingPipeline,
     _TokenBatchPipeline,
 )
-from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.sample_layout import candidate_metadata, restore_candidate
+from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator, collate_prepared_samples
 from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state, reshard_online_state
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
@@ -230,7 +231,8 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
     # Instruction and multimodal providers may emit additional model-owned fields.
     # Their layouts must be configured explicitly rather than guessed from a sample.
 
-    if collate_fn is default_collate and not data_config.get("is_instruction_dataset", False):
+    if (collate_fn is default_collate or collate_fn is collate_prepared_samples) and not data_config.get(
+            "is_instruction_dataset", False):
         spec = {name: TensorFieldSpec((None, None), torch.int64) for name in ("input_ids", "labels")}
 
         if data_config.get("inter_document_masking", False):
@@ -588,6 +590,8 @@ class FixedBatchDataLoader(StatefulDataLoader):
 
         if isinstance(collate_fn, TextPackingCollator):
             collate_fn = collate_fn.collate_fixed_batch
+        elif collate_fn is None or collate_fn is default_collate:
+            collate_fn = collate_prepared_samples
 
         self.drop_last = drop_last
         self.sampler_type = sampler_type
@@ -850,7 +854,6 @@ class _DynamicBatchLoader(ABC):
 
         if not self.resume_pending:
             self.candidate_buffer.buffer.clear()
-            self.candidate_buffer.buffer_output_indices.clear()
             self.candidate_buffer.buffer_token_count = 0
             self._source_batches_since_restart = 0
             self._draining = False
@@ -988,6 +991,12 @@ class _DynamicBatchLoader(ABC):
             "buffer_token_count": self.candidate_buffer.buffer_token_count,
         }
 
+        if not state["save_by_idx"] and self.candidate_buffer.buffer:
+            # Keep the original full-sample tuple format readable by earlier readers.
+            state["buffer_sample_refs"] = [
+                candidate_metadata(entry.sample) for entry in self.candidate_buffer.buffer
+            ]
+
         if getattr(sampler, "micro_batch_size", self.batch_size) != self.batch_size:
             state["source_micro_batch_size"] = sampler.micro_batch_size
         if self._draining:
@@ -1098,20 +1107,27 @@ class _DynamicBatchLoader(ABC):
 
         previous_save_by_idx = bool(checkpoint_state.get("save_by_idx", False))
         saved_buffer = checkpoint_state["buffer"]
-        restored_buffer, restored_indices = self._buffer_checkpoint.restore_buffer(
+        restored_buffer = self._buffer_checkpoint.restore_buffer(
             saved_buffer,
             previous_save_by_idx,
             self.candidate_buffer,
         )
 
-        restored_token_count = sum(sample_length for _, sample_length in restored_buffer)
+        refs = checkpoint_state.get("buffer_sample_refs")
+        if refs is not None and not previous_save_by_idx:
+            if len(refs) != len(restored_buffer):
+                raise ValueError("Expected one source reference per buffered sample")
+            restored_buffer = [
+                replace(entry, sample=restore_candidate(entry.sample, ref))
+                for entry, ref in zip(restored_buffer, refs)
+            ]
+        restored_token_count = sum(entry.cost for entry in restored_buffer)
 
         if restored_token_count != checkpoint_state["buffer_token_count"]:
             raise ValueError("buffer_token_count does not match the restored dynamic buffer")
 
         self.source_dataloader.load_state_dict(checkpoint_state["source_dataloader"])
         self.candidate_buffer.buffer = restored_buffer
-        self.candidate_buffer.buffer_output_indices = restored_indices
         self.candidate_buffer.buffer_token_count = restored_token_count
         self.resume_pending = True
         self._batch_iterator = None
