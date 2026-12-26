@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.pass_config import build_pass_config_from_trainer_config
@@ -163,17 +164,90 @@ def _accumulation_loss(model, x, y):
     return (model(x) - y).square().mean()
 
 
-def _check_accumulated_inputs(device: torch.device, count: int) -> None:
+class _InputCollectives(TorchDispatchMode):
+    """Record actual launches and waits without retaining their storage."""
+
+    def __init__(self, device: torch.device) -> None:
+        super().__init__()
+        self.device = device
+        self.events = []
+        self.executed = []
+
+    def record(self, module: torch.nn.Module, _args: tuple) -> None:
+        """Track the module actually called, including its first lazy specialization."""
+        if isinstance(module, torch.fx.GraphModule):
+            self.executed.append(module)
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
+        result = func(*args, **(kwargs or {}))
+        c10d = torch.ops._c10d_functional
+        if func in (c10d.all_gather_into_tensor.default, c10d.reduce_scatter_tensor.default, c10d.wait_tensor.default):
+            assert args[0].device == result.device == self.device
+            assert args[0].dtype == result.dtype == torch.float32
+            self.events.append((func, args[0].shape, result.shape))
+        return result
+
+    def check(self, config: PassConfig, index: int, publish: bool) -> torch.fx.GraphModule:
+        """Match each observed collective to the wait in the executed FX module."""
+        module, = self.executed
+        c10d = torch.ops._c10d_functional
+        gather, reduce = c10d.all_gather_into_tensor, c10d.reduce_scatter_tensor
+        launches = [n for n in module.graph.nodes if n.target in (gather, reduce)]
+        expected = ["fsdp_all_gather"] if index == 0 or config.fsdp_reshard_after_backward else []
+        # Some Linear backward kernels also consume weight even when x needs no gradient.
+        backward = [n for n in launches if n.meta["comm_type"] == "fsdp_all_gather_backward"]
+        if backward:
+            assert config.fsdp_reshard_after_forward
+            wait, = backward[0].users
+            assert any(user.meta.get("autograd_backward") and not user.meta.get("comm_type") for user in wait.users)
+            expected.append("fsdp_all_gather_backward")
+        if publish:
+            expected.append("fsdp_reduce_scatter")
+        assert [n.meta["comm_type"] for n in launches] == expected
+        frees = [n for n in module.graph.nodes if n.meta.get("comm_type") == "fsdp_reshard_free"]
+        assert len(frees) == int(config.fsdp_reshard_after_forward)
+        if frees:
+            assert frees[0].args[0].args[0] is launches[0]
+        events = []
+        for node in launches:
+            assert node.args[-2:] == (2, launches[0].args[-1])
+            wait, = node.users
+            assert wait.target == c10d.wait_tensor and node < wait and wait.users
+            assert all(wait < user for user in wait.users)
+            source, output = ((2, 4), (4, 4)) if node.target == gather else ((4, 4), (2, 4))
+            events.extend([(node.target.default, source, output), (c10d.wait_tensor.default, output, output)])
+        assert self.events == events, (self.events, events)
+        return module
+
+
+def _check_deferred_state(schedule, weight, local, retain, publish):
+    """Check the rank-local sum before reduction and the release of all step state."""
+    if publish:
+        assert not schedule._state
+        return
+    state = list(schedule._state.values())
+    assert len(state) == (2 if retain else 1)
+    if retain:
+        torch.testing.assert_close(state[0].cpu(), weight, rtol=0, atol=0)
+    torch.testing.assert_close(state[-1].cpu(), local, rtol=0, atol=0)
+
+
+def _check_accumulated_inputs(device: torch.device, count: int, *, reshard: tuple[bool, bool] | None = None) -> None:
     """Compare each HCCL shard to a full CPU calculation over both ranks."""
     rank = dist.get_rank()
     weight = torch.arange(16, dtype=torch.float32).reshape(4, 4) - 8
     model = torch.nn.Linear(4, 4, bias=False, device=device, dtype=torch.float32)
     with torch.no_grad():
         model.weight.copy_(weight)
-    config = PassConfig(
-        fsdp_enabled=True, fsdp_degree=2, fsdp_reshard_after_forward=False,
-        fsdp_reshard_after_backward=True, defer_shard_reduction=False,
+    forward, backward = reshard or (False, True)
+    topology = SimpleNamespace(
+        fsdp_config=FSDP2Config(dp_shard_size=2, requires_grad_sync=reshard is None,
+                                reshard_after_forward=forward, reshard_after_backward=backward),
+        training=TrainingConfig(global_batch_size=2 * count, micro_batch_size=1),
     )
+    config = build_pass_config_from_trainer_config(topology, dp_size=2, enable_overlap=True)
+    assert config.defer_shard_reduction == (reshard is not None)
+    assert (config.fsdp_reshard_after_forward, config.fsdp_reshard_after_backward) == (forward, backward)
     compiler = GraphCompiler(model, _accumulation_loss, config, device=device)
     basis = torch.eye(4, dtype=torch.float32)
     targets = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -182,17 +256,23 @@ def _check_accumulated_inputs(device: torch.device, count: int) -> None:
     assert joint.graph_module.fsdp_sharded_param_names == {"weight"}
     assert any(node.meta.get("comm_type") == "fsdp_reduce_scatter" for node in joint.graph_module.graph.nodes)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.25, foreach=False)
+    schedule = compiler._gradient_schedule
+    assert (schedule is not None) == config.defer_shard_reduction
+    assert model.weight.device == device and model.weight.dtype == torch.float32
+    torch.testing.assert_close(model.weight.detach().cpu(), weight.chunk(2)[rank], rtol=0, atol=0)
     variant = None
     replays = []
+    cached = {}
 
     def _record_replay(module, args):
         assert args[-1] is model.weight.grad
         replays.append(module)
 
+    optimizer.zero_grad(set_to_none=True)
     for step in range(2):
-        optimizer.zero_grad(set_to_none=True)
         assert model.weight.grad is None
         total = torch.zeros_like(weight)
+        local = torch.zeros_like(weight)
         for index in range(count):
             # Signed basis vectors and dyadic updates keep every FP32 operation exact.
             x = basis.roll(index, dims=0)[:2] * (2 if step == 0 else -2)
@@ -200,37 +280,62 @@ def _check_accumulated_inputs(device: torch.device, count: int) -> None:
             error = x @ weight.T - y
             # MSE derivative 2/4, then ReduceScatter averages the two ranks.
             total.add_(error.T @ x / 4)
+            local.add_(torch.outer(error[rank], x[rank]) / 2)
             compiler.set_microbatch(index, count)
-            loss, _ = compiler.forward_backward(x=x[rank:rank + 1].to(device), y=y[rank:rank + 1].to(device))
-            grad = model.weight.grad.cpu()
+            comm = _InputCollectives(device)
+            with torch.nn.modules.module.register_module_forward_pre_hook(comm.record), comm:
+                loss, _ = compiler.forward_backward(x=x[rank:rank + 1].to(device), y=y[rank:rank + 1].to(device))
+            publish = schedule is None or index == count - 1
+            module = comm.check(config, index, publish)
             torch.testing.assert_close(loss.cpu(), error[rank].square().mean(), rtol=0, atol=0)
-            torch.testing.assert_close(grad, total.chunk(2)[rank], rtol=0, atol=0)
-            if step == 0 and index == 1:
+            grad = model.weight.grad
+            if publish:
+                assert grad is not None and grad.device == device and grad.dtype == torch.float32
+                grad = grad.cpu()
+                torch.testing.assert_close(grad, total.chunk(2)[rank], rtol=0, atol=0)
+            else:
+                assert grad is None
+            if schedule is not None:
+                phase = ("first", "repeat", "last")[index]
+                if step == 0:
+                    cached[phase] = module
+                assert module is schedule.graphs[phase] is cached[phase]
+                _check_deferred_state(schedule, weight, local, not backward, publish)
+                print(f"rank={rank} deferred=True reshard={reshard} phase={phase} replay={step == 1} "
+                      f"comm={comm.events}")
+            elif step == 0 and index == 1:
                 variant = joint.accumulation_graph
                 assert variant is not None
                 variant.register_forward_pre_hook(_record_replay)
+            if schedule is None:
+                assert module is (variant if index else joint.graph_module)
             assert joint.accumulation_graph is variant
             print(f"rank={rank} M={count} step={step} micro={index} x={x[rank]} y={y[rank]} loss={loss} grad={grad}")
         optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        assert model.weight.grad is None
         weight.sub_(total * 0.25)
         shard = model.weight.detach().cpu()
         torch.testing.assert_close(shard, weight.chunk(2)[rank], rtol=0, atol=0)
         print(f"rank={rank} M={count} step={step} weight={shard}")
     # After the first accumulation, M=3 replays once in step zero and twice in step one.
-    assert replays == ([variant] * 3 if count == 3 else [])
+    assert replays == ([variant] * 3 if count == 3 and schedule is None else [])
     compiler.close()
 
 
 def test_fsdp_accumulated_inputs_training() -> None:
-    """Exercise immediate FSDP reduction and cached joint graph replay on two NPUs."""
+    """Exercise immediate and deferred FSDP reduction and cached joint graph replay on two NPUs."""
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     dist.init_process_group("hccl")
     try:
         assert dist.get_world_size() == 2 and dist.get_backend() == "hccl"
         assert dist.get_rank() == local_rank == torch.npu.current_device()
+        device = torch.device("npu", local_rank)
         for count in (1, 3):
-            _check_accumulated_inputs(torch.device("npu", local_rank), count)
+            _check_accumulated_inputs(device, count)
+        for reshard in ((False, False), (False, True), (True, True)):
+            _check_accumulated_inputs(device, 3, reshard=reshard)
     finally:
         dist.destroy_process_group()
 

@@ -76,7 +76,7 @@ def test_simple_model_fsdp8() -> None:
 def test_fsdp_accumulated_inputs_training() -> None:
     """Feature: FSDP accumulation with two positional user tensors.
 
-    Description: Run two SGD updates with one and three microbatches on two NPUs.
+    Description: Compare per-microbatch and deferred reduction over two SGD updates on two NPUs.
     Expectation: Losses, reduced gradient shards and weights match the FP32 reference exactly.
     """
     torchrun_case(file_name=_WORKER, case_name="test_fsdp_accumulated_inputs_training", num_proc=2)
