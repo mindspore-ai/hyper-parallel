@@ -434,6 +434,49 @@ class TestGraphOptimizer(unittest.TestCase):
 class TestOptimizerParameterLayouts(unittest.TestCase):
     """Matrix layouts must describe unpadded logical shapes and ceil chunks."""
 
+    def test_singleton_shard_only_changes_optimizer_view(self):
+        """Match eager Muon grouping without changing storage or explicitly replicated weights."""
+        model, _, optimizer = _optimizer()
+        model.replica = nn.Parameter(torch.ones(2, 3))
+        model.frozen = nn.Parameter(torch.ones(2, 3), requires_grad=False)
+        model.scalar = nn.Parameter(torch.ones(()))
+        model.unmanaged = nn.Parameter(torch.ones(2, 3))
+        mesh = init_device_mesh("cpu", (2, 1), mesh_dim_names=("fsdp_replicate", "fsdp_shard"),
+                                rank_list=(0, 1), init_backend=False)
+        compiler = GraphCompiler(model, lambda *_: None)
+        compiler._fsdp_config = SimpleNamespace(replicate_params=["replica"])
+        compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace(fsdp_sharded_param_names=set()))
+        compiler._fsdp_mesh = mesh
+        compiler._parameter_meshes = {name: mesh for name, _ in model.named_parameters() if name != "unmanaged"}
+        compiler._parameter_shapes = {name: tuple(p.shape) for name, p in model.named_parameters()}
+
+        layouts = compiler.optimizer_parameter_layouts
+        optimizer.bind_parameter_layouts(layouts)
+        view = optimizer.optimizer_param_by_model_param[model.weight]
+        self.assertEqual(view.placements, (Replicate(), Shard(0)))
+        self.assertEqual(view.to_local().data_ptr(), model.weight.data_ptr())
+        self.assertEqual(layouts[model.weight][1], tuple(model.weight.shape))
+        self.assertEqual(compiler.parameter_layouts[model.weight].placements, (Replicate(), Replicate()))
+        for param in (model.replica, model.frozen, model.scalar, model.unmanaged):
+            self.assertIs(layouts[param][0], compiler.parameter_layouts[param])
+
+    def test_singleton_edp_shard_preserves_expert_parallel_layout(self):
+        """Retain EP's split order when EDP has a single shard."""
+        mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("edp_shard", "ep"),
+                                rank_list=(0, 1), init_backend=False)
+        model = nn.Linear(3, 2, bias=False)
+        compiler = GraphCompiler(model, lambda *_: None)
+        compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace(fsdp_sharded_param_names=set()))
+        compiler._parameter_meshes = {"weight": mesh["edp_shard"]}
+        compiler._parameter_shapes = {"weight": (2, 3)}
+        compiler.source_shard_info = {"weight": ((Shard(0),), mesh["ep"])}
+
+        layout, local_shape = compiler.optimizer_parameter_layouts[model.weight]
+        self.assertEqual(layout.placements, (StridedShard(0, split_factor=2), Shard(0)))
+        self.assertEqual(layout.tensor_shape, (4, 3))
+        self.assertEqual(local_shape, (2, 3))
+        self.assertEqual(compiler.parameter_layouts[model.weight].placements, (Replicate(), Shard(0)))
+
     @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard",
               essential_mark="essential")
     def test_compiler_preserves_storage_layout_and_removes_logical_padding(self):
@@ -445,12 +488,10 @@ class TestOptimizerParameterLayouts(unittest.TestCase):
         model = nn.Module()
         model.weight = nn.Parameter(torch.ones((2, 3)))
         storage_layout = _layout((4, 3))
-        compiler = GraphCompiler.__new__(GraphCompiler)
-        compiler.model = model
+        compiler = GraphCompiler(model, lambda *_: None)
         compiler._parameter_shapes = {"weight": (3, 3)}
         compiler._parameter_meshes = {"weight": storage_layout.mesh["fsdp_shard"]}
         compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace(fsdp_sharded_param_names={"weight"}))
-        compiler._optimizer_layout_source = None
         with patch.object(GraphCompiler, "parameter_layouts", new_callable=PropertyMock) as layouts:
             layouts.return_value = {model.weight: storage_layout}
             with patch.object(compiler, "source_layout_for_parameter", return_value=None):
