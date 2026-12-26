@@ -1,0 +1,38 @@
+# GigaWorld-Policy 0.5 Agilex fine-tune model settings
+# Adapted from configs/giga_world_policy_0_5_agilex_finetune.py.
+# Update the two checkpoint paths below (or override them in a local config).
+model:
+  transformer_pretrained: /path/to/Wan2.2-TI2V-5B-Diffusers/transformer
+  vae_pretrained: /path/to/Wan2.2-TI2V-5B-Diffusers/vae
+  strict_load: false
+  skip_action_expert: false
+  visual_flow_shift: 2.0
+  action_flow_shift: 5.0
+  expand_timesteps: true
+  action_repeats: 1
+  state_repeats: 1
+  enable_gradient_checkpointing: false
+  compute_dtype: bfloat16
+  vae_dtype: float32
+  transformer:
+    added_kv_proj_dim: null
+    attention_head_dim: 128
+    cross_attn_norm: true
+    eps: 1.0e-6
+    ffn_dim: 14336
+    freq_dim: 256
+    image_dim: null
+    in_channels: 48
+    num_attention_heads: 24
+    num_layers: 30
+    out_channels: 48
+    patch_size: [1, 2, 2]
+    pos_embed_seq_len: null
+    qk_norm: rms_norm_across_heads
+    rope_max_seq_len: 1024
+    text_dim: 4096
+    action_expert_dim: 1024
+    action_ffn_dim: 4096
+    in_action_channels: 32
+    out_action_channels: 32
+    num_embodiments: 2
