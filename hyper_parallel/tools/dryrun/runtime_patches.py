@@ -143,6 +143,23 @@ def _dry_run_all_to_all(x, send_counts: list[int], recv_counts: list[int], group
     return x
 
 
+def _make_dry_run_halo_exchange(original, get_backend):
+    """Keep one-way convolution halos differentiable without reading an absent peer."""
+    def exchange(input_tensor, input_splits, output_splits, group=None):
+        """Use the native exchange for real groups and two-way transfers."""
+        recv_rows = sum(output_splits)
+        if (input_tensor.shape[0] and recv_rows) or get_backend(group) != "fake":
+            return original(input_tensor, input_splits, output_splits, group=group)
+
+        # At the first CP rank backward receives without sending, and at the
+        # last rank forward does. FakeProcessGroup cannot copy from zero rows.
+        # An empty reduction retains the gradient edge without reading tail values.
+        zero = input_tensor[:0].sum()
+        return zero.expand(recv_rows, *input_tensor.shape[1:]).clone()
+
+    return exchange
+
+
 def _make_dry_run_all_to_all():
     """Return a distinct all-to-all replacement for one patched attribute.
 
@@ -259,6 +276,9 @@ def _install(patcher: _Patcher) -> None:
         patcher: Patch stack collecting replacements for the ``with`` scope.
     """
     # Imported lazily so importing this module stays torch-free.
+    from hyper_parallel.components.modules.attention.linear_attention_utils import (  # pylint: disable=C0415
+        cp_convolution,
+    )
     from hyper_parallel.core.distributed_checkpoint import utils as dcp_utils  # pylint: disable=C0415
     from hyper_parallel.core.optimizer import optimizer  # pylint: disable=C0415
     from hyper_parallel.data.offline import build_dataset  # pylint: disable=C0415
@@ -266,6 +286,13 @@ def _install(patcher: _Patcher) -> None:
     from hyper_parallel.data.tools import io  # pylint: disable=C0415
     from hyper_parallel.distributed.expert_parallel import collectives, ep_context, experts  # pylint: disable=C0415
 
+    # Patch the halo call site, leaving other variable-split collectives untouched.
+    patcher.patch(
+        cp_convolution,
+        "differentiable_all_to_all_single",
+        _make_dry_run_halo_exchange(
+            cp_convolution.differentiable_all_to_all_single, cp_convolution.dist.get_backend),
+    )
     patcher.patch(
         optimizer.BaseDistributedOptimizer,
         "_auto_deduce_replica_count",

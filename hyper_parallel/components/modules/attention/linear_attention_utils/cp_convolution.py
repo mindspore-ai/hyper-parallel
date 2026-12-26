@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
-from hyper_parallel.core.utils import communication
+from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from hyper_parallel.components.functional.linear_attention_convolution import run_causal_short_conv
 
@@ -128,7 +128,7 @@ def _exchange_previous_rank_halo(
     if cp_rank > 0:
         output_splits[rank_to_group_index[rank_list[cp_rank - 1]]] = halo_width
 
-    exchange_output = communication.differentiable_all_to_all_single(
+    exchange_output = differentiable_all_to_all_single(
         exchange_input,
         input_splits,
         output_splits,
