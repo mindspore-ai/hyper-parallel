@@ -21,6 +21,7 @@ repository, sample HTML, cached profiling or LLM service is required.
 
 from importlib import import_module
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -35,7 +36,7 @@ from flat_export import identify_export, prepare_export
 from offline_checks import evaluate
 from report_lock import output_lock
 from verify_package import verify
-from worker_budget import choose as choose_workers
+from worker_budget import choose as choose_workers, enabled
 
 SCRIPTS = Path(__file__).resolve().parent
 FEATURES = {
@@ -48,6 +49,62 @@ if not FEATURES["overview"][1].is_file():
         "parallel": ("5D并行通信图", SCRIPTS.parent / "功能02_5D并行通信图/script/run_parallel.py"),
     }
 FEATURES["operator"] = ("算子详情", SCRIPTS / "features/operator/script/run_operator.py")
+
+
+def _previous_run(out, canonical, parser, cached_mode, args):
+    """Previous run."""
+    previous = read_json(out / "workflow.json") if (out / "workflow.json").exists() else {}
+    # Protect prior reports across skill renames using their recorded input.
+    if _other_profile(canonical, previous):
+        parser.error("该输出目录已绑定另一个profiling；请为本次输入使用独立输出目录")
+    _remind_agent_choice(cached_mode, previous, args)
+    return previous
+
+
+def _analysis_error(report, exc, started, out):
+    """Analysis error."""
+    report.update(
+        status="error",
+        error=str(exc),
+        agent_required=True,
+        wall_seconds=round(time.perf_counter() - started, 3),
+    )
+    summarize(out, report)
+    print(str(exc), file=sys.stderr)
+    return 2
+
+
+def _check_resource_plan(args, parser):
+    """Check resource plan."""
+    if not args.profiling:
+        parser.error("--resource-plan 需要 --profiling")
+    try:
+        plan = input_helper().normalize_input(args.profiling, args.log_dir)
+    except ValueError as error:
+        root = identify_export(args.profiling.expanduser().resolve())
+        if root is None:
+            parser.error(str(error))
+        plan = {"ranks": [{"trace": str(root / "ASCEND_PROFILER_OUTPUT" / "trace_view.json")}]}
+    print(json.dumps(choose_workers(plan, args.workers), ensure_ascii=False))
+    return 0
+
+
+def _start_background_operator(jobs, budget, cached_mode, args, out):
+    """Start background operator."""
+    if (
+        enabled("PIPELINE")
+        and budget["mode"] == "adaptive"
+        and "operator" in jobs
+        and "parallel" in jobs
+        and not cached_mode
+        and not args.browser_check
+        and budget["limits"]["cpu"] > args.workers
+        and budget["available_memory_bytes"] > budget["reserve_bytes"] * 3 + sum(budget["rank_bytes"]) * 6
+    ):
+        background = ThreadPoolExecutor(max_workers=1)
+        operator_job = background.submit(run_child, jobs["operator"], out / "operator.log")
+        return background, operator_job
+    return None, None
 
 
 def _validate_training_inputs(args, parser):
@@ -83,6 +140,8 @@ def _set_worker_budget(args, probe):
 
 def _record_preprocessing(report, code, elapsed, out, report_failure):
     """Record preprocessing."""
+    if code == 75:
+        raise MemoryError("资源不足，见 ingest.log，资源恢复后使用原输出目录续跑")
     report["preprocessing"] = {
         "returncode": code,
         "wall_seconds": elapsed,
@@ -268,7 +327,7 @@ def _needs_ingest(args, fresh, probe, selected):
     return (
         probe
         and "parallel" in selected
-        and fresh
+        and (fresh or enabled("PIPELINE"))
         and (
             not (
                 args.render_only
@@ -313,7 +372,8 @@ def main(argv=None):
         parser.add_argument(
             "--profiling", type=Path, help="任务根目录、profiling目录、单卡采集目录或ASCEND_PROFILER_OUTPUT"
         )
-        parser.add_argument("--output-dir", type=Path, required=True, help="此profiling独立的分析输出目录")
+        parser.add_argument("--output-dir", type=Path, help="此profiling独立的分析输出目录")
+        parser.add_argument("--resource-plan", action="store_true", help="只读探测资源及逐卡并发预算")
         parser.add_argument("--html", type=Path, help="默认为output-dir/report.html")
         parser.add_argument("--work-dir", type=Path, help="Agent 工作目录，默认使用传入的 Profiling 目录")
         parser.add_argument(
@@ -334,9 +394,7 @@ def main(argv=None):
         parser.add_argument("--features", choices=["all", *FEATURES], default="all")
         parser.add_argument("--log-dir", type=Path)
         parser.add_argument("--step")
-        parser.add_argument(
-            "--workers", type=int, help="手动指定逐卡并发；默认按CPU、内存、实采卡数自动选择，最多8"
-        )
+        parser.add_argument("--workers", type=int, help="逐卡并发上限，默认按可用资源自动选择")
         parser.add_argument("--domain-roles", type=Path)
         parser.add_argument("--grad-ar-mode", choices=["gradient", "pp_allreduce"], default="gradient")
         parser.add_argument(
@@ -358,6 +416,10 @@ def main(argv=None):
         return args
 
     args = _parse_options()
+    if args.resource_plan:
+        return _check_resource_plan(args, parser)
+    if not args.output_dir:
+        parser.error("需要 --output-dir")
 
     def _select_features():
         if args.validate_only and args.browser_check:
@@ -490,7 +552,6 @@ def main(argv=None):
     canonical, requested = _resolve_input()
 
     def _run_feature():
-        nonlocal code, elapsed
         command = [
             sys.executable,
             str(entry),
@@ -532,13 +593,22 @@ def main(argv=None):
                     command += ["--reindex"]
             if args.browser_check:
                 command += ["--browser-check"]
+        return command
+
+    def _execute_feature(command):
+        nonlocal code, elapsed
         print(
             json.dumps({"feature": key, "event": "start", "output": str(feature_out)}, ensure_ascii=False),
             flush=True,
         )
-        code, elapsed = run_child(
-            command, out / f"{key}.log", evidence_path if evidence and key != "operator" else None
-        )
+        if key == "operator" and operator_job:
+            code, elapsed = operator_job.result()
+        else:
+            code, elapsed = run_child(
+                command,
+                out / f"{key}.log",
+                evidence_path if evidence and key != "operator" else None,
+            )
         if _should_check_browser(args, code):
             check = [
                 sys.executable,
@@ -742,11 +812,7 @@ def main(argv=None):
         return ingest
 
     with output_lock(out / ".analysis.lock"):
-        previous = read_json(out / "workflow.json") if (out / "workflow.json").exists() else {}
-        # Protect prior reports across skill renames using their recorded input.
-        if _other_profile(canonical, previous):
-            parser.error("该输出目录已绑定另一个profiling；请为本次输入使用独立输出目录")
-        _remind_agent_choice(cached_mode, previous, args)
+        previous = _previous_run(out, canonical, parser, cached_mode, args)
         analysis_input = args.profiling
         if flat and not cached_mode:
             _prepare_analysis()
@@ -754,6 +820,8 @@ def main(argv=None):
         started = time.perf_counter()
         rendered_pages = {}
         report, source_logs, work_dir = _initialize_report()
+        background = None
+        operator_job = None
         try:
             evidence_path, evidence = _load_evidence(previous, report)
             # First execution builds all feature input caches from one original pass.
@@ -763,11 +831,18 @@ def main(argv=None):
                 ingest = _ingest_command()
                 code, elapsed = run_child(ingest, out / "ingest.log")
                 _record_preprocessing(report, code, elapsed, out, _report_failure)
+            jobs = {}
             for key in selected:
                 title, entry = FEATURES[key]
                 feature_out = out / key
                 feature_html = feature_out / "report.html"
-                command = _run_feature()
+                jobs[key] = _run_feature()
+            background, operator_job = _start_background_operator(jobs, budget, cached_mode, args, out)
+            for key, command in jobs.items():
+                title, entry = FEATURES[key]
+                feature_out = out / key
+                feature_html = feature_out / "report.html"
+                _execute_feature(command)
                 _feature_result(elapsed)
             _assemble_pages()
             report["rendered"] = bool(rendered_pages)
@@ -785,15 +860,10 @@ def main(argv=None):
             ArithmeticError,
             OSError,
         ) as exc:
-            report.update(
-                status="error",
-                error=str(exc),
-                agent_required=True,
-                wall_seconds=round(time.perf_counter() - started, 3),
-            )
-            summarize(out, report)
-            print(str(exc), file=sys.stderr)
-            return 2
+            return _analysis_error(report, exc, started, out)
+        finally:
+            if background:
+                background.shutdown(wait=True)
         failed = any(item["returncode"] for item in report["features"])
         _finish_report()
         summarize(out, report)

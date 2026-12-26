@@ -15,6 +15,7 @@
 # ============================================================================
 """Generate Chinese operator details from exported Ascend profiling."""
 
+import io
 from importlib import import_module
 import argparse
 import base64
@@ -79,10 +80,27 @@ def validate(report):
 def render(report, html):
     """Render the feature from its saved analysis data."""
     cards = [dict(card, source=f"来源 {index}") for index, card in enumerate(report["cards"], 1)]
-    data = json.dumps(cards, ensure_ascii=False, separators=(",", ":")).encode()
-    payload = base64.b64encode(gzip.compress(data, mtime=0)).decode("ascii")
+    enabled = import_module("worker_budget").enabled
+
+    lengths = []
+    if enabled("PIPELINE"):
+        packed = io.BytesIO()
+        with gzip.GzipFile(fileobj=packed, mode="wb", compresslevel=3, mtime=0) as stream:
+            stream.write(b"[")
+            for card in cards:
+                if lengths:
+                    stream.write(b",")
+                data = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode()
+                lengths.append(len(data))
+                stream.write(data)
+            stream.write(b"]")
+        payload = base64.b64encode(packed.getvalue()).decode("ascii")
+    else:
+        data = json.dumps(cards, ensure_ascii=False, separators=(",", ":")).encode()
+        payload = base64.b64encode(gzip.compress(data, mtime=0)).decode("ascii")
     template = (HERE / "operator_details.html").read_text(encoding="utf-8")
     script = (HERE / "operator_details.js").read_text(encoding="utf-8")
+    script = script.replace("const cardLengths = [];", "const cardLengths = " + json.dumps(lengths) + ";")
     section = template.replace("__OPERATOR_PAYLOAD__", payload).replace("__OPERATOR_SCRIPT__", script)
     # Assemble before replacing the target, including when it is a previously generated page.
     preview = html.with_name(f".{html.name}.{os.getpid()}.section")

@@ -19,6 +19,8 @@ selected group communication. Each phase also has one contiguous display block
 for the lightweight scheduling diagram. Micro order is inferred only for noninterleaved balanced steps.
 """
 
+from bisect import bisect_left, bisect_right
+import os
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import re
@@ -43,6 +45,29 @@ INVALID_RANK = 2**32 - 1
 COLLECTIVE = re.compile(
     r"(?:allreduce|allgather|reducescatter|alltoall|broadcast|barrier|gather|scatter)$", re.I
 )
+
+
+def _index_transfers(report, receiver_waits, accelerated):
+    """Index transfers."""
+    indexes = {}
+    wait_index = defaultdict(list)
+    if accelerated:
+        grouped = defaultdict(list)
+        for event in report["events"]:
+            grouped[event["group_id"], event["rank"], event["pid"]].append(event)
+        for key, values in grouped.items():
+            values.sort(key=lambda item: D(item["absolute_start_us"]))
+            starts = []
+            ends = []
+            for event in values:
+                starts.append(D(event["absolute_start_us"]))
+                finish = starts[-1] + D(event["duration_us"]) + D(".001")
+                ends.append(max(ends[-1], finish) if ends else finish)
+            indexes[key] = starts, ends, values
+        for rank, waits in receiver_waits.items():
+            for wait in waits:
+                wait_index[rank, wait["group_id"], wait["receive_bytes"]].append(wait)
+    return indexes, wait_index
 
 
 def _wrappers_duplicate_calls(calls, wrappers):
@@ -590,7 +615,11 @@ def add_transfers(report, cache):
             if target.get("transfer_note") or target["step"] != source_op["step"]:
                 continue
             waits = []
-            for wait in receiver_waits.get(remote, []):
+            for wait in (
+                wait_index[remote, group["group_id"], task["bytes"]]
+                if accelerated
+                else receiver_waits.get(remote, [])
+            ):
                 if wait["group_id"] != group["group_id"] or wait["name"].lower() not in {
                     "notify_wait",
                     "notifywait",
@@ -613,9 +642,17 @@ def add_transfers(report, cache):
                 receive_candidates.append((target, waits[0]))
 
     def _find_matches(rank, task):
-        matches = [e for e in by_rank.get(rank, []) if not e.get("transfer_note") and contains(e, task)]
+        candidates = by_rank.get(rank, [])
+        if accelerated:
+            starts, ends, values = indexes.get((group["group_id"], rank, task["pid"]), ([], [], []))
+            candidates = values[
+                bisect_left(ends, D(task["end_us"])) : bisect_right(starts, D(task["start_us"]))
+            ]
+        matches = [e for e in candidates if not e.get("transfer_note") and contains(e, task)]
         return matches
 
+    accelerated = os.getenv("OFFICE_FEATURE_09_PIPELINE", "1") == "1"
+    indexes, wait_index = _index_transfers(report, receiver_waits, accelerated)
     for group in report["groups"]:
         members = group["members"]
         by_rank = {
