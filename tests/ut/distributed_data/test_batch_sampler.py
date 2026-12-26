@@ -30,7 +30,10 @@ from hyper_parallel.data.batching.build_dataloader import (
 )
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.text.build_dataset import _build_dataloader_context
-from hyper_parallel.data.distributed import DistributedDatasetConfig, SampleMetadata, build_distributed_dataloader
+from hyper_parallel.data.distributed import (
+    DistributedDatasetConfig, PackedCausalAttentionCostModel, SampleMetadata, build_distributed_dataloader,
+    packed_causal_text_metadata,
+)
 from hyper_parallel.data.distributed.batch_sampler import BatchSamplerReader
 from hyper_parallel.data.distributed.metadata import PlannedSampleLoader
 from hyper_parallel.data.distributed.balancing_algorithm import (
@@ -582,6 +585,25 @@ class TestNativeBatchSampler(unittest.TestCase):
             )
             algorithm = resolve_balancing_algorithm(build.call_args.kwargs["balancing_algorithm"])
             self.assertIs(type(algorithm), FeasibleLPTBalancingAlgorithm)
+
+    def test_packed_causal_policy_uses_full_record_metadata(self) -> None:
+        """Feature: Packed causal load balancing for intact records.
+        Description: Build an online loader with and without repacking.
+        Expectation: Only intact records enable the built-in packed cost metadata.
+        """
+        context = SimpleNamespace(dp_rank=0, dp_size=1, device_mesh=_StandaloneMesh(), pp_size=1)
+        policy = PackedCausalAttentionCostModel()
+        options = {
+            "datasets": (_TrackedDataset(), None, None), "collate_fn": tuple, "mesh_context": context,
+            "training_config": SimpleNamespace(micro_batch_size=1, global_batch_size=1, seed=7),
+            "data_config": {"max_seq_len": 16}, "cost_model": policy,
+        }
+        with patch.object(build_dataloader_module, "build_distributed_dataloader") as build:
+            build_dataloader(SimpleNamespace(load_balance={"metadata_mode": False}), **options)
+            self.assertIs(build.call_args.kwargs["cost_model"], policy)
+            self.assertIs(build.call_args.kwargs["metadata_fn"], packed_causal_text_metadata)
+            with self.assertRaisesRegex(ValueError, "repack_sequences"):
+                build_dataloader(SimpleNamespace(load_balance={"repack_sequences": True}), **options)
 
     def test_trainer_preserves_explicit_balancing_policies(self) -> None:
         """Feature: Explicit assignment policy selection.

@@ -521,6 +521,11 @@ class GroupedQueryAttentionModule(nn.Module):
             **kwargs: Additional attention options.
         """
         query_shape = hidden_states.shape[:2]
+        if kwargs.get("packed_cp_layout") is not None:
+            if not hasattr(self, "cp_context"):
+                raise ValueError("Packed CP input layout requires a bound CP GQA module")
+            if position_embeddings is not None and any(t.shape[-2] != query_shape[1] for t in position_embeddings):
+                raise ValueError("Packed CP requires local RoPE tables in the input layout")
         positions = self.prepare_positions(query_shape, position_embeddings)
         prepared = self.prepare_attention_inputs(
             hidden_states, positions, attention_mask, past_key_values, actual_seq_len, **kwargs)

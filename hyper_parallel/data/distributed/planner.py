@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from copy import copy
+from heapq import heappop, heappush
 from itertools import chain
 from typing import Any
 
@@ -28,7 +29,7 @@ from hyper_parallel.data.distributed.balancing_algorithm import (
     LPTBalancingAlgorithm,
     resolve_balancing_algorithm,
 )
-from hyper_parallel.data.distributed.cost_model import CostModel, resolve_cost_model
+from hyper_parallel.data.distributed.cost_model import CostModel, PackedCausalAttentionCostModel, resolve_cost_model
 from hyper_parallel.data.distributed.schema import (
     DistributedPackingPlan,
     OversizedPolicy,
@@ -167,6 +168,8 @@ class DynamicPackingPlanner:
         samples = self._estimate_samples(samples)
         for item in samples:
             self._constraints.validate_sample(item)
+        if self._can_order_intact_packs(samples, target_slot_count):
+            return self._plan_intact_packs(reference_bins, target_slot_count, step)
         samples_by_key = {item.key: item for item in samples}
         original, reference_costs = self._build_rank_packing_plans(
             reference_bins, samples_by_key, target_slot_count=target_slot_count, audit=self._validate,
@@ -265,6 +268,73 @@ class DynamicPackingPlanner:
             raise ValueError("target_slot_count must be a positive integer multiple of data_parallel_size.")
         return target_slot_count
 
+    def _can_order_intact_packs(self, samples: Sequence[SampleMetadata], slots: int) -> bool:
+        """Only bypass assignment for the opt-in text policy and the standard makespan objective."""
+        # Subclasses may override cost or placement. Preserve their assignment contract.
+        cost_type, policy_type = type(self.cost_model), type(self.balancing_algorithm)
+        return (
+            cost_type is PackedCausalAttentionCostModel
+            and policy_type is FeasibleLPTBalancingAlgorithm
+            and self.balancing_algorithm.objective_name == "makespan"
+            and self.balancing_algorithm.padding_cost is None
+            and not self._constraints.packing_budgets
+            and len(samples) == slots * self.local_batch_size
+        )
+
+    def _order_intact_packs(self, slots: int) -> list[SampleKey]:
+        """Match full-bin LPT in O(n log n) without scanning every empty bin."""
+        costs = self.last_sample_costs
+        ordered = sorted(costs, key=lambda key: (-costs[key].llm, key))
+        if self.local_batch_size == 1:
+            # Grouping the highest costs in the same round minimizes the sum
+            # of maxima for equally sized rounds.
+            return ordered
+
+        # Full records leave no residual capacity. The LPT tie breakers reduce
+        # to record count (equal widths), slot number, then insertion order.
+        available = [(0.0, 0, slot) for slot in range(slots)]
+        batches = [[] for _ in range(slots)]
+        for key in ordered:
+            load, used, slot = heappop(available)
+            batches[slot].append(key)
+            if used + 1 < self.local_batch_size:
+                heappush(available, (load + costs[key].llm, used + 1, slot))
+        return list(chain.from_iterable(batches))
+
+    def _plan_intact_packs(
+            self, reference_bins: Sequence[Sequence[SampleKey]], slots: int, step: int,
+    ) -> DistributedPackingPlan:
+        """Validate the full-width permutation once, then materialize only the selected order."""
+        size = self.local_batch_size
+        costs = self.last_sample_costs
+        if len(reference_bins) != slots * size or any(len(keys) != 1 for keys in reference_bins):
+            raise ValueError("Intact packing requires one full record per bin.")
+        original = [keys[0] for keys in reference_bins]
+        if len(costs) != len(original) or set(original) != costs.keys():
+            raise ValueError("Assignments must conserve every selected sample key exactly once.")
+
+        def slot_costs(order: list[SampleKey]) -> tuple[WorkloadCost, ...]:
+            """Preserve sequential FP64 additions, skipping the five zero components.
+
+            Args:
+                order: Record keys in slot-major order.
+            """
+            totals = [0.0] * slots
+            for index, key in enumerate(order):
+                totals[index // size] += costs[key].llm
+            return tuple(WorkloadCost(llm=total) for total in totals)
+
+        candidate = self._order_intact_packs(slots)
+        before, after = slot_costs(original), slot_costs(candidate)
+        order, rank_costs = (candidate, after) if self._accept_candidate(before, after) else (original, before)
+        batches = tuple(
+            tuple(PackingBinPlan((key,), self.seq_len, validate=False) for key in order[start:start + size])
+            for start in range(0, len(order), size)
+        )
+        return DistributedPackingPlan(
+            step=step, seq_len=self.seq_len, local_batches=batches, rank_costs=rank_costs, validate=False,
+        )
+
     @staticmethod
     def _schedule_window_bins(
             local_batches: tuple[tuple[PackingBinPlan, ...], ...],
@@ -286,6 +356,8 @@ class DynamicPackingPlanner:
         for item in samples:
             if not isinstance(item.key, SampleKey):
                 raise ValueError("Planner samples must have a SampleKey.")
+            if isinstance(self.cost_model, PackedCausalAttentionCostModel) and item.pack_tokens != self.seq_len:
+                raise ValueError("PackedCausalAttentionCostModel requires full records with pack_tokens == seq_len.")
             cost = self.cost_model(item)
             if not isinstance(cost, WorkloadCost):
                 raise ValueError(f"cost_model must return WorkloadCost for sample {item.key}, but got {type(cost)}.")
