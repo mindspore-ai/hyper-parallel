@@ -25,6 +25,7 @@ import torch.distributed as dist
 from torch import nn
 from torch._prims_common import make_contiguous_strides_for
 
+from hyper_parallel.components.host_affinity.memory_affinity import host_allocation
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
@@ -533,9 +534,10 @@ class HSDPParamV2:
         need_synchronize = False
         if self.offload_to_cpu:
             non_blocking = self.pin_memory and not to_accumulate_grad
-            reduced_grad = reduced_grad.to(
-                torch.device("cpu"), non_blocking=non_blocking
-            )
+            with host_allocation():
+                reduced_grad = reduced_grad.to(
+                    torch.device("cpu"), non_blocking=non_blocking
+                )
             need_synchronize = True
         if sharded_grad is None:
             if not self.apply_grad_on_fp32_main_grad:
@@ -678,16 +680,18 @@ class HSDPParamV2:
         self.sharded_size = sharded_param.size()
         self.contiguous_sharded_stride = make_contiguous_strides_for(self.sharded_size)
         if self.offload_to_cpu and not sharded_param.is_meta:
-            sharded_param = sharded_param.cpu()
-            if self.pin_memory:
-                sharded_param = sharded_param.pin_memory()
+            with host_allocation():
+                sharded_param = sharded_param.cpu()
+                if self.pin_memory:
+                    sharded_param = sharded_param.pin_memory()
 
         if self.sharded_size == self.padded_sharded_param_size:
             self._sharded_param_data = sharded_param.view(-1)
         else:
             padded_sharded_param = sharded_param.new_zeros(self.padded_sharded_param_size)
             if self.pin_memory and not padded_sharded_param.is_meta:
-                padded_sharded_param = padded_sharded_param.pin_memory()
+                with host_allocation():
+                    padded_sharded_param = padded_sharded_param.pin_memory()
             if sharded_param.numel() > 0:
                 padded_sharded_param.narrow(
                     shard_dim,
@@ -1034,7 +1038,8 @@ class HSDPParamV2:
     ) -> tuple[torch.Tensor, bool]:
         """Move reset storage to pinned CPU memory when the policy requires it."""
         if self.pin_memory and not local_tensor.is_pinned():
-            return local_tensor.cpu().pin_memory(), True
+            with host_allocation():
+                return local_tensor.cpu().pin_memory(), True
         return local_tensor, False
 
     def _refresh_sharded_local_tensor(
@@ -1058,7 +1063,8 @@ class HSDPParamV2:
         else:
             padded_local_tensor = local_tensor.new_zeros(self.padded_sharded_param_size)
             if self.pin_memory:
-                padded_local_tensor = padded_local_tensor.pin_memory()
+                with host_allocation():
+                    padded_local_tensor = padded_local_tensor.pin_memory()
             if local_tensor.numel() > 0:
                 padded_local_tensor.narrow(
                     shard_dim,

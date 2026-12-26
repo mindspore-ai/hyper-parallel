@@ -39,6 +39,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from hyper_parallel.components.host_affinity.memory_affinity import host_allocation
 from hyper_parallel.core.utils.communication import get_device_handle
 from hyper_parallel.tools.dryrun.simulation import (
     hold_for_simulated_stream,
@@ -122,7 +123,10 @@ def empty_like(tensor, *, dtype=None, device=None, pin_memory=False):
         device: Optional override of the result device.
         pin_memory: Request pinned host memory.
     """
-    return torch.empty_like(tensor, dtype=dtype, device=device, pin_memory=pin_memory)
+    if pin_memory:
+        with host_allocation():
+            return torch.empty_like(tensor, dtype=dtype, device=device, pin_memory=True)
+    return torch.empty_like(tensor, dtype=dtype, device=device, pin_memory=False)
 
 
 def tree_map(fn, tree):
@@ -150,7 +154,8 @@ def alloc_tensor_buffer(numel: int, dtype, device="cpu", pin_memory: bool = Fals
         pin_memory: Request pinned host memory.
     """
     if pin_memory:
-        return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True)
+        with host_allocation():
+            return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True)
     return torch.empty(numel, dtype=dtype, device=device)
 
 

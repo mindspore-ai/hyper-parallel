@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequ
 # Optimizer runtime is Torch-only; the legacy checker still flags core imports.
 import torch
 
+from hyper_parallel.components.host_affinity.memory_affinity import host_allocation
 from hyper_parallel.tools.dryrun import simulation
 
 logger = logging.getLogger(__name__)
@@ -877,7 +878,8 @@ class PipelineSwapRuntime:
         afterwards, because the host view now owns the only valid values.
         """
         total_numel = sum(slot.numel for slot in dtype_slots)
-        host_buffer = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=True)
+        with host_allocation():
+            host_buffer = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=True)
         host_offset = 0
         for slot in dtype_slots:
             flat_view = host_buffer.narrow(0, host_offset, slot.numel)
@@ -938,7 +940,8 @@ class PipelineSwapRuntime:
         if isinstance(storage_tensor, torch.Tensor):
             source = storage_tensor.detach()
             try:
-                cpu_tensor = torch.empty_like(source, device="cpu", pin_memory=True)
+                with host_allocation():
+                    cpu_tensor = torch.empty_like(source, device="cpu", pin_memory=True)
             except RuntimeError:
                 cpu_tensor = torch.empty_like(source, device="cpu")
             cpu_tensor.copy_(source, non_blocking=True)
@@ -951,7 +954,8 @@ class PipelineSwapRuntime:
         if not isinstance(storage_tensor, torch.Tensor):
             raise ValueError(f"Expected torch.Tensor for CPU mirror, got {type(tensor)!r}.")
         try:
-            cpu_tensor = torch.empty_like(storage_tensor, device="cpu", pin_memory=True)
+            with host_allocation():
+                cpu_tensor = torch.empty_like(storage_tensor, device="cpu", pin_memory=True)
         except RuntimeError:
             cpu_tensor = torch.empty_like(storage_tensor, device="cpu")
         cpu_tensor.zero_()
@@ -1656,7 +1660,8 @@ class StateSwapAdapter:
         """Allocate one host receiver matching the optimizer broadcast contract."""
         local_param = self.runtime._storage_tensor(param)
         try:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
+            with host_allocation():
+                return torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
         except RuntimeError:
             return torch.empty_like(local_param, dtype=torch.float32, device="cpu")
 
