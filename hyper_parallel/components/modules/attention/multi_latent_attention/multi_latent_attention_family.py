@@ -25,6 +25,7 @@ from hyper_parallel.components.modules.module_family import (
     ModuleFamily, VariantRule, build_family, register_module_family,
 )
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed.context_parallel.window_attention import WINDOW_EXCHANGES
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
@@ -43,8 +44,8 @@ def validate_mla_family(*, config: Any, module: nn.Module | None, context: Any, 
     if options.get("strategy", "expanded_ulysses") not in ("expanded_ulysses", "latent_kv_head"):
         raise ValueError("Unknown MLA CP strategy")
     exchange = options.get("kv_exchange", "all_gather")
-    if exchange not in ("all_gather", "all_to_all_v"):
-        raise ValueError("kv_exchange must be all_gather or all_to_all_v")
+    if exchange not in ("all_gather", "all_to_all_v", *WINDOW_EXCHANGES):
+        raise ValueError("Unsupported MLA kv_exchange")
     cp, tp = member.axis_sizes["cp"], member.axis_sizes["tp"]
     degree = options.get("ulysses_degree")
     degree = cp if degree is None else degree
@@ -62,9 +63,11 @@ def _validate_mla_topology(config, cp, tp, degree, exchange):
     if cp > 1:
         if cp % degree or config.num_attention_heads % (tp * degree):
             raise ValueError("MLA Ulysses degree must divide CP degree and TP-local heads")
+        if exchange in WINDOW_EXCHANGES and degree != 1:
+            raise ValueError("Neighbor MLA requires ulysses_degree=1")
         if exchange == "all_to_all_v" and cp == degree:
             raise ValueError("selective KV exchange requires query-partitioned MLA CP")
-        if tp > 1 and cp != degree:
+        if tp > 1 and cp != degree and exchange not in WINDOW_EXCHANGES:
             raise ValueError("MLA KV AllGather and hybrid CP currently require TP1")
 
 
@@ -147,7 +150,7 @@ def MultiLatentAttention(  # pylint: disable=invalid-name
         strategy: Expanded QKV Ulysses or shared latent-KV communication.
         overlap: Enable existing forward and supported backward scheduling.
         ulysses_degree: CP head-parallel factor; the remaining factor partitions queries.
-        kv_exchange: Full AllGather or selective causal-document AllToAllV.
+        kv_exchange: Full AllGather, causal AllToAllV or window_a2av/window_p2p for adjacent windows.
 
     Returns:
         The concrete MLA algorithm with family provenance and unchanged parameter FQNs.

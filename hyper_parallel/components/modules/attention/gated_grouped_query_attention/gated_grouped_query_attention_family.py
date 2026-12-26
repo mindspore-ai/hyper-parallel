@@ -73,7 +73,7 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         ulysses_cp_size: Number of ranks exchanging sequence for heads.
         ulysses_cp_strategy: Currently only ``alltoall`` is supported.
         kv_cp_size: Number of ranks in the original KV AllGather domain.
-        kv_cp_strategy: Currently only ``allgather`` is supported.
+        kv_cp_strategy: KV AllGather, or window_a2av/window_p2p for adjacent causal windows.
         ring_cp_size: Number of ranks in Ring; may combine with Ulysses.
         ring_cp_strategy: Currently only ``p2p`` is supported.
         ring_cp_load_balance: Optional ``zigzag`` balancing for Ring query work.

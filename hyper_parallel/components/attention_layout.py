@@ -37,6 +37,42 @@ PACKED_SEQUENCE_ARGUMENTS = frozenset(
 ) | {"packed_seq_params"}
 
 
+def valid_token_ranges(mask: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Convert global Boolean [B,S] padding to host ranges once, before a stack of SWA layers.
+
+    Args:
+        mask: Boolean batch mask whose true positions identify the valid span in each row.
+    """
+    if mask.ndim != 2 or mask.dtype != torch.bool:
+        raise ValueError("Window padding must be a global Boolean [batch, sequence] mask")
+    changes = torch.nn.functional.pad(mask, (1, 1), value=False)
+    edges = (changes[:, 1:] != changes[:, :-1]).nonzero().tolist()
+    offsets = [[] for _ in range(mask.shape[0])]
+    for row, column in edges:
+        offsets[row].append(column)
+    if any(len(values) > 2 for values in offsets):
+        raise ValueError("Removing interior padding holes changes sliding window distances")
+    return tuple(tuple(values) if values else (0, 0) for values in offsets)
+
+
+def validate_window_ranges(ranges: Any, batch: int, width: int) -> tuple[tuple[int, int], ...]:
+    """Check one host interval per global row before dispatching to the layers.
+
+    Args:
+        ranges: Start and end offsets for each row.
+        batch: Number of physical rows.
+        width: Global tokens per row, including padding.
+    """
+    if not isinstance(ranges, (list, tuple)) or len(ranges) != batch:
+        raise ValueError("window_valid_ranges must provide a host interval for every row")
+    for row in ranges:
+        if (not isinstance(row, (list, tuple)) or len(row) != 2
+                or any(not isinstance(value, int) or isinstance(value, bool) for value in row)
+                or not 0 <= row[0] <= row[1] <= width):
+            raise ValueError("Window padding must use ordered host integers within each global row")
+    return tuple(tuple(row) for row in ranges)
+
+
 def _length_list(
     value: torch.Tensor | Sequence[int],
     *,

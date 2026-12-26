@@ -34,6 +34,7 @@ from torch.utils.checkpoint import checkpoint
 from hyper_parallel import SkipDTensorDispatch, init_device_mesh
 from hyper_parallel.components.modules import GatedMultiLatentAttention, MultiLatentAttention
 from hyper_parallel.components.ops import multi_latent_attention
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
@@ -386,6 +387,25 @@ def _tp_suite(device: torch.device, dtype: torch.dtype, configurations: tuple, *
                                       overlap, ulysses, transport, gated=gated, sequence_parallel=sp)
     finally:
         dist.destroy_process_group()
+
+
+def test_mla_window_tp_cp_npu_bfloat16() -> None:
+    """Compare a TP2 x CP2 neighbor window with the same unsharded causal window."""
+    device = _npu_device()
+    # A shared torchrun store may still hold keys from earlier 2x2 groups in this test process.
+    timeout = timedelta(seconds=180)
+    store, rank, size = next(dist.rendezvous("env://", timeout=timeout))
+    dist.init_process_group("hccl", store=dist.PrefixStore("mla_window_tp_cp", store),
+                            rank=rank, world_size=size, timeout=timeout)
+    try:
+        mesh = init_device_mesh(device.type, (2, 2), mesh_dim_names=("cp", "tp"))
+        metadata = {"sliding_window": 9, "actual_seq_len": (3, 47, 64)}
+        for strategy, backend, gated in product(MLA_CP_STRATEGIES, ("window_p2p", "window_a2av"), (False, True)):
+            _gradient_composition(mesh, 2, 2, strategy, metadata, device, torch.bfloat16,
+                                  overlap=True, ulysses_degree=1, kv_exchange=backend, gated=gated)
+    finally:
+        dist.destroy_process_group()
+        clear_device_mesh_cache()
 
 
 def test_mla_tp_cp_npu_bfloat16() -> None:
