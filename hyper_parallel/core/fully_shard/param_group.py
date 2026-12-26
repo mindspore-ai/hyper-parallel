@@ -40,7 +40,7 @@ Eager backward submits one record per unit to its scheduler's tree-wide queue.
 Each record owns its buckets and buffers until their work has completed.
 Collective rows have 512-byte tail padding in the communication dtype.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -56,6 +56,30 @@ from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 
 
 _COMM_ALIGNMENT_BYTES = 512
+
+try:
+    with torch.autograd._unsafe_preserve_version_counter((torch.empty(0), torch.empty(0))):
+        pass
+    _TUPLE_VERSION_COUNTER = True
+except (AssertionError, TypeError):
+    _TUPLE_VERSION_COUNTER = False
+
+
+@contextmanager
+def _preserve_version_counter(tensors):
+    """Preserve version counters for a tensor tuple when Torch supports it."""
+    tensors = tuple(tensors)
+    if not tensors:
+        yield
+        return
+    if _TUPLE_VERSION_COUNTER:
+        with torch.autograd._unsafe_preserve_version_counter(tensors):
+            yield
+        return
+    with ExitStack() as stack:
+        for tensor in tensors:
+            stack.enter_context(torch.autograd._unsafe_preserve_version_counter(tensor))
+        yield
 
 
 def _accumulate_all_reduce_output(param: HSDPParamV2, grad: torch.Tensor) -> None:
@@ -215,6 +239,32 @@ class AllGatherBucket:
             all_gather_result.handle = None
         all_gather_output = all_gather_result.all_gather_output
         metadata = self.metadata
+        gathered_rows = all_gather_output.view(self.shard_world_size, -1)
+        fast = (
+            self.flat_param_buffer is not None
+            and not any(param.uses_fsdp_extension for param in self.hsdp_params)
+            and all(param.hsdp_placement.dim == 0 for param in self.hsdp_params)
+            and all(len(numels) == 1 for numels in metadata.param_input_numels)
+        )
+        if fast:
+            cache = getattr(self, "_copy_out_cache", None)
+            if cache is not None:
+                buffers, rows, non_inference_outputs, split_sizes = cache
+                valid = len(buffers) == len(self.hsdp_params) and all(
+                    len(param.unsharded_param_buffers) == 1
+                    and param.unsharded_param_buffers[0] is buffer
+                    for param, buffer in zip(self.hsdp_params, buffers)
+                )
+                if valid:
+                    for param in self.hsdp_params:
+                        param.alloc_unsharded_param_buffers()
+                    with _preserve_version_counter(non_inference_outputs):
+                        torch.split_with_sizes_copy(gathered_rows, split_sizes, dim=1, out=rows)
+                    all_gather_result.all_gather_input = None
+                    all_gather_result.all_gather_output = None
+                    self.all_gather_result = None
+                    return
+                self._copy_out_cache = None
         split_with_sizes_out = []
         for input_numels, input_dtypes, hsdp_param in zip(
             metadata.param_input_numels,
@@ -230,20 +280,30 @@ class AllGatherBucket:
             hsdp_param.alloc_unsharded_param_buffers()
             split_with_sizes_out.extend(hsdp_param.unsharded_param_buffers)
 
-        gathered_rows = all_gather_output.view(self.shard_world_size, -1)
         output_rows = [
             output_buffer.view(self.shard_world_size, -1)
             for output_buffer in split_with_sizes_out
         ]
         non_inference_outputs = [output for output in output_rows if not output.is_inference()]
-        # PyTorch 2.6 accepts only one tensor per context manager. no_grad does
-        # not suppress version-counter bumps from the copy-out operations.
-        # pylint: disable=W0212
-        with ExitStack() as stack:
-            for output in non_inference_outputs:
-                stack.enter_context(torch.autograd._unsafe_preserve_version_counter(output))
-            # Extension post-hooks consume rank-major payloads, regardless of the
-            # logical shard dimension. Only ordinary shards need layout restoration.
+        if fast:
+            split_sizes = list(metadata.inp_split_sizes)
+            padding = gathered_rows.size(1) - metadata.total_input_numel
+            if padding:
+                split_sizes.append(padding)
+                output_rows.append(gathered_rows.new_empty((self.shard_world_size, padding)))
+            self._copy_out_cache = (
+                tuple(split_with_sizes_out), tuple(output_rows),
+                tuple(non_inference_outputs), tuple(split_sizes),
+            )
+            with _preserve_version_counter(non_inference_outputs):
+                torch.split_with_sizes_copy(gathered_rows, split_sizes, dim=1, out=output_rows)
+            all_gather_result.all_gather_input = None
+            all_gather_result.all_gather_output = None
+            self.all_gather_result = None
+            return
+        # Extension post-hooks consume rank-major payloads, regardless of the
+        # logical shard dimension. Only ordinary shards need layout restoration.
+        with _preserve_version_counter(non_inference_outputs):
             if self.hsdp_params[0].uses_fsdp_extension or all(
                 param.hsdp_placement.dim == 0 for param in self.hsdp_params
             ):
@@ -584,6 +644,7 @@ class HSDPParamGroup:
         self.device = device
         self.hsdp_params = hsdp_params
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
+        self.coalesce_grad_casts = False
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
         self.requires_all_reduce = True
@@ -1026,11 +1087,18 @@ class HSDPParamGroup:
         if self.all_reduce_buckets:
             self.comm_ctx.all_reduce_param_group = self
 
-    @staticmethod
-    def _apply_final_reduce_scatter_bucket(bucket: ReduceScatterBucket) -> None:
+    def _apply_final_reduce_scatter_bucket(self, bucket: ReduceScatterBucket) -> None:
         """Apply final FSDP gradients and finish any copies to the host."""
         # Take ownership of the output before releasing the bucket. Each gradient below is a view of it.
         output = bucket.move_reducescatter_output()
+        if (self.coalesce_grad_casts
+                and output.dtype == torch.float32
+                and all(p.get_source_replicate_process_group() is None
+                        and not p.apply_grad_on_fp32_main_grad
+                        and not p.offload_to_cpu
+                        and p.orig_dtype == torch.bfloat16
+                        for p in bucket.hsdp_params)):
+            output = output.bfloat16()
         need_synchronize = False
         for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
             grad_view = output.narrow(0, offset, numel)

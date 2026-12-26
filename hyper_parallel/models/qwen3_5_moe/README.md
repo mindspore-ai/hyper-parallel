@@ -360,3 +360,28 @@ NPROC_PER_NODE=1 bash hyper_parallel/models/qwen3_5_moe/recipe/run.sh --vlm \
 - [Trainer YAML 配置说明](../../../docs/guide/trainer/yaml_config.md)
 - 实现入口：`modeling_qwen3_5_moe.py`、`qwen3_5_moe_spec.py`；回归测试在
   `tests/ut/models/qwen3_5_moe/`。
+
+## 可选的 Ascend VLM 训练优化
+
+在仓库根目录运行上面的 VLM 命令时，将以下参数追加到原始 recipe 的启动参数中。
+仅用于单微批、无重计算的 eager 训练，TP、CP、PP 均为 1，EP 和 DP 分片均为 8，EDP 分片为 1。
+使用 BF16 参数、FP32 归约、独立输入嵌入和完整 LM head。请勿与主权重、卸载或优化器交换混用。
+
+```bash
+  --fsdp_config.use_layer_plan=true --fsdp_config.comm_fusion_modules='[root]' \
+  --fsdp_config.comm_fusion_zero_copy=true --fsdp_config.embedding_row_capacity=4096 \
+  --fsdp_config.scale_local_gradients_in_bf16=true --optimizer.coalesce_adamw=true \
+  --training.fuse_grad_normalization=true \
+  --plan_overrides="$(cat hyper_parallel/models/qwen3_5_moe/recipe/vlm_cp1_overrides.yaml)"
+```
+
+- [CP1 替换规则](recipe/vlm_cp1_overrides.yaml) 整体替换原来的 `plan_overrides`，保留线性注意力和专家替换。
+  门控注意力在投影前拼接原始 Q/K/V 权重，并将语言模型的零中心归一化替换为 Offset RMSNorm。
+  EP 根据已排序的专家槽位和各来源的计数重建本地索引。携带路由概率的分支仍传送专家 ID。
+- 分层计划让每个解码层管理稠密参数，路由专家独立分片。视觉塔和根模块分别融合通信。
+  开启零拷贝后，AdamW 可合并同参数组内存储连续的权重、梯度和动量，其他参数逐个更新。
+- `embedding_row_capacity` 是每卡每步输入索引数的上限。要求词表均匀分片、每步仅调用一次输入嵌入，
+  不支持梯度累积或共享权重。只交换所需行，反向恢复完整的稠密梯度。
+- 本地梯度缩放仅用于无需通信且缩放系数为 1/8 的 BF16 梯度。
+  `fuse_grad_normalization` 将按监督 token 归一化与梯度裁剪合为一次写回，可能改变 BF16 舍入。
+  关闭裁剪时仍正常归一化。移除整组参数即可恢复原始 recipe。

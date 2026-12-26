@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
     ShardedState,
     apply_gradient_scaling_factor,
 )
+from hyper_parallel.core.fully_shard.embedding import ActiveRowsReduce, active_rows_layout, active_rows_materialize
 from hyper_parallel.core.fully_shard.extension import (
     FSDPGatherContext, fsdp_pre_all_gather, fsdp_post_all_gather, validate_fsdp_local_tensor_extension,
 )
@@ -109,6 +110,8 @@ class ParameterHookMigrator:
 
     def _save_backward_hooks(self, param: nn.Parameter) -> None:
         """Save backward hooks from a parameter, deduplicated by hook identity."""
+        if isinstance(param, DTensor) and param._local_tensor._backward_hooks is None:
+            return
         if not hasattr(param, "_backward_hooks") or param._backward_hooks is None:
             return
 
@@ -186,6 +189,9 @@ class HSDPParamV2:
         """
         self._module_info: ParamModuleInfo = module_info
         self.mesh_info = mesh_info
+        self.embedding_row_capacity = 0
+        self._pending_rows = None
+        self.scale_local_gradients_in_bf16 = False
         self._src_parameter_id = id(param)
         self.device = device
         self.orig_dtype = None
@@ -1145,6 +1151,18 @@ class HSDPParamV2:
             torch._C._swap_tensor_impl(self.sharded_param, local_tensor_data)  # pylint: disable=W0212
 
     @torch.no_grad()
+    def populate_active_rows(self, ids: torch.Tensor) -> None:
+        """Materialize only rows selected by the current batch into the lookup buffer."""
+        if self._pending_rows is not None:
+            raise RuntimeError("Expected a single lookup per update on the materialized leaf")
+        group = self.mesh_info.shard_process_group
+        rows = active_rows_layout(ids, self.sharded_size[0], group, self.embedding_row_capacity)
+        shard = self._sharded_param_data.view(self.sharded_size)
+        output = self.unsharded_param_buffers[0].view(self._orig_size)
+        active_rows_materialize(shard, output, rows, group)
+        self._pending_rows = rows
+
+    @torch.no_grad()
     def _get_unsharded_param_data(self, async_op: bool = False) -> None:
         """
         Perform all-gather to get unsharded parameter data.
@@ -1155,6 +1173,20 @@ class HSDPParamV2:
         The output buffer and optional asynchronous handle are stored in the
         parameter communication context.
         """
+        if getattr(self, "embedding_row_capacity", 0):
+            self.init_unsharded_param_buffers(
+                [self.sharded_size.numel()],
+                [self.sharded_param.dtype],
+                self.shard_world_size,
+                self.device,
+            )
+            self.alloc_unsharded_param_buffers()
+            buffer = self.unsharded_param_buffers[0]
+            with torch.autograd._unsafe_preserve_version_counter(buffer):
+                buffer.zero_()
+            self.allgather_comm_ctx.allgather_output = None
+            self.allgather_comm_ctx.allgather_handle = None
+            return
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
@@ -1254,6 +1286,34 @@ class HSDPParamV2:
             or self.reduce_scatter_comm_ctx.reduce_scatter_output is not None
         ):
             raise RuntimeError("Consume the previous ReduceScatter before reusing its communication slot")
+        if getattr(self, "embedding_row_capacity", 0):
+            grad = self.unsharded_grad_data
+            pending = self._pending_rows
+            if (not async_op or output_buffer is not None or self.unsharded_accumulated_grad is not None
+                    or grad.dtype != torch.bfloat16 or self.reduce_dtype != torch.float32
+                    or tuple(grad.shape) != tuple(self._orig_size) or pending is None):
+                raise RuntimeError("Unexpected input embedding reduction")
+            group = self.mesh_info.shard_process_group
+            work = ActiveRowsReduce(grad, pending, self.gradient_scaling_factor, reduce_op, group)
+            self._pending_rows = None
+            self.unsharded_param.grad = None
+            self._grad = work.send
+            self.reduce_scatter_comm_ctx.reduce_scatter_output = work.output.view(-1)
+            self.reduce_scatter_comm_ctx.reduce_scatter_handle = work
+            return
+        if (getattr(self, "scale_local_gradients_in_bf16", False)
+                and self.shard_world_size == 1 and self.replicate_world_size == 1
+                and not self.apply_grad_on_fp32_main_grad and self.orig_dtype == torch.bfloat16
+                and self.reduce_dtype == torch.float32 and self.gradient_scaling_factor == 0.125
+                and output_buffer is None and self.unsharded_accumulated_grad is None
+                and self.unsharded_param.grad is not None):
+            grad = self.unsharded_grad_data
+            if grad.dtype == torch.bfloat16:
+                ctx = self.reduce_scatter_comm_ctx
+                ctx.reduce_scatter_output = grad.contiguous().mul(self.gradient_scaling_factor).view(-1)
+                self.unsharded_param.grad = None
+                self._grad = None
+                return
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None

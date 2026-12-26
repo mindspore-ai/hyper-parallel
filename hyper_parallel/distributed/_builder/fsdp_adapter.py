@@ -38,6 +38,7 @@ from torch.nn import Parameter as ParameterClass
 from hyper_parallel.components.modules.module_family import collect_family_modules
 import hyper_parallel.core.fully_shard.utils as fully_shard_utils
 from hyper_parallel import DeviceMesh, HSDPModule, fully_shard
+from hyper_parallel.core.fully_shard.embedding import enable_row_gather
 from hyper_parallel.core.fully_shard.hsdp_utils import get_managed_modules_parameters
 from hyper_parallel.distributed._builder.source_shard import (
     SourceShardInfoByFQN,  # pylint: disable=unused-import
@@ -452,9 +453,16 @@ class FSDP2Manager:
     def _find_adapter_declared_wrap_modules(
         cls,
         model: ModuleClass,
+        *, use_layer_plan: bool = False,
     ) -> list[_WrapModuleInfo]:
         """Validate the complete plan before installing any FSDP hooks."""
-        provider = getattr(cls._get_model_adapter_spec(model), "fsdp_plan", None)
+        adapter = cls._get_model_adapter_spec(model)
+        if use_layer_plan:
+            provider = getattr(adapter, "layer_fsdp_plan", None)
+            if provider is None:
+                raise ValueError("use_layer_plan requires a model adapter providing layer_fsdp_plan")
+        else:
+            provider = getattr(adapter, "fsdp_plan", None)
         if provider is None:
             return []
         if not callable(provider):
@@ -519,7 +527,10 @@ class FSDP2Manager:
         planned = not self.config.wrapper_class and getattr(
             self._get_model_adapter_spec(model), "fsdp_plan", None
         ) is not None
-        if self.config.wrapper_class:
+        if self.config.use_layer_plan:
+            wrap_modules = self._find_adapter_declared_wrap_modules(model, use_layer_plan=True)
+            planned = True
+        elif self.config.wrapper_class:
             wrap_modules = self._find_class_wrap_modules(model)
         elif planned:
             wrap_modules = self._find_adapter_declared_wrap_modules(model)
@@ -851,6 +862,16 @@ class FSDP2Manager:
             placement_factory,
             fusion_selected="" in fusion_units,
         )
+        if self.config.embedding_row_capacity:
+            embeddings = [unit.module for unit in wrap_modules if unit.spec and unit.spec.role == "embedding"]
+            if len(embeddings) != 1:
+                raise ValueError("embedding_row_capacity requires one isolated input embedding")
+            enable_row_gather(embeddings[0], self.config.embedding_row_capacity)
+        if self.config.scale_local_gradients_in_bf16:
+            for unit in wrap_modules:
+                state = getattr(getattr(unit.module, "hsdp_scheduler", None), "hsdp_state", None)
+                for param in getattr(state, "hsdp_params", ()):
+                    param.scale_local_gradients_in_bf16 = True
         if reduce_comm_interval is not None:
             model.set_reduce_comm_interval(reduce_comm_interval)
         self._log_gradient_scaling(gradient_scaled_units)

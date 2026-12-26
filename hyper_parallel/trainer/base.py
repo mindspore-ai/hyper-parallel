@@ -53,7 +53,9 @@ from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
 from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.auto_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
+from hyper_parallel.core.optimizer.adamw import configure_coalesced_adamw
 from hyper_parallel.core.utils import clip_grad_norm_
+from hyper_parallel.core.utils.clip_grad import GradClipCache
 from hyper_parallel.trainer.config import (
     OptimizerSwapConfig,
     TrainerConfig,
@@ -415,7 +417,19 @@ class BaseTrainer(Stateful, ABC):
         self.distributed_setup = create_distributed_setup_from_config(self.config)
         timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
+        self._grad_clip_cache = None
+        if self.config.training.fuse_grad_normalization:
+            if self.config.accelerator.pp_size > 1 or self.config.compile.enabled:
+                raise ValueError("Fused gradient normalization requires eager, non-pipeline training")
+            self._grad_clip_cache = GradClipCache()
         self.mesh = self.distributed_setup.mesh_context
+        if self.config.fsdp_config.embedding_row_capacity:
+            training = self.config.training
+            checkpoint = self.config.activation_checkpoint
+            if (training.global_batch_size != self.mesh.dp_size * training.micro_batch_size
+                    or self.config.compile.enabled or self.config.accelerator.pp_size > 1
+                    or (checkpoint is not None and checkpoint.mode != "off")):
+                raise ValueError("Row gather requires a single eager microbatch without PP or recomputation")
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
 
@@ -764,6 +778,11 @@ class BaseTrainer(Stateful, ABC):
         persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
 
+        coalesce_adamw = getattr(config.optimizer, "coalesce_adamw", False) is True
+        if coalesce_adamw and (
+                config.optimizer.fp32_main_params or config.optimizer.swap.enabled or config.compile.enabled
+                or external is not None or persistent_quantized_weights):
+            raise ValueError("Coalesced AdamW requires eager BF16 parameters without swap or master weights")
         if external is not None:
             if persistent_quantized_weights:
                 raise ValueError("Quantized weights require the native FSDP optimizer path")
@@ -810,6 +829,9 @@ class BaseTrainer(Stateful, ABC):
                 self._pending_optimizer_swap = config.optimizer.swap
             else:
                 self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
+
+        if coalesce_adamw:
+            configure_coalesced_adamw(self.model, self.optimizer)
 
     def _build_lr_scheduler(self) -> None:
         """Build the learning rate scheduler with the configured iteration budget."""
@@ -1483,7 +1505,16 @@ class BaseTrainer(Stateful, ABC):
                 self.optimizer = _attach_optimizer_swap(self.optimizer, self._pending_optimizer_swap)
                 self._pending_optimizer_swap = None
         denominator = self._loss_denominator()
-        loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
+        use_fused_clip = (
+            isinstance(getattr(self, "_grad_clip_cache", None), GradClipCache)
+            and self.config.training.max_grad_norm > 0 and get_model_external_state(self.model) is None
+        )
+        if use_fused_clip:
+            for name in self.loss_names:
+                loss_dict[name] /= denominator
+            loss = loss / denominator
+        else:
+            loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
         return loss, self.clip_grad_norm(gradient_divisor=denominator)
 
     def clip_grad_norm(self, *, gradient_divisor: float = 1.0) -> Any:
@@ -1505,6 +1536,9 @@ class BaseTrainer(Stateful, ABC):
         if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:
+            cache = getattr(self, "_grad_clip_cache", None)
+            if isinstance(cache, GradClipCache):
+                clip_kwargs.update(cache=cache, gradient_divisor=gradient_divisor)
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
 
             if self.model_integration.runtime_enabled:

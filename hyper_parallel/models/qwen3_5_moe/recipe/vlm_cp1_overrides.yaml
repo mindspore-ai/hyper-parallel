@@ -1,0 +1,34 @@
+- match: "model.language_model.layers.*.linear_attn"
+  replace:
+    kind: module
+    source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet
+    exact_type: true
+    implementation:
+      _target_: hyper_parallel.components.modules.GatedDeltaNet
+      ulysses_degree: null
+- match: "model.language_model.layers.*.mlp.experts"
+  replace:
+    kind: module
+    source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeExperts
+    exact_type: true
+    implementation:
+      _target_: hyper_parallel.components.modules.GroupedExperts
+      exchange_expert_counts: true
+- match: "model.language_model.layers.*.self_attn"
+  replace:
+    kind: module
+    source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeAttention
+    exact_type: true
+    implementation:
+      _target_: hyper_parallel.models.qwen3_5_moe.attention_replacements.gated_gqa
+      offset_norm: true
+- match:
+    - "model.language_model.layers.*.input_layernorm"
+    - "model.language_model.layers.*.post_attention_layernorm"
+    - "model.language_model.norm"
+  replace:
+    kind: module
+    source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm
+    exact_type: true
+    implementation:
+      _target_: hyper_parallel.models.qwen3_5_moe.attention_replacements.offset_rms_norm

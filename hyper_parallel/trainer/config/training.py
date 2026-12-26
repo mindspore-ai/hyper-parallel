@@ -42,6 +42,7 @@ class TrainingConfig:
     whatever real backend the recipe names (``hccl`` on Ascend, ``nccl``/``gloo``
     elsewhere) to "fake", and "fake" without that block is rejected."""
     max_grad_norm: float = 1.0
+    fuse_grad_normalization: bool = False
     init_device: Literal["meta", "cpu", "cuda", "npu"] = "meta"
     loss_aggregation: Literal["token_weighted", "rank_average"] = "token_weighted"
     seed: Optional[int] = None
