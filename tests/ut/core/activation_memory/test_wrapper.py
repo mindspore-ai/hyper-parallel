@@ -26,7 +26,10 @@ from typing import Any, Callable, cast
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
+from hyper_parallel.components.quantization.tensor import MXFP8Tensor
+from hyper_parallel.core.activation_memory.swap import _collect_device_storage_ids
 
 from hyper_parallel.core.activation_memory.api import (
     CheckpointPolicy,
@@ -624,6 +627,65 @@ class TestSwapTensorWrapper(unittest.TestCase):
         self.assertIs(result["x"], target["x"])
         self.assertIs(result["meta"][1], target["meta"][1])
         fake_manager.add_storage.assert_called_once()
+
+
+
+class TestQuantizedActivationSwap(unittest.TestCase):
+    """Swap physical activation payloads while retaining logical metadata."""
+
+    def setUp(self) -> None:
+        self.manager = MagicMock()
+        self.manager.get_current_group_name.return_value = "projection"
+        self.manager.is_last_group.return_value = False
+
+    @staticmethod
+    def activation(device: str = "cpu") -> MXFP8Tensor:
+        """Build a column-only payload without running a quantization kernel."""
+        return MXFP8Tensor(
+            shape=(2, 4), dtype=torch.bfloat16, quantizer=None,
+            col_data=torch.ones(2, 4, dtype=torch.uint8, device=device),
+            col_scale=torch.ones(2, 1, dtype=torch.float32, device=device),
+        )
+
+    def test_explicit_swap_registers_column_data_and_scale(self) -> None:
+        activation = self.activation()
+        with patch.object(wrapper_module, "SwapManager", return_value=self.manager):
+            actual = swap_tensor_wrapper(activation, tag="attention.projection", group_swap=True)
+        self.assertIs(actual, activation)
+        storage = self.manager.add_storage.call_args.args[1]
+        self.assertIs(storage[0][0].val, activation.col_data)
+        self.assertIs(storage[1][0].val, activation.col_scale)
+        self.assertTrue(storage[1][0].group_swap)
+        self.assertEqual(set(activation.get_storage()), {"col_data", "col_scale"})
+
+    def test_saved_wrapper_registers_physical_payloads(self) -> None:
+        activation = self.activation()
+        with patch.object(wrapper_module, "SwapManager", return_value=self.manager):
+            hooks = AsyncSaveOnCpu()
+            packed = hooks.pack_hook(activation)
+        self.assertIsInstance(packed, MXFP8Tensor)
+        self.assertEqual(hooks.count_idx, 2)
+        self.assertIs(hooks.storage[0][0].val, packed.col_data)
+        self.assertIs(hooks.storage[1][0].val, packed.col_scale)
+        self.assertIs(hooks.unpack_hook(packed), packed)
+
+    def test_policy_can_keep_quantized_activation_on_device(self) -> None:
+        activation = self.activation()
+        with patch.object(wrapper_module, "SwapManager", return_value=self.manager):
+            hooks = AsyncSaveOnCpu(policy_fn=lambda tensor: CheckpointPolicy.MUST_SAVE)
+            packed = hooks.pack_hook(activation)
+        self.assertIsInstance(packed, MXFP8Tensor)
+        self.assertEqual(hooks.count_idx, 0)
+        self.manager.add_storage.assert_not_called()
+
+    def test_alias_protection_visits_quantized_data_and_scale(self) -> None:
+        with FakeTensorMode():
+            activation = self.activation("cuda")
+            actual = _collect_device_storage_ids({"activation": activation})
+            self.assertEqual(actual, {
+                id(activation.col_data.untyped_storage()),
+                id(activation.col_scale.untyped_storage()),
+            })
 
 
 if __name__ == "__main__":

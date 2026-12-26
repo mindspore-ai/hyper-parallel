@@ -20,12 +20,15 @@ import unittest
 import weakref
 from contextlib import nullcontext
 from typing import Any, Callable
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from tests.ut.components.quantization import test_memory_contracts as hif8_tests
 from tests.ut.components.quantization import test_mxfp8_memory as mx_tests
+from hyper_parallel.components.quantization.functional.base_linear_func import _LinearFunction
+from hyper_parallel.core.activation_memory.wrapper import swap_wrapper
 
 
 class SavedQuantizedTests(unittest.TestCase):
@@ -46,6 +49,35 @@ class SavedQuantizedTests(unittest.TestCase):
         if fmt == 'mxfp8':
             return mx_tests.MXFP8MemoryTests.projection(grouped, needs, empty=empty)[:3]
         return hif8_tests.MemoryContractsTests.make_projection(grouped, *needs, empty=empty)
+
+    def test_projection_swap_saves_only_column_activation(self) -> None:
+        """Projection swap retains physical activation columns and preserves gradients."""
+        quantizer = mx_tests.MXFP8Quantizer(npu_ops=mx_tests.IdentityMXOps())
+        strategy = mx_tests.MXFP8LinearStrategy(quantizer)
+        inputs = torch.arange(12, dtype=torch.float32).reshape(3, 4).requires_grad_()
+        weight = torch.arange(20, dtype=torch.float32).reshape(5, 4).requires_grad_()
+        reference = inputs @ weight.T
+        expected = torch.autograd.grad(reference.sum(), (inputs, weight))
+        prepared = mx_tests.PreparedWeight.apply(weight, quantizer)
+
+        def project(value: torch.Tensor) -> torch.Tensor:
+            return _LinearFunction.apply(value, prepared, strategy)
+
+        manager = MagicMock()
+        manager.get_current_group_name.return_value = "attention.projection"
+        manager.is_last_group.return_value = False
+        with patch("hyper_parallel.core.activation_memory.wrapper.SwapManager", return_value=manager):
+            output = swap_wrapper(project)(inputs)
+        storage = manager.add_storage.call_args.args[1]
+        saved = [item.val for item in storage.iter_swap_tensors()]
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(all(type(tensor) is torch.Tensor for tensor in saved))
+        self.assertTrue(all(tensor.shape == inputs.shape for tensor in saved))
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        for retain in (True, False):
+            actual = torch.autograd.grad(output.sum(), (inputs, weight), retain_graph=retain)
+            for value, target in zip(actual, expected):
+                torch.testing.assert_close(value, target, rtol=0, atol=0)
 
     def test_save_on_cpu_repeated_backward(self):
         """

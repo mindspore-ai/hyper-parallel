@@ -176,6 +176,26 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         """Reset the process-wide swap manager after each test."""
         SwapManager._instance = None  # pylint: disable=protected-access
 
+    def test_owner_limits_direct_containers_only(self) -> None:
+        """A separate vision owner remains discoverable when output lists are excluded."""
+        model = _VlmOwner()
+        model._activation_checkpoint_containers = ("layers",)
+        blocks, _ = _find_transformer_block_modules(model)
+        self.assertEqual([block.fqn for block in blocks], [
+            "layers.0", "layers.1", "vision.blocks.0", "vision.blocks.1",
+        ])
+
+    def test_model_validation_precedes_installation(self) -> None:
+        """Reject a resolved plan without changing native flags or installing wrappers."""
+        model = _Model()
+        original = model.tower.decoder["2"]
+        with patch.object(model, "validate_activation_plan", create=True, side_effect=ValueError("unsafe")) as check:
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                _apply_activation_checkpointing(model, ActivationCheckpointConfig(mode="full"))
+        self.assertEqual([idx for idx, _ in check.call_args.args[0].full_layers], [0, 1, 2, 3])
+        self.assertEqual(model.gradient_checkpointing_disable_calls, 0)
+        self.assertIs(model.tower.decoder["2"], original)
+
     def test_discovery_uses_marker_and_registration_order(self) -> None:
         """Arbitrary container names and keys should retain stable numbering."""
         model = _Model()
