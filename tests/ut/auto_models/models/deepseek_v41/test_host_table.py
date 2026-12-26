@@ -88,11 +88,21 @@ class TestHostEngramTable(unittest.TestCase):
             cast_forward_inputs=False, output_dtype=None,
         )
         manager = SimpleNamespace(config=SimpleNamespace(mix_precision=precision))
-        setup = SimpleNamespace(fp32_main_params=False)
+        setup = SimpleNamespace(fp32_main_params=False, strategy_config=manager.config)
         _validate_external_state_build(object(), False, setup, manager, torch.bfloat16)
+        _validate_external_state_build(object(), False, setup, None, torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "does not support torch.compile"):
+            _validate_external_state_build(object(), True, setup, None, torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "bfloat16 reduction policy"):
+            precision.cast_forward_inputs = True
+            _validate_external_state_build(object(), False, setup, None, torch.bfloat16)
+        precision.cast_forward_inputs = False
         with self.assertRaisesRegex(ValueError, "bfloat16 reduction policy"):
             precision.reduce_dtype = "float32"
             _validate_external_state_build(object(), False, setup, manager, torch.bfloat16)
+
+        with self.assertRaisesRegex(ValueError, "bfloat16 reduction policy"):
+            _validate_external_state_build(object(), False, setup, None, torch.bfloat16)
 
         setup.fp32_main_params = True
         _validate_external_state_build(object(), False, setup, manager, torch.float32)

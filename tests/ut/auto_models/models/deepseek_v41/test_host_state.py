@@ -28,6 +28,7 @@ from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
 )
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import _engram_config
+from hyper_parallel.models.replacement import ModuleReplacementRequest, compile_module_replacements
 from hyper_parallel.models.external_state import ExternalBuildContext
 
 
@@ -69,6 +70,20 @@ class TestHostState(unittest.TestCase):
         self.assertIs(DeepseekV41HostState, HostEngramState)
         self.assertIsInstance(state, DeepseekV41HostState)
         self.assertIs(state.tables["engram.embed"], model.engram.embed)
+
+    def test_matching_host_override_reuses_direct_table(self) -> None:
+        """Feature: Direct Host family configuration.
+        Description: Confirm the selected backend with the equivalent Trainer override.
+        Expectation: No new table is built and conflicting declarations are rejected.
+        """
+        model = _model("host")
+        request = ModuleReplacementRequest(("engram",), Engram, {"config": None, "engram_storage_backend": "host"})
+        self.assertFalse(compile_module_replacements(model, overrides=(request,)).targets)
+        conflict = ModuleReplacementRequest(("engram",), Engram, {"engram_storage_backend": "device"})
+        with self.assertRaisesRegex(ValueError, "directly constructed"):
+            compile_module_replacements(model, overrides=(conflict,))
+        with self.assertRaisesRegex(ValueError, "duplicate user"):
+            compile_module_replacements(model, overrides=(request, request))
 
     def test_device_backend_keeps_native_module(self) -> None:
         """Device-only construction continues without external Host ownership."""

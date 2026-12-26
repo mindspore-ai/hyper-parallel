@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 import hashlib
 import json
 import logging
@@ -45,6 +46,7 @@ from hyper_parallel.models.external_state import (
     ExternalMaterializationResult,
     GradientPreparation,
 )
+from hyper_parallel.components.modules.engram.host_graph import HostGraphContext, host_graph_context
 from hyper_parallel.components.modules.engram.host_source import allocate_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import (
@@ -92,6 +94,18 @@ class HostEngramState:
         self.optimizer = None
         self.sparse_optimizer = None
         self.norm_shard_plan = None
+
+    def validate_joint_graph(self) -> None:
+        """Check the supported topology and storage before graph passes mutate the model."""
+        if getattr(self.mesh_context, "pp_size", 1) != 1 or any(
+                table.partition is None or table.vp_size != 1 for table in self.tables.values()):
+            raise ValueError("Host Engram joint graph requires VP=1 and PP=1")
+        self.check_identities()
+
+    def joint_graph_context(self) -> AbstractContextManager[HostGraphContext]:
+        """Provide graph-local lookup targets and replay metadata."""
+        self.check_identities()
+        return host_graph_context(self.tables)
 
     def check_identities(self) -> None:
         """Reject FSDP, loading or dtype conversion that replaced a Host parameter."""
@@ -258,12 +272,14 @@ class HostEngramState:
         if failed:
             raise RuntimeError("Host sparse gradient validation failed")
 
-    def _combined_gradient_norm(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    def _combined_gradient_norm(
+        self, parameter_layouts: Mapping | None = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Count each dense shard and synchronized sparse owner exactly once."""
         mesh = self.mesh_context
         if self.norm_shard_plan is None:
             self.norm_shard_plan = build_norm_shard_plan(
-                self.model, self.parameters.values(), mesh,
+                self.model, self.parameters.values(), mesh, parameter_layouts=parameter_layouts,
             )
         dense_sq, dense_refs = dense_grad_norm_sq_and_refs(
             self.model, self.parameters.values(), self.norm_shard_plan, mesh,
@@ -286,18 +302,20 @@ class HostEngramState:
             dist.broadcast(global_norm, src=0)
         return global_norm, dense_refs
 
-    def prepare_optimizer_step(self, *, max_norm: float, gradient_divisor: float = 1.0) -> GradientPreparation:
+    def prepare_optimizer_step(self, *, max_norm: float, gradient_divisor: float = 1.0,
+                               parameter_layouts: Mapping | None = None) -> GradientPreparation:
         """Normalize owned sparse gradients, then clip jointly with dense gradients.
 
         Args:
             max_norm: Joint clipping threshold; nonpositive disables clipping.
             gradient_divisor: Step divisor for sparse gradients only; Trainer has
                 already normalized dense gradients. Defaults to no normalization.
+            parameter_layouts: Final layouts of densely managed graph shards.
         """
         if self.optimizer is None or self.optimizer.state != "ACCUMULATING":
             raise RuntimeError("Host gradient preparation requires ACCUMULATING state")
         self._prepare_sparse_rows(gradient_divisor)
-        norm, dense_refs = self._combined_gradient_norm()
+        norm, dense_refs = self._combined_gradient_norm(parameter_layouts)
         coefficient = (torch.clamp(max_norm / (norm + 1.0e-6), max=1.0)
                        if max_norm > 0 else torch.ones_like(norm))
         scale_grad_refs_(dense_refs, coefficient)

@@ -388,7 +388,12 @@ class GraphCompiler:
         """Reject unsupported ownership and dynamic pipeline combinations."""
         external = get_model_external_state(self.model)
         if external is not None and external.parameters:
-            raise ValueError("GraphCompiler does not support externally managed parameters yet")
+            if not callable(getattr(external, "joint_graph_context", None)):
+                raise ValueError("GraphCompiler does not support these externally managed parameters")
+            if (self.pass_config.pp_enabled or self.pass_config.inductor_mode != "off"
+                    or self.pass_config.aclgraph_mode != "off"):
+                raise ValueError("External parameters require a single-stage joint FX graph")
+            external.validate_joint_graph()
 
         # Validate the terminal backend before tracing / partitioning mutates
         # the live model, so a missing DVM backend fails on a retry-safe state.
@@ -1192,7 +1197,10 @@ class GraphCompiler:
             # Plain graph mode still needs metadata, without creating collectives.
             self._init_mesh_from_context(context, self.pass_config.dp_mode, register_groups=False)
         layouts = {}
+        external = get_model_external_state(self.model)
         for name, parameter in parameters.items():
+            if external is not None and name in external.parameters:
+                continue
             # Frozen parameters still need a layout: they carry no gradient, but
             # checkpoint export/DCP still gather and chop their weights, so they
             # cannot be skipped here (grad clipping filters them separately).
@@ -1273,7 +1281,9 @@ class GraphCompiler:
         ):
             return
         manager = FSDP2Manager(self._fsdp_config, self._mesh_context)
-        units = manager.parameter_mesh_units(self.model, self.source_shard_info)
+        external = get_model_external_state(self.model)
+        ignored = set(external.parameters.values()) if external is not None else None
+        units = manager.parameter_mesh_units(self.model, self.source_shard_info, ignored_params=ignored)
         bindings = {
             param: (mesh, unit, position)
             for unit, (mesh, params) in enumerate(units)
@@ -1996,6 +2006,10 @@ class GraphCompiler:
         else:
             specs = self._sharded_fsdp_specs()
         self._apply_expert_fsdp_specs(specs)
+        external = get_model_external_state(self.model)
+        if external is not None:
+            for name in external.parameters:
+                specs[name] = FsdpParamSpec("", 1, mode="skip")
         return FsdpPlan(specs) if specs else None
 
     def _should_defer_replica_all_reduce(self) -> bool:

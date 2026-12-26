@@ -1493,15 +1493,15 @@ class BaseTrainer(Stateful, ABC):
         max_grad_norm = self.config.training.max_grad_norm
         external = get_model_external_state(self.model)
 
+        compiler = getattr(self, "graph_compiler", None)
+        clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
         if external is not None:
             preparation = external.prepare_optimizer_step(
-                max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
+                max_norm=max_grad_norm, gradient_divisor=gradient_divisor, **clip_kwargs)
             self.model_integration.after_clip(preparation.post_clip_norm)
             return preparation.global_norm
         grad_norm: Any = 0.0
         post_clip_norm = None
-        compiler = getattr(self, "graph_compiler", None)
-        clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
         if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:

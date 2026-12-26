@@ -23,6 +23,7 @@ from torch import nn
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo, ChunkStorageMetadata
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.vocab_parallel import VocabPartition
+from .host_graph import active_host_graph
 from .parallel_engram import host_lookup
 
 
@@ -256,4 +257,7 @@ class HostEngramTable(nn.Module):
         Args:
             global_ids: Global Engram row IDs to look up.
         """
+        context = active_host_graph()
+        if context is not None:
+            return context.trace_lookup(self, global_ids)
         return host_lookup(self, global_ids)

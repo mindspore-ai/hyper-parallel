@@ -29,6 +29,7 @@ from hyper_parallel.core.fully_shard.utils import (
     cast_fp_tensor,
     resolve_param_dtypes,
 )
+from hyper_parallel.models.external_state import get_model_external_state
 
 
 def _cast_input_leaf(cast: Callable, value: Any) -> Any:
@@ -50,8 +51,9 @@ class GraphMixedPrecision:
         self.policy = policy
         self.modules = modules
         self.parameter_dtypes = {}
+        external = get_model_external_state(model)
         for name, parameter in model.named_parameters(remove_duplicate=False):
-            if not parameter.is_floating_point():
+            if not parameter.is_floating_point() or (external is not None and name in external.parameters):
                 continue
             compute, reduce = resolve_param_dtypes(policy, id(parameter), parameter.dtype)
             # Autograd returns the gradient in the compute weight's dtype.

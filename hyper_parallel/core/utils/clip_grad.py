@@ -75,10 +75,12 @@ class NormShardPlan:
     replica_ranks: dict[str, tuple[int, ...]]
 
 
-def _norm_coverage(param: torch.nn.Parameter) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+def _norm_coverage(
+    param: torch.nn.Parameter, parameter_layout: Optional["Layout"] = None,
+) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
     """Describe the exact global rectangle represented by a local parameter."""
-    global_shape = tuple(param.shape)
-    layout = getattr(param, "layout", None) if _is_dtensor(param) else None
+    layout = param.layout if _is_dtensor(param) else parameter_layout
+    global_shape = tuple(layout.tensor_shape) if parameter_layout is not None else tuple(param.shape)
     if layout is None:
         area = tuple((0, size) for size in global_shape)
     else:
@@ -119,17 +121,19 @@ def _norm_representative(fqn: str, shape: tuple[int, ...],
 
 
 def build_norm_shard_plan(model: torch.nn.Module, excluded_params: Iterable[torch.nn.Parameter],
-                          mesh_context: Any) -> NormShardPlan:
+                          mesh_context: Any, *,
+                          parameter_layouts: Optional[Mapping[torch.nn.Parameter, "Layout"]] = None) -> NormShardPlan:
     """Choose one rank per identical global shard and verify full coverage.
 
     Args:
         model: Model with final FSDP parameter layouts.
         excluded_params: Parameters managed by an external optimizer.
         mesh_context: Stage-local mesh and topology metadata.
+        parameter_layouts: Global layouts of plain graph parameter shards, when provided.
     """
     excluded_ids = {id(param) for param in excluded_params}
     local = {
-        fqn: _norm_coverage(param)
+        fqn: _norm_coverage(param, parameter_layouts[param] if parameter_layouts is not None else None)
         for fqn, param in model.named_parameters()
         if param.requires_grad and id(param) not in excluded_ids
     }

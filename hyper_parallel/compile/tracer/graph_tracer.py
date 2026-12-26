@@ -78,6 +78,8 @@ from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
+from hyper_parallel.models.external_state import get_model_external_state
+
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
@@ -238,6 +240,23 @@ class JointGraph:
     unused_params: set[str] = field(default_factory=set)
 
 
+def _dense_parameters(model: nn.Module) -> dict[str, nn.Parameter]:
+    """Keep external weights out of FX inputs, gradient slots and dense layouts."""
+    external = get_model_external_state(model)
+    parameters = dict(model.named_parameters())
+    if external is not None:
+        for name in external.parameters:
+            parameters.pop(name)
+    return parameters
+
+
+def _external_context(model: nn.Module):
+    external = get_model_external_state(model)
+    if external is not None and external.parameters:
+        return external.joint_graph_context()
+    return contextlib.nullcontext()
+
+
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
     """Return a merged dict of the module's named parameters and buffers.
 
@@ -245,12 +264,14 @@ def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
     ``embed_tokens.weight``) are DEDUPLICATED to a single entry: the graph
     threads each unique tensor as one static input, so emitting one entry per
     alias would double the placeholder count, duplicate every FSDP collective,
-    and make ``torch.autograd.grad`` return (and the compiler add) the same
-    gradient once per alias. The missing aliases are re-materialized only for
-    tracing, via ``_reparametrize_train_state``'s ``tie_weights=True``.
+    and accumulate the same gradient once per alias. The missing aliases are
+    re-materialized only for tracing, via ``_reparametrize_train_state``'s ``tie_weights=True``.
+
+    Args:
+        mod: Model whose dense parameters and buffers become static inputs.
     """
     return {
-        **dict(mod.named_parameters(remove_duplicate=True)),
+        **_dense_parameters(mod),
         **dict(mod.named_buffers(remove_duplicate=True)),
     }
 
@@ -337,7 +358,7 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: in
     passes that split the joint graph into fwd/bwd halves get nothing to key
     on. This reconstructs the tag structurally.
 
-    The joint output is ``[loss, *grads, *named_losses]``. Named losses
+    The joint output is ``[loss, *dense_grads, *external_grads, *named_losses]``. Named losses
     can aggregate activations across modules outside any module stack.
     Treating these reductions as backward consumers causes activation
     checkpointing to rematerialize all those modules at once.
@@ -503,6 +524,15 @@ def _validate_trace_leaves(leaves: list[Any]) -> None:
             )
 
 
+@dataclass
+class _TraceOutputs:
+    """Describe the output slots discovered while executing the joint callable."""
+
+    loss_keys: list[str] = field(default_factory=list)
+    unused_params: set[str] = field(default_factory=set)
+    num_external_grads: int = 0
+
+
 def _make_fwd_bwd_fn(
     model: nn.Module,
     train_fn: Callable,
@@ -511,14 +541,10 @@ def _make_fwd_bwd_fn(
     state_spec: Any,
     user_inputs_spec: Any,
     mixed_precision: GraphMixedPrecision | None = None,
-) -> tuple[Callable, list[str], set[str]]:
-    """Build the joint callable and its named-loss output metadata."""
+) -> tuple[Callable, _TraceOutputs]:
+    """Build the joint callable and its output metadata."""
     num_state_inputs = len(state_fqns)
-    # ``_fwd_bwd_fn`` communicates the traced ``loss_dict`` key order to the
-    # enclosing scope through this box (plain closure writes cannot escape
-    # the nested ``def``); the keys are attached to the GraphModule below.
-    loss_dict_keys_box: list[str] = []
-    unused_params: set[str] = set()
+    outputs = _TraceOutputs()
 
     def _fwd_bwd_fn(*plain_args):
         state_wrapped = plain_args[:num_state_inputs]
@@ -534,6 +560,7 @@ def _make_fwd_bwd_fn(
         with (
             _reparametrize_train_state(model, model_state),
             _patch_engine_backward(),
+            _external_context(model) as external,
         ):
             out = train_fn(model, **user_args)
 
@@ -550,7 +577,7 @@ def _make_fwd_bwd_fn(
             ):
                 loss, loss_dict = out
                 loss_dict_keys = list(loss_dict.keys())
-                loss_dict_keys_box.extend(loss_dict_keys)
+                outputs.loss_keys.extend(loss_dict_keys)
                 loss_dict_values = [loss_dict[key] for key in loss_dict_keys]
             else:
                 loss, loss_dict_keys, loss_dict_values = out, [], []
@@ -559,21 +586,24 @@ def _make_fwd_bwd_fn(
             # dtype here would round the gradient before the reduction cast.
             params = {fqn: model_state[fqn] for fqn, is_param in zip(state_fqns, state_is_param)
                       if is_param and model_state[fqn].requires_grad}
-            grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True)
+            targets = tuple(external.targets) if external is not None else ()
+            outputs.num_external_grads = len(targets)
+            grads = torch.autograd.grad(loss, (*params.values(), *targets), allow_unused=True)
 
         # Replace None grads with zeros so the output arity is stable.
         processed_grads = []
         for (name, param), grad in zip(params.items(), grads):
             if grad is None:
-                unused_params.add(name)
+                outputs.unused_params.add(name)
                 grad = torch.zeros_like(param)
             if mixed_precision is not None:
                 grad = mixed_precision.cast_gradient(name, grad)
             processed_grads.append(grad)
 
-        return [loss] + processed_grads + loss_dict_values
+        # External row gradients are backward outputs, outside the dense FSDP reduction range.
+        return [loss] + processed_grads + list(grads[len(params):]) + loss_dict_values
 
-    return _fwd_bwd_fn, loss_dict_keys_box, unused_params
+    return _fwd_bwd_fn, outputs
 
 
 def _annotate_fsdp_compute_dtypes(
@@ -616,11 +646,15 @@ def _restore_logical_fake_parameters(
 
 
 def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
-    """Return source shapes for parameters already materialized as FSDP shards."""
+    """Return source shapes for parameters already materialized as FSDP shards.
+
+    Args:
+        model: Model with optional graph shard plans.
+    """
     shards = getattr(model, "_graph_init_shards", {})
     return {
         name: shards[name].shape if name in shards else tuple(parameter.shape)
-        for name, parameter in model.named_parameters()
+        for name, parameter in _dense_parameters(model).items()
     }
 
 
@@ -641,7 +675,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
             ``train_fn(model, **inputs) -> loss``
         inputs: Model inputs, forwarded to ``train_fn`` as keyword arguments
         dynamic: Enable symbolic tracing. Only dimensions marked with
-            torch._dynamo.mark_dynamic vary. Marks also enable symbolic tracing
+            ``mark_dynamic`` vary. Marks also enable symbolic tracing
             when dynamic is False. Parameters and buffers remain static.
         mixed_precision: Resolved FSDP policy for capture without eager HSDP hooks.
 
@@ -686,7 +720,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     num_state_inputs = len(state_flat)
 
     fake_inputs = fake_args[num_state_inputs:]
-    _fwd_bwd_fn, loss_dict_keys_box, unused_params = _make_fwd_bwd_fn(  # pylint: disable=C0103
+    _fwd_bwd_fn, outputs = _make_fwd_bwd_fn(  # pylint: disable=C0103
         model, train_fn, state_fqns, state_is_param, state_spec, user_inputs_spec, mixed_precision
     )
 
@@ -726,7 +760,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # fwd/bwd halves with no ``autograd_backward`` meta to key on.
     # ``_annotate_autograd_backward`` reconstructs the tag structurally so
     # ``PpPass`` can classify both halves.
-    _annotate_autograd_backward(traced_graph, len(loss_dict_keys_box))
+    _annotate_autograd_backward(traced_graph, len(outputs.loss_keys))
 
     # Copy forward metadata (nn_module_stack/stack_trace) to backward nodes so
     # passes can match nodes by module FQN on both halves of the joint graph.
@@ -751,14 +785,12 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # graph outputs AFTER the gradients, so ``run_traced_graph`` can split
     # (loss, grads, loss_dict) and passes can trim the trailing loss_dict
     # outputs off the gradient range.
-    traced_graph.loss_dict_keys = list(loss_dict_keys_box)
+    traced_graph.loss_dict_keys = outputs.loss_keys
+    traced_graph.meta["num_external_grads"] = outputs.num_external_grads
 
-    param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
+    param_names = _trainable_names(model)
     param_shapes = logical_parameter_shapes(model)
-
-    num_layers = 0
-    if hasattr(model, "layers"):
-        num_layers = len(model.layers)
+    num_layers = len(getattr(model, "layers", ()))
 
     return JointGraph(
         graph_module=traced_graph,
@@ -769,14 +801,18 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         num_layers=num_layers,
         state_fqns=state_fqns,
         example_inputs=fake_args,
-        unused_params=unused_params,
+        unused_params=outputs.unused_params,
         input_guards=InputGuards(user_inputs_flat, fake_inputs, fake_mode.shape_env if symbolic else None),
     )
 
 
+def _trainable_names(model: nn.Module) -> list[str]:
+    return [name for name, param in _dense_parameters(model).items() if param.requires_grad]
+
+
 def _validate_trainable_parameters(joint_graph: JointGraph, model: torch.nn.Module, model_state: dict) -> list[str]:
     """Validate live trainable names and order against the traced joint graph."""
-    trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+    trainable = _trainable_names(model)
     # PP slices state_fqns in place while param_names describes the full trace.
     expected = [name for name in joint_graph.param_names if name in model_state]
     if trainable != expected:
@@ -808,8 +844,7 @@ def run_traced_graph(
     graph as static inputs (in ``joint_graph.state_fqns`` order). ``inputs``
     is flattened with the same pytree structure used at trace time (checked
     against the stored spec) and appended after the state. Runs under
-    ``torch.no_grad()`` because the graph already contains the explicit
-    backward ops traced by ``torch.autograd.grad``.
+    disabled gradient recording because the graph includes the backward operations.
 
     FSDP is invisible here: FSDPPass shards ``model``'s parameters in place,
     so ``model.parameters()`` yields the shards the graph expects as its
@@ -863,8 +898,13 @@ def run_traced_graph(
 
     flat_inputs = list(state_flat) + list(user_flat)
 
-    with torch.no_grad():
+    with torch.no_grad(), _external_context(model) as external:
         outputs = joint_graph.graph_module(*flat_inputs)
+        if external is not None:
+            count = joint_graph.graph_module.meta["num_external_grads"]
+            start = 1 + len(trainable)
+            external.accumulate(outputs[start:start + count])
+            outputs = [*outputs[:start], *outputs[start + count:]]
 
     loss_dict_keys = getattr(joint_graph.graph_module, "loss_dict_keys", [])
     num_loss_outputs = len(loss_dict_keys)
