@@ -159,20 +159,29 @@ Published wheels and release notes are available on [GitHub Releases](https://gi
 
 Issues and pull requests are welcome. Start with the [Contribution Guide](CONTRIBUTING.md) for development setup, testing, review, and the community release workflow.
 
-### Parallel Training System SIG
-
-If you are interested in HyperParallel's technical direction, join the [Parallel Training System SIG](https://www.mindspore.cn/sig/Parallel%20Training%20System).
-
-Scan the QR code below to join the Parallel Training System SIG WeChat group and discuss usage, technical approaches, and project progress with community developers.
-
-<img src="./docs/images/parallel_training_system_sig_wechat.png" alt="Parallel Training System SIG WeChat group QR code" width="220" />
-
-### HyperParallel Technical Blog
-
-Scan the QR code below to follow HyperParallel on REDnote (account: `hyperparallel`) for technical articles and practical experience.
-
-<a id="xiaohongshu-qrcode"></a>
-<img src="./docs/images/hyperparallel_xiaohongshu.png" alt="HyperParallel REDnote technical blog QR code" width="220" />
+<table width="100%" border="0">
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <p>
+        <a id="parallel-training-system-sig" href="https://www.mindspore.cn/sig/Parallel%20Training%20System">
+          <strong>Parallel Training System SIG</strong>
+        </a>
+      </p>
+      <p>
+        <img src="./docs/images/parallel_training_system_sig_wechat.png" alt="Parallel Training System SIG WeChat group QR code" width="220" />
+      </p>
+      <p>Scan to join the WeChat group and discuss HyperParallel with other developers.</p>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <p><a id="hyperparallel-technical-blog"></a><strong>HyperParallel Technical Blog</strong></p>
+      <p>
+        <a id="xiaohongshu-qrcode"></a>
+        <img src="./docs/images/hyperparallel_xiaohongshu.png" alt="HyperParallel REDnote technical blog QR code" width="220" />
+      </p>
+      <p>Scan to follow <code>hyperparallel</code> on REDnote for technical articles and practical tips.</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
