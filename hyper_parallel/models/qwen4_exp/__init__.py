@@ -12,26 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""qwen4_exp model integration package."""
-# pylint: disable=undefined-all-variable
-
-from importlib import import_module
-
-__all__ = [
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpModel",
-    "Qwen4ExpPreTrainedModel",
-    "Qwen4ExpTextModel",
-    "Qwen4ExpVisionModel",
-]
-
-
-def _load_model_class(name: str) -> type:
-    """Keep registration usable without importing the optional HF architecture."""
-    if name not in __all__:
-        raise AttributeError(name)
-    return getattr(import_module(".modeling_qwen4_exp", __name__), name)
-
-
-__getattr__ = _load_model_class
+"""Qwen4 Exp model integration package."""

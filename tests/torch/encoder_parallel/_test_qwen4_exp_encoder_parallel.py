@@ -43,8 +43,8 @@ from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpParallelBatch
-from hyper_parallel.models.qwen4_exp.components.encoder_parallel import (
+from hyper_parallel.models.qwen4_exp.data.batch import Qwen4ExpParallelBatch
+from hyper_parallel.models.qwen4_exp.components.vision_attention import (
     fuse_vision_features,
     get_encoder_parallel_spec,
     replace_vision_attention,

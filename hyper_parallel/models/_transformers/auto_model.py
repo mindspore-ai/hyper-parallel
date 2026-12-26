@@ -22,6 +22,7 @@ import importlib
 import json
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any, Literal, Optional, Union
 
 import torch
@@ -166,14 +167,33 @@ def _model_init_context(is_meta_device: bool) -> Any:
     return ContextManagers([no_init_weights(), init_empty_weights()]) if is_meta_device else nullcontext()
 
 
+def _apply_config_overrides(target: Any, overrides: Mapping[str, Any]) -> None:
+    """Recursively apply mapping overrides to a config object."""
+    for name, value in overrides.items():
+        current = getattr(target, name, None)
+        if isinstance(value, Mapping) and current is not None and hasattr(current, "__dict__"):
+            _apply_config_overrides(current, value)
+        else:
+            setattr(target, name, value)
+
+
 def _load_pretrained_config(
         pretrained_model_name_or_path: str,
         attn_implementation: str,
         torch_dtype: Union[str, torch.dtype],
         config_overrides: Optional[dict[str, Any]],
         kwargs: dict[str, Any],
+        *,
+        config: Optional[PretrainedConfig] = None,
 ) -> PretrainedConfig:
     """Load the HF configuration with call-time overrides."""
+    if config is not None:
+        _apply_config_overrides(config, config_overrides or {})
+        if torch_dtype != "auto":
+            config.torch_dtype = torch_dtype
+        # Mirror AutoConfig.from_pretrained(..., attn_implementation=...).
+        config._attn_implementation = attn_implementation  # pylint: disable=protected-access
+        return config
     config_kwargs = {name: value for name, value in kwargs.items()
                      if name not in {"model_factory", "model_spec"}}
     config_kwargs.update(config_overrides or {})
@@ -201,6 +221,7 @@ def _prepare_pretrained_build(
         config_overrides: Optional[dict[str, Any]],
         kwargs: dict[str, Any],
         force_hf: bool,
+        config: Optional[PretrainedConfig] = None,
 ) -> tuple[Any, Any, PretrainedConfig, bool]:
     """Prepare infrastructure, HF configuration and model-path selection."""
     # ② Instantiate infrastructure
@@ -213,11 +234,32 @@ def _prepare_pretrained_build(
     # ③ Get HF config
     hf_config = _load_pretrained_config(
         pretrained_model_name_or_path, attn_implementation, torch_dtype, config_overrides, kwargs,
+        config=config,
     )
     # ④ Determine model path
     is_hf_model = get_is_hf_model(hf_config, force_hf)
 
     return sharding_planner, fsdp2_manager, hf_config, is_hf_model
+
+
+def _apply_deferred_generation_config(
+    model: Any,
+    pretrained_model_name_or_path: Any,
+    hf_config: Any,
+    generation_config: Any,
+    defer_hf_load: bool,
+    kwargs: dict[str, Any],
+) -> None:
+    """Restore the generation config deferred while config-first loading builds on meta."""
+    if not defer_hf_load or getattr(model, "generation_config", None) is None:
+        return
+    generation_kwargs = dict(kwargs)
+    generation_kwargs.setdefault("_commit_hash", getattr(hf_config, "_commit_hash", None))
+    resolved = get_hf_generation_config(
+        pretrained_model_name_or_path, generation_config, **generation_kwargs,
+    )
+    if resolved is not None:
+        model.generation_config = resolved
 
 
 def _resolve_module_construction(kwargs, hf_config, distributed_setup, dtype, compile_config):
@@ -280,6 +322,7 @@ class _BaseHyperAutoModelClass:
         activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         config_overrides: Optional[dict[str, Any]] = None,
+        config: Optional[PretrainedConfig] = None,
         load_base_model: bool = True,
         verify_hf_weights: Optional[str] = None,
         **kwargs: Any,
@@ -292,6 +335,7 @@ class _BaseHyperAutoModelClass:
         Args:
             pretrained_model_name_or_path: HF checkpoint path or model identifier.
             *model_args: Positional arguments for model construction.
+            config: Optional already-loaded HF config to reuse instead of reloading it.
             verify_hf_weights: Optional report directory for checking all loaded shards
                 against a local HF checkpoint before the first forward. All ranks must opt in.
             **kwargs: Additional model construction and HF configuration arguments.
@@ -320,6 +364,7 @@ class _BaseHyperAutoModelClass:
             config_overrides,
             kwargs,
             force_hf,
+            config=config,
         )
         sharding_planner, fsdp2_manager, hf_config, is_hf_model = prepared
         # ⑤ Build model
@@ -336,6 +381,7 @@ class _BaseHyperAutoModelClass:
             attn_implementation=attn_implementation,
             validate_placement=validate_placement,
             load_base_model=load_base_model,
+            force_hf=force_hf,
             distributed_setup=distributed_setup,
             qat_config=qat_config,
             fp8_config=fp8_config,
@@ -465,6 +511,7 @@ class _BaseHyperAutoModelClass:
         activation checkpoint, FSDP2, load, layer compile)
         """
         _reject_removed_activation_options(kwargs)
+        force_hf = bool(kwargs.pop("force_hf", False))
         # Step 1: Determine meta device (inline world-size probe: auto_models
         # must not import the trainer runtime).
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
@@ -503,15 +550,12 @@ class _BaseHyperAutoModelClass:
                     torch_dtype, is_hf_model, *model_args, **init_kwargs,
                 )
                 attach_build_context(model, module_context)
+                # Stock HF model under force_hf must not inherit the family's module-owned layouts.
+                model._hp_force_hf = force_hf  # pylint: disable=protected-access
 
-        if defer_hf_load and getattr(model, "generation_config", None) is not None:
-            generation_kwargs = dict(kwargs)
-            generation_kwargs.setdefault("_commit_hash", getattr(hf_config, "_commit_hash", None))
-            generation_config = get_hf_generation_config(
-                pretrained_model_name_or_path, generation_config, **generation_kwargs,
-            )
-            if generation_config is not None:
-                model.generation_config = generation_config
+        _apply_deferred_generation_config(
+            model, pretrained_model_name_or_path, hf_config, generation_config, defer_hf_load, kwargs,
+        )
 
         # Step 3-12: Apply infrastructure
         model = apply_model_infrastructure(

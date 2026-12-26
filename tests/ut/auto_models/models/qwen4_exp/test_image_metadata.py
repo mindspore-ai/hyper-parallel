@@ -18,7 +18,7 @@ import unittest
 
 import torch
 
-from hyper_parallel.models.qwen4_exp.components.image_metadata import derive_image_token_starts
+from hyper_parallel.models.qwen4_exp.data.image_metadata import derive_image_token_starts
 from tests.common.mark_utils import arg_mark
 
 IMAGE_TOKEN_ID = 154854

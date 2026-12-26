@@ -59,6 +59,7 @@ def derive_image_token_starts(
         Long tensor of image starts, or ``None`` when the batch has no images
         or the dataset did not request this field.
     """
+    #lizard forgive(cyclomatic_complexity)
     config = data_config or {}
     if "image_token_starts" in batch:
         return None
