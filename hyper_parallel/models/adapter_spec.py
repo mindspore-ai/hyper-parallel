@@ -76,6 +76,9 @@ class ModelAdapterSpec:
         activation_checkpointing: optional post-install provider for model-specific
             replay invariants. It receives the built model after activation checkpoint
             wrappers have been installed and must return ``None``.
+        activation_checkpoint_excluded_containers: optional provider returning the
+            model's auxiliary container modules to skip before checkpoint layer
+            numbering. Containers are matched by object identity.
         validation: lazy provider returning the family's ``ModelValidationSpec``.
             Normal training never calls it; authoritative repositories and
             validation-only dependencies therefore stay outside import paths.
@@ -125,3 +128,4 @@ class ModelAdapterSpec:
     microbatch_sum_metrics: tuple[str, ...] = ()
     stock_model_patches: Optional[Callable[[], None]] = None
     initialization_context: Optional[Callable[[Any], ContextManager[None]]] = None
+    activation_checkpoint_excluded_containers: Optional[Callable[[Any], tuple[Any, ...]]] = None

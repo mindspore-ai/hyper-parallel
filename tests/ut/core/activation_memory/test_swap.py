@@ -19,6 +19,7 @@ import importlib
 import threading
 import unittest
 import warnings
+from typing import Optional
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
@@ -1156,6 +1157,62 @@ class TestSwapGroup(unittest.TestCase):
         sg = SwapGroup("test_group")
         with self.assertRaises(RuntimeError):
             sg.wait_load()
+
+    def test_mixed_input_and_pooled_region_lifetime(self) -> None:
+        """Feature: Mixed individual and packed transfers in one swap group.
+
+        Description: Offload and load an input and two pooled region tensors together.
+        Expectation: Values round-trip and buffers remain live until the shared load event.
+        """
+        # Exercise the storage state machine on CPU without accelerator streams.
+        self.mock_plat.empty_like = lambda value, **_: torch.empty_like(value)
+        self.mock_plat.alloc_tensor_buffer = lambda size, dtype, _: torch.empty(size, dtype=dtype)
+        pool = MagicMock(spec=PinnedMemoryPool)
+        pool.acquire.side_effect = lambda size: torch.empty(size, dtype=torch.uint8)
+        group = SwapGroup("mixed")
+        tensors = []
+
+        def add_device_tensor(
+            storage: Storage, index: int, *, cpu_pool: Optional[PinnedMemoryPool] = None, group_swap: bool = False
+        ) -> None:
+            """Treat a distinct CPU tensor as device storage for the mocked backend."""
+            tensor = torch.arange(8, dtype=torch.float32) + len(tensors)
+            swap_tensor = SwapTensor(tensor, "input", group_swap=group_swap, cpu_pool=cpu_pool)
+            swap_tensor._state = SwapTensor.STATE_DEVICE
+            swap_tensor.storage_size = tensor.untyped_storage().size()
+            swap_tensor.ver = tensor._version
+            storage[index].append(swap_tensor)
+            tensors.append(swap_tensor)
+
+        inputs = Storage()
+        add_device_tensor(inputs, 0)
+        group.add(inputs)
+        regions = Storage()
+        for index in range(2):
+            add_device_tensor(regions, index, group_swap=True, cpu_pool=pool)
+        group.add(regions)
+
+        group.launch_offload(sentinel.stream)
+        group.wait_offload()
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_HOST] * 3)
+        self.assertIsNotNone(tensors[0].val_cpu)
+        pool.acquire.assert_called_once_with(sum(tensor.storage_size for tensor in tensors[1:]))
+        group.launch_load(sentinel.stream)
+        event = group._load_event
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_H2D] * 3)
+        self.assertIsNotNone(tensors[0].val_cpu)
+        self.assertEqual(group._storages, [inputs, regions])
+        pool.release.assert_not_called()
+
+        group.wait_load()
+        pool.release.assert_called_once()
+        self.assertIs(pool.release.call_args.kwargs["event"], event)
+        self.assertIsNone(tensors[0].val_cpu)
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_DEVICE] * 3)
+        for index, tensor in enumerate(tensors):
+            torch.testing.assert_close(tensor.val, torch.arange(8, dtype=torch.float32) + index)
+        self.assertEqual(group._storages, [])
+        self.assertIsNone(group._group_cpu_buf)
 
     def test_launch_offload_and_wait_offload_full_cycle(self):
         """Test full offload cycle: launch → wait."""

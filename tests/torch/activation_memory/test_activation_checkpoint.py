@@ -56,6 +56,7 @@ def test_ac_features():
         4. test_scheduled_recompute_npu_preserves_rng_state
         5. test_checkpoint_exclude_save_preserves_rng_state
         6. test_scheduled_recompute_npu_restores_autocast
+        7. test_trainer_sparse_activation_swap
     Expectation: Run success.
     """
     parallel_run([
@@ -65,4 +66,5 @@ def test_ac_features():
         TorchCase(ACTIVATION_CHECKPOINT, "test_scheduled_recompute_npu_preserves_rng_state", num_proc=1),
         TorchCase(ACTIVATION_CHECKPOINT, "test_checkpoint_exclude_save_preserves_rng_state", num_proc=1),
         TorchCase(ACTIVATION_CHECKPOINT, "test_scheduled_recompute_npu_restores_autocast", num_proc=1),
+        TorchCase(ACTIVATION_CHECKPOINT, "test_trainer_sparse_activation_swap", num_proc=1),
     ])

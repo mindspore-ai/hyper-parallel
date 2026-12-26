@@ -83,6 +83,32 @@ def configure_indexer_replay(model: Any) -> None:
             _enable_indexer_selection_exclude(module._wrapped_module, configured)  # pylint: disable=protected-access
 
 
+def get_activation_checkpoint_excluded_containers(model: torch.nn.Module) -> tuple[torch.nn.Module, ...]:
+    """Keep the shared main and compressed RoPE tables out of checkpoint layer numbering.
+
+    Args:
+        model: V4.1 language model or its standalone backbone.
+    """
+    backbone = getattr(model, "model", model)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+    return (rotary_emb,) if isinstance(rotary_emb, torch.nn.ModuleDict) else ()
+
+
+def _keep_vision_rope_resident(
+    module: CheckpointWrapper, args: tuple[Any, ...], kwargs: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    """Keep shared RoPE tables out of the positional tensors saved for input swap."""
+    del module
+    if len(args) not in (2, 3):
+        return None
+    # Convert the positional arguments to a dictionary.
+    rotary = dict(zip(("cosine", "sine"), args[1:]))
+    if rotary.keys() & kwargs.keys():
+        # Preserve the original forward error for duplicate arguments.
+        return None
+    return args[:1], {**kwargs, **rotary}
+
+
 def configure_deepseek_v41_activation_checkpointing(model: Any) -> None:
     """Install decoder and vision replay rules after generic wrappers are applied.
 
@@ -103,6 +129,10 @@ def configure_deepseek_v41_activation_checkpointing(model: Any) -> None:
                     # All ranks must replay every Ulysses/FSDP collective.
                     early_stop=False,
                 )
+                if block.checkpoint_kwargs.get("swap_inputs") and not hasattr(block, "_v41_rope_hook"):
+                    block._v41_rope_hook = block.register_forward_pre_hook(  # pylint: disable=protected-access
+                        _keep_vision_rope_resident, with_kwargs=True,
+                    )
 
 
 def _deepseek_v41_expert_gate(gate_up: torch.Tensor, *, experts: torch.nn.Module) -> torch.Tensor:
@@ -324,6 +354,7 @@ MODEL_SPEC = ModelAdapterSpec(
     expert_parallel=_load_expert_parallel,
     external_state=build_deepseek_v41_external_state,
     sharding_rules=build_parameter_sharding_rules,
+    activation_checkpoint_excluded_containers=get_activation_checkpoint_excluded_containers,
     activation_checkpointing=configure_deepseek_v41_activation_checkpointing,
     encoder_parallel=_load_encoder_parallel_spec,
     pipeline_parallel=_load_pipeline,

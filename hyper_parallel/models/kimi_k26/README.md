@@ -76,21 +76,37 @@ Data transformations also reside in this family: `adapter/data/transform_fn.py` 
 - **Data transformation** (`adapter/data/transform_fn.py`): Uses the native processor's
   `image_grid_thw` protocol, supporting eager mode padded to `max_seq_len` and token-budget packing.
 
-## Known Hardware Validation Boundaries (2SN Measurements, 2026-09-24)
+## Validation Scope and Limitations
 
-- **`activation_checkpoint.swap_inputs=true` is incompatible with chunk-loss forward replacement**: During activation recomputation in the first
-  backward, measurements produced `RuntimeError: SwapGroup 'swap_group_0' wait_offload() called
-  before launch_offload()`: the forward hook in `core/activation_memory/swap.py` conflicts with the family's modified
-  forward timing. The shipped recipe defaults to `swap_inputs: false` and is unaffected. To save memory at smaller edp settings such as 2SN,
-  adjust sequence length, GBS, or other controls instead.
-- **2SN (edp=2) has a hard memory limit and requires optimizer-state swapping**: With `ep=128`, per-device
-  parameters, gradients, and optimizer states at 2SN are approximately twice those at 4SN (edp=4). Previous measurements for this family and shape required **56.59 GB without swap**,
-  close to the 61.3 GB limit, with step times varying from 24.9–41.0 s and occasional OOM. **Optimizer-state swapping reduced this to
-  41.49 GB / 21.06–22.84 s**. It is therefore required at this scale. This change does not include that wiring: the core primitive
-  `core/optimizer/swap_optimizer.py` is already in the baseline, but Trainer-side YAML configuration is missing. Measurements on
-  2SN / ep128 / seq8192 / GBS4096 therefore hit OOM during backward at approximately 55.4 GiB. Neither `fsdp_config.enable_offload`
-  nor `activation_checkpoint.swap_inputs`, which is incompatible with chunk-loss forward, can replace it.
-  **The main recipe is sized for 4SN**, where operation without swapping is the family's best measured configuration.
+### Input Swapping with Chunk Loss
+
+On a single node with eight Ascend 910B3 NPUs, Kimi-K2.6 completed 10 training steps with
+`activation_checkpoint.full.swap_inputs` enabled and 10 with it disabled. Both runs used `KimiChunkedCausalLMLoss`.
+The test used a randomly initialized, cropped model with 21 decoder layers, 8 routed experts, EP=8,
+8 FSDP shards, sequence length 4096, and global batch size 8. Both runs used `mode: full` to recompute
+layers 0–20 and saved each layer's `self_attn` output via `full.exclude_region.save`.
+
+A two-SuperPoD (2SN) run on 2026-09-24 raised
+`RuntimeError: SwapGroup 'swap_group_0' wait_offload() called before launch_offload()`
+during recomputation in the first backward pass. The eight-device test did not reproduce the error.
+
+### Input Swapping Limitations
+
+- The last layer of a prefetch chain keeps its inputs on the device. If you select only the final decoder layer
+  for recomputation, enabling `swap_inputs` has no effect.
+- The Trainer's `full` recomputation mode does not support `torch.compile`. When calling the low-level
+  `checkpoint` function directly, `swap_inputs=True` requires `use_reentrant=False`.
+
+### Other Limitations
+
+- **Earlier 2SN tests required optimizer-state swapping.** At `ep=128`, parameters, gradients, and optimizer states occupy
+  about twice as much memory per device on 2SN (`edp=2`) as on 4SN (`edp=4`). The 2SN tests used **56.59 GB** without swapping,
+  with step times of 24.9–41.0 s and occasional out-of-memory errors. Swapping optimizer states reduced memory use to
+  **41.49 GB** and step times to 21.06–22.84 s. A 2SN run with EP=128, sequence length 8192, and global batch size 4096
+  ran out of memory during backward at about 55.4 GiB without optimizer-state swapping.
+  The Trainer uses `optimizer.swap.enabled` for optimizer states, `activation_checkpoint.full.swap_inputs` for
+  recomputation inputs, and `fsdp_config.enable_offload` for parameters and gradients.
+  The main recipe targets 4SN, where earlier tests measured the best performance with swapping disabled.
 - **Multimodal batches contain only raw `labels`**: The framework's `ChunkedCausalLMLoss` requires preshifted `shift_labels`,
   so `loss_fn` must use the family subclass `adapter/loss.py::KimiChunkedCausalLMLoss`, as this recipe does.
 
