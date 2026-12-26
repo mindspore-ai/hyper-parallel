@@ -33,11 +33,40 @@ plan_overrides:
 | `strategy` | `expanded_ulysses` | expanded_ulysses 使用展开 QKV；latent_kv_head 通信压缩 KV，再展开所需头 |
 | `ulysses_degree` | null | 省略/null 为纯 Ulysses；1 为 KV AG；其他整除 CP 大小的值为 Ulysses×AG |
 | `overlap` | false | 开启该拓扑已支持的前向和反向调度 |
-| `kv_exchange` | `all_gather` | AG/混合路径可改为 all_to_all_v，按因果文档需要选择性发送 KV |
+| `kv_exchange` | `all_gather` | `all_to_all_v` 按因果文档选择前缀，`window_a2av` 和 `window_p2p` 仅交换相邻窗口 |
 
 令 `P=cp_size`、`U=ulysses_degree`，AG 子组大小为 `P/U`。
 例如 CP4 下，省略 U 为 U4，U=1 为 AG4，U=2 为 U2×AG2。
 strategy 选择通信表示，U 选择并行拓扑；虽然默认策略名含 ulysses，也可通过 U 选择 AG/混合。
+
+## 因果滑窗
+
+仅给模型已指定正整数 `sliding_window` 的层配置下列替换参数。要求零 dropout、关闭 KV cache。
+普通 MLA 的显式邻卡模式允许 TP，要求头数能被 TP 整除。每个 TP rank 与相同 TP 坐标的 CP 邻居交换。
+latent 在 TP 内复制，展开的 K/V 则按本地头数发送。TP 参数切分与输出归约由框架原有的 sharding plan 完成。
+
+```yaml
+strategy: latent_kv_head
+ulysses_degree: 1
+kv_exchange: window_a2av
+overlap: true
+```
+
+窗口宽度 W 包含当前 token。Q 和输出留在本卡，每行只从直接前驱取同一文档的至多 W−1 行。
+`window_p2p` 和 `window_a2av` 共享边界及梯度归属。前者使用 eager 点对点通信。
+`latent_kv_head` 合并发送压缩 KV 和已旋转的共享位置分量，在接收端上投影。
+`expanded_ulysses` 在 U=1 时直接发送展开的 K/V，可对照通信量与重复投影成本。
+设置 `overlap=True` 时，前向在提交邻卡通信后执行 Q 上投影和旋转，再等待接收结果。
+反向尚未显式安排远端梯度与 Q 反向重叠。可在所有 CP rank 上设置
+`config.swa_a2av_native=True`，让 eager 的邻卡 AllToAllV 使用原生异步 Work，
+并在消费前等待。默认与编译路径继续使用函数式集合通信。
+
+邻卡方案允许多行 packed，每行独立。传入一致的全局 `cu_seq_lens_q/k`，保留每行结束点。
+左右连续 padding 可用每行全局半开区间 `window_valid_ranges`，见 [GQA 示例](../grouped_query_attention/README.md#neighbor-sliding-windows)。
+出现内部空洞或需要跨越两个前驱的文档时，在通信前拒绝执行。
+`all_to_all_v` 在指定窗口时也走邻卡路径。无显式 mask 的 U=1、`all_gather` 可用于同窗口对照。
+这个对照仍收集完整 KV。对 `latent_kv_head`，在上投影前把每段 KV 的起点裁到
+`max(文档起点, 本段首个查询位置 - W + 1)`，避免展开窗口外的历史。全注意力保留完整因果前缀。
 
 ## Latent CP 与前反向掩盖
 
@@ -83,10 +112,10 @@ expanded 先展开再发送，latent KV 先通信再展开所需头。
 
 ## 支持范围
 
-- 普通 MLA 的 TP 仅支持纯 Ulysses，头数须能被 `TP×U` 整除；AG/混合目前要求 TP1。
-- packed CP 当前要求 B1，非 packed 支持 B>1；CP 要求 dropout=0，不支持 KV cache 或隐式 sliding window。
-- 纯 Ulysses 支持全局布尔 Q/K 可见性 mask；AG/混合要求 causal 且无显式 mask。
-  packed 使用全局累计文档边界，不能与显式 mask 同时提供。默认因果路径不创建全局 S×S mask。
+- 普通 MLA 的 TP 支持纯 Ulysses 和 U=1 的显式 `window_a2av`、`window_p2p`，头数须能被 `TP×U` 整除。常规 AG/混合目前要求 TP1。
+- 常规 packed CP 要求 B1，邻卡滑窗和非 packed 支持 B>1。CP 要求 dropout=0，关闭 KV cache。
+- 纯 Ulysses 支持全局布尔 Q/K 可见性 mask。常规 AG/混合要求 causal 且无显式 mask。
+  常规 packed 使用全局累计文档边界，不能与显式 mask 同时提供。默认因果路径不创建全局 S×S mask。
 - RoPE 使用模型提供的本地 token 位置表，TND 文档边界不替代位置编码。parameter-sink 来源不受支持。
 - all_to_all_v 仅用于存在 query 分区的 AG/混合路径，不能配置在纯 Ulysses 上。
 
@@ -95,5 +124,6 @@ expanded 先展开再发送，latent KV 先通信再展开所需头。
 | 纯 Ulysses、TP1 | 上述输入前向、配对输入反向及输出反向调度 |
 | AG/混合、TP1 | 输入前向重叠；混合 U>1 可复用输出反向调度，输入反向仍用原生 collective |
 | 纯 Ulysses、TP>1 | 已支持的前向重叠，不使用 TP1 专用配对反向 |
+| 显式邻卡滑窗、TP≥1 | 以 Q 投影和位置计算掩盖前向通信，反向按原属位置回传梯度 |
 
 这些是实现能力范围；实际收益取决于形状与设备，不保证所有通信完全隐藏。

@@ -37,6 +37,12 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention import (
     prepare_mla_attention_mask,
 )
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
+    document_prefix_route, launch_differentiable_sequence_dispatch,
+)
+from hyper_parallel.distributed.context_parallel.window_attention import (
+    WINDOW_EXCHANGES, NeighborGroup, WindowInputs, WindowPlan, launch_window, plan_window_inputs,
+)
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention_family import (
     validate_mla_layout,
@@ -94,7 +100,7 @@ class MLACPPlan:
     tp_degree: int = 1
     overlap: bool = False
     ulysses_degree: int | None = None
-    kv_exchange: Literal["all_gather", "all_to_all_v"] = "all_gather"
+    kv_exchange: Literal["all_gather", "all_to_all_v", "window_a2av", "window_p2p"] = "all_gather"
 
     def __post_init__(self) -> None:
         if not isinstance(self.overlap, bool):
@@ -111,11 +117,17 @@ class MLACPPlan:
             raise ValueError("ulysses_degree must divide cp_degree")
         if self.dimensions.heads % (self.tp_degree * self.ulysses_degree):
             raise ValueError("MLA heads must be divisible by TP degree times Ulysses degree")
-        if self.kv_exchange not in ("all_gather", "all_to_all_v"):
-            raise ValueError("kv_exchange must be all_gather or all_to_all_v")
+        self._validate_exchange()
+
+    def _validate_exchange(self) -> None:
+        """Constrain exchange strategies to supported head and sequence ownership."""
+        if self.kv_exchange not in ("all_gather", "all_to_all_v", *WINDOW_EXCHANGES):
+            raise ValueError("Unsupported MLA kv_exchange")
+        if self.kv_exchange in WINDOW_EXCHANGES and self.ulysses_degree != 1:
+            raise ValueError("Neighbor MLA requires ulysses_degree=1")
         if self.kv_exchange == "all_to_all_v" and self.all_gather_degree == 1:
             raise ValueError("selective KV exchange requires query-partitioned MLA CP")
-        if self.tp_degree > 1 and self.all_gather_degree > 1:
+        if self.tp_degree > 1 and self.all_gather_degree > 1 and self.kv_exchange not in WINDOW_EXCHANGES:
             raise ValueError("MLA KV AllGather and hybrid CP currently require TP1")
 
     @property
@@ -194,7 +206,7 @@ class _CausalPartition:
         return tensor.narrow(sequence_dim, self.key_begin, self.key_end - self.key_begin)
 
 
-def _causal_partition(lengths, query_length, query_rank, batch) -> _CausalPartition:
+def _causal_partition(lengths, query_length, query_rank, batch, *, window=None) -> _CausalPartition:
     """Coalesce adjacent document prefixes without copying their KV tensors."""
     query_begin = query_rank * query_length
     query_end = query_begin + query_length
@@ -204,10 +216,13 @@ def _causal_partition(lengths, query_length, query_rank, batch) -> _CausalPartit
     for document_end in lengths:
         begin, end = max(document_begin, query_begin), min(document_end, query_end)
         if begin < end:
+            # Only the first intersecting document can have remote history.
+            # Clip the gathered latent before up-projection and keep the causal offset.
+            first_key = document_begin if window is None else max(document_begin, begin - window + 1)
             if key_begin is None:
-                key_begin = document_begin
+                key_begin = first_key
             query_count += end - begin
-            key_count += end - document_begin
+            key_count += end - first_key
             query_ends.append(query_count)
             key_ends.append(key_count)
         document_begin = document_end
@@ -268,6 +283,11 @@ def _selective_kv_launch(payload, partition, mesh, head_copies, overlap):
     """Send only each query owner's causal document interval, with SUM gradients through repeated slices."""
     batch, source_length = payload.shape[:2]
     rank, degree = mesh.get_local_rank(), mesh.size()
+    if batch == 1 and head_copies == 1:
+        # Each owner keeps its original source interval. Only earlier documents'
+        # visible suffixes enter A2Av, including the zero-length backward edges.
+        route = document_prefix_route((0, *partition.documents), source_length, degree, rank, 1)
+        return launch_differentiable_sequence_dispatch(payload, 1, route, mesh.get_group())
     sends, receives, local_only = _kv_exchange_ranges(
         partition.documents, source_length, partition.query_lengths[-1] // batch, head_copies, degree, rank,
     )
@@ -342,7 +362,8 @@ def _validate_forward_kwargs(kwargs, position_embeddings):
         raise ValueError(f"Unsupported MLA CP forward arguments: {sorted(kwargs)}")
 
 
-def _validate_state(module: nn.Module, plan: MLACPPlan, state: MLALatentInputs) -> None:
+def _validate_state(module: nn.Module, plan: MLACPPlan, state: MLALatentInputs,
+                    *, window: bool = False) -> None:
     """Check latent shape and NPU kernel requirements before collectives."""
     dimensions = plan.dimensions
     query_latent, kv_latent, key_rope = state.query_latent, state.kv_latent, state.key_rope
@@ -359,6 +380,13 @@ def _validate_state(module: nn.Module, plan: MLACPPlan, state: MLALatentInputs) 
     if module.training and module.attention_dropout != 0:
         raise ValueError("MLA CP requires attention dropout=0")
     plan.validate_scale(module.scaling)
+    _validate_latent_device(query_latent, dimensions, window)
+
+
+def _validate_latent_device(query_latent, dimensions, window):
+    """Allow CPU references for windows and enforce accelerator kernel constraints otherwise."""
+    if window and query_latent.device.type == "cpu" and query_latent.is_floating_point():
+        return
     if query_latent.device.type != "npu" or query_latent.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("NPU MLA CP requires NPU BF16/FP16 activations")
     if dimensions.value_dim > dimensions.qk_dim:
@@ -399,8 +427,9 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         self.rotary_fn = rotary_fn
         if attention_interface is not None:
             self.attention_interface = attention_interface
-        if self.attention_dropout != 0 or self.sliding_window is not None:
-            raise ValueError("MLA CP requires zero dropout and no implicit sliding window")
+        if self.attention_dropout != 0:
+            raise ValueError("MLA CP requires zero dropout")
+        self.neighbors = None
         if type(self.q_b_proj) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
             raise ValueError("MLA CP requires a plain Linear query up-projection")
         dimensions = MLADimensions(self.config.num_attention_heads, self.q_lora_rank, self.kv_lora_rank,
@@ -408,6 +437,8 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         cp_degree = (context or {}).get("cp_size", 1)
         self.cp_plan = MLACPPlan(dimensions, cp_degree, strategy=strategy, tp_degree=(context or {}).get("tp_size", 1),
                                  overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange)
+        if self.sliding_window is not None and self.cp_plan.ulysses_degree != 1:
+            raise ValueError("Window MLA requires ulysses_degree=1")
         self.cp_plan.validate_scale(self.scaling)
         self.cp_context = self.ulysses_context = self.query_context = None
         self.cp_mesh = self.ulysses_mesh = self.all_gather_mesh = None
@@ -445,6 +476,8 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         self.query_rank, self.head_rank = divmod(context.rank, self.cp_plan.ulysses_degree)
         self.ulysses_context, self.query_context = context.split(self.cp_plan.ulysses_degree)
         self.ulysses_mesh, self.all_gather_mesh = self.ulysses_context.mesh, self.query_context.mesh
+        if self.cp_plan.kv_exchange in (*WINDOW_EXCHANGES, "all_to_all_v") and self.cp_plan.ulysses_degree == 1:
+            self.neighbors = NeighborGroup(context.mesh, native_a2av=getattr(self.config, "swa_a2av_native", False))
 
     def _overlap_output_backward(self) -> bool:
         """Keep the existing TP1 output adjoint; input pairing also requires pure Ulysses."""
@@ -480,7 +513,7 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
                            attention_mask: torch.Tensor | None = None, past_key_values: Any = None,
                            actual_seq_len: torch.Tensor | Sequence[int] | None = None, *,
                            output_state: Any = None, is_causal: bool | None = None,
-                           **kwargs: Any) -> MLAInputs:
+                           **kwargs: Any) -> MLAInputs | WindowInputs:
         """Schedule algorithm projections around CP transfers and return ready FA operands.
 
         Expanded exchange follows projection; latent KV exchange precedes the
@@ -503,6 +536,8 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         rotary_fn = self.apply_position if self.rotary_fn is None else self.rotary_fn
         rotated_key = rotary_fn(state.key_rope.unsqueeze(2), positions,
                                 interleaved=self.rotary_interleaved).squeeze(2)
+        if isinstance(partition, WindowPlan):
+            return self._window_inputs(state, positions, rotated_key, partition, output_state, rotary_fn)
         overlap_input = self._overlap_output_backward() and self.cp_plan.all_gather_degree == 1
         if output_state is not None:
             overlap_input = output_state.defer_gate_gradient
@@ -510,33 +545,94 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
             state, positions, rotated_key, partition, overlap_input, output_state, rotary_fn)
         return MLAInputs(query, key, value, mask, options, output_state)
 
+    def _window_inputs(self, state, positions, key_rope, plan, output_state, rotary_fn):
+        """Keep queries local and expand the shared latent only after receiving its left halo."""
+        expanded = self.cp_plan.strategy == "expanded_ulysses"
+        if expanded:
+            key, value = self.project_key_value(state.kv_latent, key_rope)
+            banks = (key.transpose(1, 2), value.transpose(1, 2))
+        else:
+            banks = (state.kv_latent, key_rope)
+        backend = "window_p2p" if self.cp_plan.kv_exchange == "window_p2p" else "window_a2av"
+        pending = launch_window(plan, banks, self.neighbors, backend)
+        if not self.cp_plan.overlap:
+            received = pending.wait()
+        query = self.project_query(state.query_latent, positions, rotary_fn=rotary_fn)
+        query = plan.compact(query.transpose(1, 2)).transpose(1, 2)
+        if self.cp_plan.overlap:
+            received = pending.wait()
+        if expanded:
+            key, value = (bank.transpose(1, 2) for bank in received)
+        else:
+            key, value = self.project_key_value(*received)
+        return WindowInputs(query, key, value, plan, output_state)
+
+    def run_attention(self, inputs: MLAInputs | WindowInputs) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Restore compact SWA results before gate and output projection.
+
+        Args:
+            inputs: Local attention operands or compact SWA operands and their restoration plan.
+        """
+        if isinstance(inputs, WindowInputs):
+            return inputs.run(super().run_attention)
+        return super().run_attention(inputs)
+
+    def _validate_window_layout(self, window, neighbor, causal, attention_mask):
+        """Check the shared causal contract and the full gather reference path."""
+        if window is None and not neighbor:
+            return
+        if not causal or self.cp_plan.ulysses_degree != 1:
+            raise ValueError("MLA SWA requires causal attention with ulysses_degree=1")
+        if not neighbor and (not isinstance(window, int) or isinstance(window, bool) or window < 1
+                             or attention_mask is not None):
+            raise ValueError("MLA window baseline requires a positive width without an explicit mask")
+
+    def _document_ends(self, packed_kwargs, batch, sequence, neighbor):
+        """Resolve global matching document ends before partitioning queries."""
+        degree = self.cp_plan.cp_degree
+        lengths, key_lengths = resolve_packed_sequence_lengths(
+            packed_kwargs, batch * sequence * degree, batch * sequence * degree)
+        if lengths is not None and batch != 1 and not neighbor:
+            raise ValueError("packed MLA CP currently requires batch_size=1")
+        if lengths != key_lengths:
+            raise ValueError("MLA CP requires matching global query and key document boundaries")
+        return lengths, key_lengths
+
     def _attention_layout(self, state, positions, attention_mask, actual_seq_len, is_causal, kwargs):
         """Resolve global document ownership before submitting any collective."""
         packed_kwargs = {name: kwargs.pop(name) for name in PACKED_SEQUENCE_ARGUMENTS if name in kwargs}
         packed_kwargs["actual_seq_len"] = actual_seq_len
+        window = kwargs.pop("sliding_window", self.sliding_window)
+        neighbor = self.cp_plan.kv_exchange in WINDOW_EXCHANGES or (
+            window is not None and self.cp_plan.kv_exchange == "all_to_all_v")
+        window_options = {key: kwargs.pop(key) for key in ("attention_mask_kind", "window_valid_ranges")
+                          if neighbor and key in kwargs}
         _validate_forward_kwargs(kwargs, positions)
         dimensions, degree = self.cp_plan.dimensions, self.cp_plan.cp_degree
         batch, sequence = state.query_latent.shape[:2]
-        lengths, key_lengths = resolve_packed_sequence_lengths(
-            packed_kwargs, batch * sequence * degree, batch * sequence * degree)
-        if lengths is not None and batch != 1:
-            raise ValueError("packed MLA CP currently requires batch_size=1")
-        if lengths != key_lengths:
-            raise ValueError("MLA CP requires matching global query and key document boundaries")
+        lengths, key_lengths = self._document_ends(packed_kwargs, batch, sequence, neighbor)
         causal = self.is_causal if is_causal is None else is_causal
         if not isinstance(causal, bool):
             raise ValueError("is_causal must be bool")
+        self._validate_window_layout(window, neighbor, causal, attention_mask)
+        if neighbor:
+            plan = plan_window_inputs(self.cp_context, (batch, sequence), lengths, window,
+                                      attention_mask, window_options)
+            _validate_state(self, self.cp_plan, state, window=True)
+            return None, _positions(positions, state, dimensions.rope_dim), plan, {}
         _validate_mask(attention_mask, lengths, batch, sequence * degree, state.query_latent.device)
         attention_mask = prepare_mla_attention_mask(attention_mask, sequence * degree, sequence * degree)
         partition = None
         if self.cp_plan.all_gather_degree > 1:
             _validate_query_partition(causal, attention_mask)
             partition = _causal_partition(
-                lengths or (sequence * degree,), sequence * self.cp_plan.ulysses_degree, self.query_rank, batch)
+                lengths or (sequence * degree,), sequence * self.cp_plan.ulysses_degree, self.query_rank, batch,
+                window=window,
+            )
             lengths, key_lengths = partition.query_lengths, partition.key_lengths
         positions = _positions(positions, state, dimensions.rope_dim)
-        _validate_state(self, self.cp_plan, state)
-        options = {"dropout": 0.0, "sliding_window": None, "is_causal": causal,
+        _validate_state(self, self.cp_plan, state, window=window is not None)
+        options = {"dropout": 0.0, "sliding_window": window, "is_causal": causal,
                    "actual_seq_qlen": lengths, "actual_seq_kvlen": key_lengths,
                    "pre_tokens": 2147483647, "next_tokens": 0 if causal else 2147483647,
                    "mla_head_offset": self.head_rank * self.cp_plan.compute_heads,

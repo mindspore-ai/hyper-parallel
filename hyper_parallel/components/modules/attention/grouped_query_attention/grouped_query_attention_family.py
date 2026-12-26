@@ -25,6 +25,7 @@ from hyper_parallel.components.modules.module_family import (
     ModuleFamily, VariantRule, build_family, register_module_family,
 )
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed.context_parallel.window_attention import WINDOW_EXCHANGES
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
@@ -54,22 +55,30 @@ def _normalize_load_balance(value: bool | str, name: str) -> str:
     raise ValueError(f"{name} must be false or 'zigzag'")
 
 
-def _gqa_cp_options(config: Any, overrides: Any = None) -> dict[str, Any]:
-    """Validate config defaults combined with explicit family-request overrides."""
-    options = {name: getattr(config, name, default)
-               for name, default in _DEFAULT_GQA_CP_OPTIONS.items()}
-    options.update({name: value for name, value in (overrides or {}).items()
-                    if name in _DEFAULT_GQA_CP_OPTIONS and value is not None})
+def _validate_cp_strategies(options):
+    """Validate CP degrees and the transports allowed on each axis."""
     for name in ("ulysses_cp_size", "kv_cp_size", "ring_cp_size"):
         value = options[name]
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
     if options["ulysses_cp_strategy"] != "alltoall":
         raise ValueError("GQA currently supports ulysses_cp_strategy='alltoall'")
-    if options["kv_cp_strategy"] != "allgather":
-        raise ValueError("GQA currently supports kv_cp_strategy='allgather'")
+    if options["kv_cp_strategy"] not in ("allgather", *WINDOW_EXCHANGES):
+        raise ValueError("GQA requires kv_cp_strategy='allgather', 'window_a2av' or 'window_p2p'")
+    if options["kv_cp_strategy"] in WINDOW_EXCHANGES and (
+            options["ulysses_cp_size"] != 1 or options["ring_cp_size"] != 1):
+        raise ValueError("Neighbor SWA requires ulysses_cp_size=ring_cp_size=1")
     if options["ring_cp_strategy"] != "p2p":
         raise ValueError("GQA currently supports ring_cp_strategy='p2p'")
+
+
+def _gqa_cp_options(config: Any, overrides: Any = None) -> dict[str, Any]:
+    """Validate config defaults combined with explicit family-request overrides."""
+    options = {name: getattr(config, name, default)
+               for name, default in _DEFAULT_GQA_CP_OPTIONS.items()}
+    options.update({name: value for name, value in (overrides or {}).items()
+                    if name in _DEFAULT_GQA_CP_OPTIONS and value is not None})
+    _validate_cp_strategies(options)
     if not isinstance(options["cp_comm_overlap"], bool):
         raise TypeError("cp_comm_overlap must be boolean")
     if not isinstance(options["prune_documents"], bool):
@@ -221,7 +230,7 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         ulysses_cp_size: Number of ranks exchanging sequence for heads.
         ulysses_cp_strategy: Currently only ``alltoall`` is supported.
         kv_cp_size: Number of ranks in the original KV AllGather domain.
-        kv_cp_strategy: Currently only ``allgather`` is supported.
+        kv_cp_strategy: KV AllGather, or window_a2av/window_p2p for adjacent causal windows.
         ring_cp_size: Number of ranks in Ring; may combine with Ulysses.
         ring_cp_strategy: Currently only ``p2p`` is supported.
         ring_cp_load_balance: Optional ``zigzag`` balancing for Ring query work.
