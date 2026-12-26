@@ -124,6 +124,8 @@ class MuonSwapAdapter(StateSwapAdapter):
     device only for the duration of that unit.
     """
 
+    uses_shared_step = True
+
     @staticmethod
     def default_state_keys() -> Tuple[str, ...]:
         """Return the swap state keys a Muon optimizer owns."""
