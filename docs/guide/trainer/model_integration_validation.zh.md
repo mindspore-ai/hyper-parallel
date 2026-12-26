@@ -411,13 +411,14 @@ case = ModuleParityCase(
 
 Trainer 不再从 model adapter 推断重算区域。模块替换和并行适配完成后，框架按稳定的 layer 顺序为层编号；recipe 必须使用相对于单个 layer 的模块路径，显式声明整层重算、排除区域的保存或换出，以及 selective wrapper。模块路径必须精确解析到 `nn.Module`，不支持 glob、正则表达式或自动回退。
 
-例如，前两层整层重算，其中 `module_a` 保存、`module_b` 换出；后两层分别对指定模块应用 selective 重算和换出：
+下例中，第 0、1 层做整层重算并换出 checkpoint 输入，同时保存第 0 层的 `module_a`，换出第 0、1 层的 `module_b`。第 2、3 层分别对指定模块应用 selective 重算和换出。
 
 ```yaml
 activation_checkpoint:
   mode: hybrid
   full:
     recompute_layer: [0-1]
+    swap_inputs: true
     exclude_region:
       save:
         module_a: [0]
@@ -435,6 +436,10 @@ activation_checkpoint:
 ```
 
 层集合支持非负整数和闭区间，例如 `[0,2-3]` 表示第 `0、2、3` 层。`cpu_pool` 单位为 MiB；full 排除区域换出和 selective 换出分别创建独立的 pinned-memory pool。`mode: hybrid` 要求 full 层与所有 selective 目标层完全不相交。
+
+`activation_checkpoint.full.swap_inputs` 默认为 `false`，仅对 `full.recompute_layer` 选中的层生效，要求使用 eager 模式和 non-reentrant checkpoint。输入与同层排除区域共享一个 swap group，`cpu_pool` 和 `group_swap` 只作用于各自配置的区域。
+
+在 eager 模式下，每层前向结束时换出符合条件的激活，进入物理下一层反向时启动预取，即使下一层没有配置 swap 或重计算也会触发。以五层模型为例，选择 `[1, 3]` 时建立 `1 → 2` 和 `3 → 4`，最后一层始终驻留在设备上。`full.exclude_region.swap` 和 `selective.swap` 也遵循这一规则。
 
 模型集成验证的重计算用例只替换 `full.recompute_layer`，并保留启动 recipe 中的 `full.exclude_region`。router/indexer 不允许 replay 的模型必须在 validation manifest 使用的 recipe 中声明该排除区域。
 

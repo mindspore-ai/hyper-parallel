@@ -78,7 +78,7 @@ models/kimi_k26/
 
 ## 实机验证时的已知边界（2SN 实测，2026-09-24）
 
-- **`activation_checkpoint.swap_inputs=true` 与 chunk loss 前向替换不兼容**：实测在首个
+- **`activation_checkpoint.full.swap_inputs=true` 与 chunk loss 前向替换不兼容**：实测在首个
   backward 的激活重计算阶段抛 `RuntimeError: SwapGroup 'swap_group_0' wait_offload() called
   before launch_offload()`（`core/activation_memory/swap.py` 的 forward hook 与家族改写后的
   前向时序冲突）。配方交付默认是 `swap_inputs: false`，不受影响；需要在 2SN 等小 edp 档位
@@ -89,7 +89,7 @@ models/kimi_k26/
   41.49 GB / 21.06–22.84 s**，因此在该档位上是硬要求而非可交易余量。本 PR 不含该接线（核心原语
   `core/optimizer/swap_optimizer.py` 已在基线内，缺的是 trainer 侧 YAML 配置），故实测在
   2SN / ep128 / seq8192 / GBS4096 上于 backward 阶段 ~55.4 GiB OOM；`fsdp_config.enable_offload`
-  与 `activation_checkpoint.swap_inputs`（后者与 chunk loss 前向不兼容）都无法替代它。
+  与 `activation_checkpoint.full.swap_inputs`（后者与 chunk loss 前向不兼容）都无法替代它。
   **主线配方按 4SN 定尺寸**，4SN 上无 swap 即为该族实测最优档位。
 - **多模态 batch 只带 raw `labels`**：框架 `ChunkedCausalLMLoss` 要求预移位的 `shift_labels`，
   因此 `loss_fn` 必须用家族子类 `adapter/loss.py::KimiChunkedCausalLMLoss`（本配方已如此配置）。

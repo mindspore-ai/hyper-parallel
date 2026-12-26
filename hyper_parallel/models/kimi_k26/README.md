@@ -78,7 +78,7 @@ Data transformations also reside in this family: `adapter/data/transform_fn.py` 
 
 ## Known Hardware Validation Boundaries (2SN Measurements, 2026-09-24)
 
-- **`activation_checkpoint.swap_inputs=true` is incompatible with chunk-loss forward replacement**: During activation recomputation in the first
+- **`activation_checkpoint.full.swap_inputs=true` is incompatible with chunk-loss forward replacement**: During activation recomputation in the first
   backward, measurements produced `RuntimeError: SwapGroup 'swap_group_0' wait_offload() called
   before launch_offload()`: the forward hook in `core/activation_memory/swap.py` conflicts with the family's modified
   forward timing. The shipped recipe defaults to `swap_inputs: false` and is unaffected. To save memory at smaller edp settings such as 2SN,
@@ -89,7 +89,7 @@ Data transformations also reside in this family: `adapter/data/transform_fn.py` 
   41.49 GB / 21.06–22.84 s**. It is therefore required at this scale. This change does not include that wiring: the core primitive
   `core/optimizer/swap_optimizer.py` is already in the baseline, but Trainer-side YAML configuration is missing. Measurements on
   2SN / ep128 / seq8192 / GBS4096 therefore hit OOM during backward at approximately 55.4 GiB. Neither `fsdp_config.enable_offload`
-  nor `activation_checkpoint.swap_inputs`, which is incompatible with chunk-loss forward, can replace it.
+  nor `activation_checkpoint.full.swap_inputs`, which is incompatible with chunk-loss forward, can replace it.
   **The main recipe is sized for 4SN**, where operation without swapping is the family's best measured configuration.
 - **Multimodal batches contain only raw `labels`**: The framework's `ChunkedCausalLMLoss` requires preshifted `shift_labels`,
   so `loss_fn` must use the family subclass `adapter/loss.py::KimiChunkedCausalLMLoss`, as this recipe does.

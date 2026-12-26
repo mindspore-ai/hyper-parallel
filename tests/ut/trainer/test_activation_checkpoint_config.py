@@ -28,6 +28,48 @@ from hyper_parallel.trainer.config.resolver import ConfigResolutionError, resolv
 class ActivationCheckpointConfigTest(unittest.TestCase):
     """Validate normalization, mode requirements, and config-level conflicts."""
 
+    def test_full_swap_inputs_round_trip(self) -> None:
+        """Feature: Full checkpoint input swap configuration.
+
+        Description: Resolve, serialize and reload omitted, false and true settings.
+        Expectation: Only true appears in the serialized full config and every value round-trips.
+        """
+        for options in ({}, {"swap_inputs": False}, {"swap_inputs": True}):
+            with self.subTest(options=options):
+                config = resolve_component(
+                    {"mode": "full", "full": {"recompute_layer": [1, 3], **options}},
+                    annotation=ActivationCheckpointConfig,
+                    path="$.activation_checkpoint",
+                )
+                enabled = options.get("swap_inputs", False)
+                self.assertIs(config.full.swap_inputs, enabled)
+                serialized = config.to_dict()
+                expected = {"recompute_layer": [1, 3]}
+                if enabled:
+                    expected["swap_inputs"] = True
+                self.assertEqual(serialized["full"], expected)
+                restored = resolve_component(
+                    serialized, annotation=ActivationCheckpointConfig, path="$.activation_checkpoint"
+                )
+                self.assertIs(restored.full.swap_inputs, enabled)
+
+    def test_full_swap_inputs_requires_boolean(self) -> None:
+        """Feature: Boolean validation of full checkpoint input swap.
+
+        Description: Pass integers, strings and null to the resolver and the dataclass.
+        Expectation: Both paths reject all non-boolean values.
+        """
+        for value in (1, 0, "true", "false", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ConfigResolutionError):
+                    resolve_component(
+                        {"mode": "full", "full": {"recompute_layer": [0], "swap_inputs": value}},
+                        annotation=ActivationCheckpointConfig,
+                        path="$.activation_checkpoint",
+                    )
+                with self.assertRaisesRegex(ValueError, "swap_inputs.*bool"):
+                    FullCheckpointConfig(recompute_layer=[0], swap_inputs=value)
+
     def test_resolver_normalizes_ranges_and_swap_options(self) -> None:
         """YAML ranges should become ordered tuples and preserve resource domains."""
         config = resolve_component(
@@ -185,11 +227,14 @@ class ActivationCheckpointConfigTest(unittest.TestCase):
 
     def test_pool_and_group_swap_types_are_strict(self) -> None:
         """Pool capacities and group flags should reject ambiguous YAML values."""
-        for value in (0, -1, True, 1.5, "512"):
-            with self.subTest(cpu_pool=value), self.assertRaisesRegex(ValueError, "positive integer"):
-                SelectiveCheckpointConfig(swap={"cpu_pool": value, "module_a": [0]})
-        with self.assertRaisesRegex(ValueError, "group_swap.*bool"):
-            SelectiveCheckpointConfig(swap={"group_swap": 1, "module_a": [0]})
+        for config in (SelectiveCheckpointConfig, FullExcludeRegionConfig):
+            for value in (0, -1, True, 1.5, "512"):
+                with self.subTest(config=config, cpu_pool=value), self.assertRaisesRegex(
+                    ValueError, "positive integer"
+                ):
+                    config(swap={"cpu_pool": value, "module_a": [0]})
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "group_swap.*bool"):
+                config(swap={"group_swap": 1, "module_a": [0]})
 
     def test_full_and_selective_conflicts_are_rejected(self) -> None:
         """Overlapping, nested, and out-of-full targets should fail early."""
