@@ -53,8 +53,12 @@ schedule, and local failures terminate the distributed job.
 Select `replica_planner: moonep` and `placement_policy: bounded` on every
 managed FSDP expert. Weight transport is independent of placement. Use
 `weight_transport: hccl` on A3 BF16. The planner sees logical experts and
-current counts. A single layer control copy supplies both the HCCL splits and
-the compact physical INT32 counts for exact BF16 Push. The initial receive
+current counts. One host readback per layer supplies the HCCL splits and
+the source and receive summary for exact BF16 Push. Push compiles offsets directly
+from the compact device INT32 quotas used to render the physical IDs.
+Contiguous sends reuse a slice of local slot indices created at admission.
+Repeated or reordered sends upload the exact index sequence in wire order.
+The host validates conservation and receive capacity before weight exchange. The initial receive
 reservation uses the configured bound and factor, rounded to 128 rows.
 An unavailable device planner or failed placement stops the run. There is no
 fallback to the balanced HP planner. BF16 does not use MXFP8 axis caches.
@@ -69,6 +73,20 @@ execution_options:
   device_route_token_bound: 4096
   device_route_receive_factor: 1.3
 ```
+
+For BF16 managed MegaMoE, `defer_replica_gradients` defaults to true.
+With unsharded, unreplicated expert parameters, MoonEP queues the reverse
+exchange and ordered merge on a separate stream. The final microbatch uses
+the FSDP completion event. Earlier microbatches join before backward returns.
+Set the option to false for a synchronous comparison. Sharded final deliveries
+still use the configured gradient exchange.
+
+BF16 releases the physical table after use. Replay and backward restore
+home weights and fetch the required guest rows again. The device-planned
+MXFP8 examples also use `cache_backward_weights: false`. Forward quantizes
+only the column axis. With peer weights, a microbatch manifest supplies the sparse
+splits for rebuilding weights from FSDP and returning gradients. Replay
+reuses routing metadata. No forward guest payload survives for backward.
 
 The old `k64` and `k64_peer` values remain aliases for `moonep` with
 `hccl` and `peer` respectively. NF stays on the HyperParallel planner.
@@ -85,7 +103,7 @@ execution_options:
   placement_policy: bounded
   device_route_token_bound: 4096
   device_route_receive_factor: 1.3
-  cache_backward_weights: true
+  cache_backward_weights: false
 ```
 
 Each original forward gathers the current expert counts and a validity field
@@ -145,7 +163,7 @@ enter MegaMoE's SHMEM heap. The mapping and the two publication banks belong
 to FSDP and are collectively drained at shutdown.
 
 After stream initialization, K64 peer lookahead joins the FSDP AllGather on
-the weight stream and quantizes both axes locally. It may fill the inactive
+the weight stream and quantizes only the forward column axis when caching is off. It may fill the inactive
 column bank early. Only an actual forward advances the bank. A different
 layer at demand overwrites the speculative bytes on the same ordered stream.
 The EP count AllGather waits for each local write and retires previous readers
@@ -178,20 +196,17 @@ device tensors and introduce no new collective or per-layer host read.
 This cost model assumes equal link rates and uses EP replica edges. It
 does not estimate congestion or include EFS shard traffic.
 
-Keep the original column layout for checkpoint replay. Keep only the local
-row payload until backward. The final original forward starts a pinned
+The peer examples release forward payloads after use. Checkpoint replay
+rebuilds column data and backward rebuilds row data from restored FSDP
+weights. The final original forward starts a pinned
 copy of the compact guest manifest (8 layers × 8 ranks × 2 slots × 4 bytes).
 For direct EFS2 reduction the two shards exchange their independent manifests
 on a separate stream before this copy. Each shard receives the full pair
 once per synchronized microbatch. No-sync microbatches need only local EP
-information. Backward lookahead may submit the last layer's row transfer
-when the pinned copy is already complete. Otherwise first demand joins it.
-The host
-reuses sorted slots for weight packing and gradient return without an index
+information. The first restore joins the manifest. The host reuses sorted slots for weight packing and gradient return without an index
 upload. Incomplete layer sets submit their
-manifest on demand. Row prefetch and FP32 gradient returns reuse the same
-ordered sparse splits. Backward admits its current row and the next layer
-in reverse order. The very first row can incur a cold wait.
+manifest on demand. Weight reconstruction and FP32 gradient returns reuse the same
+ordered sparse splits. The first exchange can incur a cold wait.
 
 With the default host planner, ranks within the limit keep their local experts. Overloaded ranks move
 only the excess, preferring one guest for each overloaded source. If
@@ -205,7 +220,8 @@ the device sorts its local choices. The host computes the same guest list
 on all ranks. MegaMoE builds the token metadata on device from physical
 IDs. NF uses exact source and destination splits without padding.
 
-The FSDP prefetch hook quantizes both axes of local weights. As soon as
+With the optional host dual cache the FSDP prefetch hook quantizes
+both axes of local weights. As soon as
 guest identities are known, the weight stream sends only requested rows
 and the compute stream renders physical IDs. Checkpoint replay reuses
 the original placement and quantized weights. The first transfer on a
@@ -216,6 +232,46 @@ peer order. Empty participants join the packed exchange. Each exported row accum
 its contributions in FP32 in peer order with a single final cast. This
 avoids unordered BF16 reductions for repeated expert indices.
 
+### Overlapping the gate and pricing optional replicas
+
+The experimental A5 configuration is `training_config_moonep_8p_overlap.yaml`.
+The following independent settings belong in the managed expert's
+`execution_options`. Both are disabled by default.
+
+```yaml
+overlap_router: true
+replica_cost_rows: [1024, 256, 768]
+```
+
+Enable `overlap_router` only when the same module's `gate` feeds its
+`experts` directly. The final selection after forced balancing triggers
+the callback. The auxiliary loss can select different experts and never
+triggers a second vote. The weight stream waits for TopK, publishes the
+FSDP-prefetched home, votes on the replica group, plans, reads the mapped
+weights and renders physical IDs. The consumer checks the original IDs and
+joins the completion event. This requires MXFP8 peer transport and disabled
+backward caching. Missing prefetch, cold initialization and mixed links
+follow demand scheduling. Checkpoint replay consumes the retained route.
+
+`replica_cost_rows` works with MoonEPDevicePlanner for BF16 and MXFP8.
+The three nonnegative integer prices describe exposed forward weight read,
+backward reload and gradient return per replica. The example is an experiment,
+not a calibration. For each phase divide exposed microseconds per replica
+by the measured microseconds per unit of the compute estimate. Set a fully
+hidden phase to zero. Use identical prices across ranks.
+
+For each rank the planner estimates compute work as assigned rows plus
+the longest expert slice. It adds the price of the busiest transfer direction
+at that rank in each phase. The reverse gradient exchanges swap senders
+and receivers. All ranks use the maximum resulting cost as their common
+budget. The planner can restore an isolated donor and recipient to their
+home layouts when both meet that budget and the receive cap. A fully local
+plan must satisfy both checks on every rank. Shared edges remain intact
+unless the whole plan goes local. The model assumes full duplex transfers
+and does not estimate per-link queue times or search all placements.
+All decisions use current counts on device, preserving source order, the
+failure marker and the existing inter-server tie breaking.
+
 ### Shared replica placement and weight caching
 
 The A5 configurations in the repository root use the original SuperFlickr
@@ -223,17 +279,17 @@ data path and disable checkpoint writes.
 
 | Configuration | Placement and transport |
 | --- | --- |
-| `training_config_moonep_8p_peer.yaml` | FSDP peer column reads and backward row prefetch for MegaMoE |
-| `training_config_moonep_8p_k64.yaml` | Standalone K64 quotas, FSDP-managed replicas, MegaMoE token execution |
+| `training_config_moonep_8p_peer.yaml` | Peer forward column reads and on-demand HCCL restoration |
+| `training_config_moonep_8p_k64.yaml` | MoonEPDevicePlanner with on-demand HCCL transfers |
 | `training_config_moonep_8p_bounded.yaml` | Bounded MegaMoE with device token metadata |
-| `training_config_moonep_8p_nf_dual.yaml` | Balanced NF with dual exchange and deferred gradients |
+| `training_config_moonep_8p_nf_dual.yaml` | Balanced NF with on-demand weights and deferred gradients |
 
 Both managed paths use `ReplicaPlan` for W/G ownership and use separate token
 plans for physical IDs or NF permutations. The two MXFP8 layouts differ.
 MegaMoE uses column payloads for forward/replay, row payloads for backward
 and fixed-capacity tables. NF transposes the home weights and consumes row
 payloads for forward/replay and column payloads for backward. Host-planned NF uses only
-active slots in grouped matmuls. The HCCL-only K64 MegaMoE path sends column data and scales first. It records a forward
+active slots in grouped matmuls. With dual caching enabled, HCCL MegaMoE sends column data and scales first. It records a forward
 event before sending the backward row payload on the same FSDP weight
 stream. Both transfers use identical sparse peer order, including zero-byte
 participants. Other dual exchanges pack both axes in one message. A cached lease belongs to
@@ -254,16 +310,13 @@ moonep_replica_capacity: 2
 execution_options:
   precision: mxfp8
   placement_policy: balanced
-  cache_backward_weights: true
+  cache_backward_weights: false
   defer_replica_gradients: true
 ```
 
-The NF planner uses current counts and strict balance. After group setup,
-FSDP lookahead quantizes both local weight axes on the weight stream. On a
-miss, original forward starts that work before planning. Replay reuses the
-saved plan and cached weights. Only the current plan determines which rows
-to send. NF packs both axes together and overlaps the asynchronous receive
-with local table assembly. Returned replicas for each exported expert are
+The NF planner uses current counts and strict balance. Checkpoint replay
+reuses placement metadata. Each phase requests the weight axis it consumes
+and sends the rows selected by that placement. Returned replicas for each exported expert are
 summed in wire order in FP32 before rounding back to the home gradient dtype.
 The token dX stream remains on the original EP group. On A5 each dedicated
 replica group drains its W stream immediately before and after its first real
@@ -450,3 +503,46 @@ Tokens and replica weights stay within EP. Host placement consumes local D2H met
 SHMEM bootstrap IDs and final lifecycle results remain necessary, and use device
 tensor control frames on HCCL. Symmetric window initialization/free barriers retain
 their HCCL device transport and host completion requirement.
+
+### Experimental MegaMoE readiness controls
+
+All options are off by default. A working example is
+`training_config_moonep_8p_readiness.yaml` at the repository root.
+
+* `readiness_planner: true` selects HyperMulticore's dedicated
+  `MoonEPReadinessPlanner` for `replica_planner: moonep`. It uses the current
+  vote, the same receive factor and physical slots. The legacy pricing pass
+  is skipped. The three `replica_cost_rows` entries price the forward read,
+  backward reload and reverse gradient separately. `gradient_overlap_rows`
+  subtracts a measured hiding budget from the gradient cost and defaults
+  to zero. The row model is a heuristic. Validate real step times.
+* `async_router: true` needs `overlap_router: true` and uncached MXFP8 peer
+  weights. One worker submits the vote, placement, reads and physical IDs.
+  The caller owns the bank and joins the worker at expert demand. Cold or
+  mixed transports continue to use demand binding.
+* `prioritize_replay: true` submits the next live checkpoint's column weights
+  before deferred gradient return. Row weights follow the return submission.
+  A separate EP group keeps gradient order independent of local lookahead.
+  Direct EP × EFS gradient exchange keeps its existing plane.
+
+The ranking policy also supports BF16 device placement without either
+MXFP8 switch. NF does not load the HyperMulticore planner.
+
+### Checking entry skew in the SuperFlickr benchmark
+
+The readiness YAML uses the existing `IsolatedSuperFlickrLoader` on Linux.
+The extra CPU process packs samples and sends each batch with its matching
+cursor. This keeps Python packing off the interpreter that submits expert
+work. Use the same loader in the HotReplica comparison and keep the seed,
+worker count, sample order, packing policy and CPU affinity identical.
+Verify data order and total step time as well as the forward intervals.
+
+For a single profiled microbatch with aligned clocks, run
+`python scripts/analyze_moonep_entry.py <result-dir>/profile --ranks 0 1 2 3 4 5 6 7`.
+Select the actual members of one EP group. The CSV reports device task start
+spread and its decomposition for the same two endpoint ranks. Host delta
+is the difference between their ACL API start times. Queue delta includes
+everything between API start and device task start. Either component can
+be negative. The sum equals entry skew. This comparison requires one
+ordered trace per rank and a common time base. A spread of kernel durations
+alone cannot establish entry skew.

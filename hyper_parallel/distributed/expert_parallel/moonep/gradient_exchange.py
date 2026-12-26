@@ -186,12 +186,18 @@ class AllToAllExpertGradientExchange:
         return tuple((local_slots if shard == self.shard else peer_slots)[ep] for ep, shard in self.peers)
 
     @staticmethod
-    def _pack_home(output: torch.Tensor, shards: tuple[_Shard, ...], shard: int) -> None:
+    def _pack_home(output: torch.Tensor, shards: tuple[_Shard, ...], shard: int, *, scale=False) -> None:
         offset = 0
         for part in shards:
-            output.narrow(0, offset, part.size).view(part.shape).copy_(
-                part.home.narrow(part.dim, shard * part.shape[part.dim], part.shape[part.dim])
-            )
+            target = output.narrow(0, offset, part.size).view(part.shape)
+            source = part.home.narrow(part.dim, shard * part.shape[part.dim], part.shape[part.dim])
+            if scale and part.scale is not None:
+                factor = part.scale
+                if isinstance(factor, torch.Tensor):
+                    factor = factor.to(target.dtype).reshape(())
+                torch.mul(source, factor, out=target)
+            else:
+                target.copy_(source)
             offset += part.size
 
     @staticmethod
@@ -278,7 +284,11 @@ class AllToAllExpertGradientExchange:
                 if buffer.numel() > elements:
                     buffer[elements:].zero_()
         work = dist.all_to_all_single(incoming, outgoing, in_sizes, out_sizes, group=self.group, async_op=True)
-        self._pack_home(output, shards, self.shard)
+        # Only contributions to our local shard must precede local scaling.
+        # The partner's rows use its own scale after the ordered replica sum.
+        scale_on_pack = not any(rows and shard == self.shard
+                                for rows, (_, shard) in zip(receive_rows, self.peers))
+        self._pack_home(output, shards, self.shard, scale=scale_on_pack)
         work.wait()
         segments = incoming.split(in_sizes)
         dense = segments[partner].view(torch.float32)
@@ -293,7 +303,8 @@ class AllToAllExpertGradientExchange:
         offset = 0
         for index, part in enumerate(shards):
             target = output.narrow(0, offset, part.size)
-            apply_gradient_scaling_factor(target, part.scale)
+            if not scale_on_pack:
+                apply_gradient_scaling_factor(target, part.scale)
             remote = peer_output.narrow(0, offset, part.size)
             target.addcmul_(remote, peer_scales.narrow(0, index, 1))
             offset += part.size

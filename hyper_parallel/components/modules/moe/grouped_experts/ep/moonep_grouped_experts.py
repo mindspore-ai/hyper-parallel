@@ -95,6 +95,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_parameter_layout = None
         self._expert_gradient_exchange: ExpertGradientExchange | None = None
         self.execution_options = dict(execution_options or {})
+        if isinstance(self.execution_options.get("replica_cost_rows"), list):
+            self.execution_options["replica_cost_rows"] = tuple(self.execution_options["replica_cost_rows"])
         self.precision = self.execution_options.get("precision", "bf16")
         if self.precision not in ("bf16", "mxfp8"):
             raise ValueError("Managed MoonEP precision must be bf16 or mxfp8")
@@ -119,7 +121,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 raise ValueError("NF only uses device_route_token_bound with bounded placement")
         if execution_backend == "megamoe_managed":
             allowed_options.update(("weight_transport", "initial_token_capacity", "initial_receive_capacity",
-                                    "early_prepare", "compact_ids"))
+                                    "early_prepare", "compact_ids", "overlap_router", "replica_cost_rows",
+                                    "async_router", "prioritize_replay", "readiness_planner", "gradient_overlap_rows"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:
             raise ValueError(f"Unsupported managed MoonEP options: {sorted(unsupported_options)}")
@@ -250,6 +253,20 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             module.ep_context.execution_layer_index = index
         self._runtime_owner = True
 
+    def bind_moonep_router(self, gate):
+        """Only opt in for a gate whose final indices feed this expert module directly."""
+        binding = self.execution_binding
+        if binding is None or not binding.overlap_router:
+            return
+        import weakref
+        service = self.ep_context.execution_service
+        if getattr(gate, "_moonep_on_selected", None) is not None:
+            raise ValueError("MoonEP router overlap requires an unshared gate")
+        if not callable(getattr(gate, "_finish_routing", None)):
+            raise ValueError("MoonEP router overlap requires a Gate with final TopK notification")
+        gate._moonep_on_selected = lambda ids: service.on_selected(binding, ids)
+        self._bound_gate = weakref.ref(gate)
+
     def close_runtime(self) -> None:
         """Close the group once, then release each holder's borrowed service."""
         if self._runtime_closed or self.ep_context is None:
@@ -257,6 +274,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         service = self.ep_context.execution_service
         if self._runtime_owner and service is not None:
             service.close()
+        if hasattr(self, "_bound_gate"):
+            gate = self._bound_gate()
+            if gate is not None:
+                del gate._moonep_on_selected
+            del self._bound_gate
         self.ep_context.execution_service = None
         self._runtime_closed = True
 
@@ -389,7 +411,17 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             backend = torch.get_device_module(device)
             ready = backend.Event()
             ready.record(backend.current_stream(device))
-        self._moonep_gradient_pending = _GradientDelivery(home, replicas, plan, ready, home_dtype)
+        # Wire order must be identical even on ranks with no guests. Select it
+        # from the common execution configuration, never from local strides.
+        binding = self.execution_binding
+        transpose_wire = (
+            self.execution_backend == "megamoe_managed"
+            and getattr(binding, "weight_transport", None) == "peer"
+            and getattr(binding, "placement_policy", None) == "bounded"
+            and getattr(binding, "precision", None) == "mxfp8"
+            and all(p.shard_world_size == 1 for p in state.hsdp_params)
+        )
+        self._moonep_gradient_pending = _GradientDelivery(home, replicas, plan, ready, home_dtype, transpose_wire)
 
     def _install_home(self, layouts: tuple, home: tuple) -> None:
         """Preserve ordinary parameter dtype and BF16 accumulation boundaries."""
@@ -423,7 +455,9 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         if sparse and not delivery.plan.send_slots:
             # Ranks without exported experts still joined the collective.
             return
-        contributions = unpack_replica_gradient_rows(received, delivery.replicas)
+        contributions = unpack_replica_gradient_rows(
+            received, delivery.replicas, getattr(delivery, "transpose_wire", False),
+        )
         plan = delivery.plan
         accumulated = delivery.home is None
         for (parameter, transposed), contribution in zip(layouts, contributions):
@@ -448,7 +482,9 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                         merged = row.to(torch.float32)
                         for index, owner in enumerate(plan.send_slots):
                             if owner == slot:
-                                merged.add_(contribution[index])
+                                # A strided transpose in FP32 add can hold up the
+                                # main stream after MHC. Materialize only this row.
+                                merged.add_(contribution[index].contiguous())
                         if merged is not row:
                             row.copy_(merged)
                     continue
@@ -458,10 +494,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 if merged is not target:
                     target.copy_(merged)
 
-    def _consume_gradient_delivery(
-        self, layouts: tuple, delivery: _GradientDelivery, pack_parameters: tuple,
-    ) -> tuple[_ExpertGradientBucket, ...]:
-        """Start EP return from the FSDP hook and merge before EFS reads the gradients."""
+    def _start_gradient_delivery(self, layouts: tuple, delivery: _GradientDelivery):
+        """Submit A2AV and install the local contribution while it runs."""
         device = delivery.replicas[0].device
         if delivery.ready is not None:
             stream = torch.get_device_module(device).current_stream(device)
@@ -470,10 +504,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 contribution.record_stream(stream)
 
         plan = delivery.plan
-        prepared = ()
+        exchange = None
         if plan.any_migration:
-            _outgoing, received, work = launch_replica_gradient_return(
-                delivery.replicas, plan, self.execution_binding.weight_group,
+            exchange = launch_replica_gradient_return(
+                delivery.replicas, plan, getattr(self.execution_binding, "return_group", self.execution_binding.weight_group),
+                delivery.transpose_wire,
             )
         if delivery.home is not None:
             home = delivery.home
@@ -484,12 +519,23 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                         source.record_stream(stream)
                 home = tuple(value.to(delivery.home_dtype).contiguous() for value in home)
             self._install_home(layouts, home)
-        if plan.any_migration:
+        return exchange
+
+    def _consume_gradient_delivery(
+        self, layouts: tuple, delivery: _GradientDelivery, pack_parameters: tuple,
+    ) -> tuple[_ExpertGradientBucket, ...]:
+        """Merge before EFS reads the gradients."""
+        exchange = self._start_gradient_delivery(layouts, delivery)
+        prepared = ()
+        if exchange is not None:
+            _outgoing, received, work = exchange
+            plan = delivery.plan
             if pack_parameters:
                 prepared = pack_expert_gradients(pack_parameters)
             work.wait()
             if delivery.ready is not None and delivery.home is not None and plan.send_ids.device.type != "cpu":
-                plan.send_ids.record_stream(stream)
+                backend = torch.get_device_module(received.device)
+                plan.send_ids.record_stream(backend.current_stream(received.device))
             self._merge_replica_gradients(layouts, delivery, received, prepared[0] if prepared else None)
         return prepared
 
@@ -503,7 +549,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         )
         return (
             delivery.ready is not None and delivery.plan.any_migration
-            and getattr(self.execution_binding, "defer_replica_gradients", False) and self.precision == "mxfp8"
+            and getattr(self.execution_binding, "defer_replica_gradients", False)
+            and (self.precision == "mxfp8" or (
+                self.precision == "bf16" and getattr(self.execution_binding, "replica_planner", None) == "moonep"
+            ))
             and len(params) == 2 and delivery.replicas[0].device.type == "npu"
             and not state.scheduler_ctx.defer_grad_finalize
             and (all(t.dtype == torch.float32 for t in delivery.replicas)
@@ -516,6 +565,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         runtime = self.execution_binding.runtime
         device = delivery.replicas[0].device
         backend = torch.get_device_module(device)
+        if getattr(self.execution_binding, "prioritize_replay", False):
+            runtime.prefetch_replay_before_return()
         if runtime.gradient_merge_stream is None:
             runtime.gradient_merge_stream = backend.Stream(device=device)
         stream = runtime.gradient_merge_stream
@@ -528,7 +579,15 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 if grad is not None:
                     self._local(grad).record_stream(stream)
         with backend.stream(stream):
-            self._consume_gradient_delivery(self._layouts(state), delivery, ())
+            layouts = self._layouts(state)
+            # Only exported experts receive rows. Other ranks may finish
+            # accumulation/scaling before joining the same collective.
+            no_incoming = (getattr(self.execution_binding, "placement_policy", None) == "bounded"
+                           and not delivery.plan.send_slots)
+            if no_incoming:
+                _outgoing, _received, work = self._start_gradient_delivery(layouts, delivery)
+            else:
+                self._consume_gradient_delivery(layouts, delivery, ())
             for param in params:
                 param.accumulate_unsharded_grad_if_needed()
                 if state.reduce_grads:
@@ -540,6 +599,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     param.to_accumulated_grad_if_needed()
                     output = param.unsharded_accumulated_grad
                 self._local(output).record_stream(current)
+            if no_incoming:
+                work.wait()
             done = stream.record_event()
         if state.reduce_grads:
             for param in params:

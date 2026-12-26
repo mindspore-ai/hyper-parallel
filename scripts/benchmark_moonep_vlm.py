@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +51,7 @@ class BenchmarkTrainer(VLMTrainer):
         self.samples = []
         self.experts = [module for module in self.base.model.modules()
                         if isinstance(module, (MoonEPGroupedExperts, EPMegaGroupedExperts))]
-        if len(self.experts) != 8 or self.base.num_micro_batches != 2:
+        if not self.experts or self.base.num_micro_batches < 1:
             raise RuntimeError(f"Unexpected geometry {len(self.experts)} experts, {self.base.num_micro_batches} batches")
         if not self.rank:
             print("VLM experts", type(self.experts[0]).__name__, self.experts[0].config, flush=True)
@@ -76,7 +76,26 @@ class BenchmarkTrainer(VLMTrainer):
         super().on_micro_step_begin(micro_batch)
         self._record_boundary()
 
+    @contextmanager
+    def _time_backward(self, original):
+        with original:
+            self._record_boundary()
+            try:
+                yield
+            finally:
+                self._record_boundary()
+
     def forward_backward_step(self, data_iterator: Any) -> tuple:
+        """Time the existing backward context without globally patching autograd."""
+        previous = self.base.model_bwd_context
+        if self.measure_phases:
+            self.base.model_bwd_context = self._time_backward(previous)
+        try:
+            return self._profile_microbatch(data_iterator)
+        finally:
+            self.base.model_bwd_context = previous
+
+    def _profile_microbatch(self, data_iterator: Any) -> tuple:
         """Profile exactly one complete microbatch including recomputation."""
         profile = self.current == self.profile_step and self.micro + 1 == self.profile_micro
         self.micro += 1
@@ -105,7 +124,7 @@ class BenchmarkTrainer(VLMTrainer):
                 result = super().forward_backward_step(data_iterator)
                 torch.npu.synchronize()
             outer.step()
-        if joint and self.rank in (0, 4):
+        if joint and (os.getenv("MOONEP_INTERNAL_ALL_RANKS") == "1" or self.rank in (0, 4)):
             capture.export_chrome_trace(directory / f"internal{self.rank}.json")
         dist.barrier()
         return result
@@ -129,10 +148,14 @@ class BenchmarkTrainer(VLMTrainer):
                    peak_bytes=torch.npu.max_memory_allocated(), **metrics)
         if self.measure_phases:
             # Intervals include host submission gaps and stream dependencies.
-            pre, fb1, between, fb2, tail = [
-                left.elapsed_time(right) for left, right in zip(self.boundaries, self.boundaries[1:])
-            ]
-            row.update(input_and_gap_ms=pre + between, forward_backward_ms=fb1 + fb2, tail_ms=tail)
+            elapsed_ms = [left.elapsed_time(right) for left, right in zip(self.boundaries, self.boundaries[1:])]
+            if len(elapsed_ms) != 4 * self.micro + 1:
+                raise RuntimeError("Per-microbatch timing needs one eager backward context per microbatch")
+            phases = [dict(input_or_gap_ms=gap, forward_ms=fwd, backward_ms=bwd, post_backward_ms=post)
+                      for gap, fwd, bwd, post in (elapsed_ms[i:i+4] for i in range(0, len(elapsed_ms)-1, 4))]
+            row.update(input_and_gap_ms=sum(elapsed_ms[:-1:4]),
+                       forward_backward_ms=sum(elapsed_ms[:-1]) - sum(elapsed_ms[:-1:4]),
+                       tail_ms=elapsed_ms[-1], microbatches=phases)
         self.samples.append(row)
         if not self.rank:
             print("FULL_STEP", json.dumps(row), flush=True)

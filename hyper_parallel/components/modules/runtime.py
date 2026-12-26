@@ -45,6 +45,11 @@ def prepare_module_runtimes(model: nn.Module) -> None:
     """
     for modules in _runtime_groups(model):
         modules[0].prepare_runtime_group(modules)
+    for parent in model.modules():
+        children = parent._modules
+        bind = getattr(children.get("experts"), "bind_moonep_router", None)
+        if callable(bind) and "gate" in children:
+            bind(children["gate"])
 
 
 def close_module_runtimes(model: nn.Module) -> None:

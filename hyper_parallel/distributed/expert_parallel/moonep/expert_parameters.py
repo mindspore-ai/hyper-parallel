@@ -94,6 +94,8 @@ class _WeightLease:
     mx_axes: dict[str, tuple] | None = None
     cached_home_dtype: torch.dtype | None = None
     quantized_home: tuple | None = None
+    restored_axes: dict[str, tuple] | None = None
+    zeroed_grads: tuple | None = None
 
     @property
     def home_dtype(self) -> torch.dtype:
@@ -178,10 +180,22 @@ def local_home_gradients(
 
 
 def launch_replica_gradient_return(
-    replicas: tuple[torch.Tensor, torch.Tensor], plan: ExecutionPlan, group: Any,
+    replicas: tuple[torch.Tensor, torch.Tensor], plan: ExecutionPlan, group: Any, transpose_wire: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Pack both expert matrices and reverse the weight exchange in the same EP group."""
-    outgoing = pack_expert_rows(*replicas, None)
+    if transpose_wire:
+        # Write straight into the two fields of each wire row. An owner can
+        # then add a contiguous parameter row even when several peers send it.
+        gate, down = replicas
+        count = gate.shape[0]
+        width = gate.shape[1] * gate.shape[2] + down.shape[1] * down.shape[2]
+        outgoing = gate.new_empty((count, width))
+        if count:
+            fields = unpack_replica_gradient_rows(outgoing, (gate.mT, down.mT))
+            for target, source in zip(fields, replicas):
+                target.copy_(source.mT)
+    else:
+        outgoing = pack_expert_rows(*replicas, None)
     received = outgoing.new_empty((sum(plan.weight_send), outgoing.shape[1]))
     work = dist.all_to_all_single(received, outgoing, plan.weight_send, plan.weight_recv,
                                   group=group, async_op=True)
@@ -189,13 +203,17 @@ def launch_replica_gradient_return(
 
 
 def unpack_replica_gradient_rows(
-    received: torch.Tensor, replicas: tuple[torch.Tensor, torch.Tensor],
+    received: torch.Tensor, replicas: tuple[torch.Tensor, torch.Tensor], transpose_wire: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return views over the two GMM matrices in each received expert row."""
+    """Return logical GMM views without copying the wire payload."""
     gate, down = replicas
+    if transpose_wire:
+        gate, down = gate.mT, down.mT
     gate_width = gate.shape[1] * gate.shape[2]
     count = received.shape[0]
-    return received[:, :gate_width].view(count, *gate.shape[1:]), received[:, gate_width:].view(count, *down.shape[1:])
+    left = received[:, :gate_width].view(count, *gate.shape[1:])
+    right = received[:, gate_width:].view(count, *down.shape[1:])
+    return (left.mT, right.mT) if transpose_wire else (left, right)
 
 
 @torch.no_grad()
@@ -287,11 +305,16 @@ class CollectiveExpertParameterResources:
         if not self.slots:
             if len({id(executor.weight_group) for executor in self.bindings}) != 1:
                 raise ValueError("共享权重表要求所有专家层共用同一 EP 权重通信域")
-            self.stream = (
-                communication_stream(self.bindings[0].weight_group, gate_up.device)
-                if gate_up.device.type == "npu"
-                else None
-            )
+            if gate_up.device.type == "npu":
+                binding = self.bindings[0]
+                # FSDP can stage the first home before routing admission installs
+                # the replica group. Borrowing the original EP stream here would
+                # make later token collectives wait for next-layer weight I/O.
+                if (getattr(binding, "replica_planner", None) == "moonep"
+                        and binding.precision == "mxfp8"):
+                    self.stream = torch.npu.Stream(device=gate_up.device)
+                else:
+                    self.stream = communication_stream(binding.weight_group, gate_up.device)
             self.slots = [self.allocate_weight_table_slot(gate_up, down)]
         slot = self.slots[0]
         if (
@@ -378,12 +401,37 @@ class CollectiveExpertParameterResources:
 
     @torch.no_grad()
     def quantize_home(self, binding, key):
-        """Overlap local dual-axis quantization with routing. No remote rows are requested."""
+        """Overlap local quantization with routing. No remote rows are requested."""
         lease = self.prepare_expert_weights(binding, None, key)
         lease.quantized_home = self._submit_mxfp8_axis(
-            binding, None, (lease.gate_up, lease.down), "dual", self.layout, lease.ready)
+            binding, None, (lease.gate_up, lease.down),
+            "dual" if binding.cache_backward_weights else self.layout.axis(False), self.layout, lease.ready)
         lease.slot.home_layout_read_done = lease.quantized_home[1]
         return lease
+
+    @torch.no_grad()
+    def quantize_restored_home(self, executor, ready_events, *, replay):
+        """Quantize restored FSDP weights on W with one layout conversion per matrix.
+
+        Only one backward lease owns these local axes. Submit all reads before
+        exchanging either axis, so even the first consumer joins the last read
+        before FSDP can reshard. Replay needs both axes of the same weights.
+        """
+        home = executor.read_weights()
+        axes = {}
+        with torch.npu.stream(self.stream):
+            for event in ready_events:
+                self.stream.wait_event(event)
+            for weight in home:
+                weight.record_stream(self.stream)
+            payload, ready, quantizer, dtypes = self._submit_mxfp8_axis(
+                executor, None, home, "dual" if replay else "row", MEGA_LAYOUT, None,
+            )
+            width = 2 * len(home)
+            if replay:
+                axes["col"] = (payload[:width], ready, quantizer, dtypes)
+            axes["row"] = (payload[-width:], ready, quantizer, dtypes)
+        return _WeightLease(None, None, None, None, cached_home_dtype=home[0].dtype, restored_axes=axes)
 
     @torch.no_grad()
     def prefetch_mxfp8_axis(self, executor, plan, lease, *, backward: bool):
@@ -393,6 +441,18 @@ class CollectiveExpertParameterResources:
         if lease.mx_axes is None:
             lease.mx_axes = {}
         if axis in lease.mx_axes:
+            return
+        if getattr(lease, "restored_axes", None) is not None:
+            homes, _, quantizer, dtypes = lease.restored_axes.pop(axis)
+            with torch.npu.stream(self.stream):
+                slots = executor.home_count + min(executor.replica_capacity, executor.experts - executor.home_count)
+                physical = self.exchange_mxfp8_axis(executor, plan, homes, slots)
+                if backward:
+                    # Exact physical MX routes need zero gradients for empty
+                    # slots. Prepare only the current backward lease on W.
+                    lease.zeroed_grads = tuple(value.new_zeros(value.shape, dtype=torch.float32)
+                                               for value in physical[::2])
+                lease.mx_axes[axis] = (physical, self.stream.record_event(), quantizer, dtypes)
             return
         if lease.slot is None:
             raise RuntimeError("Cached MoonEP lease is missing its requested MXFP8 axis")
@@ -452,7 +512,7 @@ class CollectiveExpertParameterResources:
             if self.stream is not None:
                 if home_ready is not None:
                     self.stream.wait_event(home_ready)
-                if plan is not None:
+                if plan is not None and plan.send_ids.device.type != "cpu":
                     plan.send_ids.record_stream(self.stream)
             roots = tuple(quantizer.quantize(
                 (weight.mT if layout.transposed else weight).contiguous(), rowwise=axis != "col", colwise=axis != "row",
@@ -478,6 +538,8 @@ class CollectiveExpertParameterResources:
         """Join only the requested data and scale axis."""
         layout = MEGA_LAYOUT if megamoe else NF_LAYOUT
         axis = layout.axis(backward)
+        if getattr(lease, "restored_axes", None) is not None and axis in lease.restored_axes:
+            self.prefetch_mxfp8_axis(executor, plan, lease, backward=backward)
         if lease and lease.mx_axes and axis in lease.mx_axes:
             physical, ready, quantizer, dtypes = lease.mx_axes.pop(axis)
             lease.consumed = True
@@ -507,7 +569,8 @@ class CollectiveExpertParameterResources:
             sent = sum(plan.weight_send)
             if not sent:
                 packed = payloads[0].new_empty((0, sum(splits)), dtype=torch.uint8)
-            elif getattr(executor, "cache_backward_weights", False):
+            elif (getattr(executor, "cache_backward_weights", False)
+                  or getattr(executor, "weight_transport", None) == "peer"):
                 # Send slots follow wire order. Balanced plans may repeat an expert.
                 chunks = [value[row].view(torch.uint8).reshape(-1)
                           for row in plan.send_slots for value in payloads]

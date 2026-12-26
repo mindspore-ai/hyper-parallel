@@ -36,6 +36,16 @@ def _reference_k64(replica, rank, ids, order, table, mega):
 
 
 class TestBounded(unittest.TestCase):
+    def test_native_vote_matches_logical_histogram(self):
+        binding = SimpleNamespace(device_route_token_bound=2, experts=4, ranks=1, group=None)
+        for rows, tokens in (([[3, 0], [1, 3]], 2), ([[1, 1]], -1), ([[1, 0]] * 3, -1), ([], 0)):
+            ids = torch.tensor(rows, dtype=torch.int32).view(-1, 2)
+            packet, work = bounded._submit_packet(binding, ids, native=True)
+            self.assertIsNone(work)
+            self.assertEqual(packet.dtype, torch.int32)
+            self.assertEqual(packet[0, :3].tolist(), [0, tokens, 0])
+            self.assertEqual(packet[0, 3:].tolist(), torch.bincount(ids.flatten(), minlength=4).tolist())
+
     def test_publication_and_sort_order(self):
         ids = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
         events = []
@@ -159,7 +169,13 @@ class TestBounded(unittest.TestCase):
                       cache_backward_weights=True, device_route_receive_factor=1.3)
         with patch.object(torch.distributed, 'get_rank', return_value=0):
             CollectiveExpertBinding(None, None, **kwargs)
-            for invalid in (dict(replica_capacity=1), dict(cache_backward_weights=False),
+            for planner, transport in (("host", "hccl"), ("moonep", "hccl"), ("moonep", "peer")):
+                binding = CollectiveExpertBinding(None, None, **{
+                    **kwargs, "replica_planner": planner, "weight_transport": transport,
+                    "cache_backward_weights": False,
+                })
+                self.assertFalse(binding.cache_backward_weights)
+            for invalid in (dict(replica_capacity=1), dict(cache_backward_weights=1),
                             dict(device_route_receive_factor=float('nan')), dict(device_route_receive_factor=0.9),
                             dict(device_route_receive_factor=True)):
                 with self.assertRaises(ValueError):
@@ -293,6 +309,16 @@ class TestBounded(unittest.TestCase):
 
 
 class TestDeviceTopology(unittest.TestCase):
+    def test_borrowed_send_indices_preserve_wire_order(self):
+        slots = torch.arange(3, dtype=torch.int64)
+        for order in ((), (2,), (1, 2), (2, 1), (0, 0)):
+            guests = tuple((i + 1, expert) for i, expert in enumerate(order))
+            with self.subTest(order=order), patch.object(bounded, "upload", wraps=bounded.upload) as upload:
+                plan = bounded.replica_plan(guests, 0, slots.device, 3, 3, local_slots=slots)
+                self.assertEqual(plan.send_ids.tolist(), list(order))
+                self.assertEqual(upload.call_count, int(order in ((2, 1), (0, 0))))
+                self.assertEqual(plan.send_slots, order)
+
     def test_variable_home_guest_and_ep(self):
         cpu = torch.device("cpu")
         for ranks, h, g in [(2, 1, 1), (3, 4, 1), (4, 4, 3), (16, 3, 2), (32, 4, 4)]:
@@ -337,11 +363,14 @@ class TestDeviceTopology(unittest.TestCase):
             planner = SimpleNamespace(plan=lambda *_: result)
             binding = SimpleNamespace(experts=ranks*h, rank=0, replica_capacity=g, device_route_receive_factor=1.)
             with patch.object(bounded, "_submit_packet", return_value=(packet, None)):
-                guests, physical, actual_table = bounded.current_k64(binding, ids, planner, home, priority)
+                guests, physical, actual_table, device_table = bounded.current_k64(
+                    binding, ids, planner, home, priority,
+                )
                 expected, table = bounded.compact_k64(packet[:, :-1].numpy(), copies.numpy(),
                                                        result.dispatch_counts.numpy(), 1.)
                 self.assertEqual(guests, expected)
                 np.testing.assert_array_equal(actual_table, table)
+                np.testing.assert_array_equal(device_table.numpy(), table)
                 plan = bounded.replica_plan(guests, 0, ids.device, ranks, h)
                 ref = _reference_k64(plan, 0, ids, ids.flatten().argsort(stable=True), table,
                                      SimpleNamespace(bind_physical_ids=lambda _, x: x))
@@ -430,6 +459,13 @@ class TestMoonDeviceBF16(unittest.TestCase):
         with patch.object(torch.distributed, "get_rank", return_value=0):
             return CollectiveExpertBinding(None, lambda: (), **{**options, **overrides})
 
+    def test_bf16_device_gradient_stream_override(self):
+        self.assertIsNone(self.binding().defer_replica_gradients)
+        for value in (True, False):
+            self.assertIs(self.binding(defer_replica_gradients=value).defer_replica_gradients, value)
+        with self.assertRaisesRegex(ValueError, "defer_replica_gradients"):
+            self.binding(defer_replica_gradients=1)
+
     def test_transport_aliases_and_precision_guards(self):
         for name, expected in (("k64", "hccl"), ("k64_peer", "peer")):
             b = self.binding(replica_planner=name, weight_transport=None, precision="mxfp8",
@@ -441,6 +477,20 @@ class TestMoonDeviceBF16(unittest.TestCase):
                         dict(device_route_token_bound=None), dict(device_route_receive_factor=0.9)):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.binding(**options)
+
+    def test_bf16_summary_distinguishes_source_tokens_from_destination_load(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
+
+        table = torch.tensor([[1, 1, 0, 1, 0, 1], [1, 0, 0, 0, 1, 0]], dtype=torch.int32)
+        ids = torch.tensor([[0, 3], [1, 5]], dtype=torch.int32)
+        replica = bounded.replica_plan(((1, 0),), 0, ids.device, 2, 2)
+        plan = MegaMoeExecution.bind_physical_ids(replica, ids, table.numpy(), 0, table)
+        self.assertIs(plan.prepared.counts_by_source, table)
+        self.assertEqual(plan.prepared.host_summary_rows, [[0, 2, 0, 4, 0, 1, 3, 0], [0, 1, 0, 2, 0, 1, 3, 1]])
+        self.assertEqual(plan.token_send, [2, 2])
+        self.assertEqual(plan.token_recv, [2, 1])
+        with self.assertRaisesRegex(ValueError, "physical counts"):
+            MegaMoeExecution.bind_physical_ids(replica, ids, table.numpy(), 0, table[:, :2])
 
     def test_bf16_explicit_counts_follow_compacted_guest_and_replay(self):
         from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
@@ -454,7 +504,7 @@ class TestMoonDeviceBF16(unittest.TestCase):
         service.home_ids = torch.arange(4, dtype=torch.int32).view(2, 2)
         service.priority = bounded.device_slot_priority(torch.device("cpu"), 2, 2, 2)
         ids = torch.zeros((128, 1), dtype=torch.int32)
-        packet = torch.tensor([[128, 0, 0, 0, 128]] * 2, dtype=torch.int32)
+        packet = torch.tensor([[0, 128, 0, 128, 0, 0, 0]] * 2, dtype=torch.int32)
         # Rank 1 borrows expert 0 in slot 3. Compaction moves it to physical ID 6.
         quotas = torch.zeros((2, 8), dtype=torch.int32)
         quotas[0, 0] = quotas[1, 7] = 128
@@ -478,7 +528,8 @@ class TestMoonDeviceBF16(unittest.TestCase):
                 self.assertEqual(plan.weight_send, [0, 1] if rank == 0 else [0, 0])
                 table = plan.prepared.counts_by_source
                 self.assertEqual(table.dtype, torch.int32)
-                self.assertEqual(table.device.type, "cpu")
+                self.assertEqual(table.device, ids.device)
+                self.assertEqual(plan.prepared.host_summary_rows, [[0, 128, 0, 128, 0, 128, 128, 0]] * 2)
                 self.assertEqual(table[1, 6].item(), 128)
                 self.assertEqual(table[1, 7].item(), 0)
                 histogram = torch.bincount(plan.prepared.virtual_ids.flatten().long(), minlength=8)

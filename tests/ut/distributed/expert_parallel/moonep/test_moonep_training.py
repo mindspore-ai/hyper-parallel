@@ -100,6 +100,33 @@ class TestMXFP8ReplicaPayload(unittest.TestCase):
             torch.testing.assert_close(table[2], home[0])
             self.assertEqual(table[3].count_nonzero().item(), 0)
 
+    def test_transposed_wire_keeps_rows_and_empty_participants(self):
+        """Each matrix is contiguous in parameter order, but consumers see GMM views."""
+        for count in (0, 1, 3):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(count=count, dtype=dtype):
+                    values = tuple(torch.randn(count, *shape, dtype=dtype) for shape in ((3, 8), (4, 3)))
+                    plan = SimpleNamespace(weight_send=[count], weight_recv=[count])
+
+                    def exchange(output, source, incoming, outgoing, *, group, async_op):
+                        self.assertEqual(incoming, outgoing)
+                        self.assertTrue(async_op)
+                        output.copy_(source.flip(0))
+                        return Mock()
+
+                    with patch.object(torch.distributed, "all_to_all_single", side_effect=exchange) as collective:
+                        outgoing, received, work = expert_parameters.launch_replica_gradient_return(
+                            values, plan, None, transpose_wire=True)
+                        work.wait()
+                        collective.assert_called_once()
+                    expected = torch.cat([value.mT.flatten(1) for value in values], dim=1)
+                    self.assertTrue(torch.equal(outgoing, expected))
+                    actual = expert_parameters.unpack_replica_gradient_rows(received, values, transpose_wire=True)
+                    for view, value in zip(actual, values):
+                        self.assertTrue(torch.equal(view, value.flip(0)))
+                        self.assertTrue(all(row.mT.is_contiguous() for row in view))
+                        self.assertEqual(view.untyped_storage().data_ptr(), received.untyped_storage().data_ptr())
+
     def test_no_migration_skips_exchange(self):
         engine = expert_parameters.CollectiveExpertParameterResources
         plan = SimpleNamespace(home_count=1, any_migration=False, weight_recv=[0, 0])
@@ -242,11 +269,18 @@ class TestPreReduceDelivery(unittest.TestCase):
 
     def test_home_rounding_overlaps_return_before_merge(self):
         """Keep BF16 rounding before ordered FP32 replica contributions."""
+        for precision, transport in (("mxfp8", "peer"), ("bf16", "hccl")):
+            with self.subTest(precision=precision):
+                self._check_home_rounding(precision, transport)
+
+    def _check_home_rounding(self, precision, transport):
         from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import _ManagedWeights
 
         _, _, _, _, owner, _, _, _ = make_delivery()
         binding = owner.execution_binding
-        binding.weight_transport = "peer"
+        binding.precision = precision
+        binding.replica_planner = "moonep"
+        binding.weight_transport = transport
         binding.defer_replica_gradients = True
         plan = SimpleNamespace(any_migration=True, active_experts=2)
         runtime = Mock(executions={0: (binding, plan)})
@@ -276,6 +310,85 @@ class TestPreReduceDelivery(unittest.TestCase):
                 patch.object(owner, "_merge_replica_gradients", side_effect=lambda *args: events.append("merge")):
             owner._consume_gradient_delivery((), owner._moonep_gradient_pending, ())
         self.assertEqual(events, ["launch", "install", "wait", "merge"])
+
+    def test_wire_layout_depends_on_execution_not_local_guest_count(self):
+        _, params, _, _, owner, _, _, _ = make_delivery()
+        binding = owner.execution_binding
+        binding.weight_transport = "peer"
+        binding.precision = "mxfp8"
+        binding.placement_policy = "bounded"
+        for backend, shards, enabled in (("megamoe_managed", 1, True), ("megamoe_managed", 2, False),
+                                         ("collective_managed", 1, False)):
+            owner.execution_backend = backend
+            for param in params:
+                param.shard_world_size = shards
+            for count in (0, 2):
+                replicas = tuple(torch.empty(count, 1, 1) for _ in params)
+                owner.publish_expert_gradients(None, replicas, SimpleNamespace(any_migration=True))
+                self.assertEqual(owner._moonep_gradient_pending.transpose_wire, enabled)
+                owner._moonep_gradient_pending = None
+
+    def test_no_export_finishes_local_sum_before_return_fence(self):
+        """A sender must still join the collective before publishing completion."""
+        _, params, state, _, owner, _, _, _ = make_delivery()
+        events = []
+        binding = owner.execution_binding
+        binding.placement_policy = "bounded"
+        binding.runtime = Mock(gradient_merge_stream=None)
+        backend = Mock()
+        backend.stream.return_value = nullcontext()
+        backend.Stream.return_value.record_event.side_effect = lambda: events.append("done")
+        plan = SimpleNamespace(any_migration=True, send_slots=())
+        work = Mock()
+        work.wait.side_effect = lambda: events.append("wait")
+        state.reduce_grads = False
+        home = tuple(torch.ones(1, 1, 1) for _ in params)
+        for param in params:
+            param.unsharded_accumulated_grad = torch.full((1, 1, 1), 3.)
+            param.to_accumulated_grad_if_needed = lambda: events.append("local")
+        with (patch.object(torch, "get_device_module", return_value=backend),
+              patch.object(torch.Tensor, "record_stream"),
+              patch.object(torch.autograd.Variable, "_execution_engine"),
+              patch.object(moonep_grouped_experts, "launch_replica_gradient_return",
+                           return_value=(None, None, work)) as launch):
+            owner.publish_expert_gradients(home, home, plan)
+            owner._defer_return(state, tuple(params), owner._moonep_gradient_pending)
+            launch.assert_called_once()
+        self.assertEqual(events, ["local", "local", "wait", "done"])
+        for param in params:
+            self.assertEqual(param.unsharded_accumulated_grad.item(), 4.)
+
+    def test_direct_scale_only_after_local_replicas(self):
+        """A partner-only replica must not delay local scaling or use our scale."""
+        exchange = object.__new__(gradient_exchange.AllToAllExpertGradientExchange)
+        exchange.ranks = ((0, 1), (2, 3))
+        exchange.peers = ((0, 0), (0, 1), (1, 0), (1, 1))
+        exchange.ep = exchange.shard = 0
+        exchange.group = "plane"
+        exchange.reduction_order = range(4)
+        plan = SimpleNamespace(home_count=1, weight_recv=[0, 0])
+        for local in (False, True):
+            for scale in (0.25, torch.tensor([0.25], dtype=torch.bfloat16), None):
+                with self.subTest(local=local, scale=scale):
+                    home = torch.tensor([[[4.], [8.]]])
+                    part = gradient_exchange._Shard(home, home[:0], torch.Size((1, 1, 1)), 1, scale)
+                    result = torch.empty(1)
+                    rows = ((), (), (0,) if local else (), (0,))
+                    factor = 1. if scale is None else 0.25
+
+                    def submit(received, source, incoming, outgoing, **kwargs):
+                        _, partner, ours, theirs = received.split(incoming)
+                        partner.copy_(torch.tensor([8., 0.5]))
+                        ours.fill_(2.)
+                        theirs.fill_(6.)
+                        return SimpleNamespace(wait=lambda: self.assertEqual(
+                            result.item(), 4. if local else 4. * factor))
+
+                    with patch.object(torch.distributed, "all_to_all_single", side_effect=submit) as direct:
+                        exchange._run(result, (part,), plan, rows)
+                        direct.assert_called_once()
+                    self.assertEqual(result.item(), (6. if local else 4.) * factor + 7.)
+                    self.assertEqual(home.flatten().tolist(), [4., 8.])
 
     def test_deferred_fp32_return_fences(self):
         """Exercise real row merging and EFS1 accumulation with mocked stream events."""
@@ -317,6 +430,31 @@ class TestPreReduceDelivery(unittest.TestCase):
                     self.assertEqual(event.wait.call_count, 2)
         self.assertEqual(work.wait.call_count, 2)
         backend.Stream.assert_called_once()
+
+    def test_bf16_hccl_deferred_return_requires_local_reduction(self):
+        _, params, state, _, owner, _, _, _ = make_delivery(True)
+        binding = owner.execution_binding
+        binding.weight_transport = "hccl"
+        binding.replica_planner = "moonep"
+        binding.defer_replica_gradients = True
+        owner.precision = "bf16"
+        for param in params:
+            param.shard_world_size = param.replicate_world_size = 1
+        replica = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.float32)
+        delivery = SimpleNamespace(ready=object(), home=None, replicas=(replica, replica),
+                                   plan=SimpleNamespace(any_migration=True))
+        state.scheduler_ctx.defer_grad_finalize = False
+        for reduce_grads in (False, True):
+            state.reduce_grads = reduce_grads
+            self.assertTrue(owner._can_defer_return(state, tuple(params), delivery))
+            params[0].shard_world_size = 2
+            self.assertFalse(owner._can_defer_return(state, tuple(params), delivery))
+            params[0].shard_world_size = 1
+        binding.defer_replica_gradients = False
+        self.assertFalse(owner._can_defer_return(state, tuple(params), delivery))
+        binding.defer_replica_gradients = True
+        binding.replica_planner = "host"
+        self.assertFalse(owner._can_defer_return(state, tuple(params), delivery))
 
     def test_sharded_async_return_needs_local_fp32_accumulation(self):
         """A sharded final microbatch must use its direct exchange."""

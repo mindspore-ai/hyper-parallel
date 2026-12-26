@@ -109,7 +109,7 @@ def upload(array, device):
     return tensor if device.type == "cpu" else tensor.pin_memory().to(device, non_blocking=True)
 
 
-def replica_plan(guests, rank, device, ranks=8, home=2):
+def replica_plan(guests, rank, device, ranks=8, home=2, *, local_slots=None):
     send, recv, slots = [0] * ranks, [0] * ranks, []
     for dst, expert in guests:
         if expert // home == rank:
@@ -117,22 +117,39 @@ def replica_plan(guests, rank, device, ranks=8, home=2):
             slots.append(int(expert % home))
         if dst == rank:
             recv[expert // home] += 1
+    # A contiguous run (including zero or one send) can borrow immutable
+    # topology indices. Repeated or reordered sends must retain wire order.
+    start = slots[0] if slots else 0
+    if local_slots is not None and all(slot == start + i for i, slot in enumerate(slots)):
+        send_ids = local_slots.narrow(0, start, len(slots))
+    else:
+        send_ids = upload(np.asarray(slots, dtype=np.int64), device)
     return ReplicaPlan(weight_send=send, weight_recv=recv, home_count=home, send_slots=tuple(slots),
-                       send_ids=upload(np.asarray(slots, dtype=np.int64), device),
-                       any_migration=bool(guests), guest_sources=guests)
+                       send_ids=send_ids, any_migration=bool(guests), guest_sources=guests)
 
 
-def _submit_packet(executor, ids, published=None):
+def _submit_packet(executor, ids, published=None, *, native=False):
     """One vote before token allocation. Invalid inputs fail uniformly on all ranks."""
-    ordered = ids.float().sort(dim=1).values
+    labels = ids.float()
+    ordered = labels.sort(dim=1).values
     invalid = (ordered[:, 1:] == ordered[:, :-1]).any()
     extent = ids.numel() if ids.shape[0] <= executor.device_route_token_bound else -1
-    hist = route_histogram(ids.flatten(), getattr(executor, "experts", 16))
-    packet = torch.cat((hist, hist.new_full((1,), extent).masked_fill(invalid, -1))).int()
+    if native:
+        # Build the native header once locally instead of repacking every
+        # source after the collective. The two reserved fields stay zero.
+        experts = executor.experts
+        hist = torch.histc(labels.flatten(), bins=experts, min=-0.5, max=experts - 0.5).int()
+        header = hist.new_zeros(3)
+        header[1:2].fill_(ids.shape[0] if extent >= 0 else -1).masked_fill_(invalid, -1)
+        packet = torch.cat((header, hist))
+    else:
+        hist = route_histogram(labels.flatten(), getattr(executor, "experts", 16))
+        packet = torch.cat((hist, hist.new_full((1,), extent).masked_fill(invalid, -1))).int()
     if published is not None:
         # All ranks have written their local bank before the vote can complete.
         torch.npu.current_stream(ids.device).wait_event(published)
-    return gather_route_counts(packet, getattr(executor, "ranks", 8), executor.group, async_op=True)
+    return gather_route_counts(packet, getattr(executor, "ranks", 8),
+                               getattr(executor, "route_group", executor.group), async_op=True)
 
 
 def gather_packet(executor, ids):
@@ -234,53 +251,61 @@ def bind_tokens(replica: ReplicaPlan, rank, physical, counts, host, dispatch_ord
 
 
 def compact_k64(counts, copies, quotas, factor):
-    """Compact guest holes into HCCL source order without changing source quotas."""
+    """Validate the host vote and match the device's compact guest order."""
     ranks, experts = counts.shape
     if copies[0, 0] == -2:
         raise RuntimeError("MoonEP found no K64 placement within the receive and replica slot limits")
     home = experts // ranks
     width = home + copies.shape[1]
-    table = np.zeros((ranks, ranks * width), dtype=np.int64)
-    recovered = np.zeros((ranks, experts), dtype=np.int64)
+    loads = quotas.reshape(ranks, ranks, width)
+    active = loads[:, :, home:].any(axis=0)
+    owners = copies // home
+    invalid = (copies < 0) | (copies >= experts) | (owners == np.arange(ranks)[:, None])
+    if (invalid & ((copies != -1) | active)).any():
+        raise RuntimeError("Invalid K64 guest ID or occupied empty slot")
+
+    table = np.zeros_like(loads, dtype=np.int64)
+    table[:, :, :home] = loads[:, :, :home]
+    recovered = np.array(loads[:, :, :home], dtype=np.int64, order="C").reshape(ranks, experts)
     guests = []
-    for dst in range(ranks):
-        start = width * dst
-        table[:, start:start + home] = quotas[:, start:start + home]
-        recovered[:, home * dst:home * dst + home] = quotas[:, start:start + home]
-    for dst, row in enumerate(copies):
-        active = []
-        for slot, expert in enumerate(row):
-            column = quotas[:, width * dst + home + slot]
-            if expert == -1 and not column.any():
-                continue
-            if not 0 <= expert < experts or expert // home == dst:
-                raise RuntimeError("Invalid K64 guest ID or occupied empty slot")
-            if column.any():
-                active.append((int(expert), slot))
-        for index, (expert, slot) in enumerate(sorted(active)):
-            guests.append((dst, expert))
-            column = quotas[:, width * dst + home + slot]
-            table[:, width * dst + home + index] = column
-            recovered[:, expert] += column
+    # Iterate only over live edges. Group by destination and order by expert
+    # so HCCL receives the same compact slots as the device permutation.
+    dst, slot = np.nonzero(active)
+    last_dst = -1
+    for target, expert, source_slot in sorted(zip(dst.tolist(), copies[dst, slot].tolist(), slot.tolist())):
+        if target != last_dst:
+            last_dst, next_slot = target, home
+        column = loads[:, target, home + source_slot]
+        table[:, target, next_slot] = column
+        recovered[:, expert] += column
+        guests.append((target, expert))
+        next_slot += 1
     limit = math.ceil(int(counts.sum()) * factor / ranks)
     if ((quotas < 0).any() or not np.array_equal(recovered, counts)
-            or table.reshape(ranks, ranks, width).sum((0, 2)).max() > limit):
+            or table.sum((0, 2)).max() > limit):
         raise RuntimeError("K64 placement violates expert conservation or receive limit")
-    return tuple(guests), table
+    return tuple(guests), table.reshape(ranks, -1)
 
 
 def _plan_k64(executor, ids, planner, published=None):
     """Overlap the local stable sort with the same EP vote on both backends."""
-    packet, work = _submit_packet(executor, ids, published)
+    native = getattr(planner, "plan_vote", None)
+    packet, work = _submit_packet(executor, ids, published, native=native is not None)
     # Source order depends only on local choices, so sort while HCCL gathers.
     order = prepare_entry_order(ids.flatten(), executor.experts)
     if work is not None:
         work.wait()
-    counts, extent = packet[:, :-1], packet[:, -1]
-    valid = ((extent >= 0) & (counts.sum(1) == extent)).all()
-    # Invalid inputs must never reach the native planner. Each backend
-    # rejects the original vote before it can publish an invalid result.
-    result = planner.plan(counts.masked_fill(~valid, 0), executor.rank)
+    if native is not None:
+        result, valid = native(packet, executor.rank)
+        counts = packet[:, 3:]
+    else:
+        counts, extent = packet[:, :-1], packet[:, -1]
+        valid = ((extent >= 0) & (counts.sum(1) == extent)).all()
+        result = planner.plan(counts.masked_fill(~valid, 0), executor.rank)
+    costs = getattr(executor, "replica_cost_rows", ())
+    if any(costs) and not getattr(executor, "readiness_planner", False):
+        result = result.price_replicas(counts.masked_fill(~valid, 0), home=executor.home_count,
+                                       percent=planner.route.receive_percent, costs=costs)
     return packet, result, valid, order
 
 
@@ -305,12 +330,19 @@ def current_k64(executor, ids, planner, home, priority):
     physical = device_ids(ids, copies, row, home, priority, order)
     host = pending.wait().numpy()
     n = executor.experts
-    end = n + 1 + executor.replica_capacity
-    counts = host[:, :n]
-    if (host[:, n] < 0).any() or not np.array_equal(counts.sum(1), host[:, n]):
+    start = packet.shape[1]
+    end = start + executor.replica_capacity
+    if start == n + 3:
+        counts = host[:, 3:start]
+        extent = host[:, 1].astype(np.int64) * executor.top_k
+    else:
+        counts, extent = host[:, :n], host[:, n]
+    if (extent < 0).any() or not np.array_equal(counts.sum(1), extent):
         raise RuntimeError("Invalid bounded MoonEP Top-K IDs or source token bound")
-    guests, table = compact_k64(counts, host[:, n+1:end], host[:, end:], executor.device_route_receive_factor)
-    return guests, physical, table
+    guests, table = compact_k64(counts, host[:, start:end], host[:, end:], executor.device_route_receive_factor)
+    # This is the same compact layout used to generate the physical IDs.
+    # BF16 can compile Push offsets directly from it while HCCL uses the host copy.
+    return guests, physical, table, quotas
 
 
 def device_slots(copies, quotas, rank=None, links=None):

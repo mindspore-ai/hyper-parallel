@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from numbers import Integral
 from typing import Any, Callable
 
@@ -30,7 +32,7 @@ from .checkpoint_replay import bind_execution, is_recording
 from .lifecycle import ExecutionKey, ExpertExecutionPolicy, MoonEPExecutionLifecycle
 from .routing.bounded import (
     allocate, bind_current, current_counts, current_k64, device_ids, device_k64,
-    device_slot_priority, manifest_plan, replica_plan,
+    device_slot_priority, device_slots, manifest_plan, replica_plan,
 )
 from .routing.device_routing_tables import HostControl, gather_route_counts, route_histogram
 
@@ -65,6 +67,12 @@ class CollectiveExpertBinding:
         replica_planner: str = "host",
         weight_transport: str | None = None,
         defer_replica_gradients: bool | None = None,
+        overlap_router: bool = False,
+        async_router: bool = False,
+        prioritize_replay: bool = False,
+        readiness_planner: bool = False,
+        gradient_overlap_rows: int = 0,
+        replica_cost_rows: tuple[int, int, int] | None = None,
     ) -> None:
         """绑定布局读取器；例如 EP=4 时按规划同步分发并回传 token。"""
         if ep_size < 1 or num_experts < 1 or num_experts % ep_size or not 0 < top_k <= num_experts:
@@ -89,6 +97,29 @@ class CollectiveExpertBinding:
         if replica_planner not in ("host", "moonep") or (
                 replica_planner == "moonep" and (placement_policy != "bounded" or balance_target is not None)):
             raise ValueError("MoonEPDevicePlanner requires bounded placement without a host balance_target")
+        if type(overlap_router) is not bool or (overlap_router and (
+                weight_transport != "peer" or cache_backward_weights)):
+            raise ValueError("overlap_router requires uncached peer weights")
+        self.overlap_router = overlap_router
+        if type(async_router) is not bool or (async_router and not overlap_router):
+            raise ValueError("async_router requires overlap_router")
+        if type(prioritize_replay) is not bool or (prioritize_replay and (
+                weight_transport != "peer" or cache_backward_weights)):
+            raise ValueError("prioritize_replay requires uncached peer transport")
+        if type(readiness_planner) is not bool or (readiness_planner and replica_planner != "moonep"):
+            raise ValueError("readiness_planner requires MoonEP device placement")
+        if (type(gradient_overlap_rows) is not int or not 0 <= gradient_overlap_rows <= 2**30
+                or (gradient_overlap_rows and not readiness_planner)):
+            raise ValueError("gradient_overlap_rows requires readiness_planner and a nonnegative row count")
+        self.async_router = async_router
+        self.prioritize_replay = prioritize_replay
+        self.readiness_planner = readiness_planner
+        self.gradient_overlap_rows = gradient_overlap_rows
+        if replica_cost_rows is not None and (replica_planner != "moonep"
+                or not isinstance(replica_cost_rows, (tuple, list)) or len(replica_cost_rows) != 3
+                or any(type(v) is not int or not 0 <= v <= 2**30 for v in replica_cost_rows)):
+            raise ValueError("replica_cost_rows requires three nonnegative integer costs for MoonEPDevicePlanner")
+        self.replica_cost_rows = tuple(replica_cost_rows or (0, 0, 0))
         self.replica_planner = replica_planner
         bf16_device = precision == "bf16" and replica_planner == "moonep"
         if device_route_token_bound is not None and (
@@ -100,9 +131,9 @@ class CollectiveExpertBinding:
                     or not device_route_token_bound or device_route_token_bound * top_k > 2**20
                     or (replica_planner == "host" and (ep_size, num_experts, replica_capacity, top_k) != (8, 16, 2, 6))
                     or ep_size < 2 or (replica_capacity is not None and not 1 <= replica_capacity <= num_experts // ep_size)
-                    or (not bf16_device and not cache_backward_weights) or early_prepare or compact_ids):
+                    or early_prepare or compact_ids):
                 raise ValueError("Bounded MoonEP needs a token bound, factor [1,4], 1..home guest slots and "
-                                 "dual cache for MXFP8. Host requires EP8 E16 B2 K6")
+                                 "host MXFP8 requires EP8 E16 B2 K6")
         elif device_route_receive_factor is not None:
             raise ValueError("device_route_receive_factor requires bounded placement")
         if balance_target is not None and (
@@ -116,8 +147,8 @@ class CollectiveExpertBinding:
         if (early_prepare or placement_policy == "selective") and device_route_token_bound is None:
             raise ValueError("Early preparation and selective placement require device_route_token_bound")
         if defer_replica_gradients is not None and (
-                type(defer_replica_gradients) is not bool or precision != "mxfp8"):
-            raise ValueError("defer_replica_gradients requires MXFP8 and a boolean")
+                type(defer_replica_gradients) is not bool or (precision != "mxfp8" and not bf16_device)):
+            raise ValueError("defer_replica_gradients requires MXFP8 or BF16 MoonEPDevicePlanner and a boolean")
         self.defer_replica_gradients = defer_replica_gradients
         if (compact_ids or placement_policy in ("selective", "traffic")) and (
                 precision != "mxfp8" or (ep_size, num_experts, replica_capacity) != (8, 16, 2)):
@@ -176,10 +207,14 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             if getattr(binding, "defer_replica_gradients", None) is None:
                 binding.defer_replica_gradients = use_megamoe
         self.device_planner = None
+        self.local_slots = None
         self.peer_weights = None
         self.manifest_group = None
         self.manifest_stream = None
         self.peer_initialized = False
+        self.route_worker = None
+        self.return_group = None
+        self.early_read = None
         self.staged_publication = None
         self.pending_rows = {}
         self.peer_slots = {}
@@ -211,6 +246,10 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             raise RuntimeError("An old execution cannot read weights after an optimizer update")
         if key in self.weight_leases:
             return self.weight_leases[key]
+        # Resolve the batch once before restoring any uncached replay/B lease.
+        # Original forward still owns its prefetched home lease at this point.
+        if key in self.peer_slots and key.layer not in self.forward_prefetch:
+            self._resolve_manifest()
         binding, plan = self.executions[key]
         if key in self.pending_rows and binding.layer not in self.forward_prefetch:
             self._prefetch_row(key)
@@ -223,6 +262,10 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if binding.layer in self.forward_prefetch:
             lease = self.forward_prefetch.pop(binding.layer)
             lease.slot.key = key
+        elif (ready_events and self.use_megamoe and key.layer in self.fsdp_layers
+              and getattr(binding, "weight_transport", None) == "peer"
+              and not binding.cache_backward_weights and self.resources.stream is not None):
+            lease = self.resources.quantize_restored_home(binding, ready_events, replay=key in self.checkpointed)
         else:
             lease = self.resources.prepare_expert_weights(binding, plan, key, ready_events=ready_events)
         if key in self.replay_weights:
@@ -256,6 +299,18 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         self.policy.retire_completed_execution(key)
 
     @torch.no_grad()
+    def prefetch_replay_before_return(self):
+        """Give checkpoint recomputation first use of the weight link."""
+        if not self.trace or self.policy.closed or self.policy.poisoned:
+            return
+        target = self.trace[-1]
+        lease = self.weight_leases.get(target)
+        if (target in self.checkpointed and lease is not None and not lease.consumed
+                and target.version == self.version):
+            binding, plan = self.executions[target]
+            self.resources.prefetch_mxfp8_axis(binding, plan, lease, backward=False)
+
+    @torch.no_grad()
     def prefetch_mxfp8_after_return(self):
         """Use the next restored home lease after submitting the current replica return."""
         if not self.trace or self.policy.closed or self.policy.poisoned:
@@ -271,6 +326,9 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             self.resources.prefetch_mxfp8_axis(binding, plan, lease, backward=True)
 
     def _drain_forward_prefetch(self):
+        if self.early_read is not None:
+            self.policy.poisoned = True
+            raise RuntimeError("Unconsumed MoonEP TopK submission at step boundary")
         self.staged_publication = None
         for lease in self.forward_prefetch.values():
             self.resources.acquire_expert_weight_views(lease)
@@ -293,6 +351,12 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             return
         self.policy.validate_parameter_version_end(self)
         self._drain_forward_prefetch()
+        if self.route_worker is not None:
+            self.route_worker.shutdown()
+            self.route_worker = None
+        if self.return_group is not None:
+            dist.destroy_process_group(self.return_group)
+            self.return_group = None
         if self.megamoe is not None:
             self.megamoe.close()
         if self.peer_weights is not None:
@@ -348,7 +412,10 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                             getattr(item, "compact_ids", False), getattr(item, "early_prepare", False),
                             getattr(item, "cache_backward_weights", False), getattr(item, "defer_replica_gradients", False),
                             getattr(item, "device_route_receive_factor", None), getattr(item, "balance_target", None),
-                            getattr(item, "replica_planner", "host"), getattr(item, "weight_transport", "hccl"))
+                            getattr(item, "replica_planner", "host"), getattr(item, "weight_transport", "hccl"),
+                            getattr(item, "overlap_router", False), getattr(item, "replica_cost_rows", (0, 0, 0)),
+                            getattr(item, "async_router", False), getattr(item, "prioritize_replay", False),
+                            getattr(item, "readiness_planner", False), getattr(item, "gradient_overlap_rows", 0))
                            for item in self.executors)
             bounded = any(row[4] == "bounded" for row in layers)
             cached = any(row[8] for row in layers)
@@ -420,15 +487,26 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                 nodes = tuple(self.topology.index(peer) for peer in self.topology)
                 from .routing.replica_links import ReplicaLinks
                 links = ReplicaLinks(nodes, device)
-                for item in self.executors:
-                    item.replica_links = links if links.has_candidates else None
                 self.device_planner = megamoe.bind_replica_planner(executor, device, nodes)
+                if links.has_candidates and getattr(executor, "readiness_planner", False):
+                    self.device_planner.link_candidate = partial(device_slots, links=links)
+                    links = None
+                for item in self.executors:
+                    item.replica_links = links if links is not None and links.has_candidates else None
                 self.home_ids = torch.arange(executor.experts, dtype=torch.int32, device=device).view(
                     executor.ranks, executor.home_count)
+                self.local_slots = torch.arange(executor.home_count, dtype=torch.int64, device=device)
                 self.priority = device_slot_priority(device, executor.ranks, executor.home_count,
                                                      executor.replica_capacity)
+            if getattr(executor, "prioritize_replay", False):
+                # Lookahead availability is rank-local. Keep the G sequence independent
+                # of W even when only part of the group has a restored lease.
+                self.return_group = dist.new_group(members, backend="hccl", use_local_synchronization=True, **order)
             for item in self.executors:
+                item.return_group = self.return_group if self.return_group is not None else self.replica_group
                 item.weight_group = self.replica_group
+                if getattr(item, "overlap_router", False):
+                    item.route_group = self.replica_group
         self.megamoe = megamoe
         self._routing_admitted = True
 
@@ -497,7 +575,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         self.fsdp_layers.add(layer)
 
     def _forward_home(self, binding, key):
-        """Share one local dual-axis quantization between FSDP lookahead and demand."""
+        """Share local quantization between FSDP lookahead and demand."""
         lease = self.forward_prefetch.get(binding.layer)
         if lease is None:
             lease = self.resources.quantize_home(binding, key)
@@ -524,7 +602,11 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                 with torch.npu.stream(stream):
                     state.wait_for_unshard()
                     lease = self._forward_home(binding, key)
-                    if self.peer_weights is not None and self.staged_publication is None:
+                    # The current vote retires readers of the alternate bank.
+                    # An asynchronous worker may not have enqueued that fence
+                    # yet. Leave staging to demand while the vote is pending.
+                    if (self.peer_weights is not None and self.staged_publication is None
+                            and not (getattr(binding, "async_router", False) and self.early_read is not None)):
                         staged = self.peer_weights.stage(lease.quantized_home[0][:4])
                         self.staged_publication = (binding.layer, staged)
             return
@@ -579,6 +661,53 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             raise RuntimeError("FSDP MoonEP requires backward before reusing the same expert module")
         self.forward_inputs[binding.layer] = key, values
 
+    def on_selected(self, executor, ids):
+        """Launch only from an existing FSDP lease, never from checkpoint replay."""
+        if (ids.is_inference() or self.peer_weights is None or self.peer_weights.mixed or self.policy.closed
+                or self.policy.poisoned or executor.layer not in self.forward_prefetch
+                or any(key.layer == executor.layer for key in self.trace)):
+            return
+        if self.early_read is not None:
+            raise RuntimeError("MoonEP requires one gate followed by its expert consumer")
+        lease = self.forward_prefetch[executor.layer]
+        homes = lease.quantized_home[0][:4]
+        stream = self.resources.stream
+        stream.wait_stream(torch.npu.current_stream(ids.device))
+        ids.record_stream(stream)
+        try:
+            # Bank ownership stays on the calling thread. The worker only uses
+            # immutable views and the dedicated EP vote group until demand.
+            with torch.npu.stream(stream):
+                publication = self._publish(executor, homes)
+            args = (executor, ids, homes, publication, stream)
+            version = ids._version
+            if getattr(executor, "async_router", False):
+                if self.route_worker is None:
+                    self.route_worker = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="moonep-route",
+                        initializer=torch.npu.set_device, initargs=(ids.device,))
+                result = self.route_worker.submit(self._issue_route, *args)
+            else:
+                result = self._issue_route(*args)
+            self.early_read = (executor.layer, ids, version, result)
+        except BaseException:
+            self.policy.poisoned = True
+            raise
+
+    @torch.no_grad()
+    def _issue_route(self, executor, ids, homes, publication, stream):
+        with torch.npu.stream(stream):
+            flat = ids.reshape(-1, executor.top_k)
+            slots, row, valid, order = device_k64(executor, flat, self.device_planner)
+            physical = self.peer_weights.read(homes, slots[executor.rank], publication)
+            virtual = device_ids(flat, slots, row, self.home_ids, self.priority, order)
+            return (slots, valid, virtual), physical, stream.record_event()
+
+    def _publish(self, executor, homes):
+        previous, self.staged_publication = self.staged_publication, None
+        staged = previous[1] if previous is not None and previous[0] == executor.layer else None
+        return self.peer_weights.publish(homes, staged=staged, route_fence=True)
+
     def _bind_peer(self, executor, key, ids):
         """Use device IDs for both mapped and sparse HCCL weights. Defer reverse splits."""
         from .peer_weights import PeerWeights
@@ -592,43 +721,59 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             self.empty_replica = replica_plan((), executor.rank, ids.device, executor.ranks, executor.home_count)
             self.peer_initialized = True
         stream = self.resources.stream
-        published = None
-        if self.peer_weights is not None:
-            # Lookahead can skip a layer. Only demand commits a bank, in EP order.
-            previous, self.staged_publication = self.staged_publication, None
-            staged = previous[1] if previous is not None and previous[0] == executor.layer else None
+        early, self.early_read = self.early_read, None
+        if early is not None:
+            layer, original, version, result = early
+            try:
+                route, physical, ready = result.result() if isinstance(result, Future) else result
+            except BaseException:
+                self.policy.poisoned = True
+                raise
+            if (layer != executor.layer or original._version != version
+                    or ids.data_ptr() != original.data_ptr() or ids.stride() != original.reshape_as(ids).stride()):
+                raise RuntimeError("MoonEP gate changed TopK before expert consumption")
+            consumer = torch.npu.current_stream(ids.device)
+            consumer.wait_event(ready)
+            for tensor in route:
+                tensor.record_stream(consumer)
+            slots, valid, virtual = route
+        else:
+            published = None
+            if self.peer_weights is not None:
+                # Lookahead can skip a layer. Only demand commits a bank, in EP order.
+                with torch.npu.stream(stream):
+                    publication = self._publish(executor, homes[:4])
+                    published = stream.record_event()
+            slots, row, valid, order = device_k64(executor, ids, self.device_planner, published)
+            needs_splits = self.peer_weights is None or self.peer_weights.mixed
+            pending = HostControl(slots.masked_fill(~valid, -2)) if needs_splits else None
+            routed = torch.npu.Event(enable_timing=True)
+            routed.record(torch.npu.current_stream(ids.device))
+            stream.wait_event(routed)
+            slots.record_stream(stream)
+            if pending is not None:
+                virtual = device_ids(ids, slots, row, self.home_ids, self.priority, order)
+                replica = manifest_plan(pending.tolist(), executor.rank, executor.home_count)
             with torch.npu.stream(stream):
-                publication = self.peer_weights.publish(homes[:4], staged=staged, route_fence=True)
-                published = stream.record_event()
-        slots, row, valid, order = device_k64(executor, ids, self.device_planner, published)
-        self.peer_slots[key] = slots.masked_fill(~valid, -2)
-        needs_splits = self.peer_weights is None or self.peer_weights.mixed
-        pending = HostControl(self.peer_slots[key]) if needs_splits else None
-        routed = torch.npu.Event(enable_timing=True)
-        routed.record(torch.npu.current_stream(ids.device))
-        stream.wait_event(routed)
-        slots.record_stream(stream)
-        if pending is not None:
-            virtual = device_ids(ids, slots, row, self.home_ids, self.priority, order)
-            replica = manifest_plan(pending.tolist(), executor.rank, executor.home_count)
-        with torch.npu.stream(stream):
-            if pending is None:
-                physical = self.peer_weights.read(homes[:4], slots[executor.rank], publication)
-            elif self.peer_weights is not None:
-                physical = self.peer_weights.read_mixed(executor, homes[:4], replica, publication)
-            else:
-                physical = self.resources.exchange_mxfp8_axis(
-                    executor, replica, homes[:4], executor.home_count + executor.replica_capacity)
+                if pending is None:
+                    physical = self.peer_weights.read(homes[:4], slots[executor.rank], publication)
+                elif self.peer_weights is not None:
+                    physical = self.peer_weights.read_mixed(executor, homes[:4], replica, publication)
+                else:
+                    physical = self.resources.exchange_mxfp8_axis(
+                        executor, replica, homes[:4], executor.home_count + executor.replica_capacity)
 
-            ready = torch.npu.Event(enable_timing=True)
-            ready.record(stream)
+                ready = torch.npu.Event(enable_timing=True)
+                ready.record(stream)
+        self.peer_slots[key] = slots.masked_fill(~valid, -2)
         lease.mx_axes = {"col": (physical, ready, quantizer, dtypes)}
         lease.quantized_home = None
         lease.slot.home_layout_read_done = ready
-        self.pending_rows[key] = (homes[4:], quantizer, dtypes)
+        if executor.cache_backward_weights:
+            self.pending_rows[key] = (homes[4:], quantizer, dtypes)
         if len(self.peer_slots) == len(self.executors):
             self._submit_manifest()
-        if pending is None:
+        if early is None and pending is None:
             virtual = device_ids(ids, slots, row, self.home_ids, self.priority, order)
         # Invalid votes are rejected by the fused route and batch manifest.
         virtual.masked_fill_(~valid, -1)
@@ -706,15 +851,18 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if executor.replica_planner == "moonep":
             if self.device_planner is None:
                 raise RuntimeError("MoonEPDevicePlanner was not bound during routing admission")
-            guests, physical, counts = current_k64(executor, ids, self.device_planner, self.home_ids, self.priority)
+            guests, physical, counts, device_counts = current_k64(
+                executor, ids, self.device_planner, self.home_ids, self.priority,
+            )
         else:
             counts, order = current_counts(executor, ids)
             allocation, guests = allocate(counts, executor.device_route_receive_factor, executor.balance_target)
-        replica = replica_plan(guests, executor.rank, ids.device, executor.ranks, executor.home_count)
+        replica = replica_plan(guests, executor.rank, ids.device, executor.ranks, executor.home_count,
+                               local_slots=self.local_slots)
         if executor.precision == "bf16":
             # BF16 Push needs explicit physical counts. Use the same compact
             # columns as HCCL so empty guest slots cannot shift the weight rows.
-            return self.megamoe.bind_physical_ids(replica, physical, counts, executor.rank)
+            return self.megamoe.bind_physical_ids(replica, physical, counts, executor.rank, device_counts)
         # Submit W as soon as the validated guest list is available.
         lease = self.forward_prefetch.get(executor.layer)
         if lease is not None:

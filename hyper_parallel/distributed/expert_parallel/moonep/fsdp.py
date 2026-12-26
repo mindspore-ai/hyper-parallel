@@ -37,6 +37,7 @@ class _GradientDelivery:
     plan: ExecutionPlan
     ready: Any
     home_dtype: torch.dtype | None = None
+    transpose_wire: bool = False
 
 
 @dataclass(frozen=True)

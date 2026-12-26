@@ -336,6 +336,9 @@ class GateModule(nn.Module):
         """Apply training to the final expert IDs and their learned weights."""
         if self.fix_router:
             indices = balanced_expert_indices(indices, self.num_experts, self.router_ep_size)
+        on_selected = getattr(self, "_moonep_on_selected", None)
+        if on_selected is not None:
+            on_selected(indices)
         if scores is None:
             scores = routing_scores(logits, self.scoring_func) if self.training and self.aux_loss_coeff else logits
         weights = self._apply_router_training(

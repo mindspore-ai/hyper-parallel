@@ -223,7 +223,13 @@ class MegaMoeExecution:
         """Load the optional device planner only for MegaMoE K64 placement."""
         from hyper_multicore.experimental import MoonEPDevicePlanner
 
-        planner = MoonEPDevicePlanner(replica_slots_per_rank=executor.replica_capacity)
+        if getattr(executor, "readiness_planner", False):
+            from hyper_multicore.experimental import MoonEPReadinessPlanner
+
+            planner = MoonEPReadinessPlanner(executor.replica_capacity, executor.replica_cost_rows,
+                                             executor.gradient_overlap_rows)
+        else:
+            planner = MoonEPDevicePlanner(replica_slots_per_rank=executor.replica_capacity)
         return planner.bind_device(
             ep_size=executor.ranks, num_experts=executor.experts, top_k=executor.top_k,
             hidden_size=executor.owner.config.hidden_size, token_bound=executor.device_route_token_bound,
@@ -276,15 +282,27 @@ class MegaMoeExecution:
         )
 
     @staticmethod
-    def bind_physical_ids(placement: ReplicaPlan, ids, counts=None, rank=None):
+    def bind_physical_ids(placement: ReplicaPlan, ids, counts=None, rank=None, device_counts=None):
         """BF16 consumes explicit source quotas. MXFP8 fuses metadata into Push."""
         if counts is not None:
+            if device_counts is None or device_counts.shape != counts.shape or device_counts.device != ids.device:
+                raise ValueError("BF16 MoonEP requires matching host and device physical counts")
             ranks = len(placement.weight_send)
             by_peer = counts.reshape(ranks, ranks, -1).sum(2)
-            table = torch.from_numpy(counts.astype(np.int32, copy=False))
+            # Reuse the HCCL admission readback. Each row describes one source,
+            # except the last two fields which describe the destination.
+            total = by_peer.sum(1)
+            loads = counts.sum(0).reshape(ranks, -1)
+            rows = np.zeros((ranks, 8), dtype=np.int64)
+            rows[:, 1] = total // ids.shape[1]
+            rows[:, 3] = total
+            rows[:, 4] = counts.min(1)
+            rows[:, 5] = counts.max(1)
+            rows[:, 6] = loads.sum(1)
+            rows[:, 7] = loads.min(1)
             return MegaMoeExecutionPlan(
                 **vars(placement), token_send=by_peer[rank].tolist(), token_recv=by_peer[:, rank].tolist(),
-                prepared=PreparedExpertInvocation(ids, table, None),
+                prepared=PreparedExpertInvocation(ids, device_counts, None, host_summary_rows=rows.tolist()),
             )
         return MegaMoeExecutionPlan(
             **vars(placement), token_send=[], token_recv=[], prepared=PreparedExpertInvocation(ids, None, None),
@@ -417,6 +435,16 @@ class _ManagedWeights:
         width = runtime.megamoe.guest_capacity + self.home_experts
         return lease.slot.gate_up[:width], lease.slot.down[:width]
 
+    def take_zeroed_grads(self):
+        """Transfer the current lease's FP32 buffers after acquire joined W."""
+        lease = self._runtime().require_weight_lease(self.key)
+        gradients, lease.zeroed_grads = lease.zeroed_grads, None
+        if gradients is not None:
+            stream = torch.npu.current_stream(self.device)
+            for tensor in gradients:
+                tensor.record_stream(stream)
+        return gradients
+
     def release(self):
         """Retire the read at the existing F/R/B lease boundary."""
         # Saved-tensor unpack can enter replay after begin_backward has fired.
@@ -459,7 +487,9 @@ class _ManagedWeights:
                 target.add_(contribution.mT if transposed else contribution)
             home = None
         elif (getattr(executor, "defer_replica_gradients", False) and plan.any_migration
-              and getattr(executor, "weight_transport", None) == "peer"):
+              and (getattr(executor, "weight_transport", None) == "peer"
+                   or (getattr(executor, "precision", None) == "bf16"
+                       and getattr(executor, "replica_planner", None) == "moonep"))):
             # Let MoonEP launch the reverse exchange before converting local rows.
             owner.publish_expert_gradients(home, guest, plan, home_dtype=dtype)
             return None, None

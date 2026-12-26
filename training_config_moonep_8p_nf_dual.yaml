@@ -100,7 +100,7 @@ plan_overrides:
         execution_options:
           precision: mxfp8
           placement_policy: balanced
-          cache_backward_weights: true
+          cache_backward_weights: false
           defer_replica_gradients: true
   - match: model.layers.*.mlp.gate
     replace:

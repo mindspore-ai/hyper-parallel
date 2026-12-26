@@ -14,6 +14,51 @@ from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExec
 
 
 class TestReplicaPrefetch(unittest.TestCase):
+    def test_weight_stream_is_independent_of_early_ep_group(self):
+        """An early FSDP home prefetch may precede creation of the replica group."""
+        for planner, precision, dedicated in (("moonep", "mxfp8", True),
+                                               ("host", "mxfp8", False), ("moonep", "bf16", False)):
+            with self.subTest(planner=planner, precision=precision):
+                binding = SimpleNamespace(home_count=3, replica_capacity=1, weight_group=object(),
+                                          replica_planner=planner, precision=precision)
+                resources = ep.CollectiveExpertParameterResources([binding])
+                data = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(3, 8, 16), dtype=torch.bfloat16)
+                resources.allocate_weight_table_slot = Mock(return_value=SimpleNamespace(gate_up=data, down=data))
+                with patch.object(ep, "communication_stream") as borrowed, patch.object(torch.npu, "Stream") as new:
+                    resources.ensure_weight_table_slots(data, data)
+                    binding.weight_group = object()
+                    resources.ensure_weight_table_slots(data, data)
+                    self.assertIs(resources.stream, (new if dedicated else borrowed).return_value)
+                    self.assertEqual(new.call_count, int(dedicated))
+                    self.assertEqual(borrowed.call_count, int(not dedicated))
+
+    def test_restored_axes_use_one_layout_conversion_and_one_backward_buffer_pair(self):
+        resources = object.__new__(ep.CollectiveExpertParameterResources)
+        resources.stream = Mock()
+        weights = (Mock(dtype=torch.bfloat16), Mock(dtype=torch.bfloat16))
+        executor = SimpleNamespace(read_weights=lambda: weights, home_count=3, replica_capacity=2, experts=4)
+        for replay in (True, False):
+            with self.subTest(replay=replay), patch.object(torch.npu, "stream", return_value=nullcontext()):
+                fields = tuple(torch.ones(4, n) for n in (5, 1, 7, 1))
+                payload = tuple(t + 1 for t in fields) + fields if replay else fields
+                resources._submit_mxfp8_axis = Mock(return_value=(payload, None, None, (torch.bfloat16,) * 2))
+                resources.exchange_mxfp8_axis = Mock(side_effect=lambda _, plan, homes, slots: homes)
+                lease = resources.quantize_restored_home(executor, ("ready",), replay=replay)
+                resources.stream.wait_event.assert_called_with("ready")
+                self.assertEqual(resources._submit_mxfp8_axis.call_args.args[3], "dual" if replay else "row")
+                if replay:
+                    resources.prefetch_mxfp8_axis(executor, None, lease, backward=False)
+                    self.assertIsNone(lease.zeroed_grads)
+                    self.assertIs(lease.mx_axes["col"][0][0], payload[0])
+                for _ in range(2):
+                    resources.prefetch_mxfp8_axis(executor, None, lease, backward=True)
+                self.assertIs(lease.mx_axes["row"][0][0], fields[0])
+                self.assertEqual(resources.exchange_mxfp8_axis.call_count, 1 + int(replay))
+                self.assertEqual(resources.exchange_mxfp8_axis.call_args.args[3], 4)
+                self.assertFalse(lease.restored_axes)
+                for grad, field in zip(lease.zeroed_grads, fields[::2]):
+                    torch.testing.assert_close(grad, torch.zeros_like(field, dtype=torch.float32))
+
     def test_lease_owns_two_axes_until_consumption(self):
         resources = object.__new__(ep.CollectiveExpertParameterResources)
         resources.stream = None
@@ -363,6 +408,59 @@ class TestManagedCapacity(unittest.TestCase):
 
 
 class TestPeerBackward(unittest.TestCase):
+    def test_backward_buffers_transfer_only_once_to_consumer_stream(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import _ManagedWeights
+
+        service = Mock()
+        pair = (Mock(), Mock())
+        lease = SimpleNamespace(zeroed_grads=pair)
+        service.require_weight_lease.return_value = lease
+        key = ExecutionKey(3, 1, 0)
+        owner = _ManagedWeights(service, key, 3)
+        owner.device = "npu:0"
+        with patch.object(torch.npu, "current_stream", return_value="consumer"):
+            self.assertIs(owner.take_zeroed_grads(), pair)
+            self.assertIsNone(owner.take_zeroed_grads())
+        for tensor in pair:
+            tensor.record_stream.assert_called_once_with("consumer")
+
+    def test_no_cache_restores_manifest_before_rebuilding_weights(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
+        from hyper_parallel.distributed.expert_parallel.moonep.routing.bounded import replica_plan
+
+        service = object.__new__(MoonEPExecutionService)
+        service.version = 2
+        key = ExecutionKey(0, 1, 2)
+        binding = SimpleNamespace(rank=0, layer=0, home_count=2, owner=None, cache_backward_weights=False)
+        ids = torch.zeros(1, 1, dtype=torch.int32)
+        plan = MegaMoeExecution.bind_physical_ids(replica_plan((), 0, ids.device, 2, 2), ids)
+        service.executions = {key: (binding, plan)}
+        service.peer_slots = {key: torch.tensor([[3], [1]], dtype=torch.int32)}
+        service.manifest_group = None
+        service.weight_leases, service.forward_prefetch = {}, {}
+        service.pending_rows, service.backward_weights, service.replay_weights = {}, {}, {}
+        service.resources = Mock()
+        service._submit_manifest()
+        control = service.manifest
+        with patch.object(control, "wait", wraps=control.wait) as join:
+            for _ in range(2):
+                service.prepare_expert_weights(key)
+                restored = service.resources.prepare_expert_weights.call_args.args[1]
+                self.assertEqual(restored.send_slots, (1,))
+                self.assertEqual(restored.weight_recv, [0, 1])
+                service.release_expert_weight_lease(key)
+            join.assert_called_once()
+        self.assertEqual(service.resources.prepare_expert_weights.call_count, 2)
+        self.assertFalse(service.pending_rows or service.backward_weights or service.replay_weights)
+
+    def test_forward_without_cache_quantizes_only_column(self):
+        resources = object.__new__(ep.CollectiveExpertParameterResources)
+        resources.layout = ep.MEGA_LAYOUT
+        resources.prepare_expert_weights = Mock(return_value=Mock())
+        resources._submit_mxfp8_axis = Mock(return_value=((), None, None, ()))
+        resources.quantize_home(SimpleNamespace(cache_backward_weights=False), ExecutionKey(0, 1, 1))
+        self.assertEqual(resources._submit_mxfp8_axis.call_args.args[3], "col")
+
     def test_current_and_one_successor_share_a_single_manifest(self):
         from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
         from hyper_parallel.distributed.expert_parallel.moonep.routing.bounded import replica_plan
@@ -519,3 +617,106 @@ class TestPeerBackward(unittest.TestCase):
         self.assertEqual(plan.direct_gradient_receive_rows, ((0, 2), (), (0, 1), (1,), (), (2,)))
         with self.assertRaisesRegex(RuntimeError, "manifest"):
             manifest_plan(local, 0, 3, plane, [partner[0], [1, 0], partner[2]])
+
+
+class TestRouterOverlap(unittest.TestCase):
+    def test_final_indices_precede_auxiliary_work(self):
+        from hyper_parallel.components.modules.moe.router import GateModule
+        order = []
+        gate = SimpleNamespace(fix_router=False, training=False,
+                               _moonep_on_selected=lambda x: order.append(("route", x)),
+                               _apply_router_training=lambda *a, **kw: order.append(("aux", a[3])))
+        ids = torch.tensor([[1, 0]])
+        _, actual = GateModule._finish_routing(gate, None, None, None, ids, None, None, None, None)
+        self.assertEqual([k for k, _ in order], ["route", "aux"])
+        self.assertIs(actual, order[0][1])
+        self.assertIs(actual, order[1][1])
+
+    def test_replay_mixed_and_missing_home_do_not_publish(self):
+        service = object.__new__(MoonEPExecutionService)
+        service.peer_weights = Mock(mixed=False)
+        service.policy = SimpleNamespace(closed=False, poisoned=False)
+        service.forward_prefetch = {}
+        service.trace = []
+        binding = SimpleNamespace(layer=3)
+        ids = torch.tensor([[1, 0]])
+        service.on_selected(binding, ids)
+        service.forward_prefetch[3] = object()
+        service.trace.append(binding)
+        service.on_selected(binding, ids)
+        service.trace.clear()
+        service.peer_weights.mixed = True
+        service.on_selected(binding, ids)
+        service.peer_weights.publish.assert_not_called()
+
+    def test_prefetched_read_is_consumed_once(self):
+        from hyper_parallel.distributed.expert_parallel.moonep import runtime
+
+        service = object.__new__(MoonEPExecutionService)
+        service.peer_weights = Mock(mixed=False)
+        service.peer_initialized = True
+        service.policy = SimpleNamespace(closed=False, poisoned=False)
+        lease = SimpleNamespace(quantized_home=((1, 2, 3, 4), None, None, None), slot=SimpleNamespace())
+        service.forward_prefetch = {0: lease}
+        service.empty_replica = object()
+        service.megamoe = Mock()
+        service.peer_slots = {}
+        service.early_read = service.staged_publication = None
+        service.trace = []
+        service.executors = [0, 1]
+        service.resources = Mock()
+        service.device_planner = object()
+        service.home_ids = service.priority = None
+        binding = SimpleNamespace(layer=0, rank=0, top_k=2, cache_backward_weights=False)
+        ids = torch.tensor([[1, 0]])
+        slots = torch.tensor([[-1], [-1]])
+        route = (slots, None, torch.tensor(True), None)
+        consumer = Mock()
+        with patch.object(torch.npu, "current_stream", return_value=consumer), patch.object(
+                torch.npu, "stream", return_value=nullcontext()), patch.object(
+                torch.Tensor, "record_stream"), patch.object(runtime, "device_k64", return_value=route) as vote, patch.object(
+                runtime, "device_ids", return_value=ids.clone()) as render:
+            service.on_selected(binding, ids)
+            consumer.wait_event.assert_not_called()
+            service.peer_weights.read.assert_called_once()
+            service._bind_peer(binding, 0, ids.view(-1, 2))
+            self.assertIsNone(service.early_read)
+            consumer.wait_event.assert_called_once_with(lease.slot.home_layout_read_done)
+            service.peer_weights.publish.assert_called_once()
+            service.peer_weights.read.assert_called_once()
+            vote.assert_called_once()
+            render.assert_called_once()
+            self.assertTrue(torch.equal(service.peer_slots[0], slots))
+
+
+class TestReadinessScheduling(unittest.TestCase):
+    def test_worker_error_poisoned_before_consumer(self):
+        from concurrent.futures import Future
+
+        service = object.__new__(MoonEPExecutionService)
+        service.policy = SimpleNamespace(poisoned=False)
+        service.peer_initialized = True
+        service.resources = Mock()
+        service.forward_prefetch = {0: SimpleNamespace(quantized_home=((), None, None, None))}
+        failed = Future()
+        failed.set_exception(RuntimeError("failed route"))
+        ids = torch.tensor([[0]])
+        service.early_read = (0, ids, ids._version, failed)
+        with self.assertRaisesRegex(RuntimeError, "failed route"):
+            service._bind_peer(SimpleNamespace(layer=0), 0, ids)
+        self.assertTrue(service.policy.poisoned)
+        self.assertIsNone(service.early_read)
+
+    def test_replay_priority_needs_checkpoint_and_live_lease(self):
+        key = ExecutionKey(1, 2, 3)
+        lease = SimpleNamespace(consumed=False)
+        service = SimpleNamespace(trace=[key], policy=SimpleNamespace(closed=False, poisoned=False),
+                                  executions={key: (object(), object())}, checkpointed=set(),
+                                  weight_leases={key: lease}, version=3, resources=Mock())
+        issue = MoonEPExecutionService.prefetch_replay_before_return
+        issue(service)
+        service.checkpointed.add(key)
+        issue(service)
+        lease.consumed = True
+        issue(service)
+        service.resources.prefetch_mxfp8_axis.assert_called_once_with(*service.executions[key], lease, backward=False)
