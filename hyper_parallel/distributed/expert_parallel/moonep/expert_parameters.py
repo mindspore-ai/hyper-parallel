@@ -281,6 +281,7 @@ class CollectiveExpertParameterResources:
         self.slots = []
         self.weight_workspace = {}
         self.weight_workspace_demand = {}
+        self._routing_home = None
         self.weight_workspace_busy = False
         self.planning_graphs = {}
         self.stream = None
@@ -354,22 +355,57 @@ class CollectiveExpertParameterResources:
         return home_gate_up, home_down, ready
 
     @torch.no_grad()
+    def stage_home_for_routing(self, executor: Any, key: ExecutionKey) -> None:
+        """Copy restored BF16 rows on the weight stream while computing the original route.
+
+        Only reuse an idle table. First demand, CPU and table pressure keep the
+        ordinary preparation path. The copy cannot initiate replica traffic.
+        """
+        if self.stream is None or self.weight_workspace_busy:
+            return
+        if self._routing_home is not None:
+            raise RuntimeError("A previous MoonEP routing copy has not been consumed")
+        slot = next((item for item in self.slots if item.key is None), None)
+        if slot is None:
+            return
+        gate_up, down = executor.read_weights()
+        self.ensure_weight_table_slots(gate_up, down)
+        slot.key = key
+        self.stream.wait_stream(torch.npu.current_stream(gate_up.device))
+        with torch.npu.stream(self.stream):
+            gate_up.record_stream(self.stream)
+            down.record_stream(self.stream)
+            # _stage_home_weights also joins the previous compute and EP readers.
+            staged = self._stage_home_weights(slot, gate_up, down, ())
+        self._routing_home = key, slot, staged
+
+    @torch.no_grad()
     def prepare_expert_weights(
         self, executor: Any, plan: ExecutionPlan, key: ExecutionKey, *, ready_events: tuple = ()
     ) -> _WeightLease:
         """Exchange replicas from the MoonEP-owned table, then publish the lease."""
         if self.weight_workspace_busy:
             raise RuntimeError("权重工作区仍在提交或上次物化失败，不能覆盖可能在途的EP输入")
-        gate_up, down = executor.read_weights()
-        self.ensure_weight_table_slots(gate_up, down)
-        slot = next((item for item in self.slots if item.key is None), None)
-        if slot is None:
-            slot = self.allocate_weight_table_slot(self.slots[0].gate_up, self.slots[0].down)
-            self.slots.append(slot)
-        slot.key = key
         self.weight_workspace_busy = True
-        source_gate_up, source_down, home_ready = self._stage_home_weights(slot, gate_up, down, ready_events)
-        del gate_up, down
+        if self._routing_home is not None:
+            staged_key, slot, staged = self._routing_home
+            if staged_key != key or slot.key != key:
+                raise RuntimeError("MoonEP routing copy belongs to a different execution")
+            self._routing_home = None
+            source_gate_up, source_down, home_ready = staged
+            for event in ready_events:
+                if event is not None:
+                    self.stream.wait_event(event)
+        else:
+            gate_up, down = executor.read_weights()
+            self.ensure_weight_table_slots(gate_up, down)
+            slot = next((item for item in self.slots if item.key is None), None)
+            if slot is None:
+                slot = self.allocate_weight_table_slot(self.slots[0].gate_up, self.slots[0].down)
+                self.slots.append(slot)
+            slot.key = key
+            source_gate_up, source_down, home_ready = self._stage_home_weights(slot, gate_up, down, ready_events)
+            del gate_up, down
         self.weight_workspace_busy = self.stream is not None
         with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
             if self.stream is not None:

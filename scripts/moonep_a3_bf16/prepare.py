@@ -28,6 +28,11 @@ from hyper_parallel.trainer.config.parallelism import normalize_distributed_setu
 
 src, dst = map(Path, sys.argv[1:])
 d = yaml.safe_load(src.read_text())
+if os.getenv("A3_CSA") == "bank":
+    for rule in d["plan_overrides"]:
+        if rule["match"] == "model.layers.*.self_attn":
+            rule["replace"]["implementation"]["use_fused_ops"] = False
+            print("A3_CSA=bank, explicit BF16 sparse attention with FP32 softmax")
 cfg = d["model"]["config"]
 assets = Path(os.getenv("ASSETS", cfg["config_path"])).resolve()
 engram = Path(os.getenv("ENGRAM", cfg["engram_assets_path"])).resolve()
@@ -59,6 +64,13 @@ if isolated not in ("0", "1"):
     raise ValueError("A3_ISOLATED must be 0 or 1")
 if isolated == "1":
     d["dataloader"]["_target_"] = "scripts.moonep_superflickr.IsolatedSuperFlickrLoader"
+overlap_home = os.getenv("A3_HOME_COPY", "0")
+if overlap_home not in ("0", "1"):
+    raise ValueError("A3_HOME_COPY must be 0 or 1")
+if overlap_home == "1":
+    if os.environ["A3_CASE"] not in ("nf", "moon"):
+        raise ValueError("A3_HOME_COPY is an option for managed MoonEP")
+    d["plan_overrides"][0]["replace"]["implementation"]["execution_options"]["overlap_home_copy"] = True
 if os.environ["A3_CASE"] == "moon":
     from hyper_parallel.distributed.expert_parallel.moonep.runtime import CollectiveExpertBinding
 
@@ -73,6 +85,11 @@ if os.environ["A3_CASE"] == "moon":
     ) != ("moonep", "hccl", "bounded", "bf16"):
         raise ValueError("moon requires BF16 MoonEPDevicePlanner with HCCL")
     opts["device_route_token_bound"] = seq // d["accelerator"]["cp_size"]
+    gather_ids = os.getenv("A3_GATHER_IDS", "0")
+    if gather_ids not in ("0", "1"):
+        raise ValueError("A3_GATHER_IDS must be 0 or 1")
+    if gather_ids == "1":
+        opts["gather_physical_ids"] = True
     # Keep NF independent of the optional MegaMoE package.
     from hyper_multicore.experimental import MoonEPDevicePlanner, MoonEPReadinessPlanner
 

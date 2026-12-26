@@ -73,6 +73,8 @@ class CollectiveExpertBinding:
         readiness_planner: bool = False,
         gradient_overlap_rows: int = 0,
         replica_cost_rows: tuple[int, int, int] | None = None,
+        overlap_home_copy: bool = False,
+        gather_physical_ids: bool = False,
     ) -> None:
         """绑定布局读取器；例如 EP=4 时按规划同步分发并回传 token。"""
         if ep_size < 1 or num_experts < 1 or num_experts % ep_size or not 0 < top_k <= num_experts:
@@ -150,6 +152,12 @@ class CollectiveExpertBinding:
                 type(defer_replica_gradients) is not bool or (precision != "mxfp8" and not bf16_device)):
             raise ValueError("defer_replica_gradients requires MXFP8 or BF16 MoonEPDevicePlanner and a boolean")
         self.defer_replica_gradients = defer_replica_gradients
+        if type(overlap_home_copy) is not bool or (overlap_home_copy and precision != "bf16"):
+            raise ValueError("overlap_home_copy requires a boolean and BF16 weights")
+        self.overlap_home_copy = overlap_home_copy
+        if type(gather_physical_ids) is not bool or (gather_physical_ids and not bf16_device):
+            raise ValueError("gather_physical_ids requires a boolean and BF16 MoonEP device placement")
+        self.gather_physical_ids = gather_physical_ids
         if (compact_ids or placement_policy in ("selective", "traffic")) and (
                 precision != "mxfp8" or (ep_size, num_experts, replica_capacity) != (8, 16, 2)):
             raise ValueError("Compact IDs and traffic policies require indexed MXFP8 EP8 with 16 experts and B=2")
@@ -415,7 +423,8 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                             getattr(item, "replica_planner", "host"), getattr(item, "weight_transport", "hccl"),
                             getattr(item, "overlap_router", False), getattr(item, "replica_cost_rows", (0, 0, 0)),
                             getattr(item, "async_router", False), getattr(item, "prioritize_replay", False),
-                            getattr(item, "readiness_planner", False), getattr(item, "gradient_overlap_rows", 0))
+                            getattr(item, "readiness_planner", False), getattr(item, "gradient_overlap_rows", 0),
+                            getattr(item, "overlap_home_copy", False), getattr(item, "gather_physical_ids", False))
                            for item in self.executors)
             bounded = any(row[4] == "bounded" for row in layers)
             cached = any(row[8] for row in layers)
@@ -634,6 +643,9 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             # Replay already owns a route and follows backward lease scheduling.
             submit_forward = ((self.use_megamoe or getattr(binding, "cache_backward_weights", False))
                               and binding.precision == "mxfp8" and key not in self.executions)
+            if (not backward and key not in self.executions and getattr(binding, "overlap_home_copy", False)):
+                # FSDP has restored this version. Only stage local rows, never guess the route.
+                self.resources.stage_home_for_routing(binding, key)
             self.prepare_forward_execution(binding, key, *values)
         elif backward and self.trace and self.trace[-1].layer == binding.layer:
             key = self.trace[-1]

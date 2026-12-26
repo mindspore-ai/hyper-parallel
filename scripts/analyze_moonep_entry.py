@@ -41,13 +41,13 @@ def read_calls(path):
             SELECT CAST(t.startNs AS INTEGER), CAST(t.endNs AS INTEGER), s.value
             FROM COMPUTE_TASK_INFO c JOIN TASK t USING(globalTaskId)
             JOIN STRING_IDS s ON s.id = c.name
-            WHERE s.value LIKE 'HyperMegaMoe%' ORDER BY 1
+            WHERE s.value LIKE 'HyperMegaMoe%' OR s.value LIKE 'aclnnHyperMegaMoe%' ORDER BY 1
         """).fetchall()
     if not host or len(host) != len(tasks):
         raise ValueError(f"Incomplete MegaMoE trace in {path}: {len(host)} launches, {len(tasks)} tasks")
     calls = []
     for (submit, api), (start, end, kernel) in zip(host, tasks):
-        if kernel.split("_", 1)[0] != api.removeprefix("aclnn") or start < submit or end < start:
+        if kernel.removeprefix("aclnn").split("_", 1)[0] != api.removeprefix("aclnn") or start < submit or end < start:
             raise ValueError(f"Cannot match {api} to {kernel} in {path}")
         calls.append((api, submit, start, end))
     return ranks[0][0], calls

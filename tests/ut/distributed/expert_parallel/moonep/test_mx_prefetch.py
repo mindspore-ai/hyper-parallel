@@ -262,6 +262,55 @@ class TestForwardRouteExchange(unittest.TestCase):
         self.service.prepare_fsdp_home(self.binding, backward=False)
         self.assertEqual(self.order, ["route", "home", "exchange"])
 
+    def test_bf16_prepares_only_local_rows_before_original_route(self):
+        """The FSDP callback must not guess a route or start a second copy on replay."""
+        self.binding.precision = "bf16"
+        self.binding.overlap_home_copy = True
+        early = Mock(side_effect=lambda *_: self.order.append("copy"))
+        self.service.resources.stage_home_for_routing = early
+        self.service.prepare_fsdp_home(self.binding, backward=False)
+        self.assertEqual(self.order, ["copy", "route", "home"])
+        self.service.weight_leases.clear()
+        self.service.prepare_fsdp_home(self.binding, backward=True)
+        early.assert_called_once_with(self.binding, self.key)
+        self.submit.assert_not_called()
+
+    def test_local_copy_reuses_idle_slot_and_joins_existing_fences(self):
+        """The prepared rows remain reserved until the matching plan is consumed."""
+        resources = self.service.resources
+        stream = resources.stream = Mock()
+        self.binding.precision = "bf16"
+        w1, w2 = Mock(), Mock()
+        self.binding.read_weights = Mock(return_value=(w1, w2))
+        slot = ep._WeightTableSlot(Mock(), Mock(), key=object())
+        resources.slots = [slot]
+        resources.ensure_weight_table_slots = Mock()
+        resources.stage_home_for_routing(self.binding, self.key)
+        self.binding.read_weights.assert_not_called()
+        slot.key = None
+        local = (Mock(), Mock(), Mock())
+        resources._stage_home_weights = Mock(return_value=local)
+        resources.exchange_replica_weights = Mock(return_value=(None, None, []))
+        plan = SimpleNamespace(active_experts=2)
+        fence = object()
+        with patch.object(torch.npu, "stream", return_value=nullcontext()), \
+                patch.object(torch.npu, "current_stream") as current, patch.object(torch.npu, "Event"):
+            resources.stage_home_for_routing(self.binding, self.key)
+            stream.wait_stream.assert_called_once_with(current.return_value)
+            resources.exchange_replica_weights.assert_not_called()
+            self.assertEqual(slot.key, self.key)
+            with self.assertRaisesRegex(RuntimeError, "not been consumed"):
+                resources.stage_home_for_routing(self.binding, self.key)
+            slot.gate_up = slot.down = torch.empty((2, 1))
+            lease = resources.prepare_expert_weights(self.binding, plan, self.key, ready_events=(fence,))
+        resources._stage_home_weights.assert_called_once_with(slot, w1, w2, ())
+        resources.exchange_replica_weights.assert_called_once_with(self.binding, plan, *local[:2])
+        stream.wait_event.assert_any_call(fence)
+        self.assertIs(lease.slot, slot)
+        self.assertIsNone(resources._routing_home)
+        w1.record_stream.assert_called_once_with(stream)
+        w2.record_stream.assert_called_once_with(stream)
+
     def test_admission_failure_cannot_submit(self):
         self.service.prepare_forward_execution.side_effect = RuntimeError("invalid route")
         with self.assertRaisesRegex(RuntimeError, "invalid route"):

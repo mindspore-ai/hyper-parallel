@@ -15,6 +15,8 @@
 """A3 experiment only. Keep framework sources unmodified."""
 import os
 import json
+from typing import Any
+from scripts.moonep_a3_bf16 import bank_attention
 from scripts.benchmark_moonep_vlm import (
     BenchmarkTrainer,
     parse_training_args,
@@ -26,6 +28,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_ex
 case = os.environ["A3_CASE"]
 stats = dict(configured=0)
 placement_stats = []
+hot_rows = []
 
 
 def configure(self, group):
@@ -55,6 +58,7 @@ def configure(self, group):
 class A3Trainer(BenchmarkTrainer):
     def on_train_begin(self):
         super().on_train_begin()
+        self.fetch_by_micro = []
         if len(self.experts) != 8 or self.base.num_micro_batches != 2:
             raise RuntimeError("Expected eight MoE layers and two microbatches")
         for m in self.experts:
@@ -80,14 +84,30 @@ class A3Trainer(BenchmarkTrainer):
                 weight_transport="hccl",
                 variant=os.getenv("A3_PLAN", "device"),
                 receive_factor=opts["device_route_receive_factor"],
+                gather_physical_ids=opts.get("gather_physical_ids", False),
                 defer_replica_gradients=opts["defer_replica_gradients"],
                 costs=opts.get("replica_cost_rows"),
                 gradient_overlap_rows=opts.get("gradient_overlap_rows", 0),
             )
         print("A3_CASE", case, self.rank, stats, flush=True)
 
+    def on_micro_step_begin(self, micro_batch: dict[str, Any]) -> None:
+        """Keep host input time separate from the device event interval."""
+        before = self.wait_ms
+        super().on_micro_step_begin(micro_batch)
+        self.fetch_by_micro.append(self.wait_ms - before)
+
     def on_train_end(self):
+        if self.measure_phases:
+            phases = (mb for row in self.samples for mb in row["microbatches"])
+            for mb, fetch in zip(phases, self.fetch_by_micro, strict=True):
+                mb["fetch_ms"] = fetch
+        if case == "moon" and self.rank == 0 and placement_stats:
+            tables = [{"guests": guests, "counts": counts.tolist()} for guests, counts in placement_stats]
+            (self.output / "placement.json").write_text(json.dumps(tables))
         if case == "hot":
+            if hot_rows:
+                (self.output / "hot_admission.json").write_text(json.dumps(hot_rows))
             for key in (
                 "invocations",
                 "placement_candidates",
@@ -99,6 +119,8 @@ class A3Trainer(BenchmarkTrainer):
             ):
                 stats[key] = sum(record.get(key, 0) for record in placement_stats)
         (self.output / f"policy{self.rank}.json").write_text(json.dumps(stats))
+        if os.getenv("A3_HOME_COPY") == "1" and not stats.get("early_home_copies", 0):
+            raise RuntimeError("No BF16 home copy was staged before routing")
         super().on_train_end()
         if case == "moon" and stats.get("device_plan_calls", 0) != self.current * 2 * len(self.experts):
             raise RuntimeError(f"Expected one planner call per original forward, got {stats}")
@@ -111,6 +133,20 @@ class A3Trainer(BenchmarkTrainer):
 
 
 if __name__ == "__main__":
+    if os.getenv("A3_CSA") == "bank":
+        bank_attention.install()
+    if os.getenv("A3_HOME_COPY") == "1":
+        from hyper_parallel.distributed.expert_parallel.moonep.expert_parameters import CollectiveExpertParameterResources
+
+        stage = CollectiveExpertParameterResources.stage_home_for_routing
+        stats.update(early_home_copies=0)
+
+        def observe_home(self, executor, key):
+            """Count successful early preparations without device synchronization."""
+            stage(self, executor, key)
+            stats["early_home_copies"] += int(self._routing_home is not None)
+
+        CollectiveExpertParameterResources.stage_home_for_routing = observe_home
     if case in ("mega", "hot"):
         _MegaExpertsRuntime.configure = configure
     if case == "moon":
@@ -138,6 +174,8 @@ if __name__ == "__main__":
             stats["observed_plans"] += 1
             stats["plans_with_guests"] += int(bool(result[0]))
             stats["guest_rows"] += len(result[0])
+            if executor.rank == 0 and os.getenv("A3_TABLES") == "1":
+                placement_stats.append((result[0], result[2]))
             return result
 
         def observe_return(self, state, params, delivery):
@@ -170,4 +208,26 @@ if __name__ == "__main__":
             placement_stats.append(self.statistics)
 
         PlacementResources.__init__ = observe
+        if os.getenv("A3_TABLES") == "1" and os.environ["RANK"] == "0":
+            from hyper_multicore.experimental import HotReplicaPlanner
+
+            policy = HotReplicaPlanner._policy
+            bind = PlacementResources.bind
+
+            def admission(hidden_size, intermediate_size, cube_cores, training, transport_engine, peak, total, ranks, percent):
+                """Record host decisions without reading any device tensor."""
+                result = policy(hidden_size, intermediate_size, cube_cores, training, transport_engine, peak, total, ranks, percent)
+                hot_rows.append(dict(peak=int(peak), total=int(total), keep=bool(result[2]),
+                                     limit=None if result[1] is None else int(result[1])))
+                return result
+
+            def observe_binding(self, hidden, placement, **kwargs):
+                """Count the experts assigned to guest slots in each admitted policy."""
+                result = bind(self, hidden, placement, **kwargs)
+                if result is not None and hot_rows and placement.copies_by_rank is not None:
+                    hot_rows[-1]["guests"] = sum(int(e >= 0) for row in placement.copies_by_rank for e in row)
+                return result
+
+            HotReplicaPlanner._policy = staticmethod(admission)
+            PlacementResources.bind = observe_binding
     A3Trainer(parse_training_args()).train()

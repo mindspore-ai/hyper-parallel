@@ -103,6 +103,21 @@ class TestBounded(unittest.TestCase):
             expected[:2, 0] = 5
             expected[-1, 1] = 6
             self.assertTrue(torch.equal(expected, result))
+            gathered = bounded.device_ids(ids, slots, row, home, priority, gather=True)
+            self.assertTrue(torch.equal(expected, gathered))
+
+    def test_gather_physical_ids_preserves_source_order(self):
+        """Irregular order and repeated quotas must keep each token's assignment."""
+        slots = torch.tensor([[2], [0]], dtype=torch.int32)
+        home = torch.arange(4, dtype=torch.int32).view(2, 2)
+        priority = bounded.device_slot_priority(home.device, 2, 2, 1)
+        ids = torch.tensor([[0, 2], [2, 3], [0, 1], [2, 0]], dtype=torch.int32)
+        row = torch.tensor([2, 1, 2, 1, 1, 1], dtype=torch.int32)
+        order = bounded.prepare_entry_order(ids.flatten(), home.numel())
+        baseline = bounded.device_ids(ids, slots, row, home, priority, order)
+        gathered = bounded.device_ids(ids, slots, row, home, priority, order, gather=True)
+        self.assertTrue(torch.equal(baseline, gathered))
+        self.assertEqual(gathered.dtype, torch.int32)
 
     def test_cap_and_minimal_moves(self):
         counts = np.full((8, 16), 3, dtype=np.int64)

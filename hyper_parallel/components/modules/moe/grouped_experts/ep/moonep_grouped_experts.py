@@ -109,7 +109,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             "prefetch_depth", "gradient_accumulation_fusion", "direct_gradient_exchange", "activation", "swiglu_limit",
             "precision", "cache_backward_weights", "placement_policy",
             "device_route_token_bound", "device_route_receive_factor", "balance_target", "replica_planner",
-            "defer_replica_gradients",
+            "defer_replica_gradients", "overlap_home_copy",
         }
         if execution_backend == "collective_managed":
             if self.execution_options.get("replica_planner", "host") != "host":
@@ -122,6 +122,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         if execution_backend == "megamoe_managed":
             allowed_options.update(("weight_transport", "initial_token_capacity", "initial_receive_capacity",
                                     "early_prepare", "compact_ids", "overlap_router", "replica_cost_rows",
+                                    "gather_physical_ids",
                                     "async_router", "prioritize_replay", "readiness_planner", "gradient_overlap_rows"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:

@@ -327,7 +327,9 @@ def current_k64(executor, ids, planner, home, priority):
     usable = valid & (row.sum() == ids.numel()) & (row >= 0).all()
     row = row.masked_fill(~usable, 0)
     row[0].add_((~usable).int() * ids.numel())
-    physical = device_ids(ids, copies, row, home, priority, order)
+    physical = device_ids(
+        ids, copies, row, home, priority, order, gather=getattr(executor, "gather_physical_ids", False),
+    )
     host = pending.wait().numpy()
     n = executor.experts
     start = packet.shape[1]
@@ -380,7 +382,7 @@ def device_slot_priority(device, ranks=8, home=2, guests=2):
     return (positions % width >= home).int() * size + positions
 
 
-def device_ids(ids, slots, counts, home, priority, order=None):
+def device_ids(ids, slots, counts, home, priority, order=None, *, gather=False):
     """Map original token choices directly to home / compact guest slots."""
     logical = torch.cat((home, slots), dim=1).flatten()
     # Keep home before guests for the same expert. Empty slots have zero quota.
@@ -403,6 +405,11 @@ def device_ids(ids, slots, counts, home, priority, order=None):
     labels = sequence.int().index_select(0, segment)
     if order is None:
         order = prepare_entry_order(ids.flatten(), home.numel())
+    if gather and order.numel() <= 2**24:
+        # Order is a permutation of entry positions. Float32 sorting is exact in
+        # this range. The inverse gathers the same labels as the unique scatter.
+        inverse = order.float().argsort().int()
+        return labels.index_select(0, inverse).view_as(ids)
     return torch.empty_like(labels).scatter_(0, order, labels).view_as(ids)
 
 
