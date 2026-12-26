@@ -34,7 +34,7 @@ from hyper_parallel.components.ops.impl.dsa.sparse_attention import DSA_COMPRESS
 from hyper_parallel.components.ops.registry import builtin_registry
 from hyper_parallel.distributed.context_parallel.index_key_dispatch import IndexKeyPlan, index_key_plan
 from hyper_parallel.distributed.context_parallel.compressed_document import (
-    document_compression_plan, launch_compressed_bank, exchange_compression_boundary,
+    aligned_compression_plan, document_compression_plan, launch_compressed_bank, exchange_compression_boundary,
 )
 from hyper_parallel.distributed.context_parallel.csa2_cache_transport import (
     launch_packed_bank_gather, launch_packed_sequence_dispatch,
@@ -487,8 +487,12 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             packed = SharedCompressedPackedSequence(torch.tensor(boundaries), rank * local_length,
                                                      local_length, document.global_length)
         packed = packed.prepare(device, (self.compress_ratio,))
-        plan = (document_compression_plan(boundaries, self.compress_ratio, local_length, size, rank)
-                if document.batch_plan is None else document.batch_plan.for_ratio(self.compress_ratio).compression)
+        if document.batch_plan is not None:
+            plan = document.batch_plan.for_ratio(self.compress_ratio).compression
+        elif isinstance(local_length, torch.SymInt) and (graph_packing or document.packed is None):
+            plan = aligned_compression_plan(self.compress_ratio, local_length, size, rank)
+        else:
+            plan = document_compression_plan(boundaries, self.compress_ratio, local_length, size, rank)
         source_positions = embeddings["compress"]
         positions = None if graph_packing else packed.cached_compressed_positions(plan.ratio, source_positions)
         if positions is None:
