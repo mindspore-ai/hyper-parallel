@@ -126,7 +126,8 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
     Note:
         This class builds the schedule ordering and registers the ``MPIPE_*``
         execution handlers implemented by :class:`MPipeTransposeExecutor`.
-        HSDP decoder stages require a singleton sharding mesh and prefix backward on stage zero.
+        Sharded stages require a preprocess with identical module calls on all
+        data replicas, even for text-only micros, and backward on stage zero.
     """
 
     # Each rank runs one transposed preprocess forward, so every rank needs its
@@ -197,10 +198,15 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
                 f"overflow_mode must be 'full' or 'min', got {overflow_mode!r}"
             )
         stages = self._check_stages(stages)
+        # Opt in only if visual FSDP units enter the same collectives across DP
+        # replicas, independent of the presence or number of images.
+        supports_dp = getattr(preprocess_module, "supports_mpipe_dp", False)
         for stage in stages:
             for scheduler in stage.all_hsdp_schedulers:
-                if owner_backward or scheduler.mesh is None or scheduler.mesh.size() != 1:
-                    raise ValueError("MPipe HSDP stages require singleton meshes and stage-zero prefix backward")
+                if owner_backward or scheduler.mesh is None:
+                    raise ValueError("MPipe HSDP stages require a mesh and stage-zero prefix backward")
+                if scheduler.mesh.size() != 1 and not supports_dp:
+                    raise ValueError("MPipe requires singleton meshes for variable-call visual preprocessors")
         self._overflow_mode = overflow_mode
         # ``preprocess_module`` is the resolved block to transpose (first T text
         # layers, the visual tower, or a param-free identity for dataload-only).

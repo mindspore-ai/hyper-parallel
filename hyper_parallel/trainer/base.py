@@ -466,8 +466,6 @@ class BaseTrainer(Stateful, ABC):
 
     def _finalize_model_build(self, build: Callable) -> None:
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""
-        if self.config.pipeline.schedule == "mpipe" and self.mesh.dp_size != 1:
-            raise ValueError("MPipe currently requires DP1 for variable-image visual FSDP execution")
         timers = get_timers()
         timers("model_build").start()
         self.model = build(distributed_setup=self.distributed_setup)

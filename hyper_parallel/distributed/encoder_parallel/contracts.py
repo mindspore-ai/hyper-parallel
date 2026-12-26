@@ -86,3 +86,5 @@ class EncoderParallelAdapterSpec:
     attention_pattern: str
     replacement_attention_type: type[nn.Module]
     bind: Callable[[nn.Module], Any]
+    # The model must consume encoder inputs only on the first global decoder stage.
+    supports_pipeline: bool = False

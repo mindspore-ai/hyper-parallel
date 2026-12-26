@@ -27,6 +27,7 @@ from torch import nn
 
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.core.dtensor._utils import differentiable_variable_all_gather
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
     activate_encoder_attention,
@@ -260,6 +261,20 @@ class EncoderParallelPlan:
         return list(unpacked), local_anchor + rows.sum() * 0.0
 
 
+def _encoder_meshes(context: Any, encoder_cp_size: int) -> tuple[DeviceMesh, DeviceMesh, DeviceMesh]:
+    """Create groups in the same order on all ranks, using only the local PP tile."""
+    parent_size = context.cp_size * context.tp_size
+    if parent_size % encoder_cp_size:
+        raise ValueError("encoder_cp_size must divide cp_size*tp_size")
+    parent = context.device_mesh[("cp", "tp")].flatten("encoder_parent")
+    encoder = derive_reshaped_submesh(
+        context.device_mesh, source_dims=("cp", "tp"),
+        target_sizes=(parent_size // encoder_cp_size, encoder_cp_size),
+        target_names=("encoder_dp", "encoder_cp"),
+    )
+    return parent, encoder["encoder_cp"], context.device_mesh.flatten("encoder_global")
+
+
 class EncoderParallelRuntime:
     """Own static topology and create one plan per Omni microbatch."""
 
@@ -267,6 +282,8 @@ class EncoderParallelRuntime:
                  model: nn.Module, spec: EncoderParallelAdapterSpec,
                  execution_options: Mapping[str, Any]) -> None:
         """Validate the static contract and derive Encoder-CP groups."""
+        if mesh_context.pp_size > 1 and (not spec.supports_pipeline or mesh_context.pp_rank != 0):
+            raise NotImplementedError("Encoder execution requires a supported input stage")
         self.config = config
         self.mesh_context = mesh_context
         self.model = model
@@ -284,10 +301,6 @@ class EncoderParallelRuntime:
             {**execution_options, "loss_parallel": mesh_context.loss_parallel, "overlap": config.overlap}, self.bridge,
         )
         parent_size = mesh_context.cp_size * mesh_context.tp_size
-        if mesh_context.pp_size != 1:
-            raise NotImplementedError("v1 requires pp_size=1")
-        if parent_size % config.encoder_cp_size:
-            raise ValueError("encoder_cp_size must divide cp_size*tp_size")
         validate_ulysses_head_divisibility(encoder_cp_size=config.encoder_cp_size,
                                            head_counts=self.bridge.head_counts,
                                            attention_pattern=spec.attention_pattern, model=model)
@@ -296,15 +309,10 @@ class EncoderParallelRuntime:
         self.encoder_cp_rank = self.parent_rank % config.encoder_cp_size
         self.encoder_dp_rank = self.parent_rank // config.encoder_cp_size
         self.encoder_dp_size = parent_size // config.encoder_cp_size
-        self.parent_mesh = mesh_context.device_mesh[("cp", "tp")].flatten("encoder_parent")
-        encoder_mesh = derive_reshaped_submesh(
-            mesh_context.device_mesh, source_dims=("cp", "tp"),
-            target_sizes=(self.encoder_dp_size, config.encoder_cp_size),
-            target_names=("encoder_dp", "encoder_cp"),
+        self.parent_mesh, self.encoder_cp_mesh, self.global_mesh = _encoder_meshes(
+            mesh_context, config.encoder_cp_size,
         )
-        self.encoder_cp_mesh = encoder_mesh["encoder_cp"]
         self.tp_mesh = mesh_context.device_mesh["tp"]
-        self.global_mesh = mesh_context.device_mesh.flatten("encoder_global")
         self.feature_exchange_mode = select_feature_exchange(mesh_context)
 
     def preflight_batch(self, batch: Mapping[str, Any]
@@ -396,5 +404,13 @@ def build_encoder_parallel_runtime(*, config: EncoderParallelConfig, mesh_contex
     spec = model_adapter_spec.encoder_parallel()
     if not isinstance(spec, EncoderParallelAdapterSpec):
         raise TypeError("encoder_parallel provider returned an invalid spec")
+    if mesh_context.pp_size > 1:
+        partition = getattr(model, "_hp_pipeline_partition", None)
+        if not spec.supports_pipeline or partition is None or partition.mpipe:
+            raise NotImplementedError("Encoder parallel requires a supported eager pipeline without MPipe")
+        if mesh_context.pp_rank != 0:
+            # No vision modules or batch transport on downstream physical stages.
+            _encoder_meshes(mesh_context, config.encoder_cp_size)
+            return None
     return EncoderParallelRuntime(config=config, mesh_context=mesh_context, model=model,
                                   spec=spec, execution_options=execution_options or {})

@@ -39,7 +39,7 @@ from hyper_parallel.models.kimi_k3.components.encoder_parallel import merge_enco
 from hyper_parallel.models.kimi_k3.components.latent_moe import KimiLatentMoE
 from hyper_parallel.models.kimi_k3.components.mtp import MTPInputs, build_k3_mtp
 from hyper_parallel.models.kimi_k3.components.spatial_patch_projection import SpatialPatchProjection
-from hyper_parallel.models.kimi_k3.components.vision import TemporalVisionTransformer
+from hyper_parallel.models.kimi_k3.components.vision import TemporalVisionTransformer, empty_media_inputs, project_media
 from hyper_parallel.models.kimi_k3.data.packed_runtime import (
     decoder_attention_inputs, expand_media_placeholders, supervised_targets,
 )
@@ -305,6 +305,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
         self.mm_projector = SpatialPatchProjection(config=config, context=context)
         self.language_model = KimiLinearForCausalLM(text, context=context)
         self._weight_conversions = _checkpoint_conversions(self.language_model.model)
+        # The unsplit reference and all stages must use the same parameter order for deterministic clipping.
+        self._hp_pipeline_parameter_order = tuple(name for name, _ in self.named_parameters())
 
     @property
     def mtp_weight(self) -> float:
@@ -338,20 +340,20 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
-    def _embed_packed_media(
+    def _embed_media(
         self, embeds: Tensor, pixels: Tensor | None, grid: Tensor | None, indices: Tensor,
+        features: Tensor | None = None,
     ) -> Tensor:
-        """Use global image rows with the CP-local token-to-feature mapping."""
-        if (pixels is None) != (grid is None):
-            raise ValueError("K3 requires pixel_values and image_grid_thw together")
-        if grid is None:
-            # Text-only VLM ranks must participate in the same visual FSDP collectives.
-            vision = self.config.vision_config
-            height, width = vision.merge_kernel_size
-            grid = torch.tensor([[1, height, width]], device="cpu")
-            pixels = embeds.new_zeros((height * width, 3, vision.patch_size, vision.patch_size))
-        vision_features = self.vision_tower(pixels, grid.cpu())
-        features = torch.cat(self.mm_projector(vision_features), dim=0)
+        """Merge projected rows from either the local tower or the MPipe owner."""
+        if features is None:
+            if (pixels is None) != (grid is None):
+                raise ValueError("K3 requires pixel_values and image_grid_thw together")
+            if grid is None:
+                # Text-only VLM ranks still participate in the same visual FSDP collectives.
+                pixels, grid = empty_media_inputs(self.config.vision_config, embeds)
+            features = project_media(self.vision_tower, self.mm_projector, pixels, grid)
+        elif grid is None and not features.requires_grad:
+            return embeds
         indices = indices.to(features.device)
         visual = features.index_select(0, indices.clamp_min(0).flatten()).view_as(embeds)
         return torch.where(indices.view(*embeds.shape[:2], 1) >= 0, visual.to(embeds.dtype), embeds)
@@ -401,19 +403,30 @@ class KimiK3ForConditionalGeneration(nn.Module):
             input_ids, attention_mask, labels, image_feature_indices = expand_media_placeholders(
                 input_ids, grid_thws, self.config, attention_mask, labels,
             )
-        if encoder_parallel_plan is not None and encoder_parallel_plan.active:
+        partition = self.language_model.model.pipeline_partition
+        mpipe_input = partition is not None and partition.mpipe and partition.is_first
+        local_media = self.vision_tower is not None and (image_feature_indices is not None or pixel_values is not None)
+        # Virtual stages on the same rank share the batch, but only stage zero owns vision.
+        first = partition is None or partition.is_first
+        if first and encoder_parallel_plan is not None and encoder_parallel_plan.active:
             inputs_embeds = self._embed_encoder_media(
                 encoder_parallel_plan, encoder_parallel_inputs, input_ids, inputs_embeds,
             )
             input_ids = None
-        # A globally text-only VLM batch retains the original zero-gradient visual path.
-        elif self.vision_tower is not None and (image_feature_indices is not None or pixel_values is not None):
+        elif mpipe_input or local_media:
             if image_feature_indices is None:
-                raise ValueError("K3 images require expanded tokens and image_feature_indices from KimiK3PackedRuntime")
+                raise ValueError("K3 images require expanded tokens and image_feature_indices from the K3 runtime")
+            features = None
+            if mpipe_input:
+                if len(pipeline_inputs) != 1 or pipeline_inputs[0].ndim != 2:
+                    raise ValueError("K3 MPipe stage zero requires one projected visual feature matrix")
+                # Only the fused sequence embedding can be forwarded to the MTP branch.
+                features, = pipeline_inputs
+                pipeline_inputs = ()
             if inputs_embeds is None:
                 inputs_embeds = self.get_input_embeddings()(input_ids)
-            inputs_embeds = self._embed_packed_media(
-                inputs_embeds, pixel_values, image_grid_thw, image_feature_indices,
+            inputs_embeds = self._embed_media(
+                inputs_embeds, pixel_values, image_grid_thw, image_feature_indices, features,
             )
             input_ids = None
 

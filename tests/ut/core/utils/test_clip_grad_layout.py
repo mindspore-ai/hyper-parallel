@@ -204,7 +204,7 @@ class TestExplicitGradientLayouts(unittest.TestCase):
         model = _model()
         layout = GraphCompiler._build_parameter_layout(
             model.weight, mesh, None, sharded=True, unsharded_shape=(2, 2))
-        local = model.weight.detach().requires_grad_(True)
+        local = torch.detach(model.weight).requires_grad_(True)
         local.grad = model.weight.grad.clone()
         dtensor = DTensor.from_local_with_layout(local, layout)
         with _norm_collectives():
@@ -225,3 +225,63 @@ class TestExplicitGradientLayouts(unittest.TestCase):
             parameter, mesh, None, sharded=True, unsharded_shape=(3, 3))
         self.assertEqual(layout.tensor_shape, (4, 3))
         self.assertTrue(layout.placements[0].is_shard(0))
+
+
+class TestOrderedPipelineClipping(unittest.TestCase):
+    """Use the original global order only for opt-in deterministic pipelines."""
+
+    def test_ordered_norm_omits_absent_gradients(self):
+        """Pack active slots across gradient dtypes, skipping unused and frozen parameters."""
+        model = _model()
+        model.frozen = nn.Parameter(torch.ones(1), requires_grad=False)
+        model.unused = nn.Parameter(torch.ones(1))
+        model.other = nn.Parameter(torch.ones(1, dtype=torch.float64))
+        model.other.main_grad = torch.tensor([12.])
+        model._hp_pipeline_parameter_order = ("unused", "other", "remote", "weight", "frozen")
+
+        def exchange(values, *, op, group):
+            self.assertEqual(group, "pp")
+            self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+            torch.testing.assert_close(values, torch.tensor([[0., 12., 0., 5., 0.], [0., 1., 0., 1., 0.]]))
+            values[:, 2] = torch.tensor([84., 1.])
+            return values
+
+        with patch("torch.are_deterministic_algorithms_enabled", return_value=True), \
+                patch("hyper_parallel.core.utils.clip_grad._all_reduce_maybe_offloaded", side_effect=exchange):
+            self.assertEqual(float(clip_grad_norm_(model, 1., pp_group="pp")), 85.)
+        torch.testing.assert_close(model.other.main_grad, torch.tensor([12. / (85. + 1e-6)]))
+
+    def test_ordered_norm_combines_shards_before_pipeline(self):
+        """Within-stage shards contribute squares, disjoint stages contribute whole norms."""
+        model = _model()
+        model._hp_pipeline_parameter_order = ("weight", "remote")
+        mesh = SimpleNamespace(get_group=lambda _: "shard")
+
+        def exchange(values, *, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+            if group == "shard":
+                torch.testing.assert_close(values, torch.tensor([[25., 0.], [1., 0.]]))
+                values[:, 0] += torch.tensor([144., 1.])
+            else:
+                self.assertEqual(group, "pp")
+                torch.testing.assert_close(values, torch.tensor([[13., 0.], [2., 0.]]))
+                values[:, 1] = torch.tensor([84., 1.])
+            return values
+
+        with patch("torch.are_deterministic_algorithms_enabled", return_value=True), \
+                patch("hyper_parallel.core.utils.clip_grad._get_param_mesh_info", return_value=(mesh, (0,), ())), \
+                patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]), \
+                patch("torch.distributed.get_world_size", return_value=2), \
+                patch("hyper_parallel.core.utils.clip_grad._all_reduce_maybe_offloaded", side_effect=exchange):
+            self.assertEqual(float(clip_grad_norm_(model, 1., pp_group="pp")), 85.)
+
+    def test_pipeline_scalar_fallback(self):
+        """Legacy models and nondeterministic runs keep scalar communication."""
+        for order, deterministic in ((None, True), (("weight",), False)):
+            model = _model()
+            model._hp_pipeline_parameter_order = order
+            with patch("torch.are_deterministic_algorithms_enabled", return_value=deterministic), \
+                    patch("hyper_parallel.core.utils.clip_grad._reduce_pipeline_norm",
+                          return_value=torch.tensor(13.)) as reduce:
+                self.assertEqual(float(clip_grad_norm_(model, 1., pp_group="pp")), 13.)
+                reduce.assert_called_once()

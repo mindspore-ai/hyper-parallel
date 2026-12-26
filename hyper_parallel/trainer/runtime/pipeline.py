@@ -152,6 +152,8 @@ class TrainerPipeline:
         self.visual_inputs = {}
         if self.partition.mpipe:
             self.preprocess = trainer.model.build_mpipe_preprocess()
+            if trainer.mesh.dp_size > 1 and not getattr(self.preprocess, "supports_mpipe_dp", False):
+                raise ValueError("MPipe requires DP1 unless the visual adapter supports data parallelism")
             # Frozen weights can differ after scratch init or checkpoint restore.
             group = trainer.mesh.pp_mesh.get_group()
             for tensor in (*self.preprocess.parameters(), *self.preprocess.buffers()):

@@ -131,13 +131,12 @@ class TrainerConfig:
     def _validate_graph_pipeline_topology(
         self, graph_mode: bool, pipeline_parallel: bool
     ) -> None:
-        """Encoder parallelism still requires a single pipeline stage."""
+        """Only supported eager pipelines can run encoder parallelism."""
         if not (graph_mode and pipeline_parallel):
             return
         if self.accelerator.encoder_parallel.enabled:
             raise ValueError(
-                "graph-mode pipeline parallelism cannot be combined with encoder "
-                "parallelism, which requires pp_size=1"
+                "graph-mode pipeline parallelism cannot be combined with encoder parallelism"
             )
 
     def _validate_mpipe(self, eager_pipeline: bool) -> None:

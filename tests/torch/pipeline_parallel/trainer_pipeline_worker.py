@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Exercise the Trainer loss path and both schedules against one unsplit DS4.1 model."""
+"""Exercise the Trainer loss path and both schedules against unsplit training models."""
 
 import copy
 import sys
@@ -46,12 +46,19 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41
 from hyper_parallel.models.deepseek_v41.data.image_processor import (
     IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START,
 )
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
+from hyper_parallel.models.kimi_k3.data.batch import KimiK3OmniBatch
+from hyper_parallel.models.kimi_k3.data.packed_runtime import KimiK3DenseRuntime
+from hyper_parallel.models.kimi_k3.kimi_k3_spec import MODEL_SPEC as K3_SPEC
+from hyper_parallel.models.kimi_k3.modeling_kimi_k3 import KimiK3ForConditionalGeneration
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.distributed import destroy_process_group
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 from tests.common.deepseek_v41_pipeline import make_config
+from tests.common.kimi_k3 import make_k3_config
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -365,3 +372,84 @@ def test_mpipe_vision_gradients(tmp_path: Path, frozen: bool, chunks: int) -> No
     if not frozen and rank == 0:
         for submodule in (model.model.vision, model.model.aligner):
             assert any(p.grad is not None and p.grad.abs().max() > 0 for p in submodule.parameters())
+
+
+@pytest.mark.parametrize("schedule,chunks", [("interleaved_1f1b", 2), ("mpipe", 1), ("mpipe", 2)])
+def test_k3_pipeline_gradients(schedule: str, chunks: int) -> None:
+    """Compare K3 visual, AttnRes and MTP gradients through real interleaved and transpose schedules."""
+    torch.manual_seed(321)
+    cfg = make_k3_config()
+    cfg.text_config.num_hidden_layers = 4
+    cfg.text_config.num_nextn_predict_layers = 1
+    with torch.device("meta"):
+        reference = KimiK3ForConditionalGeneration(cfg)
+    reference.to_empty(device="cpu")
+    _initialize_model_weights(reference)
+    rebuild_materialized_state(reference, MaterializationContext(reason="random_init", device=torch.device("cpu"),
+                                                                strict=True))
+    rank = dist.get_rank()
+    mesh = MeshContext(pp_size=2, pp_rank=rank)
+    mesh.pp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("pp",), rank_list=(0, 1))
+    config = PipelineConfig(schedule=schedule, virtual_stages_per_rank=chunks)
+    parts = tuple(copy.deepcopy(reference) for _ in range(chunks))
+    for index, part in enumerate(parts):
+        partition_model(part, mesh, config, chunk_index=index)
+    model = K3_SPEC.pipeline_parallel().combine_chunks(parts, mesh.pp_mesh.get_group())
+
+    trainer = BaseTrainer.__new__(BaseTrainer)
+    trainer.mesh, trainer.device = mesh, torch.device("cpu")
+    trainer.model_fwd_context = trainer.model_bwd_context = nullcontext()
+    trainer.model_integration = DisabledModelIntegrationSession()
+    trainer.loss_fn = ModelOutputLoss()
+    trainer.config = SimpleNamespace(pipeline=config, training=SimpleNamespace(empty_cache_before_backward=False))
+    trainer.model, trainer.moe_monitor = reference, MoEMonitorCallback(reference)
+    trainer._callbacks, trainer.state, trainer.train_dataloader = [], SimpleNamespace(), Mock()
+    transpose = schedule == "mpipe"
+    ordinary, transport = [
+        KimiK3OmniBatch(mesh_context=mesh, device=trainer.device, mpipe=mpipe,
+                        runtime_input_adapter=KimiK3DenseRuntime()) for mpipe in (False, transpose)
+    ]
+    batches, expected = [], 0.0
+    for index, frames in enumerate((1, 2, 0)):
+        ids = torch.tensor([[1, 31 if frames else 2, 3, 4, 5, 6]])
+        raw = {"input_ids": ids, "labels": ids.masked_fill(ids == 31, -100)}
+        if frames:
+            raw.update(pixel_values=torch.randn(4 * frames, 3, 2, 2),
+                       image_grid_thw=torch.tensor([[frames, 2, 2]]), image_token_starts=torch.tensor([1]))
+        inputs, labels = ordinary(iter([raw]))
+        with aux_loss_scale_context():
+            loss, _ = trainer.postforward(reference(**inputs), labels["labels"],
+                                          current_token_counts=count_loss_token(labels))
+            expected += loss.item()
+            loss.backward()
+        owner = index % 2 if transpose else None
+        local = raw if owner in (None, rank) else {"input_ids": torch.zeros_like(ids)}
+        batches.append(transport(iter([local]), mpipe_owner=owner))
+
+    trainer.model, trainer.moe_monitor = model, MoEMonitorCallback(model)
+    trainer.begin_loss_step()
+    result, _ = trainer.pipeline_forward_backward(iter(batches), len(batches))
+    torch.testing.assert_close(result, expected)
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference.get_parameter(name).grad, msg=name)
+    if rank == 0:
+        for module in (model.vision_tower, model.mm_projector):
+            assert any(p.grad is not None and p.grad.abs().max() > 0 for p in module.parameters())
+
+    # With identical local gradients, disjoint stages must reproduce the unsplit clip coefficient.
+    for name, param in model.named_parameters():
+        grad = reference.get_parameter(name).grad
+        if grad is not None:
+            param.grad.copy_(grad)
+    with patch("torch.are_deterministic_algorithms_enabled", return_value=True):
+        expected_norm = clip_grad_norm_(reference, 1.0)
+        actual_norm = clip_grad_norm_(model, 1.0, pp_group=mesh.pp_mesh.get_group())
+    torch.testing.assert_close(actual_norm, expected_norm, rtol=0, atol=0)
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference.get_parameter(name).grad, rtol=0, atol=0, msg=name)
+
+    if transpose:
+        # Only the owner sees the malformed patch count. Both ranks must exit before P2P.
+        bad = {"pixel_values": torch.zeros(3, 3, 2, 2), "image_grid_thw": torch.tensor([[1, 2, 2]])}
+        with pytest.raises(ValueError, match="owner 1: inconsistent pixel_values"):
+            transport(iter([bad if rank else {}]), mpipe_owner=1)
