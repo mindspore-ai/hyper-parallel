@@ -43,6 +43,7 @@ No real distributed communication happens at pass time: collectives are
 inserted as FX nodes only, so ``torch.distributed`` is mocked throughout.
 """
 
+import operator
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -56,6 +57,7 @@ from torch._subclasses import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.compile.compiler import GraphCompiler
+from hyper_parallel.compile.gradient_accumulation import GradientWindow, mark_full_gradients
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
@@ -72,7 +74,10 @@ from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
-from tests.torch.compile._fsdp_replay import ReplayCommunication, compare_windows, expected_events
+from tests.torch.compile._fsdp_gradient import SavedBindingLoss, SavedWeightLoss
+from tests.torch.compile._fsdp_replay import (
+    ReplayCommunication, compare_windows, expected_events, logical_shard, shard_abs_max,
+)
 
 _DIST_PATH = "hyper_parallel.compile.passes.parallel.fsdp_pass.dist"
 _RESOLVE_PG_PATH = (
@@ -365,23 +370,466 @@ class TestFSDPPassRunGuards(unittest.TestCase):
         )
 
 
+class _LocalCollectives(TorchDispatchMode):
+    """Simulate two identical ranks without initializing a process group."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops._c10d_functional.all_gather_into_tensor.default:
+            return torch.cat([args[0], args[0]])
+        if func == torch.ops._c10d_functional.reduce_scatter_tensor.default:
+            return args[0].chunk(2)[0].clone()
+        if func == torch.ops._c10d_functional.wait_tensor.default:
+            return args[0]
+        return func(*args, **(kwargs or {}))
+
+
 class TestFSDPPassRunSharding(unittest.TestCase):
     """``FSDPPass.run`` shards the live model and inserts collectives."""
 
+    @staticmethod
+    def _view_window(loss, model=None):
+        if model is None:
+            model = nn.Module()
+        model.weight = nn.Parameter(torch.ones(2))
+        joint = trace_model_graph(model, loss, {})
+        module = joint.graph_module
+        mark_full_gradients(module)
+        with _patch_dist():
+            FSDPPass().run(module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                           gradient_reductions={"weight": GradientReduction("sum", 1)})
+        return model, GradientWindow(module, joint.param_names, set(), True, False, False)
+
+    def test_tensor_rebinding_edges(self) -> None:
+        """Both tensor overloads share the source storage even with keyword arguments."""
+        graph = fx.Graph()
+        temp = graph.placeholder("temp")
+        source = graph.placeholder("source")
+        for target, extra in ((torch.ops.aten.set_.source_Tensor, {}),
+                              (torch.ops.aten.set_.source_Tensor_storage_offset, {"storage_offset": 0, "size": [2]})):
+            for keyword in (False, True):
+                with self.subTest(target=target, keyword=keyword):
+                    args = (temp,) if keyword else (temp, source)
+                    kwargs = dict(extra, source=source) if keyword else extra
+                    op = graph.call_function(target, args, kwargs)
+                    self.assertTrue(FSDPPass._propagates_alias(op, source))
+                    self.assertTrue(FSDPPass._propagates_alias(op, temp))
+                    self.assertFalse(FSDPPass._cloneable(op))
+        add = graph.call_function(torch.ops.aten.add_.Tensor, (temp, source))
+        self.assertFalse(FSDPPass._propagates_alias(add, source))
+
+    def test_functional_set_source(self) -> None:
+        """Functional set shares source storage while the out overload copies into out."""
+        graph = fx.Graph()
+        temp = graph.placeholder("temp")
+        source = graph.placeholder("source")
+        out = graph.placeholder("out")
+        binding = graph.call_function(torch.ops.aten.set.source_Tensor, (temp,), {"source": source})
+        copy = graph.call_function(torch.ops.aten.set.source_Tensor_out, (temp, source), {"out": out})
+        self.assertTrue(FSDPPass._propagates_alias(binding, source))
+        self.assertFalse(FSDPPass._propagates_alias(binding, temp))
+        self.assertFalse(FSDPPass._propagates_alias(copy, source))
+        self.assertTrue(FSDPPass._propagates_alias(copy, out))
+
+    def test_functional_set_rematerializes_source(self) -> None:
+        """Each multiply must read the live gather for its own phase."""
+        def loss(module):
+            with torch.no_grad():
+                temp = torch.ops.aten.set.source_Tensor(torch.empty_like(module.weight), module.weight)
+            return (temp * module.weight).sum()
+
+        model, window = self._view_window(loss)
+        for variant in window.variants.values():
+            nodes = list(variant.graph.nodes)
+            forward, backward = [n for n in nodes if n.target is torch.ops.aten.set.source_Tensor]
+            for binding, suffix in ((forward, ""), (backward, "_backward")):
+                wait = binding.args[1]
+                self.assertEqual(wait.args[0].meta["comm_type"], f"fsdp_all_gather{suffix}")
+                read, = [n for n in binding.users if n.target is torch.ops.aten.mul.Tensor]
+                free, = [n for n in nodes if n.meta.get("comm_type") == f"fsdp_reshard_free{suffix}"]
+                self.assertIs(free.args[0], wait)
+                self.assertTrue(wait < binding < read < free)
+        self._check_view_updates(model, window, 2)
+
+    def test_functional_set_two_sharded_inputs(self) -> None:
+        """Both inputs of each set must survive the binding regardless of registration order."""
+        def loss(module):
+            with torch.no_grad():
+                temp = torch.ops.aten.set.source_Tensor(module.a, module.w)
+            return module.a.sum() + (temp * module.w).sum()
+
+        def late_metric(module):
+            root = SavedBindingLoss.apply(module.a, module.w)
+            return root, {"aux": module.a[:].square().sum()}
+
+        for names, objective in ((("a", "w"), loss), (("w", "a"), loss), (("a", "w"), late_metric)):
+            with self.subTest(names=names, objective=objective.__name__):
+                model = nn.Module()
+                for name in names:
+                    model.register_parameter(name, nn.Parameter(torch.ones(4 if name == "a" else 2)))
+                joint = trace_model_graph(model, objective, {})
+                module = joint.graph_module
+                mark_full_gradients(module)
+                with _patch_dist():
+                    FSDPPass().run(module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                                   gradient_reductions={name: GradientReduction("sum", 1) for name in names})
+                window = GradientWindow(module, joint.param_names, set(), True, False, False)
+                for variant in window.variants.values():
+                    nodes = list(variant.graph.nodes)
+                    bindings = [n for n in nodes if n.target is torch.ops.aten.set.source_Tensor]
+                    self.assertEqual(len(bindings), 2)
+                    for binding in bindings:
+                        self.assertEqual(len(binding.all_input_nodes), 2)
+                        for wait in binding.all_input_nodes:
+                            self.assertEqual(wait.target, torch.ops._c10d_functional.wait_tensor)
+                            free, = [n for n in wait.users
+                                     if n.meta.get("comm_type", "").startswith("fsdp_reshard_free")]
+                            self.assertTrue(wait < binding < free, f"Expected {wait} < {binding} < {free}, got {nodes}")
+                    if objective is late_metric:
+                        other = bindings[0].args[0]
+                        view, = [n for n in other.users if n.target is torch.ops.aten.slice.Tensor]
+                        read, = [n for n in view.users if n.target is torch.ops.aten.pow.Tensor_Scalar]
+                        release, = [n for n in other.users
+                                    if n.meta.get("comm_type", "").startswith("fsdp_reshard_free")]
+                        self.assertTrue(other < view < read < release, str(variant.graph))
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.125)
+                losses = (5, 3.5625) if objective is late_metric else (6, 4.125)
+                for step, (grad_w, new_a, new_w) in enumerate(((2, 0.75, 0.75), (1.5, 0.5, 0.5625))):
+                    for last in (False, True):
+                        window.last = last
+                        with torch.no_grad(), _LocalCollectives():
+                            actual, *metrics = window.run(dict(model.named_parameters()), list(model.parameters()))
+                        if objective is late_metric:
+                            self.assertEqual([m.item() for m in metrics], [(4, 2.25)[step]])
+                        self.assertEqual(actual.item(), losses[step])
+                        if not last:
+                            self.assertTrue(all(param.grad is None for param in model.parameters()))
+                    self.assertEqual(model.a.grad.tolist(), [2, 2])
+                    self.assertEqual(model.w.grad.item(), grad_w)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    self.assertEqual(model.a.tolist(), [new_a, new_a])
+                    self.assertEqual(model.w.item(), new_w)
+
+    def test_rebound_weight_stays_live(self) -> None:
+        """The backward multiply reads the same temporary without replaying set_."""
+        def loss(module):
+            with torch.no_grad():
+                temp = torch.empty_like(module.weight).set_(module.weight)
+            return (temp * module.weight).sum()
+
+        model, window = self._view_window(loss)
+        for variant in window.variants.values():
+            nodes = list(variant.graph.nodes)
+            binding, = [n for n in nodes if n.target is torch.ops.aten.set_.source_Tensor]
+            reads = [n for n in binding.users if n.target is torch.ops.aten.mul.Tensor]
+            self.assertEqual(len(reads), 2)
+            self.assertFalse(any(n.meta.get("comm_type") == "fsdp_reshard_free" for n in nodes))
+        self._check_view_updates(model, window, 2)
+
+    def test_late_slice_precedes_release(self) -> None:
+        """Creating a saved slice after the loss still requires live forward storage."""
+        class Block(nn.Module):
+            """Keep the saved slice in a forward module scope."""
+
+            def forward(self) -> torch.Tensor:
+                """Save a slice after computing the root loss."""
+                return SavedWeightLoss.apply(self.weight, "late_slice")
+
+        model, window = self._view_window(lambda module: module(), Block())
+        for variant in window.variants.values():
+            nodes = list(variant.graph.nodes)
+            forward, backward = [n for n in nodes if n.target is torch.ops.aten.slice.Tensor]
+            free, = [n for n in nodes if n.meta.get("comm_type") == "fsdp_reshard_free"]
+            self.assertIs(forward.args[0], free.args[0])
+            self.assertTrue(forward < free < backward)
+            self.assertEqual(backward.args[0].args[0].meta["comm_type"], "fsdp_all_gather_backward")
+        self._check_view_updates(model, window)
+
+    def test_lift_keeps_gather_alive_until_read(self) -> None:
+        """Rebuild lift from the backward gather and release each storage after its read."""
+        def loss(module):
+            view = torch.ops.aten._unsafe_view.default(module.weight, [2])
+            return torch.ops.aten.lift.default(view).square().sum() / 2
+
+        model, window = self._view_window(loss)
+        for variant in window.variants.values():
+            nodes = list(variant.graph.nodes)
+            lifts = [n for n in nodes if n.target is torch.ops.aten.lift.default]
+            self.assertEqual(len(lifts), 2)
+            for lift, suffix in zip(lifts, ("", "_backward")):
+                view = lift.args[0]
+                self.assertIs(view.target, torch.ops.aten._unsafe_view.default)
+                wait = view.args[0]
+                self.assertEqual(wait.target, torch.ops._c10d_functional.wait_tensor)
+                self.assertEqual(wait.args[0].meta["comm_type"], f"fsdp_all_gather{suffix}")
+                read, = [n for n in lift.users if n.target is torch.ops.aten.pow.Tensor_Scalar]
+                free, = [n for n in nodes if n.meta.get("comm_type") == f"fsdp_reshard_free{suffix}"]
+                self.assertIs(free.args[0], wait)
+                self.assertTrue(wait < view < lift < read < free)
+                if not suffix:
+                    self.assertLess(free, lifts[1])
+        self._check_view_updates(model, window)
+
+    def _check_view_updates(self, model, window, loss_factor=1):
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.125)
+        for expected_loss, grad, weight in ((1.0, 2.0, 0.75), (0.5625, 1.5, 0.5625)):
+            for last in (False, True):
+                window.last = last
+                with torch.no_grad(), _LocalCollectives():
+                    actual, = window.run(dict(model.named_parameters()), [model.weight])
+                self.assertEqual(actual.item(), loss_factor * expected_loss)
+                if not last:
+                    self.assertIsNone(model.weight.grad)
+            self.assertEqual(model.weight.grad.item(), grad)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            self.assertIsNone(model.weight.grad)
+            self.assertEqual(model.weight.item(), weight)
+
+    def test_unsafe_split_rematerializes_both_views(self) -> None:
+        """Both split outputs must be read before their respective gather is freed."""
+        for target, sizes in ((torch.ops.aten.unsafe_split.Tensor, 1),
+                              (torch.ops.aten.unsafe_split_with_sizes.default, [1, 1])):
+            with self.subTest(target=target):
+                def loss(module, split=target, spec=sizes):
+                    view = torch.ops.aten._unsafe_view.default(module.weight, [2])
+                    left, right = split(view, spec)
+                    return (left.square().sum() + right.square().sum()) / 2
+
+                model, window = self._view_window(loss)
+                for variant in window.variants.values():
+                    nodes = list(variant.graph.nodes)
+                    forward, backward = [n for n in nodes if n.target is target]
+                    free, = [n for n in nodes if n.meta.get("comm_type") == "fsdp_reshard_free"]
+                    release, = [n for n in nodes if n.meta.get("comm_type") == "fsdp_reshard_free_backward"]
+                    wait = backward.args[0].args[0]
+                    self.assertEqual(wait.target, torch.ops._c10d_functional.wait_tensor)
+                    self.assertEqual(wait.args[0].meta["comm_type"], "fsdp_all_gather_backward")
+                    self.assertLess(free, wait)
+                    for split, end in ((forward, free), (backward, release)):
+                        views = [n for n in split.users if n.target is operator.getitem]
+                        self.assertCountEqual([n.args[1] for n in views], [0, 1])
+                        for view in views:
+                            read, = [n for n in view.users if n.target is torch.ops.aten.pow.Tensor_Scalar]
+                            self.assertLess(read, end)
+                for last in (False, True):
+                    window.last = last
+                    with torch.no_grad(), _LocalCollectives():
+                        actual, = window.run(dict(model.named_parameters()), [model.weight])
+                    self.assertEqual(actual.item(), 1.0)
+                self.assertEqual(model.weight.grad.item(), 2.0)
+
+    def test_returned_weight_views_survive_reshard(self) -> None:
+        """A loss or metric can keep a gathered storage live past another reader."""
+        for root in (True, False):
+            with self.subTest(root=root):
+                def loss(module, view_is_root=root):
+                    view = module.weight[0]
+                    other = torch.ones(2).add_(module.weight)[1]
+                    return (view, {"aux": other}) if view_is_root else (other, {"aux": view})
+
+                model, window = self._view_window(loss)
+                for variant in window.variants.values():
+                    nodes = list(variant.graph.nodes)
+                    output_view = nodes[-1].args[0][0 if root else 1]
+                    source = output_view.args[0]
+                    frees = ("fsdp_reshard_free", "fsdp_reshard_free_backward")
+                    self.assertNotIn(source, [n.args[0] for n in nodes if n.meta.get("comm_type") in frees])
+                for last in (False, True):
+                    window.last = last
+                    with torch.no_grad(), _LocalCollectives():
+                        actual, aux = window.run(dict(model.named_parameters()), [model.weight])
+                    self.assertEqual((actual.item(), aux.item()), (1, 2) if root else (2, 1))
+                self.assertEqual(model.weight.grad.item(), 2 if root else 0)
+
+    def test_backward_output_alias_protects_only_its_storage(self) -> None:
+        """A returned backward view must not disable unrelated backward frees."""
+        graph = fx.Graph()
+        saved = graph.placeholder("saved")
+        other = graph.placeholder("other")
+        view = graph.call_function(torch.ops.aten.select.int, (saved, 0, 0))
+        detached = graph.call_function(torch.ops.aten.detach.default, (view,))
+        read = graph.call_function(torch.ops.aten.add.Tensor, (saved, other))
+        for node in (view, detached, read):
+            node.meta["autograd_backward"] = True
+        graph.output((read, detached))
+        order = {node: index for index, node in enumerate(graph.nodes)}
+        fsdp = FSDPPass()
+        self.assertIsNone(fsdp._last_data_reader(saved, order, backward=True))
+        self.assertIs(fsdp._last_data_reader(other, order, backward=True), read)
+
+    def test_read_only_unsafe_view_inplace_operand(self) -> None:
+        """Rebuild the weight without repeating a write to an independent tensor."""
+        def loss(module):
+            view = torch.ops.aten._unsafe_view.default(module.weight, [2])
+            temp = torch.ones_like(module.weight).add_(view)
+            return (temp.square().sum() + module.weight.square().sum()) / 2
+
+        model = nn.Module()
+        model.weight = nn.Parameter(torch.ones(2))
+        reference = nn.Module()
+        reference.weight = nn.Parameter(torch.ones(2))
+        joint = trace_model_graph(model, loss, {})
+        module = joint.graph_module
+        mark_full_gradients(module)
+        with _patch_dist():
+            FSDPPass().run(module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                           gradient_reductions={"weight": GradientReduction("sum", 1)})
+        window = GradientWindow(module, joint.param_names, set(), True, False, False)
+        for variant in window.variants.values():
+            writes = [n for n in variant.graph.nodes if n.target == torch.ops.aten.add_.Tensor]
+            self.assertEqual(len(writes), 1)
+            self.assertTrue(any(user.meta.get("autograd_backward") for user in writes[0].users))
+            view = writes[0].args[1]
+            self.assertIs(view.target, torch.ops.aten._unsafe_view.default)
+            order = {node: index for index, node in enumerate(variant.graph.nodes)}
+            self.assertIs(FSDPPass()._last_data_reader(view, order, backward=False), writes[0])
+            free, = [n for n in order if n.meta.get("comm_type") == "fsdp_reshard_free"]
+            self.assertLess(writes[0], free)
+        for value in (1.0, 0.25, -0.125):
+            model.weight.detach().fill_(value)
+            reference.weight.detach().fill_(value)
+            model.zero_grad(set_to_none=True)
+            reference.zero_grad(set_to_none=True)
+            for last in (False, True):
+                expected = loss(reference)
+                expected.backward()
+                window.last = last
+                with torch.no_grad(), _LocalCollectives():
+                    actual, = window.run(dict(model.named_parameters()), [model.weight])
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                grad = model.weight.grad if last else window.full[0]
+                torch.testing.assert_close(grad, reference.weight.grad[:grad.numel()], atol=0, rtol=0)
+
+    def test_foreach_write_keeps_saved_weight(self) -> None:
+        """A void Tensor[] write must survive resharding across both microbatches."""
+        def loss(module):
+            view = torch.ops.aten._unsafe_view.default(module.weight, [2])
+            torch._foreach_add_([view], 1.0)
+            return SavedWeightLoss.apply(module.weight, False)
+
+        model = nn.Module()
+        model.weight = nn.Parameter(torch.ones(2))
+        joint = trace_model_graph(model, loss, {})
+        module = joint.graph_module
+        mark_full_gradients(module)
+        with _patch_dist():
+            FSDPPass().run(module, PassConfig(fsdp_degree=2, fsdp_reshard_after_forward=True),
+                           model=model, fsdp_group_name="fsdp",
+                           gradient_reductions={"weight": GradientReduction("sum", 1)})
+        window = GradientWindow(module, joint.param_names, set(), True, False, False)
+        for value in (1.0, 0.5, 0.125):
+            model.weight.detach().fill_(value)
+            model.zero_grad(set_to_none=True)
+            for last in (False, True):
+                reference = nn.Module()
+                reference.weight = nn.Parameter(torch.full((2,), value))
+                expected = loss(reference)
+                expected.backward()
+                window.last = last
+                with torch.no_grad(), _LocalCollectives():
+                    actual, = window.run(dict(model.named_parameters()), [model.weight])
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                grad = model.weight.grad if last else window.full[0]
+                target = reference.weight.grad[:1] * 2 if last else reference.weight.grad
+                torch.testing.assert_close(grad, target, atol=0, rtol=0)
+            self.assertFalse(window.full)
+
+    def test_parameter_write_keeps_original_storage(self) -> None:
+        """A write through a sibling view must survive a direct backward read."""
+        graph = fx.Graph()
+        root = graph.placeholder("weight")
+        view = graph.call_function(torch.ops.aten._unsafe_view.default, (root, [2]))
+        write = graph.call_function(torch.ops.aten.add_.Tensor, (view,), {"other": root})
+        read = graph.call_function(torch.ops.aten.clone.default, (root,))
+        read.meta["autograd_backward"] = True
+        graph.output(read)
+        fsdp = FSDPPass()
+        order = {node: index for index, node in enumerate(graph.nodes)}
+        self.assertIs(fsdp._last_data_reader(root, order, backward=False), write)
+        fsdp._reshard_param(graph, SimpleNamespace(wait_node=root, param_node=root))
+        self.assertEqual(list(graph.nodes), list(order))
+
+    def test_saved_weight_reduction_dependency(self) -> None:
+        """Every variant must accumulate once and feed that value to the final RS."""
+        def unsafe_view_loss(module):
+            weight = torch.ops.aten._unsafe_view.default(module.odd, [3, 4])
+            return SavedWeightLoss.apply(weight, False)
+
+        losses = {
+            "weight": lambda m: SavedWeightLoss.apply(m.odd, False),
+            "view": lambda m: SavedWeightLoss.apply(m.odd, True),
+            "unsafe_view": unsafe_view_loss,
+        }
+        for name, loss in losses.items():
+            for retain in (False, True):
+                with self.subTest(name=name, retain=retain):
+                    model = _OddParam()
+                    joint = trace_model_graph(model, loss, {})
+                    module = joint.graph_module
+                    mark_full_gradients(module)
+                    config = PassConfig(fsdp_degree=2, fsdp_reshard_after_forward=not retain)
+                    with _patch_dist():
+                        FSDPPass().run(
+                            module, config, model=model, fsdp_group_name="fsdp",
+                            gradient_reductions={"odd": GradientReduction("sum", 2)},
+                        )
+                    window = GradientWindow(module, joint.param_names, set(), True, retain, False)
+                    for (defer, reuse), variant in window.variants.items():
+                        nodes = list(variant.graph.nodes)
+                        accumulator, = [node for node in nodes if node.target == "accumulate_full"]
+                        self.assertEqual(accumulator.args[1], 0)
+                        reductions = [n for n in nodes if n.meta.get("comm_type") == "fsdp_reduce_scatter"]
+                        self.assertEqual(len(reductions), int(not defer))
+                        if reductions:
+                            data = reductions[0].args[0]
+                            while data.op == "call_function":
+                                data = data.args[0]
+                            self.assertIs(data, accumulator)
+                        source = accumulator.args[2]
+                        while source.target not in ("load_gather", torch.ops._c10d_functional.wait_tensor):
+                            source = source.args[0]
+                        if reuse:
+                            self.assertEqual(source.target, "load_gather")
+                        else:
+                            kind = "fsdp_all_gather" if retain else "fsdp_all_gather_backward"
+                            self.assertEqual(source.args[0].meta["comm_type"], kind)
+
+    def test_indexer_shard_statistics(self) -> None:
+        """Empty parameters remain in the records but contribute no diagnostic maxima."""
+        empty = torch.empty(0, 256)
+        previous = {"empty": empty, "dense": torch.ones(1, 256)}
+        current = {"empty": empty, "dense": torch.full((1, 256), -2.0)}
+        self.assertEqual(shard_abs_max(current), 2.0)
+        self.assertEqual(shard_abs_max(current, previous), 3.0)
+        self.assertIsNone(shard_abs_max({"empty": empty}))
+        self.assertIsNone(shard_abs_max({"empty": empty}, previous))
+        self.assertIsNone(shard_abs_max({}))
+        self.assertEqual(current["empty"].shape, (0, 256))
+
+    def test_indexer_logical_shards(self) -> None:
+        """Compare TP-local rows across DP4 and reject corrupted data or padding."""
+        ranks = (1, 3, 5, 7)
+        source = torch.arange(512).reshape(2, 256).float()
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                shard = GraphInitShard((2, 256), (256, 1), 4, rank, ranks, None)
+                eager = logical_shard(source[rank:rank + 1], None)
+                self.assertEqual(eager.shape, (int(rank < 2), 256))
+                physical = torch.zeros(1, 256)
+                physical[:len(eager)].copy_(eager)
+                actual = logical_shard(physical, shard)
+                torch.testing.assert_close(actual, eager, atol=0, rtol=0)
+                physical[0, 0] += 1
+                if rank < 2:
+                    with self.assertRaises(AssertionError):
+                        torch.testing.assert_close(logical_shard(physical, shard), eager, atol=0, rtol=0)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "padding"):
+                        logical_shard(physical, shard)
+
     def test_replay_communication_checks_each_launch_and_wait(self) -> None:
         """Reject extra, omitted or unwaited collectives even when both groups are active."""
-        class LocalCollectives(TorchDispatchMode):
-            """Simulate two identical ranks without initializing a process group."""
-
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                if func == torch.ops._c10d_functional.all_gather_into_tensor.default:
-                    return torch.cat([args[0], args[0]])
-                if func == torch.ops._c10d_functional.reduce_scatter_tensor.default:
-                    return args[0].chunk(2)[0].clone()
-                if func == torch.ops._c10d_functional.wait_tensor.default:
-                    return args[0]
-                return func(*args, **(kwargs or {}))
-
         model = nn.Linear(4, 4)
         graph = _linear_joint_graph()
         plan = FsdpPlan({"bias": FsdpParamSpec("fsdp_expert", 2)})
@@ -394,7 +842,7 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         with patch("tests.torch.compile._fsdp_replay._resolve_process_group", side_effect=groups.get), \
                 patch("torch.distributed.get_process_group_ranks", side_effect=lambda group: group):
             expected = expected_events(compiler, True, True)
-            with LocalCollectives(), ReplayCommunication() as trace:
+            with _LocalCollectives(), ReplayCommunication() as trace:
                 graph(model.weight, model.bias, torch.ones(4), torch.ones(4, 4), torch.ones(4))
         launches = trace.verify(expected)
         self.assertEqual(len(launches), 4)

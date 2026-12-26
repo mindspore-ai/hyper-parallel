@@ -22,6 +22,8 @@ import torch.distributed as dist
 from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from hyper_parallel.compile.graph_shard_init import GraphInitShard
+
 
 _KINDS = {
     "fsdp_all_gather": "AG",
@@ -124,3 +126,30 @@ def compare_windows(default: list, retained: list, count: int) -> None:
             after = sum(n for key, n in actual.items() if key[0] == op)
             assert after > 0 and (count == 1 or after < before), f"{op}: default={before}, retained={after}"
             print(f"{op} default={before} retained={after} microbatches={count}")
+
+
+def logical_shard(local: torch.Tensor, shard: Optional[GraphInitShard]) -> torch.Tensor:
+    """Validate graph padding and return the same logical rows exposed by eager DTensor."""
+    if shard is None:
+        return local
+    rows = shard.rows_per_rank
+    expected = (rows, *shard.shape[1:])
+    assert local.shape == expected, f"Expected physical shard {expected}, got {local.shape}"
+    valid = min(rows, max(0, shard.shape[0] - shard.rank * rows))
+    if valid < rows:
+        assert not torch.count_nonzero(local[valid:]), f"Nonzero padding on shard {shard.rank}, expected zeros"
+    return local[:valid]
+
+
+def shard_abs_max(
+    values: dict[str, torch.Tensor], previous: Optional[dict[str, torch.Tensor]] = None,
+) -> Optional[float]:
+    """Report the largest absolute gradient or update, or None without local elements."""
+    maxima = []
+    for name, value in values.items():
+        if value.numel():
+            data = value.float()
+            if previous is not None:
+                data = data - previous[name].float()
+            maxima.append(data.abs().max().item())
+    return max(maxima, default=None)

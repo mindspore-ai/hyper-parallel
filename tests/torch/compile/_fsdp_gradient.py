@@ -35,3 +35,41 @@ class ViewGradient(torch.autograd.Function):
         grad = torch.zeros_like(x)
         view = grad[:].copy_(dy * x)
         return grad, view, None
+
+
+class SavedWeightLoss(torch.autograd.Function):
+    """Quadratic root loss whose unit-cotangent derivative aliases its input."""
+
+    @staticmethod
+    def forward(ctx: Any, weight: torch.Tensor, view: bool | str) -> torch.Tensor:
+        """Save the parameter itself or a forward view of the same storage."""
+        if view == "late_slice":
+            loss = weight.square().sum() / 2
+            ctx.save_for_backward(weight[:])
+            return loss
+        if view:
+            weight = weight.view_as(weight)
+        ctx.save_for_backward(weight)
+        return weight.square().sum() / 2
+
+    @staticmethod
+    def backward(ctx: Any, _unit: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Return the saved value directly, valid only for this sole root loss."""
+        return ctx.saved_tensors[0], None
+
+
+class SavedBindingLoss(torch.autograd.Function):
+    """Save the binding for the unit-cotangent backward of a scalar root."""
+
+    @staticmethod
+    def forward(ctx: Any, other: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Bind two independent gathered inputs before computing the loss."""
+        bound = torch.ops.aten.set.source_Tensor(other, weight)
+        ctx.save_for_backward(bound)
+        return other.sum() + bound.square().sum() / 2
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the bound storage directly for the weight gradient."""
+        bound, = ctx.saved_tensors
+        return torch.ones(4, device=dy.device, dtype=dy.dtype), bound

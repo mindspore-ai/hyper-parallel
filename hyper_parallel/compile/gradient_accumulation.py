@@ -89,9 +89,13 @@ def mark_full_gradients(module: fx.GraphModule, delay: bool = True) -> None:
         ready = max(grad, last.get(grad, grad))
         if not delay and ready is grad:
             continue
-        with graph.inserting_after(ready):
+        # A saved parameter (or forward view) can itself be the gradient.
+        # Its read belongs to backward so resharding rematerializes only the
+        # input, never a second alias bypassing the window accumulator.
+        with graph.inserting_after(max(ready, values[0])):
             edge = graph.call_function(torch.ops.aten.alias.default, (grad,))
         edge.meta.update(grad.meta)
+        edge.meta["autograd_backward"] = True
         if delay:
             edge.meta["full_gradient_index"] = index
         values[index + 1] = edge
