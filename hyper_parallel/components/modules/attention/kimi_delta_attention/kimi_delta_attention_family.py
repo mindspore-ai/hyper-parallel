@@ -36,7 +36,7 @@ from .kimi_delta_attention import KimiDeltaAttentionModule
 def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: str | None) -> None:
     """Keep state protocol qualifications separate from layout validation."""
     protocol = options.get("state_cp_method", "p2p")
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+    if protocol not in ("p2p", "head_scan", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
         raise ValueError("Unknown KDA state_cp_method")
     group = options.get("allgather_group_size", 1)
     if (not isinstance(group, int) or isinstance(group, bool)) or group < 1 or (cp > 1 and (cp // degree) % group):
@@ -63,6 +63,11 @@ def validate_kda_family(*, config: Any, module: nn.Module | None, context: Any, 
     if kh is not None and (kh % head_degree or vh % head_degree):
         raise ValueError("TP times Ulysses degree must divide both query and value heads")
     _validate_kda_state_protocol(member.arguments, cp, degree, backend)
+    if cp > degree and member.arguments.get("state_cp_method") == "head_scan":
+        if backend != "ascendc":
+            raise ValueError("head_scan requires state_backend=ascendc")
+        if vh is not None and vh % (head_degree * (cp // degree)):
+            raise ValueError("head_scan requires evenly divisible local value heads")
     validate_state_packets(member.arguments, cp, degree, backend, None if vh is None else vh // head_degree)
 
 
@@ -134,7 +139,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
-        state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
+        state_cp_method: State protocol. head_scan uses dense Ascend C maps and a Triton scan.
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
         reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
