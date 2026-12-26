@@ -57,6 +57,7 @@ from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.trainer.base import BaseTrainer
+from tests.common.mark_utils import arg_mark
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -950,6 +951,210 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
             torch.allclose(comp.model.weight.grad, 2 * first),
             "an identical second step must double the accumulated gradient",
         )
+
+    def test_accumulation_with_prefetched_weight_before_user_inputs(self) -> None:
+        """
+        Feature: FSDP shard accumulation with prefetched weights.
+        Description: Simulate gather and wait between the weight and two user inputs.
+        Expectation: Both the first accumulation and cached replay use the live gradient after x and y.
+        """
+        model = nn.Linear(4, 4, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(4))
+        x = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+        y = x.flip(1)
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        compiler.compile(x=x, y=y)
+        joint = compiler.joint_graph
+        module = joint.graph_module
+        module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        graph = module.graph
+        weight, first, second = [node for node in graph.nodes if node.op == "placeholder"]
+        users = list(weight.users)
+        with graph.inserting_before(first):
+            gather = graph.call_function(torch.clone, (weight,))
+            gather.meta["comm_type"] = "fsdp_all_gather"
+            wait = graph.call_function(torch.ops.aten.alias.default, (gather,))
+        for user in users:
+            user.replace_input_with(weight, wait)
+        graph.lint()
+        module.recompile()
+        self.assertEqual(list(graph.nodes)[:5], [weight, gather, wait, first, second])
+
+        expected = torch.zeros_like(model.weight)
+        for index in range(4):
+            inputs = {"x": x + index, "y": y - index}
+            reference = _mse_train_fn(model, **inputs)
+            expected.add_(torch.autograd.grad(reference, model.weight)[0])
+            loss, _ = compiler.forward_backward(**inputs)
+            torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+            torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+            if index == 0:
+                storage = model.weight.grad
+                self.assertIsNone(joint.accumulation_graph)
+                continue
+            self.assertIs(model.weight.grad, storage)
+            if index == 1:
+                variant = joint.accumulation_graph
+                variant.graph.lint()
+                copied = list(variant.graph.nodes)
+                self.assertEqual(copied[4].meta["comm_type"], "fsdp_all_gather")
+                self.assertEqual(
+                    [node.target for node in variant.graph.nodes if node.op == "placeholder"],
+                    [weight.target, first.target, second.target, "accumulated_grad_0"],
+                )
+            self.assertIs(joint.accumulation_graph, variant)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_shard_accumulation_reuses_graph_and_live_gradients(self) -> None:
+        """
+        Feature: In-graph FSDP gradient accumulation.
+        Description: Run four micro-batches and reset gradients using each zero_grad mode.
+        Expectation: Gradients and metrics match eager execution and the graph reuses live storage.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+
+        def _train_fn(module: nn.Module, x: torch.Tensor, y: torch.Tensor) -> tuple:
+            """Compute the training loss and two auxiliary metrics."""
+            loss = _mse_train_fn(module, x=x, y=y)
+            return loss, {"objective": loss, "metric": loss.detach() + 3}
+
+        compiler = GraphCompiler(model, _train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        compiler.compile(x=x, y=y)
+        joint = compiler._joint_graph
+        # Emulate the completed FSDP pass on a single CPU without a process group.
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        first_storage = None
+        with patch.object(compiler, "_accumulate_grads", wraps=compiler._accumulate_grads) as writeback:
+            for offset in range(4):
+                inputs = {"x": x + offset, "y": y}
+                expected_loss, _ = _train_fn(model, **inputs)
+                grads = torch.autograd.grad(expected_loss, tuple(model.parameters()))
+                expected = [g if p.grad is None else p.grad + g for p, g in zip(model.parameters(), grads)]
+                loss, metrics = compiler.forward_backward(**inputs)
+                torch.testing.assert_close(loss, expected_loss)
+                torch.testing.assert_close(metrics["objective"], expected_loss)
+                torch.testing.assert_close(metrics["metric"], expected_loss + 3)
+                for param, target in zip(model.parameters(), expected):
+                    torch.testing.assert_close(param.grad, target, rtol=0, atol=0)
+                if offset == 0:
+                    self.assertIsNone(joint.accumulation_graph)
+                    first_storage = model.weight.grad
+            self.assertEqual(writeback.call_count, 1)
+            self.assertIs(model.weight.grad, first_storage)
+            variant = joint.accumulation_graph
+            self.assertIsNotNone(variant)
+
+            for reset in (False, True):
+                model.zero_grad(set_to_none=reset)
+                compiler.forward_backward(x=x, y=y)
+                compiler.forward_backward(x=x, y=y)
+                expected = torch.autograd.grad(_train_fn(model, x, y)[0], tuple(model.parameters()))
+                for param, target in zip(model.parameters(), expected):
+                    torch.testing.assert_close(param.grad, target + target, rtol=0, atol=0)
+                self.assertIs(joint.accumulation_graph, variant)
+            self.assertEqual(writeback.call_count, 2)
+            self.assertIsNot(model.weight.grad, first_storage)
+
+    def test_shard_accumulation_preserves_bfloat16_rounding_order(self) -> None:
+        """Accumulate each reduced shard in storage precision, even across cancellation."""
+        model = nn.Linear(1, 1, bias=False).bfloat16()
+        compiler = GraphCompiler(
+            model, lambda m, x: m(x).sum(), PassConfig(fsdp_enabled=True), device=torch.device("cpu")
+        )
+        inputs = [torch.tensor([[value]], dtype=torch.bfloat16) for value in (256, 1, -256)]
+        compiler.compile(x=inputs[0])
+        joint = compiler._joint_graph
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        expected = torch.zeros_like(model.weight)
+        for value in inputs:
+            compiler.forward_backward(x=value)
+            expected.add_(value)
+            torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+        self.assertIsNotNone(joint.accumulation_graph)
+        # Reassociation or keeping an FP32 accumulator would give 1.
+        self.assertEqual(model.weight.grad.item(), 0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_accumulation_tied_weight_and_frozen_bias(self) -> None:
+        """
+        Feature: In-graph FSDP gradient accumulation.
+        Description: Trace a shared BF16 weight with a frozen bias.
+        Expectation: The graph updates the shared gradient once and leaves the bias untouched.
+        """
+        model = _make_model().bfloat16()
+        model.bias.requires_grad_(False)
+        model.alias = model.weight
+        x, y = _fixed_batch()
+
+        def _train_fn(module: nn.Module, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            """Use one weight in two branches."""
+            return ((module(x) + x @ module.alias.T - y).float() ** 2).mean()
+
+        compiler = GraphCompiler(model, _train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        inputs = {"x": x.bfloat16(), "y": y.bfloat16()}
+        compiler.forward_backward(**inputs)
+        joint = compiler._joint_graph
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        initial = model.weight.grad.clone()
+        compiler.forward_backward(**inputs)
+        self.assertIsNone(model.bias.grad)
+        self.assertEqual(joint.param_names, ["weight"])
+        torch.testing.assert_close(model.alias.grad, initial + initial, rtol=0, atol=0)
+        self.assertEqual(sum(n.target == torch.ops.aten.add_.Tensor for n in joint.accumulation_graph.graph.nodes), 1)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_accumulation_preserves_unused_gradient_slots(self) -> None:
+        """
+        Feature: In-graph FSDP gradient accumulation.
+        Description: Leave the first parameter unused, with and without a pre-existing gradient.
+        Expectation: The unused slot is preserved and the remaining gradients accumulate in order.
+        """
+        model = nn.Sequential(_make_model())
+        model.extra = nn.Parameter(torch.ones(()))
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        compiler.forward_backward(x=x, y=y)
+        joint = compiler._joint_graph
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        self.assertEqual(joint.unused_params, {"extra"})
+        initial = [p.grad.clone() for p in model[0].parameters()]
+        compiler.forward_backward(x=x, y=y)
+        self.assertIsNotNone(joint.accumulation_graph)
+        self.assertIsNone(model.extra.grad)
+        for param, grad in zip(model[0].parameters(), initial):
+            torch.testing.assert_close(param.grad, grad + grad, rtol=0, atol=0)
+        model.extra.grad = torch.tensor(3.0)
+        compiler.forward_backward(x=x, y=y)
+        torch.testing.assert_close(model.extra.grad, torch.tensor(3.0))
+        for param, grad in zip(model[0].parameters(), initial):
+            torch.testing.assert_close(param.grad, grad + grad + grad, rtol=0, atol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_partial_reset_and_changed_trainable_state(self) -> None:
+        """
+        Feature: In-graph FSDP gradient accumulation.
+        Description: Clear one gradient and later freeze a parameter after tracing.
+        Expectation: Partial resets use normal writeback and stale graphs fail before any update.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        compiler.forward_backward(x=x, y=y)
+        joint = compiler._joint_graph
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        first = [p.grad.clone() for p in model.parameters()]
+        model.bias.grad = None
+        compiler.forward_backward(x=x, y=y)
+        self.assertIsNone(joint.accumulation_graph)
+        torch.testing.assert_close(model.weight.grad, first[0] * 2)
+        torch.testing.assert_close(model.bias.grad, first[1])
+        model.bias.requires_grad_(False)
+        with self.assertRaisesRegex(ValueError, "Trainable parameter names changed"):
+            compiler.forward_backward(x=x, y=y)
+        torch.testing.assert_close(model.weight.grad, first[0] * 2)
+        torch.testing.assert_close(model.bias.grad, first[1])
 
     def test_single_rank_respects_fsdp_intent_for_reduce_dtype(self):
         """Single-rank precision works with source metadata and no FSDP mesh."""

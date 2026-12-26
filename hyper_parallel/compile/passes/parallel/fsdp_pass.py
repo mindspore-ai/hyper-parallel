@@ -68,9 +68,12 @@ from torch._subclasses import FakeTensor
 from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.fx.node import _side_effectful_functions
 from torch.ops import _c10d_functional, prims
+from torch.utils._pytree import tree_leaves
 
 from ...pass_config import GradientReduction, PassConfig, normalize_dp_mode
 from ..base import GraphPass
+from ..graph_metadata import written_nodes
+from ..overlap.overlap_grad_comm import _alias_ancestors
 from ..overlap.utils import rs_layout_preparation
 
 _LOG = logging.getLogger(__name__)
@@ -256,7 +259,7 @@ def _gather_input(graph: fx.Graph, parameter: fx.Node) -> fx.Node:
     return result
 
 
-def _free_tensor_storage(tensor: torch.Tensor) -> None:
+def _free_tensor_storage(tensor: torch.Tensor, *_grad_aliases: torch.Tensor) -> None:
     """Release ``tensor``'s storage in place (FSDP reshard free step).
 
     Inserted as a side-effecting FX node between an unsharded parameter's last
@@ -264,6 +267,7 @@ def _free_tensor_storage(tensor: torch.Tensor) -> None:
     parameter (and every view aliasing it) does not stay resident for the
     whole joint graph. Returns ``None``; the node exists only for its effect.
     Mirrors ``fully_shard``'s ``free_unsharded_param`` storage release.
+    Gradient aliases are FX dependencies for reduction scheduling.
     """
     # FakeTensorProp (InductorPass shape propagation) executes this node on
     # fake values whose storage cannot be resized; there is nothing to free.
@@ -344,19 +348,6 @@ class _GradReductionInfo:
     reduction: GradientReduction
     replicate_group_name: Optional[str] = None
     replicate_degree: int = 1
-
-
-def _iter_arg_nodes(node: fx.Node) -> Iterator[fx.Node]:
-    """Yield every ``fx.Node`` in ``node.args`` / ``node.kwargs`` (nested)."""
-    stack: List[Any] = list(node.args) + list(node.kwargs.values())
-    while stack:
-        item = stack.pop()
-        if isinstance(item, fx.Node):
-            yield item
-        elif isinstance(item, (tuple, list)):
-            stack.extend(item)
-        elif isinstance(item, dict):
-            stack.extend(item.values())
 
 
 @contextmanager
@@ -640,7 +631,7 @@ class FSDPPass(GraphPass):
         if param_nodes:
             # Reshard: free each replicated parameter once forward is done and
             # re-gather + rematerialize it for the backward. Runs after the
-            # grad reduction so the grad path is untouched; no-op when disabled.
+            # grad reduction so saved gradients can be ordered after writes.
             graph_module = self._insert_reshard_logic(
                 graph_module, param_nodes, pass_config
             )
@@ -1096,10 +1087,9 @@ class FSDPPass(GraphPass):
         }
         if not users:
             return None
-        forward_users = [u for u in users if not u.meta.get("autograd_backward", False)]
-        candidates = forward_users or users
-        order = {n: i for i, n in enumerate(param_node.graph.nodes)}
-        return min(candidates, key=lambda u: order.get(u, len(order)))
+        # A view used only as a gradient can be tagged backward even when
+        # created before the first forward read. Its gather must dominate it.
+        return min(users)
 
     def _insert_grad_reduction(  # pylint: disable=too-many-locals
         self,
@@ -1479,22 +1469,27 @@ class FSDPPass(GraphPass):
         only the active layer's parameter resident during backward, instead of
         every replicated parameter for the whole joint graph.
 
-        No-op when ``fsdp_reshard_after_forward`` is disabled.
+        Deferred accumulation also needs a post-write gradient producer
+        when the forward gather stays resident.
         """
-        if not pass_config.fsdp_reshard_after_forward:
+        reshard = pass_config.fsdp_reshard_after_forward
+        if not reshard and not pass_config.defer_shard_reduction:
             return graph_module
 
         for param_node in param_nodes:
             record = self._unsharded_params.get(param_node.name)
             if record is None:
                 continue
-            self._reshard_param(graph_module.graph, record)
+            self._reshard_param(graph_module.graph, record, reshard)
         return graph_module
 
-    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam) -> None:
+    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam, reshard: bool) -> None:
         """Reshard one FSDP parameter (free + backward re-gather/remat)."""
         wait = record.wait_node
         alias_nodes = self._alias_descendants(wait)
+        written = self._has_forward_write(alias_nodes | {wait})
+        if not reshard and not written:
+            return
         order = {n: i for i, n in enumerate(graph.nodes)}
 
         # Alias (view) descendants the backward reads must be rematerialized
@@ -1504,13 +1499,49 @@ class FSDPPass(GraphPass):
             n for n in [wait, *alias_nodes] if self._feeds_backward(n, alias_nodes)
         ]
 
+        # A sibling view may modify the saved storage without returning a
+        # consumed value. Re-gathering from the shard would lose that write.
+        if written and needed:
+            # GradientSchedule accumulates at the producer. Give a saved
+            # tensor a backward producer after all forward mutations.
+            # Follow storage through backward-tagged views too. A saved
+            # gradient need not be an ancestor of the forward loss.
+            aliases = {user for user, shares in self._alias_uses(wait, backward=True) if shares}
+            for node in sorted(aliases | {wait}, key=order.__getitem__):
+                if node.meta.get("fsdp_grad_reduction_prepare"):
+                    continue
+                users = [
+                    u for u in node.users if u.meta.get("fsdp_grad_reduction_prepare")
+                    or u.meta.get("comm_type") in ("fsdp_all_reduce", "dp_all_reduce", "source_all_reduce")
+                ]
+                if not users:
+                    continue
+                with graph.inserting_before(min(users, key=order.__getitem__)):
+                    saved = graph.call_function(torch.ops.aten.alias.default, (node,))
+                self._copy_recreated_meta(node, saved)
+                saved.meta["autograd_backward"] = True
+                for user in users:
+                    user.replace_input_with(node, saved)
+            return
+
         # Remat plan first: the forward free is only safe once every backward
         # consumer has been rewired onto fresh (re-gathered) storage. If the
         # view chain cannot be cloned, keep the previous resident-for-the-graph
         # behavior — a missed free costs memory, a misordered one is unsound.
-        if self._rematerialize_for_backward(graph, record, needed, order):
-            # 1. Free after the last forward data read of the unsharded storage.
+        if reshard and self._rematerialize_for_backward(graph, record, needed, order):
             self._insert_reshard_free(graph, wait, record, order, backward=False)
+
+    @staticmethod
+    def _has_forward_write(aliases: Set[fx.Node]) -> bool:
+        """Check writable arguments, including tensor lists, across the full alias set."""
+        for node in aliases:
+            for user in node.users:
+                if user.meta.get("autograd_backward"):
+                    continue
+                schema = getattr(user.target, "_schema", None)
+                if schema is not None and schema.is_mutable and not aliases.isdisjoint(written_nodes(user)):
+                    return True
+        return False
 
     def _rematerialize_for_backward(
         self,
@@ -1567,7 +1598,13 @@ class FSDPPass(GraphPass):
     @staticmethod
     def _cloneable(node: fx.Node) -> bool:
         """Whether ``node`` can be cloned as a rematerialized view op."""
-        return node.op == "call_function" and callable(node.target)
+        # Functional set also reads self, which may be a separately resharded
+        # parameter. Keep the binding so replay never needs that operand again.
+        if node.target is torch.ops.aten.set.source_Tensor:
+            return False
+        # A mutable alias is a storage user, but replaying its write is unsafe.
+        schema = getattr(node.target, "_schema", None)
+        return node.op == "call_function" and callable(node.target) and not getattr(schema, "is_mutable", False)
 
     def _insert_backward_gather(
         self, graph: fx.Graph, record: _UnshardedParam, anchor: fx.Node
@@ -1650,12 +1687,13 @@ class FSDPPass(GraphPass):
         backward: bool,
     ) -> None:
         """Free ``tensor``'s storage after its last reader in the phase."""
-        last_reader = self._last_data_reader(tensor, order, backward=backward)
+        grad_aliases: List[fx.Node] = []
+        last_reader = self._last_data_reader(tensor, order, backward=backward, grad_aliases=grad_aliases)
         if last_reader is None:
             return
         comm_type = "fsdp_reshard_free_backward" if backward else "fsdp_reshard_free"
         with graph.inserting_after(last_reader):
-            free_node = graph.call_function(_free_tensor_storage, args=(tensor,))
+            free_node = graph.call_function(_free_tensor_storage, args=(tensor, *grad_aliases))
             free_node.meta["comm_type"] = comm_type
             free_node.meta["param_name"] = record.param_node.meta.get("param_name")
             if backward:
@@ -1669,42 +1707,83 @@ class FSDPPass(GraphPass):
         ``root``'s storage does not invalidate it and it need not be
         rematerialized. Backward nodes terminate the walk.
         """
-        alias: Set[fx.Node] = set()
-        stack = [root]
+        return {user for user, aliases in self._alias_uses(root, backward=False) if aliases}
+
+    def _alias_uses(self, root: fx.Node, backward: bool) -> Iterator[Tuple[fx.Node, bool]]:
+        """Walk storage uses, keeping distinct return slots until a tuple is indexed."""
+        stack = [(root, (0,))]
+        seen = set()
         while stack:
-            current = stack.pop()
+            current, slots = stack.pop()
+            if (current, slots) in seen:
+                continue
+            seen.add((current, slots))
             for user in current.users:
-                if user is root or user in alias:
+                if not backward and user.meta.get("autograd_backward"):
                     continue
-                if user.meta.get("autograd_backward", False):
-                    continue
-                if current not in set(_iter_arg_nodes(user)):
-                    continue
-                if not self._propagates_alias(user):
-                    continue
-                alias.add(user)
-                stack.append(user)
-        return alias
+                outputs = self._propagates_alias(user, current, slots)
+                yield user, bool(outputs)
+                if outputs:
+                    stack.append((user, outputs))
 
     @staticmethod
-    def _propagates_alias(node: fx.Node) -> bool:
-        """Whether ``node``'s output aliases its already-aliasing input.
-
-        Two forms propagate. Schema-declared view returns (``aten.t``,
-        ``aten.slice``, ...), and ``operator.getitem`` picking one output of a
-        multi-output view op such as ``aten.chunk`` / ``aten.split`` /
-        ``aten.unbind`` — getitem itself has no schema, so the alias must be
-        inherited from the indexed producer (which the caller has already
-        established is in the alias closure).
-        """
+    def _propagates_alias(node: fx.Node, source: fx.Node, slots: Tuple[int, ...]) -> Tuple[int, ...]:
+        """Return the output slots sharing storage with this specific input edge."""
         if node.op != "call_function":
-            return False
+            return ()
         if node.target is _GETITEM:
-            return True
+            container, index = node.args
+            if isinstance(container, (list, tuple, dict)) and isinstance(index, (int, str)):
+                return (0,) if container[index] is source else ()
+            if container is not source:
+                return ()
+            returns = getattr(getattr(source.target, "_schema", None), "returns", ())
+            if len(returns) > 1 and isinstance(index, int) and index % len(returns) not in slots:
+                return ()
+            return (0,)
+        # Both bindings return source's storage, even though only the
+        # mutation of self in set_ is annotated.
+        if node.target in (torch.ops.aten.set.source_Tensor, torch.ops.aten.set_.source_Tensor):
+            value = node.args[1] if len(node.args) > 1 else node.kwargs.get("source")
+            return (0,) if value is source else ()
+        # Dense FP32 dequantize may alias self depending on the backend.
+        # Keep possible aliases live even when dtype metadata is missing.
+        if node.target is torch.ops.aten.dequantize.self:
+            value = node.args[0] if node.args else node.kwargs.get("self")
+            meta = source.meta.get("val", source.meta.get("tensor_meta"))
+            return (0,) if value is source and getattr(meta, "dtype", None) in (None, torch.float32) else ()
+        # These views share self's storage despite missing schema annotations.
+        if node.target in (
+            torch.ops.aten.lift.default,
+            torch.ops.aten._unsafe_view.default,
+            torch.ops.aten.unsafe_split.Tensor,
+            torch.ops.aten.unsafe_split_with_sizes.default,
+        ):
+            value = node.args[0] if node.args else node.kwargs.get("self")
+            return (0,) if value is source else ()
         schema = getattr(node.target, "_schema", None)
         if schema is None:
-            return False
-        return any(ret.alias_info is not None for ret in schema.returns)
+            return ()
+        names = set()
+        for position, argument in enumerate(schema.arguments):
+            info = argument.alias_info
+            if info is None:
+                continue
+            value = node.args[position] if position < len(node.args) else node.kwargs.get(argument.name)
+            if any(leaf is source for leaf in tree_leaves(value)):
+                names.update(info.before_set | info.after_set)
+        if not names:
+            return ()
+        outputs = []
+        for index, result in enumerate(schema.returns):
+            info = result.alias_info
+            if info is None:
+                continue
+            # List views such as split expose empty result sets and a wildcard input.
+            labels = info.before_set | info.after_set
+            if "*" in names or "*" in labels or names.intersection(labels):
+                outputs.append(index)
+        return tuple(outputs)
 
     def _feeds_backward(self, node: fx.Node, alias_nodes: Set[fx.Node]) -> bool:
         """Whether ``node`` (or an aliasing descendant) is read by backward."""
@@ -1736,42 +1815,48 @@ class FSDPPass(GraphPass):
         return visit(node)
 
     def _last_data_reader(
-        self, root: fx.Node, order: Dict[fx.Node, int], backward: bool
+        self, root: fx.Node, order: Dict[fx.Node, int], backward: bool,
+        grad_aliases: Optional[List[fx.Node]] = None,
     ) -> Optional[fx.Node]:
-        """Latest, in graph order, op that reads ``root``'s storage data.
+        """Find the last use of the gathered storage in the requested phase.
 
-        Walks the alias (view) chain so a free is not placed after a view
-        *creation* but before the non-view op that actually reads it: freeing
-        between ``t_2 = t(w)`` and ``mm(grad, t_2)`` would invalidate ``t_2``.
-        Multi-output views reach their consumers through ``getitem``, so the
-        walk continues through those picks instead of mistaking them for the
-        final reader. ``backward=False`` picks the last forward read (free
-        point for the unsharded parameter); ``backward=True`` the last
-        backward read (free point for the backward re-gather).
+        View construction can check storage bounds even when rematerialization
+        has redirected every consumer. Count it and keep following aliases
+        through getitem to later readers and asynchronous reduction waits.
         """
         last: Optional[fx.Node] = None
         last_pos = -1
-        seen: Set[fx.Node] = set()
-        stack = [root]
-        while stack:
-            current = stack.pop()
-            if current in seen:
+        for user, aliases in self._alias_uses(root, backward):
+            # set_ can redirect the gathered object to foreign storage or
+            # expose gathered storage through a caller-owned input or buffer.
+            # In-place and identity ops can return that same external object.
+            if user.target is torch.ops.aten.set_.source_Tensor:
+                target = user.args[0] if user.args else user.kwargs["self"]
+                if not aliases or target.op in ("placeholder", "get_attr") or target.is_impure():
+                    return None
+                if any(self._propagates_alias(target, arg, (0,)) for arg in target.all_input_nodes):
+                    return None
+            # Returned losses and metrics can be read after the graph exits.
+            if user.op == "output":
+                return None
+            if bool(user.meta.get("autograd_backward", False)) != backward:
                 continue
-            seen.add(current)
-            for user in current.users:
-                if user.op == "output":
-                    continue
-                if self._propagates_alias(user) and current in set(
-                    _iter_arg_nodes(user)
-                ):
-                    stack.append(user)
-                    continue
-                if bool(user.meta.get("autograd_backward", False)) != backward:
-                    continue
-                pos = order.get(user, -1)
-                if pos > last_pos:
-                    last_pos = pos
-                    last = user
+            # A saved view can be the gradient itself. Keep the collective's
+            # input alive through completion, even for a single microbatch.
+            if user.meta.get("comm_type") == "fsdp_reduce_scatter":
+                # Overlap can sink each wait independently. Expose every raw gradient
+                # whose storage ancestry it misses, without depending on preparation
+                # nodes omitted from the first microbatch.
+                preparation = rs_layout_preparation(user)
+                if grad_aliases is not None and preparation:
+                    grad = preparation[0].args[0]
+                    if root not in _alias_ancestors([grad]):
+                        grad_aliases.append(grad)
+                user = next((n for n in user.users if n.target == _c10d_functional.wait_tensor), user)
+            pos = order.get(user, -1)
+            if pos > last_pos:
+                last_pos = pos
+                last = user
         return last
 
     @classmethod

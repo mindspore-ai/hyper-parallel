@@ -236,6 +236,7 @@ class JointGraph:
     example_inputs: tuple
     input_guards: InputGuards | None = None
     unused_params: set[str] = field(default_factory=set)
+    accumulation_graph: torch.fx.GraphModule | None = None
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
@@ -794,12 +795,59 @@ def _restore_unused_gradients(joint_graph: JointGraph, trainable: list[str], gra
                 grads[index] = None
 
 
+def _build_accumulation_graph(joint: JointGraph) -> torch.fx.GraphModule:
+    """Specialize the scheduled joint graph for micro-batches with existing gradients.
+
+    Copy only FX nodes, sharing submodules and constants. Consume each final
+    shard after its last reduction/wait so it need not live until graph exit.
+    The first micro-batch keeps the original parameter-layout initialization.
+    """
+    module = joint.graph_module
+    graph = torch.fx.Graph()
+    # FSDP may schedule gathers and waits between state and user inputs.
+    # Match run_traced_graph's positional order before copying any operations.
+    inputs = {node: graph.node_copy(node) for node in module.graph.nodes if node.op == "placeholder"}
+    # Unused parameters still participate in collectives but have no optimizer gradient.
+    active = [i for i, name in enumerate(joint.param_names) if name not in joint.unused_params]
+    buffers = [graph.placeholder(f"accumulated_grad_{i}") for i in active]
+    outputs = graph.graph_copy(module.graph, inputs)
+    count = len(joint.param_names)
+    metrics = len(getattr(module, "loss_dict_keys", ()))
+    if not isinstance(outputs, (tuple, list)) or len(outputs) != 1 + count + metrics:
+        raise ValueError("Joint graph output count does not match the trainable parameters and loss metrics")
+
+    for buffer, index in zip(buffers, active):
+        grad = outputs[1 + index]
+        # An unreduced gradient may be a user input. Keep all placeholders first.
+        with graph.inserting_after(buffers[-1] if grad.op == "placeholder" else grad):
+            graph.call_function(torch.ops.aten.add_.Tensor, (buffer, grad))
+    graph.output((outputs[0], *outputs[1 + count:]))
+    graph.lint()
+    return torch.fx.GraphModule(module, graph)
+
+
+def _select_accumulation_graph(joint: JointGraph, model_state: dict, flat_inputs: list) -> torch.fx.GraphModule:
+    """Append live gradient inputs only if all active parameters have storage."""
+    # Both zero_grad(set_to_none=True) and partial resets need the normal
+    # writeback path. Never cache gradient buffers across optimizer steps.
+    buffers = [model_state[name].grad for name in joint.param_names if name not in joint.unused_params]
+    if not buffers or any(buffer is None for buffer in buffers):
+        return joint.graph_module
+    if joint.accumulation_graph is None:
+        joint.accumulation_graph = _build_accumulation_graph(joint)
+    flat_inputs.extend(buffers)
+    return joint.accumulation_graph
+
+
 def run_traced_graph(
     joint_graph: JointGraph,
     model: torch.nn.Module,
     inputs: Dict[str, Any],
     *,
     validate_inputs: bool = True,
+    accumulate_grads: bool = False,
+    schedule: Any = None,
+    microbatch: tuple[int, int] = (0, 1),
 ) -> tuple:
     """
     Execute a traced joint graph against the live model state.
@@ -807,9 +855,8 @@ def run_traced_graph(
     Parameters/buffers are sampled from ``model`` at call time and fed to the
     graph as static inputs (in ``joint_graph.state_fqns`` order). ``inputs``
     is flattened with the same pytree structure used at trace time (checked
-    against the stored spec) and appended after the state. Runs under
-    ``torch.no_grad()`` because the graph already contains the explicit
-    backward ops traced by ``torch.autograd.grad``.
+    against the stored spec) and appended after the state. Gradient tracking
+    is disabled because the graph already contains the explicit backward ops.
 
     FSDP is invisible here: FSDPPass shards ``model``'s parameters in place,
     so ``model.parameters()`` yields the shards the graph expects as its
@@ -823,11 +870,15 @@ def run_traced_graph(
             dtype, device, aliasing and shape guards). Disable it when the
             caller intentionally feeds a different shape than the one traced,
             as the pipeline whole-step entry does.
+        accumulate_grads: Allow the joint graph to add directly into existing
+            gradient buffers, returning None for grads when it does so.
+        schedule: Optional step-local FSDP schedule.
+        microbatch: Index and microbatch count for the schedule.
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
-        model's trainable parameter list (unused gradients are None)
-        and ``loss_dict`` maps the traced
+        model's trainable parameter list or is None after in-graph
+        accumulation. Unused entries are None. ``loss_dict`` maps the traced
         loss names to their graph outputs (empty when ``train_fn`` returned
         a bare loss tensor).
     """
@@ -857,14 +908,21 @@ def run_traced_graph(
     # validates their individual input layouts separately.
     _reject_state_aliases(model_state, user_flat)
     if validate_inputs and joint_graph.input_guards is not None:
-        schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
-        guard_inputs = schedule.guard_inputs(user_flat) if schedule is not None else user_flat
+        pp_schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
+        guard_inputs = pp_schedule.guard_inputs(user_flat) if pp_schedule is not None else user_flat
         joint_graph.input_guards.validate(guard_inputs)
 
     flat_inputs = list(state_flat) + list(user_flat)
 
+    module = joint_graph.graph_module
     with torch.no_grad():
-        outputs = joint_graph.graph_module(*flat_inputs)
+        if schedule is not None:
+            outputs, publish = schedule.run(flat_inputs, *microbatch)
+        else:
+            if accumulate_grads:
+                module = _select_accumulation_graph(joint_graph, model_state, flat_inputs)
+            outputs = module(*flat_inputs)
+            publish = module is joint_graph.graph_module
 
     loss_dict_keys = getattr(joint_graph.graph_module, "loss_dict_keys", [])
     num_loss_outputs = len(loss_dict_keys)
@@ -882,5 +940,8 @@ def run_traced_graph(
         )
     else:
         loss, grads, loss_dict = outputs, [], {}
-    _restore_unused_gradients(joint_graph, trainable, grads)
+    if publish:
+        _restore_unused_gradients(joint_graph, trainable, grads)
+    else:
+        grads = None
     return loss, grads, loss_dict
