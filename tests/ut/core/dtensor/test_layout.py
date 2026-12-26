@@ -165,6 +165,35 @@ class TestPlacementToTensorMap(_MockedLayoutTestCase):
         with self.assertRaises(ValueError):
             layout.placement_to_tensor_map(2)
 
+    def test_uneven_strided_shard_roundtrip(self) -> None:
+        """TP splits 12 rows into two groups of six. FSDP leaves the last chunk of each group empty."""
+        mesh = self._make_layout((4, 2), ("dp", "tp"))
+        source = mesh(StridedShard(0, split_factor=2, uneven_shard=True), Shard(0))
+        source.placement_to_tensor_map(1)
+        restored = mesh(*source.alias_placements)
+        restored.placement_to_tensor_map(1)
+        expected = [(0, 2), (6, 8), (2, 4), (8, 10), (4, 6), (10, 12), (6, 6), (12, 12)]
+        for rank, interval in enumerate(expected):
+            with self.subTest(rank=rank):
+                self.assertEqual(infer_slice_area_by_layout(restored, rank, (12,)), (interval,))
+
+    def test_uneven_shard_with_partial_roundtrip(self) -> None:
+        """Preserve both the unequal split and a separate reduction axis."""
+        mesh = self._make_layout((2, 2, 2), ("tp", "dp", "reduce"))
+        source = mesh(Shard(0), Shard(0, uneven_shard=True), Partial("sum"))
+        source.placement_to_tensor_map(1)
+        restored = mesh(*source.alias_placements)
+        restored.placement_to_tensor_map(1)
+        self.assertEqual(restored.uneven_shard_mesh_dims, (1,))
+        self.assertEqual(restored.partial[2], "sum")
+
+    def test_even_strided_shard_keeps_alias_order(self) -> None:
+        """Uniform TP-first layouts continue to use ordered axis names."""
+        mesh = self._make_layout((4, 2), ("dp", "tp"))
+        source = mesh(StridedShard(0, split_factor=2), Shard(0))
+        source.placement_to_tensor_map(1)
+        self.assertEqual(source.alias_placements, (("tp", "dp"),))
+
     def test_strided_shard(self):
         """Test strided shard."""
         layout = self._make_layout((2, 4), ("dp", "mp"))
