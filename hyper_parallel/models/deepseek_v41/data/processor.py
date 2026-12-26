@@ -41,6 +41,7 @@ from hyper_parallel.components.ops.impl.dsa.indexer import DSA_INDEXER
 from hyper_parallel.components.ops.impl.dsa.indexer_kl import DSA_INDEXER_KL
 from hyper_parallel.components.ops.impl.dsa.sparse_attention import DSA_COMPRESSED_BANKS
 from hyper_parallel.components.ops.registry import builtin_registry
+from hyper_parallel.data.batching.packing import sample_valid_mask
 from hyper_parallel.data.batching.runtime_input import (
     IndexedBoundaryResolver,
     RuntimeInputAdapter,
@@ -190,6 +191,7 @@ class _DeepseekV41OmniTransformBase(OmniDataTransform):
         if pad_token_id is None:
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
+        sample["token_valid_mask"] = torch.nn.functional.pad(sample_valid_mask(sample), (0, pad_length), value=False)
         for field, pad_value in (("input_ids", pad_token_id), ("labels", IGNORE_INDEX), ("token_types", TEXT)):
             sample[field] = torch.nn.functional.pad(sample[field], (0, pad_length), value=pad_value)
         return sample
@@ -744,9 +746,29 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         inputs["packed_seq_params"] = packed
         return inputs
 
+    @staticmethod
+    def _image_start(context, cp_start, local_sequence_length):
+        """Locate the local image interval after independent CP and sequence-parallel splits."""
+        if not context.options.get("sequence_parallel", False):
+            return cp_start
+        tp_size = context.parallel_sizes.get("tp", 1)
+        if local_sequence_length % tp_size:
+            raise ValueError("CP-local image sequence must divide evenly across sequence-parallel TP ranks")
+        return cp_start + context.parallel_ranks.get("tp", 0) * (local_sequence_length // tp_size)
+
+    @staticmethod
+    def _auxiliary_masks(batch, local_input_shape):
+        """Share the physical mask across both auxiliary losses independently of CE supervision."""
+        if "token_valid_mask" not in batch:
+            return {}
+        mask = batch["token_valid_mask"]
+        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != tuple(local_input_shape):
+            raise ValueError("token_valid_mask must be a bool tensor matching the CP-local input_ids")
+        return {"kl_token_valid_mask": mask, "router_token_mask": mask}
+
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params", "image_layout"]
+        fields = ["packed_seq_params", "image_layout", "kl_token_valid_mask", "router_token_mask"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -780,6 +802,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 global_sequence_length=cp_size * local_sequence_length,
             )
         }
+        runtime_inputs.update(self._auxiliary_masks(batch, local_input_shape))
         cp_start = runtime_inputs["packed_seq_params"].local_query_start
         if self.include_position_ids:
             input_ids = batch["input_ids"]
@@ -797,16 +820,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 position_ids = position_ids.remainder(global_length // logical_batch_size)
             runtime_inputs["position_ids"] = position_ids
         if self.include_image_sequence_start:
-            tp_size = context.parallel_sizes.get("tp", 1)
-            if context.options.get("sequence_parallel", False):
-                if local_sequence_length % tp_size:
-                    raise ValueError("CP-local image sequence must divide evenly across sequence-parallel TP ranks")
-                tp_rank = context.parallel_ranks.get("tp", 0)
-                runtime_inputs["image_sequence_start"] = (
-                    cp_start + tp_rank * (local_sequence_length // tp_size)
-                )
-            else:
-                runtime_inputs["image_sequence_start"] = cp_start
+            runtime_inputs["image_sequence_start"] = self._image_start(context, cp_start, local_sequence_length)
         # Sharded decoder intervals and routed features acquire their local
         # coordinates at the merge boundary. MPipe still consumes the raw fields.
         sequence_sharded = context.options.get("sequence_parallel", False) and context.parallel_sizes.get("tp", 1) > 1

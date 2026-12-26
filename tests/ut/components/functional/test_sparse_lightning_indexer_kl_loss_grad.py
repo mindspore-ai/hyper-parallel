@@ -322,6 +322,46 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         actual = _stable_prediction_log(prediction, query, key, weights, indices, 1)
         torch.testing.assert_close(actual, torch.tensor([[[0., -2000., 0.], [0., 0., 0.], [0., 0., 0.]]]))
 
+    def test_tnd_underflow_uses_compacted_key_offsets(self):
+        """Feature: TND student probability recovery.
+        Description: Skip an empty document between nonadjacent CP prefixes and underflow in both active documents.
+        Expectation: Only valid slots use their own compact keys, with the same result for each recovery chunk size.
+        """
+        plan = csa_tnd_plan(((0, 2, 4, 6, 0), (2, 3, 9, 9, 0), (3, 5, 12, 14, 0)), 1)
+        query = torch.ones(1, 4, 1, 1)
+        key = torch.tensor([[[2.], [0.], [0.], [3.]]])
+        weights = torch.full((1, 4, 1), 1000.)
+        indices = torch.tensor([[[0, -1], [0, 1], [-1, -1], [0, 1]]], dtype=torch.int32)
+        prediction = torch.tensor([[[1., 0.], [1., 0.], [0., 0.], [0., 1.]]])
+        expected = torch.tensor([[[0., 0.], [0., -2000.], [0., 0.], [-3000., 0.]]])
+        for chunk in (1, 8):
+            actual = _stable_prediction_log(prediction, query, key, weights, indices, chunk, plan)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_tnd_kl_valid_predictions_use_one_check_and_no_gather(self):
+        """Feature: Packed KL scalar and student gradient seed.
+        Description: Process two documents with invalid slots in a single gradient invocation.
+        Expectation: Skip key recovery and preserve the three upstream-scaled gradients.
+        """
+        plan = csa_tnd_plan(((0, 2, 0, 2, 0), (2, 4, 2, 4, 0)), 1)
+        query = torch.ones(4, 1, 1, requires_grad=True)
+        key = torch.ones(4, 1, requires_grad=True)
+        weights = torch.ones(4, 1, requires_grad=True)
+        ids = torch.tensor([[[0, -1]], [[0, 1]]] * 2, dtype=torch.int32)
+        target = torch.tensor([[1., 0.], [.5, .5]] * 2)
+        pred = torch.tensor([[[1., 0.]], [[.75, .25]]] * 2)
+        kernel = unittest.mock.Mock(return_value=(query.detach(), key.detach().unsqueeze(1), weights.detach(), pred))
+        with patch.object(kl_ops, "_load_kl_ops", return_value=(kernel, None)), \
+                patch.object(kl_ops, "_tnd_kl_metadata", return_value=({}, None)), \
+                patch.object(kl_ops, "gather_selected_keys_fp32", side_effect=AssertionError("unexpected gather")), \
+                patch.object(kl_ops, "_stable_prediction_log", wraps=_stable_prediction_log) as restore:
+            loss = kl_ops._SparseLightningIndexerKLLossTND.apply(query, key, weights, ids, target, 1, plan, 1)
+        restore.assert_called_once()
+        torch.testing.assert_close(loss, torch.tensor(4. / 3.).log())
+        (loss * 3).backward()
+        for tensor in (query, key, weights):
+            torch.testing.assert_close(tensor.grad, torch.full_like(tensor, 3.))
+
     def test_prefix_teacher_matches_selected_teacher(self):
         """Cover partial/full transition, a zero row, and odd CP offsets."""
         torch.manual_seed(975)
@@ -341,6 +381,44 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     query, key, indices, sinks, .5, ratio, (offset+length)%ratio, chunk_size,
                 )
                 torch.testing.assert_close(actual, expected)
+
+    def test_tp_teacher_reduces_once_before_normalizing(self):
+        """Feature: TP teacher normalization
+        Description: Split two heads with very different sink probabilities.
+        Expectation: One SUM of unnormalized mass matches the full teacher.
+        """
+        indices = torch.tensor([[[-1, -1], [0, -1], [0, -1], [0, 1], [0, 1], [1, 2]]])
+        key = torch.tensor([[[1.], [-1.], [0.]]])
+        query = torch.tensor([2., -2.]).view(1, 2, 1, 1).expand(1, 2, 6, 1)
+        sinks = torch.tensor([5., -5.])
+        expected = compressed_attention_teacher(query, key, indices, sinks, 1.)
+        remote_mass = unittest.mock.Mock(side_effect=lambda mass: mass)
+        compressed_attention_teacher(query[:, 1:], key, indices, sinks[1:], 1., remote_mass)
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass + remote_mass.call_args.args[0])
+        actual = causal_attention_teacher(query[:, :1], key, indices, sinks[:1], 1., 2, 0, 1, reduce)
+        reduce.assert_called_once()
+        torch.testing.assert_close(actual, expected)
+
+    def test_packed_kl_batches_teacher_reduction(self):
+        """Feature: Packed KL
+        Description: Pass two nonempty documents and a document with no compressed key.
+        Expectation: Both nonempty documents share a single TP SUM and keep their own padding.
+        """
+        segments = ((0, 1, 0, 0, 1), (1, 3, 0, 1, 0), (3, 5, 1, 2, 0))
+        indices = torch.tensor([[[-1], [-1], [0], [-1], [1]]])
+        query = torch.randn(1, 5, 2, 4)
+        key = torch.randn(1, 2, 4)
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass * 2)
+        with patch.object(kl_ops._SparseLightningIndexerKLLossTND, "apply", return_value=torch.tensor(5.)) as native:
+            actual = kl_ops.sparse_lightning_indexer_kl_loss(
+                query, key, torch.ones(1, 5, 2), query.transpose(1, 2), key, indices, torch.zeros(2),
+                .5, .1, 1, 2, segments, teacher_reduce_sum=reduce,
+            )
+        reduce.assert_called_once()
+        target = native.call_args.args[4]
+        self.assertEqual(target.shape, (4, 512))
+        torch.testing.assert_close(target.sum(-1), torch.tensor([0., 1., 0., 1.]))
+        torch.testing.assert_close(actual, torch.tensor(.1))
 
     def test_indexer_keeps_whole_document_query_segment(self):
         """Long and short documents share one TND call without a Python Q-length cap."""
@@ -391,8 +469,7 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     kernel[0].return_value = (query, bank[:, 3:3+prefix].unsqueeze(2), weights,
                                               torch.ones(batch, length, 1, 512))
                     _SparseLightningIndexerKLLoss.apply(
-                        query, bank[:, 3:3+prefix], weights, torch.zeros(batch, 2, length, 512),
-                        torch.zeros(batch, prefix, 512), selected, torch.zeros(2), 1., 1., 4, 1, 0,
+                        query, bank[:, 3:3+prefix], weights, selected, torch.zeros(batch, length, 512), 1., 4, 1, 0,
                     )
                     kl_key = kernel[0].call_args.args[1]
                 for native_key in (indexer_key, kl_key):
