@@ -16,7 +16,6 @@
 # pylint: disable=protected-access
 
 import gc
-import os
 import unittest
 import weakref
 from functools import partial
@@ -33,6 +32,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
+from hyper_parallel.core.fully_shard.extension import PaddedGradient
 from hyper_parallel.core.fully_shard.hsdp_utils import ParamModuleInfo, ShardedState
 from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo, HSDPMeshInfo, MixedPrecisionPolicy, SourceShardMetaInfo
 from hyper_parallel.core.fully_shard.hsdp_param import (
@@ -439,6 +439,18 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
             hsdp_param.unsharded_param,
             torch.arange(15, dtype=torch.float32).view(5, 3),
         )
+
+    def test_padded_shared_parameter_uses_native_backward(self) -> None:
+        """Multiple producers must accumulate shared weights with native autograd."""
+        param = _new_param()
+        del param._unsharded_param
+        param._orig_size = torch.Size((5, 3))
+        param._contiguous_orig_stride = (3, 1)
+        param.unsharded_param_buffers = [torch.arange(18, dtype=torch.float32)]
+        param._padded_gradient = PaddedGradient(param._orig_size, 18)
+        param._module_info = SimpleNamespace(shared_modules=[torch.nn.Linear(3, 5)])
+        param.init_unsharded_param()
+        self.assertFalse(hasattr(param.unsharded_param, "_hp_gradient_buffer"))
 
     def test_single_shard_unshards_after_no_grad_parameter_initialization(self):
         """Unshard an initialized meta parameter without copying its single shard."""
@@ -848,6 +860,71 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
                     self.assertEqual(input_storage.nbytes(), 0)
 
     @patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor")
+    def test_padded_accumulation_transfers_storage_to_reduce_scatter(self, mock_reduce_scatter: MagicMock) -> None:
+        """Cast a strided gradient once and preserve the next backward's gradient during wait."""
+        param = _new_param()
+        param.mesh_info.shard_process_group = "shard-group"
+        param._orig_size = torch.Size((5, 3))
+        param.padded_sharded_param_size = torch.Size((3, 3))
+        param._padded_gradient = PaddedGradient(param._orig_size, 18)
+        param.reduce_dtype = torch.float32
+        param.gradient_scaling_factor = 0.25
+        first = torch.arange(15, dtype=torch.bfloat16).view(3, 5).t()
+        param.unsharded_param.grad = first
+        param.to_accumulated_grad_if_needed()
+        accumulator = param.unsharded_accumulated_grad
+        self.assertEqual(accumulator.dtype, torch.float32)
+        self.assertTrue(accumulator.is_contiguous())
+        self.assertEqual(accumulator.untyped_storage().nbytes(), 18 * accumulator.element_size())
+        param.unsharded_param.grad = torch.ones_like(first)
+        param.accumulate_unsharded_grad_if_needed()
+        param.reduce_scatter_grad()
+        wire = mock_reduce_scatter.call_args.args[1]
+        self.assertEqual(wire.data_ptr(), accumulator.data_ptr())
+        torch.testing.assert_close(wire[:15].view_as(first), (first.float() + 1) * 0.25)
+        torch.testing.assert_close(wire[15:], torch.zeros(3))
+        next_grad = torch.zeros_like(first)
+        param.unsharded_param.grad = next_grad
+        with self.assertRaisesRegex(RuntimeError, "previous ReduceScatter"):
+            param.reduce_scatter_grad()
+        param.wait_reduce_scatter()
+        self.assertIs(param.unsharded_param.grad, next_grad)
+        self.assertIsNone(param._grad)
+        torch.testing.assert_close(accumulator, (first.float() + 1) * 0.25)
+
+    def test_padded_gradient_rejects_unowned_or_shifted_storage(self) -> None:
+        """Do not expose arbitrary storage after a gradient hook returns a different tensor."""
+        weight = torch.nn.Parameter(torch.ones(5, 3))
+        buffer = PaddedGradient(weight.size(), 18)
+        output = buffer.request_output(weight)
+        output.fill_(2)
+        self.assertIsNone(buffer.request_output(weight))
+        shifted = output.as_strided(weight.size(), weight.stride(), 1)
+        wire = buffer.reduce_input(shifted, weight.dtype, None)
+        self.assertIsNot(wire.untyped_storage(), output.untyped_storage())
+        torch.testing.assert_close(wire[:15], shifted.flatten())
+        torch.testing.assert_close(wire[15:], torch.zeros(3))
+        replacement = torch.full((6, 3), 5.0)
+        new_wire = buffer.reduce_input(replacement[:5], weight.dtype, None)
+        self.assertIsNot(new_wire.untyped_storage(), replacement.untyped_storage())
+        torch.testing.assert_close(new_wire[15:], torch.zeros(3))
+
+    def test_padded_gradient_does_not_keep_unused_outputs_alive(self) -> None:
+        """Discarded producer gradients must not pin memory across backward passes."""
+        weight = torch.nn.Parameter(torch.ones(5, 3))
+        buffer = PaddedGradient(weight.size(), 18)
+        for _ in range(2):
+            output = buffer.request_output(weight)
+            self.assertIsNotNone(output)
+            storage = StorageWeakRef(output.untyped_storage())
+            wire = buffer.reduce_input(output.detach(), output.dtype, None)
+            self.assertEqual(output.data_ptr(), wire.data_ptr())
+            del output
+            self.assertFalse(storage.expired())
+            del wire
+            self.assertTrue(storage.expired())
+
+    @patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor")
     def test_reduce_scatter_grad_pads_dim0_and_applies_actual_view(self, mock_reduce_scatter):
         """Non-fused reduction should communicate padded rows and expose only the actual gradient."""
         hsdp_param = _new_param()
@@ -855,6 +932,7 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         hsdp_param._orig_size = torch.Size((5, 3))
         hsdp_param.sharded_size = torch.Size((1, 3))
         hsdp_param.padded_sharded_param_size = torch.Size((2, 3))
+        hsdp_param._padded_gradient = PaddedGradient(hsdp_param._orig_size, 24)
         hsdp_param.sharded_param.shape = hsdp_param.sharded_size
         hsdp_param.sharded_state = ShardedState.UNSHARDED
         hsdp_param.mesh_info.shard_process_group = "shard-group"
@@ -1048,6 +1126,8 @@ class TestParameterHookMigrator(unittest.TestCase):
 
         class _TargetParam:
             """Minimal parameter double for hook migration."""
+
+            migrate_backward_hooks_run_once: bool
 
             def __init__(self, requires_grad: bool) -> None:
                 self.requires_grad = requires_grad
