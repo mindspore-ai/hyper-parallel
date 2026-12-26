@@ -236,13 +236,50 @@ init_on_device()
 
 ### `manual_seed`
 
-分布式随机数种子控制（PyTorch parity）。
-
 ```python
-manual_seed(seed: int)
+manual_seed(seed: int, device_mesh: DeviceMesh, *, global_rng: bool = False) -> None
 ```
 
-设置分布式随机数种子，确保各 rank 的随机数生成一致。
+在各个 rank 上设置随机种子。在昇腾 950 上开启 `global_rng=True` 后，各卡仅初始化本地分片，
+每个元素与单卡连续张量对应位置的值逐位一致。各卡必须从相同的生成器状态出发，按相同顺序调用随机算子。
+每次调用按全局张量的用量推进生成器，包括原生算子处理大张量时的分块开销。
+设置在当前进程内持续生效，再次调用 `manual_seed` 时省略该参数即可恢复默认的偏移量跟踪方式。
+
+```python
+import torch
+import hyper_parallel as hp
+
+mesh = hp.init_device_mesh("npu", (2, 2), mesh_dim_names=("dp", "tp"))
+placements = [hp.Shard(0), hp.Shard(1)]
+meta = hp.distribute_tensor(torch.empty(1024, 512, device="meta"), mesh, placements)
+local = torch.empty_like(meta.to_local(), device="npu")
+weight = hp.DTensor.from_local_with_layout(local, meta.layout, shape=meta.shape)
+hp.manual_seed(1234, mesh, global_rng=True)
+torch.nn.init.kaiming_uniform_(weight)
+bias = hp.randn((1024,), mesh, [hp.Shard(0), hp.Replicate()])
+```
+
+支持 `hp.rand`、`hp.randn`、`uniform_`、`normal_`、`nn.init.kaiming_uniform_`、
+`rand_like`、`randn_like`、`randint_like` 和 `nn.Dropout`。使用连续的 FP32、FP16 或 BF16 张量，
+通过 `Shard` 和 `Replicate` 组成矩形分片，可沿同一轴重复切分。
+整数抽样还支持 int32 和 int64 输出，要求上下界均为 int32 且差值大于零、小于 2²⁸。
+其他随机算子沿用原有行为。
+
+该功能需要在 eager 模式下使用，加载 CANN 工具包环境，启用 PyTorch 兼容随机数模式，
+并安装 `bisheng` 和支持 C++20 的编译器。首次调用使用本机 CANN 算子头文件编译并缓存扩展。
+验证环境为昇腾 950、CANN 9.2.0 和 torch_npu 2.15。支持至多 8 维张量和 8 个原生分块。
+
+### `philox_`
+
+```python
+philox_(tensor, *, seed, offset=0, thread_idx=0, lane=0,
+        distribution="uniform", params=(0.0, 1.0))
+```
+
+从指定坐标开始填充本地连续 NPU 张量，不推进生成器。种子为无符号 64 位整数，偏移量为 4 的非负整数倍，
+在 int64 范围内。单个原生分块内先递增虚拟线程编号（0 至 159743），再递增输出分量（0 至 3），
+随后偏移量增加 4。`params` 分别表示均匀分布的上下界或正态分布的均值和标准差。
+对于跨行不连续的全局切片或多分块抽样，请使用 `manual_seed(..., global_rng=True)` 和 DTensor 接口。
 
 ---
 
@@ -900,5 +937,5 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",
-           "ParallelStyle", "parallelize_module", "manual_seed"]
+           "ParallelStyle", "parallelize_module", "manual_seed", "philox_"]
 ```

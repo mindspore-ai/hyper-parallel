@@ -237,13 +237,55 @@ init_on_device()
 
 ### `manual_seed`
 
-Distributed random seed control with PyTorch parity.
-
 ```python
-manual_seed(seed: int)
+manual_seed(seed: int, device_mesh: DeviceMesh, *, global_rng: bool = False) -> None
 ```
 
-Set the distributed random seed to keep random number generation consistent across ranks.
+Seed the distributed generator on each rank. On Ascend 950, pass `global_rng=True` to
+initialize only local storage and reproduce the bits of the corresponding slice of a
+contiguous single-device draw. Every rank must start from the same generator state and
+execute the same sequence of draws. Each call reserves the global generator increment,
+including native large-tensor splits. This setting applies to the process until the
+next `manual_seed` call. Omitting the flag restores the default offset-based tracker.
+
+```python
+import torch
+import hyper_parallel as hp
+
+mesh = hp.init_device_mesh("npu", (2, 2), mesh_dim_names=("dp", "tp"))
+placements = [hp.Shard(0), hp.Shard(1)]
+meta = hp.distribute_tensor(torch.empty(1024, 512, device="meta"), mesh, placements)
+local = torch.empty_like(meta.to_local(), device="npu")
+weight = hp.DTensor.from_local_with_layout(local, meta.layout, shape=meta.shape)
+hp.manual_seed(1234, mesh, global_rng=True)
+torch.nn.init.kaiming_uniform_(weight)
+bias = hp.randn((1024,), mesh, [hp.Shard(0), hp.Replicate()])
+```
+
+The opt-in path supports `hp.rand`, `hp.randn`, `uniform_`, `normal_`, `nn.init.kaiming_uniform_`,
+`rand_like`, `randn_like`, `randint_like` and `nn.Dropout`. Use contiguous FP32, FP16 or BF16
+tensors with rectangular `Shard` and `Replicate` placements, including repeated sharding.
+Integer draws also allow int32 and int64 outputs with int32 bounds and a positive range
+smaller than 2²⁸. Other random operators retain their existing semantics.
+
+This requires eager execution, the CANN toolkit environment, PyTorch-compatible RNG mode,
+`bisheng` and a C++20 compiler. The first draw builds a cached extension using the installed
+CANN operator headers. Tested on Ascend 950 with CANN 9.2.0 and torch_npu 2.15.
+The kernel accepts up to eight tensor dimensions and eight native split blocks.
+
+### `philox_`
+
+```python
+philox_(tensor, *, seed, offset=0, thread_idx=0, lane=0,
+        distribution="uniform", params=(0.0, 1.0))
+```
+
+Fill a contiguous local NPU tensor from explicit coordinates without advancing a generator.
+Use an unsigned 64-bit seed and a nonnegative int64 offset divisible by four. Within a
+single native block the thread index advances first (0–159743), then the lane (0–3),
+then the offset increases by four. The two parameters are the uniform bounds or the
+normal mean and standard deviation. For strided global slices or multi-block draws use
+`manual_seed(..., global_rng=True)` and the DTensor APIs.
 
 ---
 
@@ -908,5 +950,5 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",
-           "ParallelStyle", "parallelize_module", "manual_seed"]
+           "ParallelStyle", "parallelize_module", "manual_seed", "philox_"]
 ```

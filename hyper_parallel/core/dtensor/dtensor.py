@@ -27,6 +27,7 @@ from torch.optim.optimizer import _foreach_supported_types as _optimizer_foreach
 from torch.utils._foreach_utils import _foreach_supported_types as _torch_foreach_supported_types
 
 from hyper_parallel.core.dtensor import _utils
+from hyper_parallel.core.dtensor._npu_rng import dispatch as npu_rng
 from hyper_parallel.core.dtensor._collective_utils import mesh_broadcast, mesh_scatter
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.core.dtensor._ragged_utils import (
@@ -1355,6 +1356,13 @@ def _dtensor_init_helper(
             "_RaggedShard tensor factories are not implemented in the DTensor metadata phase"
         )
 
+    if rng_tracked:
+        # The dispatcher imports DTensor, so resolve the tracker after module initialization.
+        from hyper_parallel.core.shard._op_dispatch import _OP_DISPATCHER  # pylint: disable=C0415
+        if device_mesh.device_type == "npu" and npu_rng.enabled(_OP_DISPATCHER._rng_tracker):
+            local = npu_rng.factory(init_op, layout, global_shape, kwargs)
+            return DTensor.from_local_with_layout(local, layout, shape=global_shape)
+
     # get local tensor shape
     local_shape = compute_local_shape_and_global_offset(
         size, device_mesh, placements
@@ -1367,7 +1375,6 @@ def _dtensor_init_helper(
     elif rng_tracked:
         # pylint: disable=C0415
         from hyper_parallel.core.dtensor.random import is_rng_supported_mesh, OffsetBasedRNGTracker
-        from hyper_parallel.core.shard._op_dispatch import _OP_DISPATCHER
 
         layout = _build_layout(device_mesh, placements, len(local_shape))
         if is_rng_supported_mesh(device_mesh):

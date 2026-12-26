@@ -28,7 +28,7 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",
-           "ParallelStyle", "parallelize_module", "manual_seed"]
+           "ParallelStyle", "parallelize_module", "manual_seed", "philox_"]
 
 from importlib import import_module as _import_module  # pylint: disable=invalid-name
 
@@ -72,6 +72,7 @@ from hyper_parallel.core.tensor_parallel import (
     parallelize_module,
 )
 from hyper_parallel.core.dtensor.random import manual_seed
+from hyper_parallel.core.dtensor._npu_rng.philox import philox_
 from hyper_parallel.core.fully_shard.api import fully_shard, hsdp_sync_stream, HSDPModule
 
 get_current_mesh = _mesh_resources.get_current_mesh

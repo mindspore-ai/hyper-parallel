@@ -32,6 +32,7 @@ from hyper_parallel.core.shard.ops.parallel_ops import DistributedOp
 from hyper_parallel.core.shard.utils import distributed_cross_entropy_from_op_call, get_op_name
 from hyper_parallel.core.shard.ops.parallel_ops_register import get_distributed_op
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor._npu_rng import dispatch as npu_rng
 from hyper_parallel.core.dtensor.layout import RaggedShardInfo
 from hyper_parallel.core.dtensor.random import OffsetBasedRNGTracker, is_rng_supported_mesh
 from hyper_parallel.core.dtensor.debug._dispatch_logger import log_dispatch_enter, log_dispatch_exit
@@ -359,6 +360,9 @@ class OpDispatcher:
         # Fall back to the default op if no DTensor is found.
         if first_arg is None:
             return op_call(*args, **kwargs)
+
+        if npu_rng.supports(self._rng_tracker, op_name, first_arg):
+            return npu_rng.dispatch(op_name, op_call, first_arg, args, kwargs)
 
         local_args = [arg.to_local() if isinstance(arg, DTensor) else arg for arg in args]
         local_kwargs = {k: v.to_local() if isinstance(v, DTensor) else v for k, v in kwargs.items()}
@@ -821,6 +825,21 @@ class OpDispatcher:
         op_layout_cache[cache_key] = (infer_result, op_impl)
         return infer_result, op_impl
 
+    def _dispatch_op(self, op_name, op_call, args, kwargs):
+        """Select a random, loss-parallel or layout-inference implementation."""
+        if op_name in self._random_ops or (op_name == "dropout" and npu_rng.enabled(self._rng_tracker)):
+            return self._dispatch_random_op(op_name, op_call, args, kwargs)
+
+        self._check_decomposed_ce_op_in_loss_parallel(op_name, args, kwargs)
+
+        if self._should_dispatch_loss_parallel(op_name):
+            return self._dispatch_loss_parallel(op_call, args, kwargs)
+
+        if op_name not in self.layout_infer_ops and get_distributed_op(op_name) is not None:
+            self.layout_infer_ops[op_name] = {}
+
+        return self._dispatch_layout_infer(op_name, op_call, args, kwargs)
+
     def dispatch(self, op_call: callable, args: tuple, kwargs: dict) -> object:
         """Route an op call through the appropriate DTensor dispatch path.
 
@@ -859,20 +878,7 @@ class OpDispatcher:
                     result = args[0]
                 return result
 
-            if op_name in self._random_ops:
-                result = self._dispatch_random_op(op_name, op_call, args, kwargs)
-                return result
-
-            self._check_decomposed_ce_op_in_loss_parallel(op_name, args, kwargs)
-
-            if self._should_dispatch_loss_parallel(op_name):
-                result = self._dispatch_loss_parallel(op_call, args, kwargs)
-                return result
-
-            if op_name not in self.layout_infer_ops and get_distributed_op(op_name) is not None:
-                self.layout_infer_ops[op_name] = {}
-
-            result = self._dispatch_layout_infer(op_name, op_call, args, kwargs)
+            result = self._dispatch_op(op_name, op_call, args, kwargs)
             return result
         finally:
             if logger.isEnabledFor(logging.DEBUG):

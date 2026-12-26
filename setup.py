@@ -263,6 +263,7 @@ if __name__ == '__main__':
         include_package_data=True,
         package_data={
             'hyper_parallel.components.ops': ['py.typed'],
+            'hyper_parallel.core.dtensor._npu_rng': ['*.cpp', '*.h', '*.asc'],
             'hyper_parallel.core.shard.ops': ['yaml/*.yaml'],
             'hyper_parallel.components.functional._triton.gated_delta_net': ['GDN_LICENSE'],
             'hyper_parallel.components.functional._triton.kimi_delta_attention': ['KDA_README.md'],
