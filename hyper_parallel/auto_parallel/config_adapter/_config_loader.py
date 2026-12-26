@@ -39,6 +39,7 @@ from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
     HYPER_SEARCH_MODES,
     SELECTIVE_UNPRICED,
     read_activation_checkpoint_mode,
+    read_recompute_layers,
 )
 
 logger = logging.getLogger(__name__)
@@ -623,6 +624,12 @@ def _build_config_from_auto_models_yaml(raw: Dict[str, Any]) -> NormalizedConfig
     )
 
     recompute_strategy = _recompute_strategy(activation_raw.get("mode"), "activation_checkpoint.mode")
+    # The layers full recompute is narrowed to, which the search prices where
+    # it does not choose the recompute itself (``_search_runner``).
+    recompute_layers = read_recompute_layers(
+        _get_dict(activation_raw, "full").get("recompute_layer"),
+        "activation_checkpoint.full.recompute_layer",
+    )
     return NormalizedConfig(
         model_spec=model_spec,
         cluster_spec={},
@@ -634,6 +641,7 @@ def _build_config_from_auto_models_yaml(raw: Dict[str, Any]) -> NormalizedConfig
         estimator={
             "type": "symbolic",
             "recompute_strategy": recompute_strategy,
+            **({"recompute_layers": list(recompute_layers)} if recompute_layers else {}),
         },
         pp_config={
             "pp_degree": pp_degree,

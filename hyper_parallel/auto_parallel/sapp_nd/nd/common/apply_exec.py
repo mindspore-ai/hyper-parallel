@@ -188,7 +188,9 @@ def apply_exec(ccfg: Any, exec_spec: ExecSpec, strict: bool = True) -> None:
     if exec_spec.recompute is None and (
         exec_spec.full_recompute is not None or exec_spec.selective_recompute is not None
     ):
-        # A per-stage recompute replaces the ranges the config states.
+        # A per-stage recompute replaces the ranges the config states, so a
+        # caller with nothing to say of the recompute states none of it
+        # (GlobalConfig.set_parallel_config).
         object.__setattr__(ccfg, "recompute_ranges", None)
     derive(ccfg, strict)
 

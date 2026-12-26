@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 import yaml
 
+from hyper_parallel.auto_parallel._exec_spec import RecomputeRange
 from hyper_parallel.auto_parallel.sapp_nd.memory_estimation.estimate_v2 import EvaluatorV2
 from hyper_parallel.auto_parallel.sapp_nd.nd import debug as Debug
 from hyper_parallel.auto_parallel.sapp_nd.nd import dimensions as Dim
@@ -44,7 +45,9 @@ from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
     RECOMPUTE_MODES,
     parsed_recompute,
     read_activation_checkpoint_mode,
+    read_recompute_layers,
     read_recompute_modes,
+    recompute_ranges_of,
     restore_recompute,
     state_recompute_mode,
 )
@@ -142,6 +145,88 @@ class TestReadRecomputeModes(unittest.TestCase):
                 self.assertEqual(read_recompute_modes(["selective"], "here", framework), ("selective",))
 
 
+class TestReadRecomputeLayers(unittest.TestCase):
+    """The layers activation_checkpoint.full.recompute_layer names, and the ranges they make."""
+
+    def test_indices_and_closed_ranges_read_as_the_trainer_reads_them(self):
+        """
+        Feature: read_recompute_layers.
+        Description: Indices, a closed range, the two mixed and out of
+            order, a range of one layer; then nothing stated.
+        Expectation: The layers in order, a range taking both its ends;
+            nothing stated is None, the whole scope the trainer recomputes
+            without a selection.
+        """
+        cases = (
+            (None, None),
+            ([0, 1, 2], (0, 1, 2)),
+            (["1-3"], (1, 2, 3)),
+            ([4, "0-2"], (0, 1, 2, 4)),
+            ([7], (7,)),
+            (("2-3",), (2, 3)),
+            (["0-0"], (0,)),
+        )
+        for stated, expected in cases:
+            with self.subTest(stated=stated):
+                self.assertEqual(read_recompute_layers(stated, "here"), expected)
+
+    def test_what_the_trainer_refuses_is_refused_here(self):
+        """
+        Feature: read_recompute_layers.
+        Description: Each form the trainer's own _normalize_layer_set
+            refuses: a selector that is no index or range, a bare value
+            outside a list, an empty list, a layer named twice by an index
+            and by a range, a boolean, a negative index, a quoted index and
+            a range that runs backwards.
+        Expectation: Each refused, naming where it was stated, so that no
+            estimate prices a yaml the trainer will not run.
+        """
+        cases = (
+            (["mlp"], "'mlp' is no layer"),
+            ("2-3", "'2-3' is no layer set"),
+            (3, "3 is no layer set"),
+            ([], r"\[\] is no layer set"),
+            ([2, "1-2"], "layer 2 is named twice"),
+            ([1, 1], "layer 1 is named twice"),
+            ([True], "True is no layer"),
+            ([-1], "-1 is no layer; the layers are counted from 0"),
+            (["2"], "'2' is no layer"),
+            ([" 2 "], "' 2 ' is no layer"),
+            (["0 - 2"], "'0 - 2' is no layer"),
+            (["3-1"], "runs backwards"),
+        )
+        for stated, message in cases:
+            with self.subTest(stated=stated):
+                with self.assertRaisesRegex(ValueError, message):
+                    read_recompute_layers(stated, "activation_checkpoint.full.recompute_layer")
+
+    def test_consecutive_layers_share_one_range(self):
+        """
+        Feature: recompute_ranges_of.
+        Description: Two runs of layers in a model of eight, then every layer
+            of a model of three, then no layer.
+        Expectation: One range for each run of consecutive layers, in model
+            order and each stating its own count; a layer no range covers is
+            not recomputed, and no layer at all states an empty tuple.
+        """
+        self.assertEqual(recompute_ranges_of((0, 1, 2, 5), 8),
+                         (RecomputeRange(first=0, count=3, option="full"),
+                          RecomputeRange(first=5, count=1, option="full")))
+        self.assertEqual(recompute_ranges_of((0, 1, 2), 3), (RecomputeRange(first=0, count=3, option="full"),))
+        self.assertEqual(recompute_ranges_of((), 4), ())
+
+    def test_a_layer_the_model_does_not_have_is_refused(self):
+        """
+        Feature: recompute_ranges_of.
+        Description: A selection naming the layer after the last of a model
+            of four.
+        Expectation: Refused, naming the layer and the model's count: a
+            range past the last layer would price layers the run has not.
+        """
+        with self.assertRaisesRegex(ValueError, r"names layer\(s\) \[4\], and the model has 4"):
+            recompute_ranges_of((0, 4), 4)
+
+
 class TestReadActivationCheckpointMode(unittest.TestCase):
     """A train.yaml's one mode, read as the trainer reads it."""
 
@@ -149,12 +234,15 @@ class TestReadActivationCheckpointMode(unittest.TestCase):
         """
         Feature: read_activation_checkpoint_mode.
         Description: Nothing stated, YAML's False for an unquoted off, the
-            older none, and each mode.
+            older none, each mode, and hybrid.
         Expectation: Off for the first three, as the trainer's default and
-            its config resolver read them; each mode as itself.
+            its config resolver read them; each mode as itself; hybrid as
+            full, whose layers it recomputes, its selective modules being
+            recompute the estimate does not price.
         """
         for stated, expected in ((None, "off"), (False, "off"), ("none", "off"), ("off", "off"),
-                                 ("full", "full"), ("selective", "selective")):
+                                 ("full", "full"), ("selective", "selective"), ("hybrid", "full"),
+                                 ("Hybrid", "full")):
             with self.subTest(stated=stated):
                 self.assertEqual(read_activation_checkpoint_mode(stated, "here"), expected)
 
@@ -189,6 +277,61 @@ class TestReadActivationCheckpointMode(unittest.TestCase):
             off = EvaluatorV2(raw, framework="hyper_v2", log_level=0).ccfg
             self.assertEqual((off.full_rec, off.sel_rec), (False, False))
 
+    def test_the_parser_prices_the_layers_full_recompute_names(self):
+        """
+        Feature: the hyper_v2 parser's activation_checkpoint.full.recompute_layer.
+        Description: The four-layer dense model recomputed fully over two of
+            its layers, then over a closed range naming all four, then
+            hybrid over the same two.
+        Expectation: The two layers are priced as the one range they make,
+            where a run recomputing half its layers used to be priced as
+            one recomputing all of them; a selection naming every layer
+            states no range, full recompute being that scope already;
+            hybrid prices its layers as full does.
+        """
+        two = (RecomputeRange(first=0, count=2, option="full"),)
+        with tempfile.TemporaryDirectory() as folder:
+            with open(_dense_train_yaml(folder, "full"), encoding="utf-8") as handle:
+                raw = yaml.safe_load(handle)
+            for mode in ("full", "hybrid"):
+                with self.subTest(mode=mode):
+                    raw["activation_checkpoint"] = {"mode": mode, "full": {"recompute_layer": [0, 1]}}
+                    ccfg = EvaluatorV2(raw, framework="hyper_v2", log_level=0).ccfg
+                    self.assertEqual((ccfg.full_rec, ccfg.sel_rec), (True, False))
+                    self.assertEqual(ccfg.recompute_ranges, two)
+            raw["activation_checkpoint"] = {"mode": "full", "full": {"recompute_layer": ["0-3"]}}
+            whole = EvaluatorV2(raw, framework="hyper_v2", log_level=0).ccfg
+            self.assertEqual((whole.full_rec, whole.sel_rec), (True, False))
+            self.assertIsNone(whole.recompute_ranges)
+
+            # A selection wider than the model is refused rather than taken
+            # for the whole scope, which is what the trainer does with it.
+            raw["activation_checkpoint"] = {"mode": "full", "full": {"recompute_layer": ["0-4"]}}
+            with self.assertRaisesRegex(ValueError, r"names layer\(s\) \[4\], and the model has 4"):
+                EvaluatorV2(raw, framework="hyper_v2", log_level=0)
+
+    def test_layers_left_out_of_full_recompute_are_priced_as_kept(self):
+        """
+        Feature: the hyper_v2 parser's activation_checkpoint.full.recompute_layer, in the estimate.
+        Description: The peak memory of the four-layer model recomputed over
+            no layer, over its first two, and over all four.
+        Expectation: Recomputing two layers peaks above recomputing four
+            and below recomputing none, the two layers it keeps holding
+            their activations; before the selection was read, the same yaml
+            was priced at the whole model's recompute.
+        """
+        peaks: Dict[str, float] = {}
+        with tempfile.TemporaryDirectory() as folder:
+            with open(_dense_train_yaml(folder, "full"), encoding="utf-8") as handle:
+                raw = yaml.safe_load(handle)
+            for name, stated in (("off", {"mode": "off"}),
+                                 ("two", {"mode": "full", "full": {"recompute_layer": [0, 1]}}),
+                                 ("all", {"mode": "full"})):
+                raw["activation_checkpoint"] = stated
+                peaks[name] = EvaluatorV2(raw, framework="hyper_v2", log_level=0).estimate_peak()
+        self.assertGreater(peaks["off"], peaks["two"], peaks)
+        self.assertGreater(peaks["two"], peaks["all"], peaks)
+
 
 class TestStateRecomputeMode(unittest.TestCase):
     """A mode sets the switches the HyperParallel parsers set, on every config of the model."""
@@ -218,6 +361,27 @@ class TestStateRecomputeMode(unittest.TestCase):
         self.assertEqual([(c.full_rec, c.sel_rec) for c in (whole, vision, text)],
                          [(True, False), (False, True), (True, False)])
         self.assertEqual(vars(vision.rec_op), {"attBMM": 1})
+
+    def test_one_mode_for_every_layer_drops_the_layers_the_yaml_states(self):
+        """
+        Feature: state_recompute_mode, parsed_recompute, restore_recompute.
+        Description: A config whose parser read the layers the train yaml
+            narrows full recompute to, stated each mode in turn and given
+            its parser's recompute back between.
+        Expectation: A mode for every layer drops the ranges, which would
+            otherwise answer stated_recompute and shadow it, so the search
+            would price the yaml's layers under every mode and report the
+            mode it chose; restoring gives them back for the next search.
+        """
+        ranges = (RecomputeRange(first=0, count=2, option="full"),)
+        ccfg = SimpleNamespace(full_rec=True, sel_rec=False, rec_op=None, recompute_ranges=ranges)
+        parsed = parsed_recompute(ccfg)
+        for mode in RECOMPUTE_MODES:
+            with self.subTest(mode=mode):
+                restore_recompute(parsed)
+                self.assertEqual(ccfg.recompute_ranges, ranges)
+                state_recompute_mode(ccfg, mode)
+                self.assertIsNone(ccfg.recompute_ranges)
 
 
 class TestSearchWithRecomputeDimension(unittest.TestCase):
