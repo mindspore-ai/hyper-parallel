@@ -157,20 +157,29 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 欢迎提交 Issue 和 Pull Request。开发环境、测试、评审和社区发布流程见[社区贡献指南](CONTRIBUTING.zh.md)。
 
-### Parallel Training System SIG
-
-如果对 HyperParallel 的技术方向感兴趣，欢迎加入 [Parallel Training System SIG](https://www.mindspore.cn/sig/Parallel%20Training%20System)。
-
-扫描下方二维码加入 Parallel Training System SIG 微信交流群，与社区开发者交流使用经验、技术方案和项目进展。
-
-<img src="./docs/images/parallel_training_system_sig_wechat.png" alt="Parallel Training System SIG 微信交流群二维码" width="220" />
-
-### HyperParallel 技术博客
-
-扫描下方二维码关注 HyperParallel 小红书账号（小红书号：`hyperparallel`），获取技术博客与实践分享。
-
-<a id="xiaohongshu-qrcode"></a>
-<img src="./docs/images/hyperparallel_xiaohongshu.png" alt="HyperParallel 小红书技术博客二维码" width="220" />
+<table width="100%" border="0">
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <p>
+        <a id="parallel-training-system-sig" href="https://www.mindspore.cn/sig/Parallel%20Training%20System">
+          <strong>Parallel Training System SIG</strong>
+        </a>
+      </p>
+      <p>
+        <img src="./docs/images/parallel_training_system_sig_wechat.png" alt="Parallel Training System SIG 微信交流群二维码" width="220" />
+      </p>
+      <p>扫码加入微信群，与开发者交流 HyperParallel 使用经验，讨论技术方案，了解项目进展。</p>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <p><a id="hyperparallel-技术博客"></a><strong>HyperParallel 技术博客</strong></p>
+      <p>
+        <a id="xiaohongshu-qrcode"></a>
+        <img src="./docs/images/hyperparallel_xiaohongshu.png" alt="HyperParallel 小红书技术博客二维码" width="220" />
+      </p>
+      <p>扫码关注小红书账号 <code>hyperparallel</code>，阅读 HyperParallel 技术文章和实践分享。</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
