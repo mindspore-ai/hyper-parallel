@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Model-owned packed linear-attention runtime inputs."""
+"""Kimi K3 model tests."""

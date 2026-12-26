@@ -110,6 +110,29 @@ def _validate_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context
             raise ValueError(f"Kimi latent MoE requires consistent router and expert layouts for {field}")
 
 
+class _KimiRouter(ScoreCorrectedTopKRouterModule):
+    """Collect QB statistics while the router's FSDP unit owns the full bias."""
+
+    def __init__(self, config: Any, num_bins: int) -> None:
+        super().__init__(config=config)
+        if self.scoring_func != "sigmoid":
+            raise ValueError("K3 quantile balancing requires sigmoid router scores")
+        if self.top_k >= self.num_experts:
+            raise ValueError("K3 quantile balancing requires top_k < num_experts")
+        self.quantile_balancer = KimiQuantileBalancer(self.num_experts, self.top_k, num_bins=num_bins)
+
+    def forward(
+        self, hidden_states: torch.Tensor, *, padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route through the module hooks in both training and evaluation."""
+        if not self.training:
+            return super().forward(hidden_states)
+        indices, weights, scores, cutoff_scores = self.forward_with_quantile_stats(hidden_states)
+        if not is_recomputing():
+            self.quantile_balancer.observe(scores, cutoff_scores, self.e_score_correction_bias, padding_mask)
+        return indices, weights
+
+
 class KimiLatentMoEModule(nn.Module):
     """Own differentiable routing, expert compute and latent reduction."""
 
@@ -119,7 +142,12 @@ class KimiLatentMoEModule(nn.Module):
         self.config = config
         self._initialize_dimensions(config)
         self._initialize_modules(config, context)
-        self._initialize_quantile_balancer()
+        self.enable_expert_bias = True
+
+    @property
+    def quantile_balancer(self) -> KimiQuantileBalancer:
+        """Expose the router's step-local statistics to the MoE monitor."""
+        return self.gate.quantile_balancer
 
     @property
     def ep_size(self) -> int:
@@ -147,6 +175,7 @@ class KimiLatentMoEModule(nn.Module):
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=config.moe_intermediate_size,
                 top_k=self.top_k,
+                routing_weight_mode=getattr(config, "routing_weight_mode", "output"),
                 activation=partial(situ, beta=config.activation_situ_beta,
                                    linear_beta=config.activation_situ_linear_beta),
                 num_layers=getattr(config, "num_hidden_layers", 1),
@@ -167,24 +196,9 @@ class KimiLatentMoEModule(nn.Module):
             normalize_topk=config.moe_renormalize,
             routed_scaling_factor=config.routed_scaling_factor,
         )
-        self.gate = ScoreCorrectedTopKRouterModule(config=router_config)
+        self.gate = _KimiRouter(router_config, num_bins=getattr(config, "quantile_balance_num_bins", 1000))
         self._initialize_shared_experts(config, context)
         self._initialize_latent_projections(config, context)
-
-    def _initialize_quantile_balancer(self) -> None:
-        """Enable quantile balancing for the shared MoE monitor."""
-        if self.gate.scoring_func != "sigmoid":
-            raise ValueError("K3 quantile balancing requires sigmoid router scores")
-        if self.top_k >= self.num_experts:
-            raise ValueError("K3 quantile balancing requires top_k < num_experts")
-        # HF registers a trainable Parameter for inference. Only QB updates it in K3.
-        self.enable_expert_bias = True
-        self.gate.e_score_correction_bias.requires_grad_(False)
-        self.quantile_balancer = KimiQuantileBalancer(
-            self.num_experts,
-            self.top_k,
-            num_bins=getattr(self.config, "quantile_balance_num_bins", 1000),
-        )
 
     def _initialize_shared_experts(self, config: Any, context: Any) -> None:
         """Build the optional source SiTU shared-expert branch."""
@@ -295,17 +309,8 @@ class KimiLatentMoEModule(nn.Module):
         if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_dim or hidden_states.numel() == 0:
             raise ValueError("Latent MoE requires nonempty BSH inputs with the configured hidden width")
         shape = hidden_states.shape
-        if self.training:
-            indices, weights, scores, cutoff_scores = self.gate.forward_with_quantile_stats(hidden_states)
-            if not is_recomputing():
-                self.quantile_balancer.observe(
-                    scores,
-                    cutoff_scores,
-                    self.gate.e_score_correction_bias,
-                    self._local_qb_padding_mask(padding_mask_T, shape),
-                )
-        else:
-            indices, weights = self.gate(hidden_states)
+        mask = self._local_qb_padding_mask(padding_mask_T, shape) if self.training else None
+        indices, weights = self.gate(hidden_states, padding_mask=mask)
         flat = hidden_states.reshape(-1, self.hidden_dim)
         if self.use_latent_moe:
             flat = self.routed_expert_down_proj(flat)
