@@ -424,6 +424,7 @@ class TestTrainVlEntry(unittest.TestCase):
         return module
 
     def test_dry_run_block_dispatches_to_the_vlm_trainer(self):
+        """A dry_run block routes train_vl.py to run_dry_run with the VLM trainer."""
         module = self._load_entry()
         config = SimpleNamespace(
             dry_run=DryRunConfig(level=1, rank_id=0, world_size=8),

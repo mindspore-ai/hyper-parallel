@@ -119,6 +119,7 @@ class TestDryRunVariableAllGather(unittest.TestCase):
     """The local variable all-gather keeps shapes and local gradients."""
 
     def test_fills_own_slot_and_zeroes_peer_slots(self):
+        """The local rank slot keeps the input while the peer slots stay zero."""
         import torch
 
         tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
@@ -196,6 +197,7 @@ class TestEncoderPatchesInstallation(unittest.TestCase):
     """dry_run_patches installs and restores the encoder replacements."""
 
     def test_install_replaces_and_restores_encoder_hooks(self):
+        """The context manager installs the dry-run hooks and restores the originals."""
         from hyper_parallel.core.utils import communication
         from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
         from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
