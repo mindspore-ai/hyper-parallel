@@ -584,11 +584,46 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
 
         return my_sub_pg
 
+    def _split_hsdp_records(self, hsdp_group: Any, max_batch_numel: int) -> List[List[Dict]]:
+        """Apply the default soft limit and schedule large sub-batches first."""
+        # Sort records within group by numel descending.
+        sorted_records = sorted(
+            hsdp_group.records,
+            key=lambda r: -r.param.numel(),
+        )
+
+        sub_batches: List[List[Dict]] = []
+        current_batch: List[Dict] = []
+        current_numel = 0
+
+        for record in sorted_records:
+            p_numel = record.param.numel()
+
+            current_batch.append({
+                "record": record,
+                "hsdp_group": hsdp_group,
+            })
+            current_numel += p_numel
+
+            # Soft limit: allow the bucket to slightly exceed the cap
+            # so that symmetric structures stay together and fragmentation is reduced.
+            if 0 < max_batch_numel <= current_numel:
+                sub_batches.append(current_batch)
+                current_batch = []
+                current_numel = 0
+
+        if current_batch:
+            sub_batches.append(current_batch)
+
+        # Sort sub-batches by numel descending within this group.
+        sub_batches.sort(key=lambda b: -sum(e["record"].param.numel() for e in b))
+        return sub_batches
+
     def _build_hsdp_batch(
             self,
             max_batch_numel: Optional[int] = None,
     ) -> None:
-        """Split HSDP groups into memory-capped batches for compute-broadcast overlap."""
+        """Split HSDP groups for compute-broadcast overlap. Zero disables splitting."""
         if max_batch_numel is None:
             broadcast_max_bytes = getattr(
                 self, "replicate_broadcast_max_bytes", 512 * 1024 * 1024,
@@ -608,38 +643,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             batch_groups: List[Dict] = []
 
             for hsdp_group in sorted_groups:
-                # Sort records within group by numel descending.
-                sorted_records = sorted(
-                    hsdp_group.records,
-                    key=lambda r: -r.param.numel(),
-                )
-
-                sub_batches: List[List[Dict]] = []
-                current_batch: List[Dict] = []
-                current_numel = 0
-
-                for record in sorted_records:
-                    p_numel = record.param.numel()
-
-                    current_batch.append({
-                        "record": record,
-                        "hsdp_group": hsdp_group,
-                    })
-                    current_numel += p_numel
-
-                    # Soft limit: allow the bucket to slightly exceed the cap
-                    # so that symmetric structures stay together and fragmentation is reduced.
-                    if current_numel >= max_batch_numel:
-                        sub_batches.append(current_batch)
-                        current_batch = []
-                        current_numel = 0
-
-                if current_batch:
-                    sub_batches.append(current_batch)
-
-                # Sort sub-batches by numel descending within this group.
-                sub_batches.sort(key=lambda b: -sum(e["record"].param.numel() for e in b))
-
+                sub_batches = self._split_hsdp_records(hsdp_group, max_batch_numel)
                 batch_groups.append({
                     "hsdp_group": hsdp_group,
                     "sub_batches": sub_batches,

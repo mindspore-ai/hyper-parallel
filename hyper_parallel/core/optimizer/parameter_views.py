@@ -184,6 +184,8 @@ class OptimizerParameterViews:
             local = DTensor.from_local_with_layout(local, layout, shape=layout.tensor_shape)
         param = nn.Parameter(local, requires_grad=model.requires_grad) if layout is not None or owns_storage else model
         param.model_name = name
+        if param is not model and hasattr(model, "logical_expert_shape"):
+            param.logical_expert_shape = model.logical_expert_shape
         return _ParameterBinding(model, param, layout, tuple(shape), owns_storage, model.data_ptr())
 
     def prepare_grads(self) -> None:

@@ -53,6 +53,8 @@ class OptimizerSwapConfig:
         packed_swap: Whether the backend packs swapped state into two reusable
             staging buffers. ``None`` keeps the backend default (enabled on
             PyTorch, and for MindFormers AdamW on MindSpore).
+        packed_max_numel: Inclusive local Muon momentum packing limit. Larger
+            states still swap individually. None leaves packing unrestricted.
     """
 
     enabled: bool = False
@@ -60,6 +62,7 @@ class OptimizerSwapConfig:
     min_numel: int = 1024
     state_keys: Optional[List[str]] = None
     packed_swap: Optional[bool] = None
+    packed_max_numel: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Reject a pipeline width or state key set the swap runtime cannot use."""
@@ -67,6 +70,9 @@ class OptimizerSwapConfig:
             raise ValueError(
                 f"optimizer.swap.swap_times must be at least 1, got {self.swap_times}"
             )
+        if self.packed_max_numel is not None and (
+                type(self.packed_max_numel) is not int or self.packed_max_numel < 0):
+            raise ValueError("optimizer.swap.packed_max_numel must be a non-negative integer.")
         if self.min_numel < 0:
             raise ValueError(
                 f"optimizer.swap.min_numel must be non-negative, got {self.min_numel}"
@@ -88,4 +94,6 @@ class OptimizerConfig:
         config = self.target.to_dict()
         config["fp32_main_params"] = self.fp32_main_params
         config["swap"] = _serialize_config_value(self.swap)
+        if self.swap.packed_max_numel is None:
+            config["swap"].pop("packed_max_numel", None)
         return config

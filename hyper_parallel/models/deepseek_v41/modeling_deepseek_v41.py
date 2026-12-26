@@ -383,6 +383,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         """Create the layer from family members selected for the training topology."""
         super().__init__()
         self.layer_idx = layer_idx
+        self._checkpoint_swap_input_names = ("previous_output",)
         self.self_attn = CompressedSparseAttention2(
             config=config,
             layer_idx=layer_idx,

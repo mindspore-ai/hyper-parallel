@@ -1300,6 +1300,15 @@ class TestTrainerConfigProjection(unittest.TestCase):
         self.assertEqual((config.ac_mode, config.ac_layer_indices), ("full", [0, 1]))
         self.assertEqual(config.ac_save_regions, [("fc1", [0])])
 
+    def test_swap_inputs_is_ignored_with_warning(self):
+        """``swap_inputs`` has no graph-mode counterpart and warns."""
+        ac_config = self._ac_config(mode="full", recompute_layer=[0, 1])
+        ac_config.full = FullCheckpointConfig(recompute_layer=[0, 1], swap_inputs=True)
+        trainer_config = self._trainer_config(ac_config)
+        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING") as logs:
+            config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertIn("activation_checkpoint.full.swap_inputs", "\n".join(logs.output))
+
     def test_swap_inputs_is_ignored(self):
         """``swap_inputs`` is not consumed by the eager AC plan or graph mode."""
         trainer_config = self._trainer_config(

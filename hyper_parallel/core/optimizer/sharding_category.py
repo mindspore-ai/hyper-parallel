@@ -222,11 +222,41 @@ def _normalize_tensor_dim(dim: int, tensor_ndim: int) -> int:
     return dim
 
 
+def _complete_expert_axes(dtensor: DTensor) -> frozenset[int]:
+    """Identify axes that distribute whole experts and require no Muon gather."""
+    expert_shape = getattr(dtensor, "logical_expert_shape", None)
+    if expert_shape is None:
+        return frozenset()
+
+    experts, rows, cols = expert_shape
+    if tuple(dtensor.shape) != (experts * rows, cols):
+        raise ValueError(f"Flat expert parameter does not match its logical shape {expert_shape}")
+    mesh = dtensor.device_mesh
+    names = mesh.mesh_dim_names or ()
+    if "ep" not in names:
+        return frozenset()
+    ep_axis = names.index("ep")
+    ep_placement = dtensor.placements[ep_axis]
+    ep_size = mesh.mesh_shape[ep_axis]
+    if not ep_placement.is_shard() or ep_placement.dim != 0 or experts % ep_size:
+        raise ValueError("Flat expert parameters require EP to shard equal sets of complete experts")
+
+    whole_expert_axes = {ep_axis}
+    if "edp_shard" in names:
+        edp_axis = names.index("edp_shard")
+        edp_placement = dtensor.placements[edp_axis]
+        edp_size = mesh.mesh_shape[edp_axis]
+        if edp_placement.is_shard() and edp_placement.dim == 0 and experts % (ep_size * edp_size) == 0:
+            whole_expert_axes.add(edp_axis)
+    return frozenset(whole_expert_axes)
+
+
 def extract_param_shard_spec(dtensor: DTensor) -> ParamShardSpec:
     """Extract all shard metadata and native process groups from one DTensor."""
     device_mesh = dtensor.device_mesh
     placements = dtensor.placements
     tensor_ndim = len(dtensor.shape)
+    complete_expert_axes = _complete_expert_axes(dtensor)
 
     shard_mesh_dims: List[int] = []
     replicate_mesh_dims: List[int] = []
@@ -235,6 +265,8 @@ def extract_param_shard_spec(dtensor: DTensor) -> ParamShardSpec:
     shard_pgs: List[dist.ProcessGroup] = []
 
     for mesh_dim_idx, placement in enumerate(placements):
+        if mesh_dim_idx in complete_expert_axes:
+            continue
         pg = device_mesh.get_group(mesh_dim_idx) if hasattr(device_mesh, "get_group") else None
 
         if placement.is_replicate():

@@ -39,6 +39,7 @@ from hyper_parallel.distributed.apply import apply_sharding_plan
 from hyper_parallel.distributed._builder.parameter_sharding import ParameterSourceMeshes
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
+from hyper_parallel.core.activation_memory.api import checkpoint
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions, build_config
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM,
@@ -88,6 +89,23 @@ def tiny_config(coefficient: float = 0.1) -> DeepseekV4Config:
 
 class TestV41RouterAuxLoss(unittest.TestCase):
     """Verify the learned text/image router against an independent objective."""
+
+    def test_checkpoint_preserves_router_gradients(self) -> None:
+        """Exercise the shared checkpoint exclusion for a V4.1 learned gate."""
+        config = tiny_config()
+        config.router_bias_update_rate = 0.0
+        actual = deepseek_v41_gate(config=config)
+        torch.nn.init.normal_(actual.weight)
+        expected = copy.deepcopy(actual)
+        inputs = torch.randn(2, 3, config.hidden_size, requires_grad=True)
+        reference = inputs.detach().clone().requires_grad_()
+        weights = checkpoint(actual, inputs)[1]
+        reference_weights = expected(reference)[1]
+        torch.testing.assert_close(weights, reference_weights)
+        weights.square().sum().backward()
+        reference_weights.square().sum().backward()
+        torch.testing.assert_close(inputs.grad, reference.grad)
+        torch.testing.assert_close(actual.weight.grad, expected.weight.grad)
 
     def test_router_family_resolves_bias_from_model_config(self) -> None:
         """Feature: V4.1 expert bias configuration during direct construction.

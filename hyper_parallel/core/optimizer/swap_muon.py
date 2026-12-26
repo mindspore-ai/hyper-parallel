@@ -911,6 +911,7 @@ class _MuonCrossPartitionPipeline:
         self._pending = None
         self._buffers = None
         self._devices = set()
+        self._mega_pipeline = None
 
     def consume_batch(
             self,
@@ -932,6 +933,21 @@ class _MuonCrossPartitionPipeline:
                     self._complete_operation(batch_index)
                     continue
                 if self._active_key is not None and key != self._active_key:
+                    self._flush_segment()
+                plan = None
+                if getattr(self.optimizer, "use_mega_muon", False):
+                    plan = self.optimizer._make_mega_muon_plan(shard_batch)
+                if plan is not None:
+                    if self._mega_pipeline is None:
+                        self._flush_segment()
+                        from hyper_multicore.experimental import DistributedMegaMuon  # pylint: disable=import-outside-toplevel
+                        self._mega_pipeline = DistributedMegaMuon(plan.group, paired_exchange=True)
+                        self._active_key = key
+                    self.optimizer._submit_mega_muon(self._mega_pipeline, plan, shard_batch, self.broadcaster)
+                    # submit has consumed momentum into native-owned dispatch storage.
+                    self._complete_operation(batch_index)
+                    continue
+                if self._mega_pipeline is not None:
                     self._flush_segment()
                 self._push_shard(batch_index, key, unit, shard_batch)
 
@@ -1039,6 +1055,11 @@ class _MuonCrossPartitionPipeline:
 
     def _flush_segment(self) -> None:
         """Finish the current key, retaining Muon's serial single-batch behavior."""
+        if self._mega_pipeline is not None:
+            self._mega_pipeline.finish()
+            self._mega_pipeline = None
+            self._active_key = None
+            return
         if self._candidate is not None:
             owner, _, unit, _ = self._candidate
             self.adapter._run_unit(unit, self.broadcaster)
@@ -1090,6 +1111,8 @@ class _MuonCrossPartitionPipeline:
 
     def abort(self) -> None:
         """Drain submitted device collectives before pipeline scratch is released."""
+        if self._mega_pipeline is not None:
+            self._mega_pipeline.abort()
         for device in self._devices:
             getattr(torch, device.type).synchronize(device)
 

@@ -63,6 +63,7 @@ swiglu    standard     native
 |  | `fp32_affine` | FP32 归一化与仿射缩放 | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard` | 拼接 Gate/Up 输入的 SwiGLU | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | 独立 Gate/Up 输入、FP32 裁剪 | `torch_npu` | `native` | `native` |
+| `clipped_swiglu` | `standard` | 拼接输入的 FP32 裁剪，返回输入精度 | `native`（可显式选择 `torch_npu`） | `native` | `native` |
 | `situ` | `standard` | SiTU，独立的 gate 和 up 投影 | `ascendc`, `native` | `native` | `native` |
 |  | `packed` | SiTU，gate 在前的拼接投影 | `ascendc`, `native` | `native` | `native` |
 | `block_attention_residuals` | `standard` | 块残差的深度注意力混合 | `ascendc`, `native` | `native` | `native` |
@@ -70,6 +71,7 @@ swiglu    standard     native
 | `rope` | `half` | 半分布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | 相邻对布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | 单 Tensor 相邻对旋转，避免重复计算 | `torch_npu`, `native` | `native` | `native` |
+|  | `trailing_interleaved` | 旋转末尾相邻通道并保留布局 | `torch_npu`, `native`（可显式选择 `cann`） | `native` | `native` |
 | `pooled_indexer` | `standard` | 完整池化块评分／TopK 与原始 token 路由 | `native`；`cann` 显式选择 | `native` | `native` |
 | `block_sparse_attention` | `standard` | QSA 独立 Q/K/V 的块稀疏 attention | `native`；`cann` 显式选择 | `native` | `native` |
 | `block_sparse_mla` | `standard` | GLM 共享 latent KV 的块稀疏 MLA | `native`；`cann` 显式选择 | `native` | `native` |
@@ -121,6 +123,10 @@ SiTU 依赖 ops-nn，两个残差算子依赖 ops-transformer，训练需同时�
 Attention 公共入口与模块目录使用一致的完整名称：`grouped_query_attention`、`multi_latent_attention`（含 `multi_latent_attention_with_stats`）和 `deepseek_sparse_attention_*`。稀疏注意力配置键为 `deepseek_sparse_attention`，实现位于 [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py)，原 `dsa_sparse_attention` 配置和入口、`gqa_attention` 和 `mla_attention*` 入口需迁移到对应的新名称。
 
 ### 后端依赖与使用限制
+
+- `ops.rope: cann` 对应 `trailing_interleaved`，需要 `cann_ops_transformer.inplace_partial_rotary_mul`。
+  支持 batch 为 1 的 BF16/FP32 BNSD、BSND 输入和每 token 固定的 32 个 FP32 位置角。
+  [B77 X3 Partial RoPE 验证记录](b77_perf_1201.zh.md#x3-partial-rope-的-cann-后端)
 
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
 - NPU 上的 `torch_npu`、`cann` 和 `omni` 需要对应的可选扩展和算子符号。`cann` 按变体使用 `cann_ops_transformer`、`torch_npu` 或两者。mHC post 的 CANN/Omni 路径使用 FP16 或 BF16 的子层输出与残差，以及 FP32 的混合系数；FP32 状态需显式配置 `mhc_post: native`，`auto` 不按 dtype 跳过融合实现。`megagate` 需要独立的 HyperMulticore 原生组件，并要求非空的批量输入和 `sqrtsoftplus` 路由打分。[安装指南](../installation.zh.md) · [mHC post 实现](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE 路由实现](../../hyper_parallel/components/ops/impl/moe_router.py)

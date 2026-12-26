@@ -663,9 +663,10 @@ def _indexer_kl_input_error(
 ) -> str | None:
     """Explain why the CANN KL candidate cannot represent this call."""
     if layout is None or _indexer_input_error(x, layout, reduce_sum) is not None:
-        return "fused KL requires BF16 D=128, ordinary TopK512, document segments and no TP reduction"
-    if x.shape[2] not in (8, 16, 32, 64) or not min(512, index_key.shape[1]) <= topk_indices.shape[-1] <= 512:
-        return "fused KL requires supported head counts and ordinary TopK512 indices"
+        return "fused KL requires BF16 D=128, ordinary TopK, document segments and no TP reduction"
+    width = layout.native_kl_topk
+    if x.shape[2] not in (8, 16, 32, 64) or not min(width, index_key.shape[1]) <= topk_indices.shape[-1] <= width:
+        return "fused KL requires supported head counts and ordinary TopK indices"
     return None
 
 
@@ -685,10 +686,11 @@ def _cann_kl(
     if isinstance(compressed_key, CSA2CacheTensor):
         compressed_key = CSA2CacheQuantizer.dequantize(compressed_key)
     indices = _mask_compressed_keys(topk_indices, layout, x)
-    validate_fused_kl_inputs(x, index_key, merge_weight, indices)
+    validate_fused_kl_inputs(x, index_key, merge_weight, indices, native_topk=layout.native_kl_topk)
     return sparse_lightning_indexer_kl_loss(
         x, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
         indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size, layout.compress_ratio, layout.segments,
+        native_topk=layout.native_kl_topk,
     )
 
 

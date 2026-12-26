@@ -28,18 +28,13 @@ from hyper_parallel.components.ops import (
     DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.ops import rope_trailing_interleaved
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer
-
-
-def _rotate_half(tensor: torch.Tensor) -> torch.Tensor:
-    """Rotate adjacent real/imaginary pairs for V4 interleaved RoPE."""
-    first, second = tensor.unflatten(-1, (-1, 2)).unbind(-1)
-    return torch.stack((-second, first), dim=-1).flatten(-2)
 
 
 def _apply_v41_rope(
@@ -49,12 +44,7 @@ def _apply_v41_rope(
         unsqueeze_dim: int = 1,
 ) -> torch.Tensor:
     """Apply V4 interleaved RoPE to the trailing rotary channels."""
-    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    rope_dim = cos.shape[-1]
-    pass_through, rotary = tensor.split((tensor.shape[-1] - rope_dim, rope_dim), dim=-1)
-    rotary = ((rotary.float() * cos) + (_rotate_half(rotary).float() * sin)).to(tensor.dtype)
-    return torch.cat((pass_through, rotary), dim=-1) if pass_through.shape[-1] else rotary
+    return rope_trailing_interleaved(tensor, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 @dataclass
@@ -285,6 +275,14 @@ class CompressedSparseAttention2Module(nn.Module):
         ):
             self.indexer = CSA2Indexer(indexer, apply_rope=_apply_v41_rope)
         self.config = module.config
+        self.pad_fused_attention_heads = getattr(self.config, "csa2_pad_fused_attention_heads", False)
+        self.native_96_heads = getattr(self.config, "csa2_native_96_heads", False)
+        self.native_indexer_kl_top1024 = getattr(self.config, "native_indexer_kl_top1024", False)
+        if not all(isinstance(flag, bool) for flag in (
+                self.pad_fused_attention_heads, self.native_96_heads, self.native_indexer_kl_top1024)):
+            raise TypeError("CSA2 fused head and KL options must be boolean")
+        if self.native_96_heads and self.pad_fused_attention_heads:
+            raise ValueError("csa2_native_96_heads and csa2_pad_fused_attention_heads are mutually exclusive")
         self.layer_idx = module.layer_idx
         self.num_heads = module.num_heads
         self.num_key_value_groups = module.num_key_value_groups
@@ -621,6 +619,9 @@ class CompressedSparseAttention2Module(nn.Module):
                 reduce_sum=self.head_reducer(),
                 layout=DsaQueryLayout(
                     compress_ratio=self.compress_ratio, segments=query_segments,
+                    native_kl_topk=(
+                        1024 if self.native_indexer_kl_top1024 and len(query_segments) == 1 else 512
+                    ),
                     candidate_pool=self.candidate_source_layer_idx is not None,
                 ) if query_segments is not None else None,
             )
@@ -641,6 +642,8 @@ class CompressedSparseAttention2Module(nn.Module):
         layout = DsaQueryLayout(
             compress_ratio=self.compress_ratio, query_offset=query_offset, segments=query_segments,
             segment_starts=segment_starts, head_sharded=self.head_reducer() is not None,
+            attention_topk=getattr(self.config, "index_topk", 512),
+            pad_96_heads=self.pad_fused_attention_heads, native_96_heads=self.native_96_heads,
             candidate_pool=self.candidate_source_layer_idx is not None,
         )
         return deepseek_sparse_attention_compressed_banks(

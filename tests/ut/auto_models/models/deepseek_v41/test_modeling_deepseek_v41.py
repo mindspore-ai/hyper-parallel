@@ -36,9 +36,12 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
+from hyper_parallel.models.deepseek_v41.adapter.distributed.luy_hyper_connection import LuyHyperConnection
+from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model,
+    _build_mhc,
     DeepseekV41MoE,
 )
 from tests.common.rms_norm_reference import rms_norm_reference
@@ -66,6 +69,44 @@ def _config() -> DeepseekV4Config:
     config.v41_vision_num_hidden_layers = 1
     config.v41_vision_downsample_ratio = 1
     return config
+
+
+def test_folded_shifted_mhc() -> None:
+    """Check coefficient folding and collapse against the shared shifted block on CPU."""
+    config = _config()
+    config.hc_mult = 4
+    config.hc_sinkhorn_iters = 20
+    config.hc_eps = 1e-6
+    source = _build_mhc(config, None)
+    source.reset_parameters()
+    folded = LuyHyperConnection(module=copy.deepcopy(source), module_fqn="attn_hc", context={},
+                                fold_rms=True, fuse_sinkhorn=True, fuse_collapse=True, fuse_inverse_rms=True)
+    data = torch.randn(2, 3, 4, config.hidden_size, requires_grad=True)
+    reference = data.detach().clone().requires_grad_()
+    expected = source(reference)
+    actual = folded(data)
+    torch.testing.assert_close(actual, expected)
+    sum(value.sum() for value in actual).backward()
+    sum(value.sum() for value in expected).backward()
+    torch.testing.assert_close(data.grad, reference.grad, atol=1e-6, rtol=1e-4)
+
+
+def test_flat_megamoe_checkpoint() -> None:
+    """Convert current packed EOI projections to EIO shards and back."""
+    source = DeepseekV41MoE(_config(), context=None, options=DeepseekV41BuildOptions()).experts
+    experts = DeepseekV41MegaMoeExperts(module=source, expert_2d=True, apply_probs_before_fc2=True)
+    assert experts.apply_probs_before_fc2
+    assert not DeepseekV41MegaMoeExperts(module=source).apply_probs_before_fc2
+    for converter in experts.make_transforms():
+        name, = converter.target_patterns
+        original = source.get_parameter(name).detach()
+        weights = {name: [original]}
+        for operation in converter.operations:
+            weights = operation.convert(weights, [name], [name])
+        torch.testing.assert_close(weights[name], experts.get_parameter(name))
+        for operation in reversed(converter.operations):
+            weights = operation.reverse_op.convert(weights, [name], [name])
+        torch.testing.assert_close(weights[name], original)
 
 
 def _shared_expert(config: DeepseekV4Config) -> torch.nn.Module:

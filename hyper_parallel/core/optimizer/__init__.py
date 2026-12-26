@@ -239,6 +239,11 @@ def get_hyper_optimizer(
         )
 
     if muon_params:
+        for module in model.modules():
+            logical_shapes = getattr(module, "logical_parameter_shapes", None)
+            if logical_shapes is not None:
+                for name, shape in logical_shapes().items():
+                    module.get_parameter(name).logical_expert_shape = shape
         optimizers["muon"] = _build_configured_optimizer(
             "muon",
             Muon,

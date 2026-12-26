@@ -440,10 +440,11 @@ class TestMuonPackedSwap(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     @staticmethod
-    def _prepare(params, gradients=None, swap_times=2):
+    def _prepare(params, gradients=None, swap_times=2, packed_max_numel=None):
         """Build logical batches while forcing CPU tensors through packed bookkeeping."""
         optimizer = _muon(params)
-        adapter, runtime = _adapter(optimizer, packed_swap=True, swap_times=swap_times)
+        adapter, runtime = _adapter(optimizer, packed_swap=True, swap_times=swap_times,
+                                    packed_max_numel=packed_max_numel)
         runtime.is_swappable_tensor = mock.Mock(return_value=True)
         runtime.release_device_storage = mock.Mock()
         runtime.current_stream = mock.Mock(return_value=None)
@@ -456,6 +457,72 @@ class TestMuonPackedSwap(unittest.TestCase):
         units = adapter.iter_update_units(context)
         batches = runtime.partition(units, adapter.partition_costs(units, context))
         return optimizer, adapter, runtime, context, batches
+
+    def test_momentum_cap_validates_and_uses_local_elements(self):
+        """Check inclusive local limits without changing other state families."""
+        for value in (-1, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "packed_max_numel"):
+                SwapOptimizerConfig(packed_max_numel=value)
+        runtime = PipelineSwapRuntime(SwapOptimizerConfig(packed_max_numel=4))
+        shard = SimpleNamespace(to_local=lambda: torch.ones(2, 2))
+        self.assertTrue(runtime.allows_packing("momentum_buffer", shard))
+        self.assertFalse(runtime.allows_packing("momentum_buffer", torch.ones(5)))
+        self.assertTrue(runtime.allows_packing("exp_avg", torch.ones(5)))
+
+    def test_mixed_and_direct_momentum_match_reference_after_reload(self):
+        """Exercise size boundaries, direct-only batches and checkpoint restore."""
+        for cap in (0, 12):
+            params = [torch.nn.Parameter(torch.ones(rows, 4)) for rows in (3, 5, 3, 6)]
+            _, adapter, runtime, _, _ = self._prepare(params, [], swap_times=2, packed_max_numel=cap)
+            reference = [torch.nn.Parameter(p.detach().clone()) for p in params]
+            bare = _muon(reference)
+            for step in range(2):
+                for index, (param, ref) in enumerate(zip(params, reference)):
+                    param.grad = torch.full_like(param, index + step + 1)
+                    ref.grad = param.grad.clone()
+                with torch.no_grad():
+                    context = adapter.prepare_step()
+                    units = context["units"]
+                    batches = runtime.partition(units, adapter.partition_costs(units, context))
+                    adapter.prepare_pipeline(batches, context)
+                    self.assertTrue(runtime.supports_delayed_pipeline(batches))
+                    self.assertEqual(runtime.supports_packed_pipeline(batches), cap > 0)
+                    runtime.run_pipeline(batches, context, adapter.step_batch)
+                    adapter.finish_step(context)
+                    bare.step()
+                for param, ref in zip(params, reference):
+                    slot = adapter._slots[(id(param), "momentum_buffer")]
+                    self.assertEqual(slot.packed, param.numel() <= cap)
+                    self.assertEqual(slot.state, "host")
+                    torch.testing.assert_close(param, ref, rtol=0, atol=0)
+                    torch.testing.assert_close(slot.cpu_tensor, bare.state[ref]["momentum_buffer"], rtol=0, atol=0)
+                adapter.load_checkpoint_state_dict(adapter.checkpoint_state_dict())
+
+    def test_delayed_momentum_cap_keeps_completion_order(self):
+        """Retain independent states through delayed compute and release them at completion."""
+        for cap in (0, 12):
+            params = [torch.nn.Parameter(torch.ones(rows, 4)) for rows in (3, 5, 3, 6)]
+            _, adapter, runtime, context, batches = self._prepare(params, swap_times=4, packed_max_numel=cap)
+            adapter.prepare_pipeline(batches, context)
+            seen = []
+
+            def consume(index, batch, _context, complete):
+                if index:
+                    complete(index - 1)
+                for unit in batch:
+                    for slot in unit.slots:
+                        self.assertEqual(slot.state, "device")
+                        slot.tensor.fill_(index + 1)
+                        seen.append((slot, index + 1))
+
+            def finish(_context, complete):
+                complete(len(batches) - 1)
+
+            runtime.run_delayed_pipeline(batches, context, consume, finish)
+            self.assertEqual(len(seen), len(params))
+            for slot, value in seen:
+                self.assertEqual(slot.state, "host")
+                self.assertTrue(torch.all(slot.cpu_tensor == value))
 
     def test_pipeline_numerics_and_checkpoint_survive_arena_reuse(self):
         """Real CPU copies exercise >2 batches, lazy state and changing active sets."""

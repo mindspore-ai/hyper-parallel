@@ -29,6 +29,7 @@ from .impl.block_sparse_mla import block_sparse_mla
 from .impl.pooled_indexer import pooled_indexer, select_block_routes, prepare_block_routes
 from .impl.pooled_indexer_kl import pooled_indexer_kl, pooled_attention_kl
 from .impl.causal_conv1d import causal_conv1d
+from .impl.clipped_swiglu import clipped_swiglu
 from .impl.dsa.sparse_attention import (
     deepseek_sparse_attention_compressed_banks,
     deepseek_sparse_attention_absorbed,
@@ -46,7 +47,7 @@ from .impl.moe_router import moe_router, router_scores
 from .impl.moe_token_permute import moe_token_permute
 from .impl.moe_token_unpermute import moe_token_unpermute
 from .impl.rms_norm import rms_norm, rms_norm_fp32_affine
-from .impl.rope import rope, rope_interleaved, rope_interleaved_single
+from .impl.rope import rope, rope_interleaved, rope_interleaved_single, rope_trailing_interleaved
 from .impl.sinkhorn import sinkhorn
 from .impl.situ import situ, situ_packed
 from .impl.swiglu import swiglu, swiglu_clamped
@@ -68,6 +69,7 @@ __all__ = [
     "multi_latent_attention",
     "multi_latent_attention_with_stats",
     "causal_conv1d",
+    "clipped_swiglu",
     "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_absorbed",
     "deepseek_sparse_attention_with_sink",
@@ -90,6 +92,7 @@ __all__ = [
     "rope",
     "rope_interleaved",
     "rope_interleaved_single",
+    "rope_trailing_interleaved",
     "sinkhorn",
     "situ",
     "situ_packed",

@@ -144,10 +144,7 @@ class PipelinedMhcModule(nn.Module):
         Returns:
             Pre-mixing, post-mixing, and residual-mixing coefficients.
         """
-        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
-        mix = F.linear(  # pylint: disable=not-callable
-            flattened, self.fn.float()
-        )
+        mix = self._project_coefficients(hidden_streams)
         num_stream = self.hc_mult
         pre, post, residual = mix.split(
             [num_stream, num_stream, num_stream * num_stream], dim=-1
@@ -160,8 +157,14 @@ class PipelinedMhcModule(nn.Module):
         post = 2 * torch.sigmoid(post * post_scale + post_bias)
         residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
         residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
-        residual = sinkhorn(residual, self.hc_sinkhorn_iters, self.hc_eps)
-        return pre, post, residual
+        return pre, post, self._normalize_residual(residual)
+
+    def _project_coefficients(self, hidden_streams: torch.Tensor) -> torch.Tensor:
+        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
+        return F.linear(flattened, self.fn.float())  # pylint: disable=not-callable
+
+    def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
+        return sinkhorn(residual, self.hc_sinkhorn_iters, self.hc_eps)
 
 
 def pipelined_mhc_post(
@@ -255,13 +258,16 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
             return outputs
         return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in outputs)
 
+    def _collapse_input(self, streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        return (weights.unsqueeze(-1) * streams.float()).sum(dim=2)
+
     def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
                        previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
                        previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Evaluate the source shifted boundary with ordinary differentiable Torch operations."""
         updated = pipelined_mhc_post(previous_output, residual, previous_post_mix, previous_residual_mix)
         pre, post, mixing = self(updated)
-        collapsed = (previous_pre_mix.unsqueeze(-1) * updated.float()).sum(dim=2)
+        collapsed = self._collapse_input(updated, previous_pre_mix)
         reciprocal_std = torch.rsqrt(collapsed.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         block_input = (collapsed * reciprocal_std).to(residual.dtype) * norm_weight
         return updated, pre, post, mixing, block_input
