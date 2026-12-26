@@ -15,11 +15,17 @@
 """Check K3 FSDP call boundaries, pipeline ownership and differentiable history."""
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from hyper_parallel.components.checkpoint.load_groups import LoadReport
+from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
+from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.distributed.encoder_parallel import EncoderParallelConfig, build_encoder_parallel_runtime
 from hyper_parallel.distributed.fsdp_plan import prefetch_links
+from hyper_parallel.models.kimi_k3.data.batch import KimiK3OmniBatch
 from hyper_parallel.models.kimi_k3.kimi_k3_spec import MODEL_SPEC
 from hyper_parallel.models.kimi_k3.modeling_kimi_k3 import KimiK3ForConditionalGeneration
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
@@ -109,3 +115,105 @@ def test_k3_pipeline_rejects_missing_history(k3_config):
     partition_model(model, SimpleNamespace(pp_rank=1, pp_size=2))
     with pytest.raises(ValueError, match="requires 2 activation tensors"):
         model.language_model.model(pipeline_inputs=(torch.randn(1, 4, 4),))
+
+
+@pytest.mark.parametrize("mpipe", [False, True])
+def test_interleaved_ownership(k3_config, mpipe):
+    """Virtual chunks keep canonical names, the MTP tail and a single visual optimizer owner."""
+    k3_config.text_config.num_hidden_layers = 5
+    k3_config.text_config.num_nextn_predict_layers = 1
+    full = KimiK3ForConditionalGeneration(k3_config)
+    config = PipelineConfig(schedule="mpipe" if mpipe else "interleaved_1f1b", split_points=[1, 3, 4])
+    keys = []
+    for rank in range(2):
+        mesh = SimpleNamespace(pp_rank=rank, pp_size=2)
+        parts = deepcopy(full), deepcopy(full)
+        for index, part in enumerate(parts):
+            partition_model(part, mesh, config, index)
+            plan = MODEL_SPEC.fsdp_plan(part)
+            if mpipe and not index:
+                # The MPipe preprocess runs without the decoder root's unshard hooks.
+                units = [unit.fqn for unit in plan]
+                for name, _ in part.vision_tower.named_parameters():
+                    assert any(f"vision_tower.{name}".startswith(unit + ".") for unit in units)
+            assert part.language_model.model.carry_mtp_embeddings
+        model = MODEL_SPEC.pipeline_parallel().combine_chunks(parts, None)
+        keys.extend(model.state_dict())
+        assert list(model.language_model.model.layers) == (["0", "3"] if rank == 0 else ["1", "2", "4"])
+        assert (model.language_model.model.embed_tokens is not None) == (rank == 0)
+        assert (model.language_model.mtp is not None) == (rank == 1)
+        assert model.language_model.lm_head is parts[-1].language_model.lm_head
+        model.eval()
+        assert all(not part.training for part in parts)
+        if mpipe:
+            preprocess = model.build_mpipe_preprocess()
+            assert all(part.vision_tower is None and part.mm_projector is None for part in parts)
+            assert not preprocess.tower.training and not preprocess.projector.training
+            owned = set(model.parameters()).intersection(preprocess.parameters())
+            assert owned == (set(preprocess.parameters()) if rank == 0 else set())
+    assert sorted(keys) == sorted(full.state_dict())
+
+
+def test_encoder_is_bound_only_on_first_pipeline_rank(k3_config):
+    """Set up groups on downstream ranks without binding a missing vision tower."""
+    k3_config.text_config.num_hidden_layers = 4
+    config = PipelineConfig(schedule="interleaved_1f1b", split_points=[1, 2, 3])
+    mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
+                            rank_list=(0,), init_backend=False)
+    for rank in range(2):
+        context = SimpleNamespace(pp_rank=rank, pp_size=2, device_mesh=mesh, cp_size=1, tp_size=1,
+                                  cp_rank=0, tp_rank=0, sequence_parallel=False, loss_parallel=False)
+        parts = tuple(KimiK3ForConditionalGeneration(k3_config) for _ in range(2))
+        for index, part in enumerate(parts):
+            partition_model(part, context, config, index)
+        model = MODEL_SPEC.pipeline_parallel().combine_chunks(parts, None)
+        runtime = build_encoder_parallel_runtime(
+            config=EncoderParallelConfig(enabled=True), mesh_context=context, model=model,
+            model_adapter_spec=MODEL_SPEC, execution_options={},
+        )
+        assert (runtime is not None) == (rank == 0)
+        if runtime is not None:
+            assert runtime.bridge.tower is parts[0].vision_tower
+
+
+def test_mpipe_report_and_text_only_inputs(k3_config):
+    """Replica weights have one checkpoint owner and text-only batches keep a valid transport."""
+    mesh = SimpleNamespace(pp_rank=1, pp_size=2)
+    stage = KimiK3ForConditionalGeneration(k3_config)
+    partition_model(stage, mesh, PipelineConfig(schedule="mpipe", virtual_stages_per_rank=1))
+    stage._hp_checkpoint_load_report = LoadReport(
+        tuple(stage.state_dict()), ("mm_projector.post_norm.weight",), ("first_stage", "unknown"),
+    )
+
+    def gather_unused(result, local, group):
+        assert group is None
+        result[:] = [{"unknown", "last_stage"}, local]
+
+    with patch("torch.distributed.get_world_size", return_value=2), patch(
+        "torch.distributed.all_gather_object", side_effect=gather_unused,
+    ):
+        model = MODEL_SPEC.pipeline_parallel().combine_chunks((stage,), None)
+    report = model._hp_checkpoint_load_report
+    assert set(report.loaded_keys) == set(model.state_dict())
+    assert not report.missing_keys and report.unexpected_keys == ("unknown",)
+    visual = model.build_mpipe_preprocess()
+    ids = torch.ones((1, 4), dtype=torch.long)
+    with pytest.raises(ValueError, match="together"):
+        visual.take_inputs({"input_ids": ids, "image_grid_thw": torch.tensor([[1, 2, 2]])})
+    pixels, grid = visual.take_inputs({"input_ids": ids})
+    assert pixels.shape == (4, 3, 2, 2) and grid.tolist() == [[1, 2, 2]]
+    visual.requires_grad_(False)
+    with patch.object(visual.tower, "forward", wraps=visual.tower.forward) as tower:
+        features = visual(*visual.take_inputs({"input_ids": ids}))
+        tower.assert_called_once()
+    assert features.shape == (1, k3_config.text_config.hidden_size)
+
+
+def test_mpipe_requires_matching_batch_transport():
+    """Rank zero is a valid owner even though its index is falsey."""
+    batch = KimiK3OmniBatch(
+        mesh_context=SimpleNamespace(sequence_parallel=False), device="cpu",
+        dataloader_context=DataLoaderParallelContext(),
+    )
+    with pytest.raises(ValueError, match="get_batch.mpipe"):
+        batch(iter(()), mpipe_owner=0)

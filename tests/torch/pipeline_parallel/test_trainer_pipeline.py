@@ -47,3 +47,13 @@ def test_deepseek_trainer_mpipe_vision():
     """
     worker = Path(__file__).with_name("trainer_pipeline_worker.py")
     torchrun_case(str(worker), "test_mpipe_vision_gradients", num_proc=2)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_kimi_k3_trainer_pipeline():
+    """Feature: K3 VPP and MPipe.
+    Description: Run three mixed microbatches across two Gloo ranks with MTP enabled.
+    Expectation: Loss and all gradients match the unpartitioned K3 model.
+    """
+    worker = Path(__file__).with_name("trainer_pipeline_worker.py")
+    torchrun_case(str(worker), "test_k3_pipeline_gradients", num_proc=2)

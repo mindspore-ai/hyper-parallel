@@ -164,4 +164,5 @@ def get_kimi_k3_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
         attention_pattern="vision_tower.encoder.blocks.*.attn",
         replacement_attention_type=KimiK3VisionAttention,
         bind=KimiK3VisionBridge,
+        supports_pipeline=True,
     )

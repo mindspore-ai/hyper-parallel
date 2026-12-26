@@ -32,9 +32,9 @@ The finite p-norm is bit-exact with upstream only for the pure-FSDP,
 single-dtype case; mixed sharded + replicated is mathematically correct
 but intentionally diverges (see ``_total_norm_fsdp2_aligned``).
 
-Note: PP does not use DTensor layout for gradients today.  Cross-stage
-norm aggregation will require an additional manual all-reduce and is
-left for future work.
+Pipeline stages own disjoint parameters. An explicit PP group combines
+stage norms. In deterministic L2 mode, modules declaring a global parameter
+order instead reduce per-parameter norms before the final vector norm.
 """
 # pylint: disable=not-callable
 import functools
@@ -1048,6 +1048,47 @@ def _clip_grads_with_norm_(
             grad.mul_(clip_coef_clamped.to(grad.device, grad.dtype))
 
 
+def _ordered_pipeline_norm(
+    module: torch.nn.Module, order: Tuple[str, ...], grouped: _GradGroups, pp_group: Optional[object],
+) -> torch.Tensor:
+    """Reduce per-parameter L2 norms in the same order for all pipeline cuts.
+
+    Each stage owns disjoint parameters. Shards of one parameter contribute
+    squared norms within their shard group, while replicas count only once.
+    A presence row distinguishes unused parameters from zero gradients.
+    """
+    positions = {name: i for i, name in enumerate(order)}
+    active = (name for name, p in module.named_parameters() if _get_local_grad(p) is not None)
+    signatures, groups, sequence = _reduction_signature(grouped.grad_groups, grouped.mesh_cache)
+    buckets = {sig: [] for sig in sequence}
+    for name, grad, key in zip(active, grouped.norm_grads, grouped.key_per_grad, strict=True):
+        index = positions[name.replace("._checkpoint_wrapped_module", "")]
+        # NPU foreach_norm can change rounding when a different cut changes its input list.
+        norm = torch.linalg.vector_norm(grad.detach(), 2.0).to(device=grouped.device, dtype=torch.float32)
+        buckets[signatures[key]].append((index, norm))
+
+    packed = torch.zeros((2, len(order)), dtype=torch.float32, device=grouped.device)
+    for sig, bucket in buckets.items():
+        shards = [grp for grp in groups[sig] if dist.get_world_size(grp) > 1]
+        values = torch.zeros_like(packed) if shards else packed
+        if bucket:
+            indices, norms = zip(*bucket)
+            slots = torch.tensor(indices, device=grouped.device, dtype=torch.long)
+            values[0, slots] = torch.stack(norms)
+            values[1, slots] = 1
+        if shards:
+            # Empty local buckets still participate with the same fixed-size vector.
+            values[0].square_()
+            for group in shards:
+                _all_reduce_maybe_offloaded(values, op=dist.ReduceOp.SUM, group=group)
+            values[0].sqrt_()
+            packed.add_(values)
+    if pp_group is not None:
+        _all_reduce_maybe_offloaded(packed, op=dist.ReduceOp.SUM, group=pp_group)
+    norms = packed[0][packed[1] > 0]
+    return torch.linalg.vector_norm(norms, 2.0)
+
+
 def _reduce_pipeline_norm(norm: torch.Tensor, norm_type: float, group: object) -> torch.Tensor:
     """Combine norms of disjoint stages on the group's communication device."""
     if math.isinf(norm_type):
@@ -1141,22 +1182,20 @@ def clip_grad_norm_(
         if foreach is None:
             foreach = False
 
-    (
-        grad_groups, all_grads, norm_grads, key_per_grad,
-        mesh_cache, device, has_dtensor_grad,
-    ) = (_build_grad_groups(params) if parameter_layouts is None
-         else _build_grad_groups(params, parameter_layouts))
+    grouped = (_build_grad_groups(params) if parameter_layouts is None
+               else _build_grad_groups(params, parameter_layouts))
+    grad_groups, all_grads, norm_grads, key_per_grad, mesh_cache, device, has_dtensor_grad = grouped
 
-    # -- Norm + clip (all ranks participate) --------------------------------
-    # _compute_local_norm returns identity elements for empty groups,
-    # so the subsequent all-reduce is safe and semantically neutral.
-    total_norm = _get_total_norm(
-        grad_groups, norm_type, mesh_cache, device,
-        norm_grads, key_per_grad,
-    )
-
-    if pp_group is not None:
-        total_norm = _reduce_pipeline_norm(total_norm, norm_type, pp_group)
+    order = getattr(parameters, "_hp_pipeline_parameter_order", None)
+    if order and norm_type == 2.0 and parameter_layouts is None and torch.are_deterministic_algorithms_enabled():
+        total_norm = _ordered_pipeline_norm(parameters, order, grouped, pp_group)
+    else:
+        total_norm = _get_total_norm(
+            grad_groups, norm_type, mesh_cache, device,
+            norm_grads, key_per_grad,
+        )
+        if pp_group is not None:
+            total_norm = _reduce_pipeline_norm(total_norm, norm_type, pp_group)
 
     if error_if_nonfinite:
         _check_finite_norm(total_norm, norm_type)

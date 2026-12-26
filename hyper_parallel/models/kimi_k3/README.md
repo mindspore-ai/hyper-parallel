@@ -21,7 +21,7 @@ hyper_parallel/models/kimi_k3/
 ├── __init__.py                      # 模型注册查询入口
 ├── kimi_k3_spec.py                   # 模型注册、权重导出和 FSDP 计划
 ├── modeling_kimi_k3.py               # 组装视觉塔、投影层、语言模型和输出头
-├── pipeline.py                       # 划分流水线阶段
+├── pipeline.py                       # PP 分段、虚拟流水线与 MPipe 视觉前处理
 ├── data/
 │   ├── __init__.py
 │   ├── batch.py                      # 整理图文样本，在 CP 切分前对齐标签和掩码
@@ -202,7 +202,7 @@ Encoder DP 将不同图像或视频片段分配给各组，Encoder CP 在组内�
 再按解码器各分片的 token 区间回填特征。
 `wqkv` 和 `wo` 仍属于原视觉 block，单卡与并行模式共用权重键。
 当前请使用 `leader`、`balance_cost: attention`、`overlap: false`，关闭编译、布局验证和视觉重计算。
-视觉并行要求 PP=1。全量版默认 PP=4，启用视觉并行前需重新规划并行配置。
+普通 PP 和 VPP 仅在首个物理段内执行视觉并行，后续段接收已融合的序列。MPipe 不能与 `encoder_parallel` 同时开启。
 
 ## 3. 准备环境和数据
 
@@ -254,9 +254,13 @@ JSONL
    最后一条消息必须来自 `assistant`。SFT 只监督最后一轮回答，图像和提示词不计入损失。
    文本和图像展开后的所有真实 token 都参与 QB 路由统计。使用自定义数据源时，需为每条样本提供与
    `input_ids` 同形的布尔字段 `token_valid_mask`，真实位置为 `True`，打包时新增的填充位置自动补为 `False`。
-2. [OmniPackingLoader](../../data/batching/build_dataloader.py) 将多条对话打包。每条对话末尾的标签已屏蔽，避免跨文档预测。
+2. [OmniPackingLoader](../../data/batching/build_dataloader.py) 将多条对话打包。
+   [K3 数据层](data/batch.py) 记录图像所在行，在 CP 切分前对齐监督掩码。已移位的标签直接复用，原始标签按文档移位。
 3. [KimiK3PackedRuntime](data/packed_runtime.py) 为 KDA 和 Gated MLA 提供文档边界，按有效 token 生成路由掩码，
    并为当前 CP/SP 分片生成 `image_feature_indices`。非图像位置的索引为 `-1`。
+
+自定义 YAML 时，图文入口沿用配方的 `KimiK3OmniCollator` 和 `KimiK3OmniBatch`。
+单独接入 Text Trainer 时，使用 `KimiK3TextBatch`，并按数据是否已移位设置 `labels_are_shifted`。
 
 两份 YAML 的 `dataset.data_config.max_seq_len` 均为 **4096**。上限包含对话模板、文本和图像展开后的全部 token。
 单条对话超过上限时，数据转换会报错。可缩短对话、减少图像 token，或调整该配置。
@@ -295,8 +299,36 @@ bash hyper_parallel/models/kimi_k3/recipe/run.sh --distributed
 添加 `--model.config_overrides.text_config.moonep=false` 可切换到常规 all-to-all。
 
 默认关闭[视觉并行](#视觉并行)，视觉塔和投影层在 TP、CP 上保留完整输入。解码器按图像的全局位置，
-将对应特征写入当前 CP 和 SP 片段。纯文本批次跳过视觉分支。[QB](components/quantile_balancing.py) 在统计路由时排除 padding，
+将对应特征写入当前 CP 和 SP 片段。纯文本批次使用占位输入保持视觉分支的零梯度。[QB](components/quantile_balancing.py) 在统计路由时排除 padding，
 Trainer 在每次优化器更新后同步统计并更新专家偏置。
+
+### 虚拟流水线与 MPipe
+
+VPP 在每个 PP 进程上交错执行多个解码器分段，MPipe 按微批分配视觉前向，首段完成图文融合和视觉反向。
+两者可单独使用或组合。以下以裁剪版的 13 层解码器、两卡 PP 为例。
+
+| 训练方式 | `pipeline.schedule` | `pipeline.virtual_stages_per_rank` | `pipeline.split_points` | `dataloader.get_batch.mpipe` |
+| --- | --- | ---: | --- | --- |
+| 普通 PP | `1f1b` | 1 | `[6]` | `false` |
+| VPP | `interleaved_1f1b` | 2 | `[3, 6, 10]` | `false` |
+| MPipe | `mpipe` | 1 | `[6]` | `true` |
+| MPipe + VPP | `mpipe` | 2 | `[3, 6, 10]` | `true` |
+
+从仓库根目录启动组合训练，数据沿用裁剪版配方。
+
+```bash
+torchrun --standalone --nproc-per-node=2 scripts/train_vl.py \
+  hyper_parallel/models/kimi_k3/recipe/kimi_k3_crop.yaml \
+  --accelerator.pp_size=2 --training.global_batch_size=8 \
+  --pipeline.schedule=mpipe --pipeline.virtual_stages_per_rank=2 \
+  --pipeline.split_points='[3,6,10]' --dataloader.get_batch.mpipe=true
+```
+
+切点表示下一段的起始层号，从 0 开始。各段按全局层号传递残差、AttnRes 历史及可选的 MTP 嵌入。
+MPipe 只在首段保存和更新视觉权重，可叠加 DP 和 FSDP。纯文本微批使用一个占位图块，保持各副本的视觉通信顺序一致。
+使用 MPipe 时保持 TP=CP=1，关闭编译、`encoder_parallel` 和流水线激活 swap。
+开启确定性训练时，K3 按切分前的参数顺序汇总每个参数的 L2 梯度范数，减少切换流水线调度时的裁剪误差。
+切换分段方式续训时使用 Trainer 的 DCP 检查点，并保持全局批量和样本顺序一致。
 
 ### 全量多机
 
@@ -368,7 +400,6 @@ python -m hyper_parallel.codegen generate \
 
 - 修改并行度时，注意力头数须能被 TP × CP 整除，路由专家数须能被 EP 整除。序列长度上限也须能被 TP × CP 整除。
 - PP 训练使用 Trainer 分布式检查点，暂不支持从各流水线阶段直接导出完整 Hugging Face 权重。
-- [K3 流水线适配](pipeline.py)支持连续分层，暂不支持 MPipe 预处理副本。
 
 遇到启动问题时，先检查模型与处理器版本、训练数据、图像文件以及展开后的序列长度。
 常见问题见 [HyperParallel FAQ](../../../docs/faq.zh.md)。

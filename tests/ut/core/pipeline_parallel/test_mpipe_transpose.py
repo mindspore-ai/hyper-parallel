@@ -22,6 +22,8 @@ distributed runtime, GPU, or preprocess module.  Schedules are built via
 """
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from hyper_parallel.core.pipeline_parallel.scheduler import (
     MetaStep,
@@ -562,6 +564,16 @@ class TestMPipeTransposeValidation(unittest.TestCase):
                 num_transpose_layers=0,
                 swap=True,
             )
+
+    def test_sharded_preprocess_requires_fixed_calls_and_stage_zero_backward(self):
+        """Keep the sharded-mesh guard for other adapters and for owner backward."""
+        scheduler = SimpleNamespace(mesh=SimpleNamespace(size=lambda: 2))
+        stage = SimpleNamespace(all_hsdp_schedulers=[scheduler])
+        with patch.object(ScheduleMPipeTranspose, "_check_stages", return_value=[stage]):
+            with self.assertRaisesRegex(ValueError, "singleton"):
+                ScheduleMPipeTranspose([stage], 4, SimpleNamespace(), 1)
+            with self.assertRaisesRegex(ValueError, "stage-zero"):
+                ScheduleMPipeTranspose([stage], 4, SimpleNamespace(supports_mpipe_dp=True), 1, owner_backward=True)
 
     def test_negative_transpose_layers_rejected(self):
         """

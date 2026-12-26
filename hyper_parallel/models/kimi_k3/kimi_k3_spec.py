@@ -49,8 +49,14 @@ def _fsdp_plan(model: nn.Module) -> list[FSDPUnitSpec]:
             path = f"{scope}.mtp_block.{child}"
             if path in paths:
                 plan.append(FSDPUnitSpec(paths[path], role, scope))
-    if getattr(model, "_hp_pipeline_partition", None) is None:
+    partition = getattr(model, "_hp_pipeline_partition", None)
+    if partition is None:
         return plan
+    if partition.preprocess_replica:
+        # MPipe executes vision outside the decoder FSDP root. Give the final norm
+        # its own unshard boundary alongside the patch embedding and vision blocks.
+        index = next(i for i, unit in enumerate(plan) if unit.fqn == "mm_projector")
+        plan.insert(index, FSDPUnitSpec("vision_tower.encoder.final_layernorm", "encoder_norm", plan[index].scope))
     # PipelineStage defers gradient finalization and rejects fused FSDP communication.
     return [replace(unit, comm_fusion=False) if unit.comm_fusion else unit for unit in plan]
 

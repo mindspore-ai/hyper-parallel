@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Prepare K3 image coordinates and supervision before the shared CP split."""
+from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -83,9 +84,38 @@ def _align_raw_targets(batch: dict[str, Any], *, dense: bool = False) -> None:
 class KimiK3OmniBatch(OmniParallelBatch):
     """Align supervision for both K3 conversations and raw packed Omni batches."""
 
+    def __call__(
+        self, data_iterator: Any, *, external_batch: Mapping[str, Any] | None = None, mpipe_owner: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Require the same MPipe routing policy for the Trainer and the data source."""
+        if (mpipe_owner is not None) != (self.mpipe_mesh is not None):
+            raise ValueError("Enable dataloader.get_batch.mpipe only together with pipeline.schedule=mpipe")
+        if mpipe_owner is not None and self.mpipe_mesh.get_local_rank() == mpipe_owner:
+            source = next(data_iterator) if external_batch is None else external_batch
+            external_batch = self._check_owner_media(source, mpipe_owner)
+        return super().__call__(data_iterator, external_batch=external_batch, mpipe_owner=mpipe_owner)
+
+    def _check_owner_media(self, source: Mapping[str, Any], owner: int) -> Mapping[str, Any]:
+        """Share a geometry failure through the normal batch broadcast before any rank enters P2P."""
+        pixels, grid = source.get("pixel_values"), source.get("image_grid_thw")
+        if pixels is None and grid is None:
+            return source
+        if (torch.is_tensor(pixels) and pixels.ndim == 4 and torch.is_tensor(grid)
+                and grid.ndim == 2 and grid.shape[1] == 3 and grid.shape[0] > 0
+                and grid.dtype in (torch.int32, torch.int64) and int(grid.prod(-1).sum()) == pixels.shape[0]):
+            return source
+        shape = tuple(pixels.shape) if torch.is_tensor(pixels) else None
+        geometry = grid.tolist() if torch.is_tensor(grid) else None
+        return {"_k3_media_error": (
+            f"K3 MPipe batch {self._batch_index + 1}, owner {owner}: inconsistent pixel_values {shape} "
+            f"and image_grid_thw {geometry}"
+        )}
+
     # Bind the base static hook to select the runtime before CP slicing.
     # pylint: disable-next=arguments-differ
     def _normalize_source_batch(self, source_batch: Mapping[str, Any]) -> dict[str, Any]:
+        if "_k3_media_error" in source_batch:
+            raise ValueError(source_batch["_k3_media_error"])
         if "shift_labels" in source_batch and "loss_mask" not in source_batch:
             source_batch = {**source_batch, "loss_mask": source_batch["shift_labels"] >= 0}
         batch = super()._normalize_source_batch(source_batch)

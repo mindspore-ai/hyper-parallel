@@ -37,6 +37,19 @@ from hyper_parallel.models.kimi_k3.components.spatial_patch_projection import re
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 
 
+def empty_media_inputs(vision: Any, reference: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the visual gradient path for text-only microbatches with one pooled patch."""
+    height, width = vision.merge_kernel_size
+    dtype = reference.dtype if reference.is_floating_point() else torch.float32
+    pixels = reference.new_zeros((height * width, 3, vision.patch_size, vision.patch_size), dtype=dtype)
+    return pixels, torch.tensor([[1, height, width]], device="cpu")
+
+
+def project_media(tower: nn.Module, projector: nn.Module, pixels: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Return pooled rows in the same media order used by the K3 token indices."""
+    return torch.cat(projector(tower(pixels, grid.cpu())), dim=0).contiguous()
+
+
 def eager_attention(
     q: torch.Tensor,
     k: torch.Tensor,
