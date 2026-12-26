@@ -35,6 +35,7 @@ __all__ = [
 ]
 
 import inspect
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple, Union
@@ -42,6 +43,8 @@ from typing import Any, Optional, Tuple, Union
 import torch.distributed as dist
 
 from hyper_parallel import init_device_mesh
+
+logger = logging.getLogger(__name__)
 
 
 def _compatible_parallel_degree(value: Any) -> Any:
@@ -106,14 +109,19 @@ class ParallelTopologySpec:
         """Read parallel degrees using the Trainer's compatibility semantics."""
         accelerator = config.accelerator
         fsdp_config = config.fsdp_config
+        tp_size = _compatible_parallel_degree(accelerator.tp_size)
+        sequence_parallel = bool(accelerator.sequence_parallel)
+        if tp_size == 1 and sequence_parallel:
+            logger.warning("Disabling sequence parallelism because tp_size is 1.")
+            sequence_parallel = False
         return cls(
-            tp_size=_compatible_parallel_degree(accelerator.tp_size),
+            tp_size=tp_size,
             cp_size=_compatible_parallel_degree(accelerator.cp_size),
             pp_size=_compatible_parallel_degree(accelerator.pp_size),
             ep_size=_compatible_parallel_degree(accelerator.ep_size),
             dp_shard_size=_compatible_parallel_degree(fsdp_config.dp_shard_size),
             edp_shard_size=_compatible_parallel_degree(fsdp_config.edp_shard_size),
-            sequence_parallel=bool(accelerator.sequence_parallel),
+            sequence_parallel=sequence_parallel,
             loss_parallel=bool(accelerator.loss_parallel),
             vp_size=getattr(accelerator, "vp_size", 1),
             vdp_shard_size=getattr(fsdp_config, "vdp_shard_size", 1),

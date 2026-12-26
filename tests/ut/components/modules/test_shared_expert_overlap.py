@@ -211,6 +211,57 @@ class TestSharedExpertOverlap(unittest.TestCase):
                 for name, parameter in parameters.items():
                     self.assertIs(model.get_parameter(name), parameter)
 
+    def test_tp_sharded_expert_input_matches_serial_without_dense_sp(self) -> None:
+        """Feature: Shared expert overlap without dense sequence parallelism.
+        Description: Slice the sequence at the TP boundary after the owner's pre-hook.
+        Expectation: Outputs and gradients match serial execution with and without expert replay.
+        """
+
+        def shard_sequence(module: nn.Module, args: tuple) -> tuple:
+            """Simulate a TP8 boundary after the owner's pre-hook."""
+            del module
+            return (args[0].chunk(8, dim=1)[2].contiguous(), *args[1:])
+
+        for replay in (None, False, True):
+            with self.subTest(experts_checkpoint=replay):
+                model = _MoE(EPContext(_mesh(), num_experts=4), experts_checkpoint=replay)
+                reference = copy.deepcopy(model)
+                reference.experts.ep_context.overlap_shared_expert = False
+                events = []
+                context = self._bind(model, events)
+                self._bind(reference, [])
+                mesh = SimpleNamespace(tp_size=8, sequence_parallel=False)
+                model.experts._hp_parallel_binding = ParallelBinding(MeshBinding(mesh), ep_context=context)
+                model.register_forward_pre_hook(shard_sequence)
+                hidden = torch.randn(2, 24, 8, dtype=torch.float64, requires_grad=True)
+                other = hidden.detach().clone().requires_grad_()
+                ids, weights = torch.zeros(6, 1, dtype=torch.long), torch.ones(6, 1)
+                actual = model(hidden, ids, weights)
+                expected = reference(other[:, 6:9].contiguous(), ids, weights)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                actual.square().sum().backward()
+                expected.square().sum().backward()
+                torch.testing.assert_close(hidden.grad, other.grad, atol=0, rtol=0)
+                for param, baseline in zip(model.parameters(), reference.parameters()):
+                    torch.testing.assert_close(param.grad, baseline.grad, atol=0, rtol=0)
+                if replay is not True:
+                    self.assertNotIn(("shared", "full"), events)
+                self.assertFalse(context._shared_state.get())
+
+    def test_shared_input_rejects_unexpected_shard_size(self) -> None:
+        """Feature: Validation of shared expert input shapes.
+        Description: Pass a quarter of the sequence to experts bound to TP8.
+        Expectation: Reject the inconsistent input and release the overlap state.
+        """
+        model = _MoE(EPContext(_mesh(), num_experts=4))
+        context = self._bind(model, [])
+        mesh = SimpleNamespace(tp_size=8, sequence_parallel=False)
+        model.experts._hp_parallel_binding = ParallelBinding(MeshBinding(mesh), ep_context=context)
+        model.register_forward_pre_hook(lambda _, args: (args[0][:, :6].contiguous(), *args[1:]))
+        with self.assertRaisesRegex(RuntimeError, "invalid for input of size"):
+            model(torch.randn(2, 24, 8, dtype=torch.float64), torch.zeros(12, 1, dtype=torch.long), torch.ones(12, 1))
+        self.assertFalse(context._shared_state.get())
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_fsdp_input_alias_is_consumed_without_a_third_shared_call(self) -> None:
         """Feature: Shared input after framework pre-hooks.
