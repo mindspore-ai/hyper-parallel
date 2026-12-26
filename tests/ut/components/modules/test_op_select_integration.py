@@ -204,7 +204,13 @@ assert set(ops.used_backends()) == expected_hits, f"used={ops.used_backends()}, 
     def test_every_pr01_variant_has_integration_coverage(self) -> None:
         """Every migrated variant must retain an executable functional or production-module fixture."""
         families = {"rms_norm", "swiglu", "rope", "mhc_post", "sinkhorn"}
-        expected = {(family, variant) for family, variant, _, _ in registered_backends() if family in families}
+        # Direct primitives have independent coverage in the operator precision inventory.
+        direct_only = {
+            ("swiglu", "routed"), ("swiglu", "backward"), ("swiglu", "quantized"),
+            ("swiglu", "quantized_backward"), ("rope", "cached"),
+        }
+        expected = {(family, variant) for family, variant, _, _ in registered_backends()
+                    if family in families and (family, variant) not in direct_only}
         actual = {variant for case in module_precision_cases(torch.bfloat16) for variant in case.variants}
         actual.update((case.family, case.variant) for case in position_precision_cases(torch.bfloat16))
         actual.update((case.family, case.variant) for case in functional_precision_cases(torch.bfloat16))

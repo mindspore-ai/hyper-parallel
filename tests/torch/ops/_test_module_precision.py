@@ -29,14 +29,20 @@ from tests.common.op_module_precision import (
 from tests.common.op_precision import PrecisionCase, check_case, assert_precision, _evaluate
 from tests.common.op_precision_suite import backend_precision_dtypes, registered_backends, precision_cases
 from tests.torch.ops._test_backend_precision import (
-    _device, _require_implementation, _strict_npu_precision,
+    _ASCEND_950_BACKENDS, _device, _require_implementation, _strict_npu_precision,
 )
 
 # Pytest discovers the shared autouse fixture in each precision worker.
 __all__ = ["_strict_npu_precision"]
 
 
+# The 910B worker shares the registry with the separately collected 950 acceptance suite.
+_MODULE_BACKENDS = tuple(entry for entry in registered_backends()
+                         if entry[2] != "native" and entry[2] not in _ASCEND_950_BACKENDS)
+
+
 def _hardware_cases(dtype):
+    """Yield module fixtures for the training dtype and BF16 attention cases."""
     yield from module_precision_cases(dtype, hardware=True)
     if dtype == torch.bfloat16:
         yield from attention_module_cases(hardware=True)
@@ -48,10 +54,10 @@ def _matrix():
         for case in _hardware_cases(dtype):
             if case.name == "mhc_post" and dtype == torch.float32:
                 continue
-            for family, variant, backend, device_type in registered_backends():
-                if (family, variant) not in case.variants or backend == "native":
+            for family, variant, backend, device_type in _MODULE_BACKENDS:
+                if (family, variant) not in case.variants:
                     continue
-                if dtype not in backend_precision_dtypes(family, backend):
+                if dtype not in backend_precision_dtypes(family, backend, variant):
                     continue
                 for recompute in (False, True):
                     yield pytest.param(case, family, backend, device_type, recompute,
@@ -130,13 +136,17 @@ def test_packed_dsa_backends(warmup: bool, family: str) -> None:
 
 
 def _functional_matrix():
+    """Match each NPU implementation to supported functional fixtures by variant and dtype."""
     cases_by_dtype = {dtype: functional_precision_cases(dtype, hardware=True)
                       for dtype in (torch.float32, torch.float16, torch.bfloat16)}
-    for family, variant, backend, device_type in registered_backends():
-        if backend == "native" or device_type != "npu":
+    for family, variant, backend, device_type in _MODULE_BACKENDS:
+        if device_type != "npu":
             continue
-        for dtype in backend_precision_dtypes(family, backend):
-            for case in cases_by_dtype[dtype]:
+        supported = backend_precision_dtypes(family, backend, variant)
+        for dtype, cases in cases_by_dtype.items():
+            if dtype not in supported:
+                continue
+            for case in cases:
                 if (case.family, case.variant) == (family, variant):
                     yield pytest.param(case, backend, id=f"{family}/{variant}/{backend}/{dtype}/{case.name}")
 

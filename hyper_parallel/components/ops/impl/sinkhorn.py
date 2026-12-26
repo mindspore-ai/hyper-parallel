@@ -17,6 +17,7 @@
 from typing import Any, Protocol, Tuple
 
 import torch
+from torch.autograd.function import once_differentiable
 
 from ..factory import _select_for_call
 from ..registry import OpRegistry
@@ -130,8 +131,53 @@ def _load_omni() -> SinkhornFn:
     return _Sinkhorn.apply
 
 
+class _TileKernelsSinkhorn(torch.autograd.Function):
+    """Bind upstream's buffer-writing normalization kernels to autograd."""
+
+    @staticmethod
+    def forward(ctx, x, iterations, eps, kernels):
+        """Retain logits because the upstream backward recomputes normalization."""
+        # Match eager reductions before the BF16 residual update. The fused
+        # backward reconstructs its own normalization statistics from x.
+        output = native_sinkhorn(x, iterations, eps)
+        ctx.save_for_backward(x)
+        ctx.iterations, ctx.eps, ctx.backward_kernel = iterations, eps, kernels.mhc_sinkhorn_bwd
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, gradient):
+        """Fill the logit gradient using the matching iteration count and epsilon."""
+        (x,) = ctx.saved_tensors
+        result = torch.empty_like(x)
+        ctx.backward_kernel(gradient.contiguous(), x, result, ctx.iterations, ctx.eps)
+        return result, None, None, None
+
+
+def _load_tile_kernels() -> SinkhornFn:
+    """Load TileKernels Sinkhorn normalization and its gradient."""
+    kernels = require_package("tile_kernels.mhc")
+    for symbol in ("mhc_sinkhorn_fwd", "mhc_sinkhorn_bwd"):
+        require_symbol(kernels, symbol)
+
+    def run(x, sinkhorn_iters=20, eps=1e-6):
+        """Keep the 4-stream restriction of the Ascend SIMD normalization."""
+        if x.shape[-2:] != (4, 4):
+            raise ValueError("TileKernels Sinkhorn requires 4-by-4 mixing matrices")
+        flat = x.reshape(-1, 4, 4).contiguous()
+        if x.requires_grad:
+            output = _TileKernelsSinkhorn.apply(flat, sinkhorn_iters, eps, kernels)
+        else:
+            output = torch.empty_like(flat)
+            kernels.mhc_sinkhorn_fwd(flat, output, sinkhorn_iters, eps)
+        return output.reshape(x.shape)
+
+    return run
+
+
 def register_sinkhorn(registry: OpRegistry) -> None:
     """Register basic Torch normalization and Omni's fused implementation."""
     registry.register_family("sinkhorn", specs=(SINKHORN,))
     registry.register_impl(SINKHORN, name="native", devices=("cpu", "cuda", "npu"), load=lambda: native_sinkhorn)
     registry.register_impl(SINKHORN, name="omni", devices=("npu",), load=_load_omni)
+    registry.register_impl(SINKHORN, name="tile_kernels", devices=("npu",), load=_load_tile_kernels)
