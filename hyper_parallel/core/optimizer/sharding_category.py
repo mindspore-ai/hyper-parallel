@@ -16,53 +16,26 @@
 """Category parameter with dtensor."""
 
 import itertools
-import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence, Tuple, Optional
+from typing import Dict, List, Tuple, Optional
 
 import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.dtensor_compat import (
     DTensor,
     DeviceMesh,
-    Shard,
-    StridedShard,
 )
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ParamLayoutSpec:
-    """Shape-free but ndim-aware parameter layout.
-
-    Same layout means:
-        1. same tensor ndim;
-        2. same shard mesh dims;
-        3. same shard tensor dims;
-        4. same replicate mesh dims.
-
-    Example:
-        tensor_ndim = 3
-        placements = (Shard(0), Replicate(), Replicate(), Replicate())
-
-    Then:
-        shard_axes = ((0, 0),)
-        replicate_mesh_dims = (1, 2, 3)
-
-    Meaning:
-        mesh dim 0 shards tensor dim 0;
-        mesh dim 1/2/3 are replicated.
-    """
+    """Tensor rank and the mesh axes that shard its dimensions."""
 
     tensor_ndim: int
 
     # Each item is:
     #   (mesh_dim, tensor_dim)
     shard_axes: Tuple[Tuple[int, int], ...]
-
-    # Mesh dims that are replicated.
-    replicate_mesh_dims: Tuple[int, ...]
 
     @property
     def shard_mesh_dims(self) -> Tuple[int, ...]:
@@ -98,13 +71,7 @@ class CommDomainKey:
     mesh_shape: Tuple[int, ...]
     mesh_rank_list: Tuple[int, ...]
 
-    replicate_mesh_dims: Tuple[int, ...]
     shard_mesh_dims: Tuple[int, ...]
-
-    @property
-    def has_replicate_redundancy(self) -> bool:
-        """Check if there is any replicate redundancy in the mesh."""
-        return len(self.replicate_mesh_dims) > 0
 
     @property
     def has_shard_group(self) -> bool:
@@ -119,7 +86,7 @@ class HSDPGroupKey:
     Same key means:
         1. same communication domain;
         2. same tensor ndim;
-        3. same shard / replicate axis layout.
+        3. same shard axis layout.
 
     Shape is not part of this key.
     """
@@ -133,9 +100,6 @@ class ParamShardSpec:
     """Per-parameter shard metadata used during HSDP grouping."""
 
     device_mesh: DeviceMesh
-    shard_mesh_dims: Tuple[int, ...]
-    replicate_mesh_dims: Tuple[int, ...]
-    replicate_pgs: Tuple[dist.ProcessGroup, ...]
     shard_pgs: Tuple[dist.ProcessGroup, ...]
     axis_spec: ParamLayoutSpec
 
@@ -184,7 +148,6 @@ class HSDPCommGroup:
     layout_spec: ParamLayoutSpec
 
     # Tuple of runtime process groups, one for each relevant mesh dimension
-    replicate_pgs: Tuple[dist.ProcessGroup, ...] = ()
     shard_pgs: Tuple[dist.ProcessGroup, ...] = ()
 
     records: List[ParamRecord] = field(default_factory=list)
@@ -204,6 +167,7 @@ class HSDPCommGroup:
         )
 
     def __len__(self) -> int:
+        """Return the number of matrix records in this group."""
         return len(self.records)
 
 
@@ -228,51 +192,24 @@ def extract_param_shard_spec(dtensor: DTensor) -> ParamShardSpec:
     placements = dtensor.placements
     tensor_ndim = len(dtensor.shape)
 
-    shard_mesh_dims: List[int] = []
-    replicate_mesh_dims: List[int] = []
     shard_axes: List[Tuple[int, int]] = []
-    replicate_pgs: List[dist.ProcessGroup] = []
     shard_pgs: List[dist.ProcessGroup] = []
 
     for mesh_dim_idx, placement in enumerate(placements):
-        pg = device_mesh.get_group(mesh_dim_idx) if hasattr(device_mesh, "get_group") else None
-
         if placement.is_replicate():
-            replicate_mesh_dims.append(mesh_dim_idx)
-            replicate_pgs.append(pg)
-
-        elif placement.is_shard():
-            if isinstance(placement, StridedShard):
-                placement_for_grouping = Shard(placement.dim)
-            else:
-                placement_for_grouping = placement
-
-            tensor_dim = _normalize_tensor_dim(
-                placement_for_grouping.dim,
-                tensor_ndim,
-            )
-
-            shard_mesh_dims.append(mesh_dim_idx)
-            shard_axes.append((mesh_dim_idx, tensor_dim))
-            shard_pgs.append(pg)
-
-        else:
-            raise ValueError(
-                f"Unsupported placement type in HSDP parameter grouping: "
-                f"{type(placement).__name__}."
-            )
+            continue
+        if not placement.is_shard():
+            raise ValueError(f"Unsupported placement type in HSDP parameter grouping: {type(placement).__name__}.")
+        shard_axes.append((mesh_dim_idx, _normalize_tensor_dim(placement.dim, tensor_ndim)))
+        shard_pgs.append(device_mesh.get_group(mesh_dim_idx) if hasattr(device_mesh, "get_group") else None)
 
     axis_spec = ParamLayoutSpec(
         tensor_ndim=tensor_ndim,
         shard_axes=tuple(shard_axes),
-        replicate_mesh_dims=tuple(replicate_mesh_dims),
     )
 
     return ParamShardSpec(
         device_mesh=device_mesh,
-        shard_mesh_dims=tuple(shard_mesh_dims),
-        replicate_mesh_dims=tuple(replicate_mesh_dims),
-        replicate_pgs=tuple(replicate_pgs),
         shard_pgs=tuple(shard_pgs),
         axis_spec=axis_spec,
     )
@@ -287,8 +224,7 @@ def build_comm_domain_key(shard_spec: ParamShardSpec) -> CommDomainKey:
     return CommDomainKey(
         mesh_shape=tuple(getattr(shard_spec.device_mesh, "mesh_shape", None) or shard_spec.device_mesh.mesh.shape),
         mesh_rank_list=mesh_rank_list,
-        replicate_mesh_dims=shard_spec.replicate_mesh_dims,
-        shard_mesh_dims=shard_spec.shard_mesh_dims,
+        shard_mesh_dims=shard_spec.axis_spec.shard_mesh_dims,
     )
 
 
@@ -307,7 +243,7 @@ def group_parameters_for_hsdp(
         shard_spec = extract_param_shard_spec(param)
         comm_key = build_comm_domain_key(shard_spec)
 
-        if not comm_key.has_replicate_redundancy and not comm_key.has_shard_group:
+        if not comm_key.has_shard_group:
             no_comm_params.append(param)
             continue
 
@@ -320,7 +256,6 @@ def group_parameters_for_hsdp(
             groups[group_key] = HSDPCommGroup(
                 comm_key=comm_key,
                 layout_spec=shard_spec.axis_spec,
-                replicate_pgs=shard_spec.replicate_pgs,
                 shard_pgs=shard_spec.shard_pgs,
             )
 
@@ -330,131 +265,47 @@ def group_parameters_for_hsdp(
 
 
 @dataclass
-class HSDPGroupAssignment:
-    """Optimizer assignment for one HSDP communication group."""
+class ShardAssignment:
+    """One Muon batch with stable membership for shard collectives and swap."""
 
-    owned_records: List[ParamRecord]
     all_records: List[ParamRecord]
-
-    # param_index -> (dim_0_rank, dim_1_rank, ...)
-    owner_by_index: Dict[int, Tuple[int, ...]]
-
-    # Record the rank and size for each dimension, and the list of cur_rank within replicate_groups.
-    replicate_group_ranks: Tuple[int, ...]
-    replicate_sizes: Tuple[int, ...]
-
-    replicate_pgs: Tuple[dist.ProcessGroup, ...] = ()
+    layout_spec: ParamLayoutSpec
     shard_pgs: Tuple[dist.ProcessGroup, ...] = ()
+    is_shard: bool = field(init=False)
+    trainable_records: List[ParamRecord] = field(init=False)
 
-    is_shard: bool = False
-    layout_spec: Optional[ParamLayoutSpec] = None
+    def __post_init__(self) -> None:
+        """Keep frozen parameters in the schedule but exclude them from updates."""
+        self.is_shard = self.layout_spec.is_last2d_sharded
+        self.trainable_records = [record for record in self.all_records if record.param.requires_grad]
 
     @property
-    def owned_params(self) -> List[DTensor]:
-        """Return the parameters owned by the current rank."""
-        return [record.param for record in self.owned_records]
+    def trainable_params(self) -> List[DTensor]:
+        """Return parameters participating in the update."""
+        return [record.param for record in self.trainable_records]
 
     @property
     def all_params(self) -> List[DTensor]:
-        """Return all parameters in this assignment group."""
+        """Return the complete batch in schedule order."""
         return [record.param for record in self.all_records]
-
-    @property
-    def is_replicated(self) -> bool:
-        """Check if the group spans across multiple ranks."""
-        return any(s > 1 for s in self.replicate_sizes)
-
-    def owner_rank_coord(self, record: ParamRecord) -> Tuple[int, ...]:
-        """Get the rank coordinates of the owner of a given record."""
-        return self.owner_by_index.get(record.index, ())
-
-    def is_owned(self, record: ParamRecord) -> bool:
-        """Check if a given record is owned by the current replicate group rank."""
-        return self.owner_rank_coord(record) == self.replicate_group_ranks
-
-    @staticmethod
-    def _format_device_mesh(device_mesh: Optional[DeviceMesh]) -> Optional[str]:
-        """Format device mesh as DeviceMesh((name=size, ...)) for debug logs."""
-        if device_mesh is None:
-            return None
-
-        mesh_shape = tuple(getattr(device_mesh, "mesh_shape", None) or device_mesh.mesh.shape)
-        mesh_dim_names = getattr(device_mesh, "mesh_dim_names", None)
-
-        if mesh_dim_names:
-            dims_desc = ", ".join(
-                f"{name}={size}" for name, size in zip(mesh_dim_names, mesh_shape)
-            )
-        else:
-            dims_desc = ", ".join(
-                f"dim_{idx}={size}" for idx, size in enumerate(mesh_shape)
-            )
-
-        return f"DeviceMesh(({dims_desc}))"
-
-    def __str__(self) -> str:
-        shard_ranks = [list(dist.get_process_group_ranks(pg)) for pg in self.shard_pgs if pg is not None]
-        replicate_ranks = [list(dist.get_process_group_ranks(pg)) for pg in self.replicate_pgs if pg is not None]
-
-        owned_names = [getattr(p, "model_name", f"p_{i}") for i, p in enumerate(self.owned_params)]
-        all_names = [getattr(p, "model_name", f"p_{i}") for i, p in enumerate(self.all_params)]
-        device_mesh = self.all_records[0].param.device_mesh if self.all_records else None
-        device_mesh_str = self._format_device_mesh(device_mesh)
-
-        return (
-            f"HSDPGroupAssignment( \n"
-            f"owned_params={owned_names}, \n"
-            f"all_params={all_names}, \n"
-            f"replicate_pg_ranks={replicate_ranks}, \n"
-            f"replicate_sizes={self.replicate_sizes}, \n"
-            f"is_shard={self.is_shard}, \n"
-            f"shard_pg_ranks={shard_ranks}, \n"
-            f"device_mesh={device_mesh_str}, \n"
-            f"layout_spec={self.layout_spec}) \n"
-        )
-
-    __repr__ = __str__
-
-
-def get_multi_dim_logical_info(
-        device_mesh: DeviceMesh,
-        mesh_dims: Sequence[int]
-) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    """Obtain the independent relative ranks and sizes of the parameters across multiple replicate dimensions."""
-    if not mesh_dims:
-        return (), ()
-
-    coords = device_mesh.get_coordinate()
-    if coords is None:
-        return (-1,) * len(mesh_dims), (1,) * len(mesh_dims)
-
-    ranks = tuple(coords[dim] for dim in mesh_dims)
-    sizes = tuple(device_mesh.size(dim) for dim in mesh_dims)
-
-    return ranks, sizes
 
 
 def build_owner_by_size(
         records: List[ParamRecord],
-        replicate_sizes: Tuple[int, ...],
+        shard_sizes: Tuple[int, ...],
 ) -> Dict[int, Tuple[int, ...]]:
-    """Build deterministic owner map across a multi-dimensional replicate grid."""
-    valid_records = [
-        record for record in records
-        if getattr(record.param, "requires_grad", True)
-    ]
-
-    if not valid_records:
+    """Assign trainable matrices to Newton-Schulz compute ranks across the shard grid."""
+    if not records:
         return {}
 
-    if not replicate_sizes:
-        return {record.index: () for record in valid_records}
+    if not shard_sizes:
+        return {record.index: () for record in records}
 
-    dim_ranges = [range(s) for s in replicate_sizes]
+    dim_ranges = [range(s) for s in shard_sizes]
     all_coords = list(itertools.product(*dim_ranges))
 
     sorted_records = sorted(
-        valid_records,
+        records,
         key=lambda record: (-record.param.numel(), record.index),
     )
 
@@ -472,18 +323,3 @@ def build_owner_by_size(
         coord_loads[best_coord] += record.param.numel()
 
     return owner_by_index
-
-
-def select_owned_records(
-        records: List[ParamRecord],
-        owner_by_index: Dict[int, Tuple[int, ...]],
-        replicate_group_ranks: Tuple[int, ...],
-) -> List[ParamRecord]:
-    """Select records owned by current multi-dimensional replicate rank."""
-    if any(r < 0 for r in replicate_group_ranks):
-        return []
-
-    return [
-        record for record in records
-        if owner_by_index.get(record.index) == replicate_group_ranks
-    ]

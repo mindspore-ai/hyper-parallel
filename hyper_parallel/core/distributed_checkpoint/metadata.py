@@ -14,6 +14,7 @@
 # ============================================================================
 """Checkpoint metadata structures for distributed checkpoint save and load."""
 from dataclasses import dataclass, field
+from math import prod
 from typing import Any, Optional, Union
 
 
@@ -56,6 +57,24 @@ class ChunkStorageMetadata:
     """
     offsets: tuple
     sizes: tuple
+
+
+@dataclass(frozen=True)
+class FlatChunkInfo:
+    """Ordered, contiguous local storage projected onto global rectangular chunks."""
+
+    chunks: tuple[ChunkStorageMetadata, ...]
+    global_shape: tuple[int, ...]
+
+    def view(self, tensor: Any, offset: tuple) -> Any:
+        """Locate a rectangle by global offset independent of disk index order."""
+        start = 0
+        for chunk in self.chunks:
+            length = prod(chunk.sizes)
+            if chunk.offsets == offset:
+                return tensor.view(-1).narrow(0, start, length).view(chunk.sizes)
+            start += length
+        raise ValueError(f"No local chunk at global offset {offset}")
 
 
 @dataclass(frozen=True)

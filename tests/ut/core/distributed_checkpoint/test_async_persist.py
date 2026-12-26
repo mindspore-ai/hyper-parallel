@@ -21,6 +21,7 @@ import tempfile
 import traceback
 import unittest
 from concurrent.futures import Future
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
@@ -36,7 +37,13 @@ importlib.reload(staging_mod)
 # Only ``build_staged_state_dict`` is imported by name: setUp reloads the module under test,
 # which rebinds its enums, so everything compared against them is reached through the module.
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
-from hyper_parallel.core.distributed_checkpoint.metadata import Metadata
+from hyper_parallel.core.distributed_checkpoint.metadata import (
+    CHUNK_INFO,
+    ChunkStorageMetadata,
+    FlatChunkInfo,
+    Metadata,
+)
+from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardSavePlanner
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
@@ -50,6 +57,27 @@ class TestAsyncStaging(unittest.TestCase):
     def setUp(self) -> None:
         """Rebuild the staging module against the torch platform before every case."""
         importlib.reload(staging_mod)
+
+    def test_persist_process_preserves_flat_optimizer_chunks(self) -> None:
+        """The spawn reducer must preserve both partial rows and their original offsets."""
+        moment = torch.arange(6, 13, dtype=torch.float32)
+        chunks = (ChunkStorageMetadata((1, 1), (1, 4)), ChunkStorageMetadata((2, 0), (1, 3)))
+        setattr(moment, CHUNK_INFO, FlatChunkInfo(chunks, (4, 5)))
+        staged = build_staged_state_dict({"state": {"weight": {"exp_avg": moment, "step": torch.tensor(7)}}})
+        moment.zero_()
+
+        # Ordinary pickle preserves tensor attributes, whereas torch's spawn reducer drops them.
+        restored = ForkingPickler.loads(ForkingPickler.dumps(staging_mod.PersistState(staged, (1, 3))))
+
+        self.assertEqual(restored.topology, (1, 3))
+        self.assertFalse(hasattr(restored["state"]["weight"]["step"], CHUNK_INFO))
+        planner = StandardSavePlanner()
+        planner.configure_planner(restored, rank=1)
+        items = [item for item in planner.build_local_plan().items if item.index.fqn == "state.weight.exp_avg"]
+        self.assertEqual([item.index.offset for item in items], [(1, 1), (2, 0)])
+        self.assertEqual([item.tensor_data["size"] for item in items], [(4, 5), (4, 5)])
+        torch.testing.assert_close(planner.get_data(items[0]), torch.tensor([[6.0, 7.0, 8.0, 9.0]]))
+        torch.testing.assert_close(planner.get_data(items[1]), torch.tensor([[10.0, 11.0, 12.0]]))
 
     def test_build_staged_state_dict_copies_tensors_to_cpu(self):
         """

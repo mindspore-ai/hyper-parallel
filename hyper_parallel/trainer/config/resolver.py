@@ -39,6 +39,7 @@ from hyper_parallel.trainer.config.data import (
 from hyper_parallel.trainer.config.optimization import (
     OptimizerConfig,
     OptimizerSwapConfig,
+    ReplicaDedupConfig,
 )
 from hyper_parallel.trainer.config.target import Target
 from hyper_parallel.components.modules.module_family import get_module_family
@@ -843,7 +844,13 @@ def _resolve_optimizer_config(node: object, *, path: str) -> OptimizerConfig:
         OptimizerSwapConfig,
         path=f"{path}.swap",
     )
+    if "sharding" in target_node:
+        raise ConfigResolutionError(path, "use optimizer.replica_dedup for replica optimizer options")
+    replica_dedup = normalize_value(
+        target_node.pop("replica_dedup", {}), ReplicaDedupConfig, path=f"{path}.replica_dedup"
+    )
     return OptimizerConfig(
+        replica_dedup=replica_dedup,
         target=_resolve_target(target_node, path=path),
         fp32_main_params=fp32_main_params,
         swap=swap,

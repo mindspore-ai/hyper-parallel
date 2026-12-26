@@ -52,8 +52,11 @@ from transformers.modeling_outputs import ModelOutput
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
 from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.auto_offload import OffloadSession
+from hyper_parallel.core.optimizer import ReplicaDedupConfig, ShardedOptimizer
+from hyper_parallel.core.optimizer.optimizer import defer_replica_planning
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
+from hyper_parallel.high_availability.group_registry import is_recovery_enabled
 from hyper_parallel.trainer.config import (
     OptimizerSwapConfig,
     TrainerConfig,
@@ -150,6 +153,39 @@ if TYPE_CHECKING:
     from hyper_parallel.data.text.chat_template import ChatTemplate
     from hyper_parallel.data.distributed import BalancingAlgorithm, CostModel
     from hyper_parallel.data.distributed.schema import SampleMetadata
+
+
+def _resolve_replica_dedup(
+    config: TrainerConfig, mesh: Any, persistent_quantized_weights: bool,
+) -> Optional[ReplicaDedupConfig]:
+    """Decide before construction whether the optimizer can defer replica planning."""
+    dedup = getattr(config.optimizer, "replica_dedup", None)
+    if not isinstance(dedup, ReplicaDedupConfig) or not dedup.enabled or mesh is None:
+        return None
+    expert_axes = getattr(mesh.fsdp_moe_mesh, "mesh_dim_names", None) or ()
+    if not (mesh.dp_replicate_size > 1 or "edp_replicate" in expert_axes or mesh.vdp_replicate_size > 1):
+        return None
+    builder = getattr(config.optimizer.target, "callable", None)
+    if getattr(builder, "supports_replica_dedup", False) is not True:
+        logger.info("Optimizer builder %s uses its native replica handling.", builder)
+        return None
+    if persistent_quantized_weights or config.optimizer.swap.enabled or is_recovery_enabled():
+        logger.warning("Optimizer swap, quantized weights or live recovery require the original optimizer path.")
+        return None
+    return dedup
+
+
+def _needs_optimizer_layouts(
+    config: TrainerConfig, optimizer: ChainedOptimizer, sharded: bool, persistent_quantized_weights: bool,
+) -> bool:
+    """Identify optimizers that must wait for the graph compiler's parameter layouts."""
+    if not config.compile.selects_graph_compiler():
+        return False
+    if persistent_quantized_weights:
+        raise ValueError("Quantized weights require eager FSDP parameter management")
+    return sharded or config.optimizer.fp32_main_params or any(
+        getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers
+    )
 
 
 def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfig:
@@ -763,6 +799,8 @@ class BaseTrainer(Stateful, ABC):
         monitor = getattr(self, "monitor", None)
         persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
+        dedup = _resolve_replica_dedup(config, getattr(self, "mesh", None), persistent_quantized_weights)
+        sharded = dedup is not None
 
         if external is not None:
             if persistent_quantized_weights:
@@ -775,6 +813,8 @@ class BaseTrainer(Stateful, ABC):
                 """
                 if monitor is not None:
                     monitor.bind_optimizer(dense_raw)
+                if sharded:
+                    return ShardedOptimizer(dense_raw, dedup, config.optimizer.fp32_main_params)
                 dense = (
                     Float16OptimizerWithFloat16Params(dense_raw, self.model)
                     if config.optimizer.fp32_main_params else dense_raw
@@ -785,19 +825,20 @@ class BaseTrainer(Stateful, ABC):
 
                 return dense
 
-            self.optimizer = external.build_optimizer(config.optimizer, wrap_dense=wrap_dense)
+            with defer_replica_planning() if sharded else nullcontext():
+                self.optimizer = external.build_optimizer(config.optimizer, wrap_dense=wrap_dense)
             return
 
-        optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
+        with defer_replica_planning() if sharded else nullcontext():
+            optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
         if monitor is not None:
             monitor.bind_optimizer(optimizer)
-        if persistent_quantized_weights and config.compile.selects_graph_compiler():
-            raise ValueError("Quantized weights require eager FSDP parameter management")
-        if config.compile.selects_graph_compiler() and (
-                config.optimizer.fp32_main_params
-                or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
+        if _needs_optimizer_layouts(config, optimizer, sharded, persistent_quantized_weights):
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
+        if sharded:
+            self.optimizer = ShardedOptimizer(optimizer, dedup, config.optimizer.fp32_main_params)
+            return
         self.optimizer = (
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer

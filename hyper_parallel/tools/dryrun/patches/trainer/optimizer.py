@@ -19,58 +19,15 @@ from itertools import product
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.layout import Layout, infer_slice_area_by_layout
-from hyper_parallel.core.optimizer import muon, muon_shard, optimizer as optimizer_module
+from hyper_parallel.core.optimizer import muon, muon_shard
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
-from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
 
 _MUON_LAYOUT_STAGE_STATE: ContextVar[Any] = ContextVar(
     "dryrun_muon_layout_stage_state",
     default=None,
 )
-
-
-def install_fake_subgroup_patch() -> None:
-    """Create optimizer replica subgroups directly on PyTorch's fake backend."""
-    if getattr(BaseDistributedOptimizer, "_dryrun_subgroup_patched", False):
-        return
-    original = BaseDistributedOptimizer._get_or_create_sub_pg
-
-    def get_or_create_sub_pg(
-            self: Any,
-            parent_pg: dist.ProcessGroup,
-            sub_size: int,
-    ) -> dist.ProcessGroup:
-        """Create optimizer replica subgroups directly on the fake backend."""
-        if optimizer_module.dist.get_backend(parent_pg) != "fake":
-            return original(self, parent_pg, sub_size)
-        parent_ranks = tuple(sorted(optimizer_module.dist.get_process_group_ranks(parent_pg)))
-        cache_key = (parent_ranks, sub_size)
-        cached = self._split_sub_pg_cache.get(cache_key)
-        if cached is not None:
-            for subgroup in cached.values():
-                if subgroup is not None:
-                    return subgroup
-
-        rank = optimizer_module.dist.get_rank()
-        subgroups = {}
-        local_group = None
-        for index in range(len(parent_ranks) // sub_size):
-            ranks = list(parent_ranks[index * sub_size:(index + 1) * sub_size])
-            if rank not in ranks:
-                subgroups[index] = None
-                continue
-            local_group = optimizer_module.dist.new_group(ranks=ranks, use_local_synchronization=True)
-            subgroups[index] = local_group
-        self._split_sub_pg_cache[cache_key] = subgroups
-        if local_group is None:
-            raise RuntimeError(f"Rank {rank} is absent from optimizer subgroup {parent_ranks}")
-        return local_group
-
-    BaseDistributedOptimizer._get_or_create_sub_pg = get_or_create_sub_pg
-    BaseDistributedOptimizer._dryrun_subgroup_patched = True
 
 
 def _infer_gather_rank_shapes(
@@ -176,12 +133,10 @@ def install_muon_metadata_patch() -> None:
 
 def install_optimizer_patches() -> None:
     """Install all optimizer-related training-flow patches for dry-run."""
-    install_fake_subgroup_patch()
     install_muon_metadata_patch()
 
 
 __all__ = [
-    "install_fake_subgroup_patch",
     "install_muon_metadata_patch",
     "install_optimizer_patches",
 ]

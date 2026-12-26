@@ -25,7 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyper_parallel.components.functional import make_gram_newton_schulz
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.core.optimizer import muon_shard
 from hyper_parallel.core.optimizer.muon import (
     Muon,
@@ -40,13 +40,13 @@ from hyper_parallel.core.optimizer.muon_shard import (
     chunk_update_by_layout,
     fused_allgather_dtensor_params,
 )
-from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
 from hyper_parallel.core.optimizer.sharding_category import (
     CommDomainKey,
     HSDPCommGroup,
-    HSDPGroupAssignment,
     ParamLayoutSpec,
     ParamRecord,
+    ShardAssignment,
+    extract_param_shard_spec,
 )
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
 
@@ -67,12 +67,24 @@ def _plain_ns_group(**overrides):
     return group
 
 
+def test_muon_resolves_only_shard_process_groups() -> None:
+    """Feature: Muon shard planning.
+    Description: Inspect a strided matrix shard between two independent replica axes.
+    Expectation: Only the shard axis needs a process group.
+    """
+    matrix = MagicMock(shape=(16, 8), placements=(Replicate(), StridedShard(0, split_factor=2), Replicate()))
+    spec = extract_param_shard_spec(matrix)
+    matrix.device_mesh.get_group.assert_called_once_with(1)
+    assert spec.shard_pgs == (matrix.device_mesh.get_group.return_value,)
+    assert spec.axis_spec.shard_axes == ((1, 0),)
+
+
 def test_build_shard_metadata_updates_existing_record():
     """Refresh shard metadata without invalidating a batch's parameter record."""
     parameter = torch.nn.Parameter(torch.ones(3, 4))
     record = ParamRecord(0, parameter)
-    domain = CommDomainKey((1,), (0,), (), (0,))
-    layout = ParamLayoutSpec(2, ((0, 0),), ())
+    domain = CommDomainKey((1,), (0,), (0,))
+    layout = ParamLayoutSpec(2, ((0, 0),))
     records = [record]
     group = HSDPCommGroup(domain, layout, shard_pgs=(None,), records=records)
 
@@ -244,32 +256,6 @@ def test_muon_rejects_invalid_ns_epsilon_and_zero_rms_scale_mode():
         Muon([torch.nn.Parameter(torch.ones(2, 2))], zero_rms_scale_mode="keep")
 
 
-def test_async_hierarchical_broadcast_waits_between_mesh_dimensions():
-    """A relay dimension must wait before forwarding the shared buffer."""
-    first_work = MagicMock()
-    final_work = MagicMock()
-    process_groups = (MagicMock(), MagicMock())
-
-    with patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.get_global_rank",
-            side_effect=[0, 1],
-    ), patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.broadcast",
-            side_effect=[first_work, final_work],
-    ) as broadcast:
-        handles = BaseDistributedOptimizer._hierarchical_broadcast_buffer_async(  # pylint: disable=protected-access
-            torch.ones(4),
-            src_coord=(0, 0),
-            replicate_pgs=process_groups,
-            local_coord=(0, 0),
-        )
-
-    assert broadcast.call_count == 2
-    first_work.wait.assert_called_once_with()
-    final_work.wait.assert_not_called()
-    assert handles == [final_work]
-
-
 def test_muon_overlap_spreads_local_batches_by_default() -> None:
     """Split five local batches across one shard batch's gather and broadcast windows."""
     local_params = [torch.nn.Parameter(torch.ones(2, cols)) for cols in range(2, 7)]
@@ -278,11 +264,10 @@ def test_muon_overlap_spreads_local_batches_by_default() -> None:
     shard_param = torch.nn.Parameter(torch.ones(2, 2))
     optimizer = Muon([shard_param, *local_params], overlap_shard_comm=True)
     shard_group = MagicMock()
-    assignment = MagicMock(owned_params=[shard_param], shard_pgs=(shard_group,), is_shard=True,
-                           is_replicated=False)
-    optimizer._hsdp_assignment_batches = {  # pylint: disable=protected-access
-        0: {"batch_groups": [{"sub_batches": [assignment]}], "no_comm": local_params},
-    }
+    layout = ParamLayoutSpec(2, ((0, 0),))
+    assignment = ShardAssignment([ParamRecord(0, shard_param)], layout, shard_pgs=(shard_group,))
+    optimizer._shard_batches = {0: [assignment]}
+    optimizer._hsdp_grouping = {0: (local_params, [])}
     calls = MagicMock()
 
     def run_shard_collectives(*_args, overlap_work, **_kwargs):
@@ -294,7 +279,7 @@ def test_muon_overlap_spreads_local_batches_by_default() -> None:
         calls.apply()
 
     with patch("hyper_parallel.core.optimizer.muon.dist.get_world_size", return_value=2), \
-            patch.object(optimizer, "_shard_pipeline_key", return_value=(torch.device("cpu"), (shard_group,), ())), \
+            patch.object(optimizer, "_shard_pipeline_key", return_value=(torch.device("cpu"), (shard_group,))), \
             patch.object(optimizer, "_process_shard_params", side_effect=run_shard_collectives), \
             patch.object(optimizer, "_process_unshard_params", side_effect=lambda *_: calls.local()):
         optimizer.step()
@@ -315,7 +300,7 @@ def test_muon_async_gather_waits_after_local_work(local_error: bool) -> None:
     if local_error:
         calls.local_work.side_effect = RuntimeError("local work failed")
     group = MagicMock()
-    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),), replicate_mesh_dims=())
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),))
     local = torch.arange(1, 3, dtype=torch.bfloat16).view(1, 2)
 
     def gather(output, packed, *, group, async_op):
@@ -345,7 +330,7 @@ def test_muon_gather_stages_cpu_offload_on_group_device(async_gather: bool) -> N
     Description: Simulate a collective device distinct from the CPU tensor device.
     Expectation: The gather uses the collective device and returns the full input on CPU.
     """
-    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),), replicate_mesh_dims=())
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),))
     group = MagicMock()
     work = MagicMock()
     callback = MagicMock() if async_gather else None
@@ -393,15 +378,10 @@ def test_muon_serial_gather_matches_bf16_payload_without_gradients(param_dtype: 
     optimizer = Muon([parameter])
     process_group = MagicMock()
     records = [ParamRecord(0, parameter)]
-    assignment = HSDPGroupAssignment(
-        owned_records=records,
+    assignment = ShardAssignment(
         all_records=records,
-        owner_by_index={0: ()},
-        replicate_group_ranks=(),
-        replicate_sizes=(),
         shard_pgs=(process_group,),
-        layout_spec=ParamLayoutSpec(2, ((0, 0),), ()),
-        is_shard=True,
+        layout_spec=ParamLayoutSpec(2, ((0, 0),)),
     )
     payloads = []
 
@@ -433,7 +413,7 @@ def test_muon_gather_reuses_owner_slot_with_column_shards() -> None:
     Description: Gather column shards with padding and unpack only the owner's matrix into reusable storage.
     Expectation: Reused storage contains the next gather and never aliases the raw gather buffer.
     """
-    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 1),), replicate_mesh_dims=())
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 1),))
     group = MagicMock()
     local = torch.arange(6, dtype=torch.bfloat16).view(3, 2)
     gather_buffers, owner_buffers = {}, {}
@@ -610,7 +590,7 @@ def test_muon_metadata_handles_empty_fsdp_shards_before_tp(fsdp_rank, fake):
     mesh = MagicMock()
     mesh.get_coordinate.return_value = (fsdp_rank, 0)
     mesh.size.side_effect = lambda dim: (64, 2)[dim]
-    spec = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0), (1, 0)), replicate_mesh_dims=())
+    spec = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0), (1, 0)))
     groups = (MagicMock(), MagicMock())
     with FakeTensorMode() if fake else nullcontext():
         local = torch.empty((1 if fsdp_rank < 16 else 0, 4))
@@ -645,32 +625,3 @@ def test_muon_reshape_uses_untyped_storage_identity(fake):
         optimizer.reshape_fn = lambda _, value: [value.clone()]
         with pytest.raises(ValueError, match="share storage"):
             optimizer._reshape_ns_input(parameter, reshape_input)
-
-
-def test_fake_subgroup_creation_uses_local_rank_membership():
-    """Fake process groups create only the subgroup owned by this virtual rank."""
-    install_optimizer_patches()
-    optimizer = object.__new__(BaseDistributedOptimizer)
-    optimizer._split_sub_pg_cache = {}
-    parent_group = MagicMock()
-    subgroup = MagicMock()
-    with patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.get_process_group_ranks",
-            return_value=[0, 1, 2, 3],
-    ), patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.get_backend",
-            return_value="fake",
-    ), patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.get_rank",
-            return_value=1,
-    ), patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.new_group",
-            return_value=subgroup,
-    ) as new_group, patch(
-            "hyper_parallel.core.optimizer.optimizer.dist.all_gather_into_tensor",
-    ) as all_gather:
-        result = optimizer._get_or_create_sub_pg(parent_group, 2)
-
-    assert result is subgroup
-    new_group.assert_called_once_with(ranks=[0, 1], use_local_synchronization=True)
-    all_gather.assert_not_called()

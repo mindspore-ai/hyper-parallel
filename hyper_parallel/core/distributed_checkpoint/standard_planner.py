@@ -27,10 +27,11 @@ import torch
 from torch import Tensor
 
 from hyper_parallel.core.distributed_checkpoint.consistency_check import (
-    ConsistencyReport, build_consistency_report,
+    ConsistencyReport, build_consistency_report, _validate_tensor_chunks,
 )
 from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
+    FlatChunkInfo,
     Metadata,
     MetadataIndex,
     dtype_element_size,
@@ -201,6 +202,11 @@ class StandardSavePlanner(SavePlanner):
         if self.flatten_state_dict:
             state_dict, self.name_mapping = flatten_state_dict(state_dict)
         self.state_dict = state_dict
+        if any(key.endswith("_hp_replica_state.version") for key in state_dict):
+            if kwargs.get("world_size") != 1 and (not use_collectives or not self.remove_redundancy):
+                raise ValueError("Replica-sharded state requires collective DCP with redundancy removal")
+            # Even ranks with no local intersections must participate in replanning.
+            self._enable_plan_caching = False
         self._cached_plans_key = self._build_cache_key(state_dict)
 
     def _build_cache_key(self, state_dict: dict[str, Any]) -> str:
@@ -228,6 +234,25 @@ class StandardSavePlanner(SavePlanner):
             return ConsistencyReport(error=f"{type(exc).__name__}: {exc}", rank=self.rank)
         report = build_consistency_report(items, self.get_data, self.rank)
         return report
+
+    @staticmethod
+    def _flat_write_items(
+        fqn: str, tensor: Tensor, info: FlatChunkInfo, properties: TensorProperties,
+    ) -> list[WriteItem]:
+        """Validate flat storage and describe each rectangular chunk for the save plan."""
+        _validate_tensor_chunks(fqn, info.global_shape, list(info.chunks), require_complete=False)
+        if len({c.offsets for c in info.chunks}) != len(info.chunks):
+            raise ValueError(f"Duplicate local flat chunk offset for {fqn}")
+        if sum(math.prod(c.sizes) for c in info.chunks) != tensor.numel():
+            raise ValueError(f"Invalid flat storage length for {fqn}")
+        return [
+            WriteItem(
+                index=MetadataIndex(fqn=fqn, offset=chunk.offsets),
+                type=WriteItemType.TENSOR,
+                tensor_data={"chunk": chunk, "properties": properties, "size": info.global_shape},
+            )
+            for chunk in info.chunks
+        ]
 
     def _create_write_items(self) -> list[WriteItem]:
         """Describe the current local layout for planning or consistency checks."""
@@ -272,6 +297,10 @@ class StandardSavePlanner(SavePlanner):
                 # Create write item for torch.Tensor: build single chunk with tensor's own size
                 dtype_str = str(obj.dtype) if hasattr(obj, 'dtype') else 'unknown'
                 properties = TensorProperties(dtype=dtype_str)
+                info = getattr(obj, CHUNK_INFO, None)
+                if isinstance(info, FlatChunkInfo):
+                    items.extend(self._flat_write_items(fqn, obj, info, properties))
+                    continue
                 # handle Tensor with shard information
                 if hasattr(obj, CHUNK_INFO):
                     if not isinstance(getattr(obj, CHUNK_INFO), ChunkInfo):
@@ -356,7 +385,7 @@ class StandardSavePlanner(SavePlanner):
                     chunks = self._global_chunks_for(
                         item.index.fqn, tensor_data['properties'], tensor_data['size'], fqn_info)
                     if is_own_plan:
-                        # Set index (torch.Tensor has exactly one chunk). replace() copies the
+                        # Set this global rectangle index. replace() copies the
                         # remaining fields by name, so adding a field to either dataclass cannot
                         # silently drop it here; only this rank's items are rebuilt, so the cost
                         # is per-rank, not per-cluster.
@@ -468,6 +497,9 @@ class StandardSavePlanner(SavePlanner):
                     return get_ragged_box_tensor(obj, item.index).detach().to("cpu")
                 return obj.to_local().detach().to("cpu")
             if isinstance(obj, Tensor):
+                info = getattr(obj, CHUNK_INFO, None)
+                if isinstance(info, FlatChunkInfo):
+                    obj = info.view(obj, item.index.offset)
                 return obj.detach().to("cpu")
             raise TypeError(f"Write item {fqn} expected tensor-like object, got {type(obj)}")
         if item.type == WriteItemType.BYTES:
@@ -584,6 +616,7 @@ class StandardLoadPlanner(LoadPlanner):
         self.is_coordinator: bool = False
         self.rank: int = 0
         self.allow_partial_load = allow_partial_load
+        self._strict_replica_load = False
         self.broadcast_replicated_tensors: bool = broadcast_replicated_tensors
         self.flatten_state_dict: bool = True
 
@@ -608,6 +641,23 @@ class StandardLoadPlanner(LoadPlanner):
         if self.flatten_state_dict:
             state_dict, self.name_mapping = flatten_state_dict(state_dict)
         self.state_dict = state_dict
+        if any(key.endswith("_hp_replica_state.version") for key in state_dict):
+            if self.allow_partial_load or getattr(self, "partial_load_mode", None) in ("optimizer", "all"):
+                raise ValueError("Replica-sharded optimizer restore requires complete optimizer state")
+            # Legacy checkpoints have no initialization flags and must supply all slots.
+            self._strict_replica_load = True
+            if not any("_hp_replica_state." in key for key in metadata.state_dict_metadata):
+                for key in state_dict:
+                    if key.endswith("_hp_replica_state.version"):
+                        if not self.flatten_state_dict:
+                            continue
+                        target = self.original_state_dict
+                        for part in self.name_mapping[key][:-1]:
+                            target = target[part]
+                        target.clear()
+                self.state_dict = {k: v for k, v in state_dict.items() if "_hp_replica_state." not in k}
+        else:
+            self._strict_replica_load = False
 
     def _rank_owns_dtensor_shard(self, obj: Any) -> bool:
         """
@@ -639,7 +689,7 @@ class StandardLoadPlanner(LoadPlanner):
         if self.allow_partial_load:
             return
         for fqn in missing_keys:
-            if not fqn.endswith(('matched_adamw_rms', 'step')):
+            if self._strict_replica_load or not fqn.endswith(('matched_adamw_rms', 'step')):
                 raise RuntimeError(f"Missing key in checkpoint state_dict: {fqn}.")
 
     @dcp_timer_decorator
@@ -676,6 +726,8 @@ class StandardLoadPlanner(LoadPlanner):
                         f"Checkpoint dtype mismatch: {fqn}, type=tensor, "
                         f"saved_dtype={md.properties.dtype}, target_dtype={getattr(obj, 'dtype', None)}"
                     )
+                if isinstance(getattr(obj, CHUNK_INFO, None), FlatChunkInfo):
+                    _validate_tensor_chunks(fqn, md.size, md.chunks)
                 if not self._rank_owns_dtensor_shard(obj):
                     continue
                 # Both DTensor and torch.Tensor: create local chunks and read items
@@ -842,6 +894,8 @@ class StandardLoadPlanner(LoadPlanner):
                 and target.layout.ragged_shard is not None
         ):
             local_tensor = get_ragged_box_tensor(target, read_item.dest_index)
+        elif isinstance(getattr(target, CHUNK_INFO, None), FlatChunkInfo):
+            local_tensor = getattr(target, CHUNK_INFO).view(target, read_item.dest_index.offset)
         elif isinstance(target, DTensor):
             local_tensor = target.to_local()
         else:

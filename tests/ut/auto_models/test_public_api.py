@@ -258,6 +258,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "ModelIntegrationConfig",
                 "OptimizerConfig",
                 "OptimizerSwapConfig",
+                "ReplicaDedupConfig",
                 "ProfilingAnalysisConfig",
                 "ProfilingConfig",
                 "StressDetectConfig",

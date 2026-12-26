@@ -22,6 +22,8 @@ Muon applies momentum-based updates to selected parameter groups, such as embedd
 | `Muon` | Momentum-based optimizer |
 | `ChainedOptimizer` | Chained optimizer combining Muon and AdamW |
 | `get_hyper_optimizer` | Optimizer factory function |
+| `ReplicaDedupConfig` | Set per-domain group sizes, communication overlap and the Flat bucket limit |
+| `build_sharded_optimizer` | Share optimizer state and updates across replicas in a standalone loop |
 
 ---
 
@@ -93,55 +95,145 @@ for epoch in range(num_epochs):
 
 ## Sharded Optimizers (FSDP/HSDP Integration)
 
-Optimizer states are sharded automatically when used with FSDP/HSDP:
+FSDP gives the optimizer local parameter shards. HSDP can replicate each shard across ranks. Standalone loops can use `build_sharded_optimizer` to partition master weights and optimizer state across these replicas.
 
 ```python
+import torch
 from hyper_parallel import fully_shard, init_device_mesh
-from hyper_parallel.core.optimizer import get_hyper_optimizer
+from hyper_parallel.core.optimizer import OptimizerLeaf, build_sharded_optimizer
 
-mesh = init_device_mesh("npu", (dp_size,), mesh_dim_names=("dp",))
+mesh = init_device_mesh("npu", (replica_size, shard_size), mesh_dim_names=("replicate", "shard"))
 model = fully_shard(model, mesh=mesh)
-
-# After FSDP sharding, optimizer states are also sharded automatically.
-optimizer = get_hyper_optimizer(
-    model=model,
-    muon_params=muon_param_groups,
-    adamw_params=adamw_param_groups,
-    ...
+params = [p for p in model.parameters() if p.requires_grad]
+leaf = OptimizerLeaf(torch.optim.AdamW, [{"params": params, "lr": 1e-4}])
+optimizer = build_sharded_optimizer(
+    model, {"adamw": leaf},
+    replica_dedup={"dedup_size": {"dense": -1}, "overlap_dedup_gather": True},
 )
 ```
 
 ### Muon HSDP replica deduplication
 
-Within each HSDP replicate group, Muon assigns each parameter to an owner. The
-owner maintains momentum, computes the update, and broadcasts the updated
-parameter to the group.
+Standalone Muon keeps momentum for every local parameter that receives a gradient. It retains shard-axis Newton–Schulz computation and update broadcasts. Replica-axis ownership and weight broadcasts now belong to `ShardedOptimizer`. Calling `get_hyper_optimizer` alone also keeps state on every replica.
 
-Muon enables replicate group splitting when a replicate group has more ranks
-than there are visible devices on the local node. With splitting enabled,
-`hsdp_replica_count` specifies a positive integer subgroup size. If the value is
-smaller than a replicate group, it must evenly divide that group's size. The
-default `None` lets Muon infer the size from the topology.
-
-When splitting is enabled, set `hsdp_replica_count=1` to use one-rank subgroups.
-Each replica then maintains its own momentum and computes its own updates,
-skipping Muon's replicate broadcasts and increasing per-replica optimizer state
-and computation. Use the same value on all participating ranks.
+For a third-party FSDP model, supply the final parameter views and the replica process groups. Reduce the gradients before calling `step()`. Muon still needs the shard layout to reconstruct sharded matrices.
 
 ```python
-from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer import Muon, OptimizerLeaf, build_sharded_optimizer
 
-optimizer = Muon(muon_param_groups, hsdp_replica_count=1)
+optimizer = build_sharded_optimizer(
+    model, {"muon": OptimizerLeaf(Muon, muon_param_groups)},
+    replica_groups=replica_groups_by_name,
+    fp32_main_params=True,
+)
 ```
 
-When using `get_hyper_optimizer`, pass `muon_kwargs={"hsdp_replica_count": 1}`.
-
-If all replicate groups fit within the local device count, Muon keeps the
-original groups and ignores the explicit value. For example, on a single node
-with eight visible devices and a `replicate=2, shard=4` mesh, each replicate group
-has two ranks, so setting `hsdp_replica_count=1` leaves deduplication enabled.
+Muon still accepts `hsdp_replica_count=N` for positive integers N. In Trainer YAML, use `optimizer.muon_config.muon_hsdp_replica_count`. When `ShardedOptimizer` binds the final parameter layouts, it computes `R = min(N, P)` for each replica axis of size P across the entire chain, including AdamW. With N=4 and 8 dense, 2 expert and 4 vocabulary replicas, the respective group sizes are 4, 2 and 4. R must divide P. Standalone Muon ignores this argument.
 
 ---
+
+### Shard master weights and state across HSDP replicas
+
+Trainer enables `optimizer.replica_dedup` by default for replicated AdamW and Muon models, including mixed Muon + AdamW. Sinkhorn and other builders without replica deduplication support keep their native update paths. Trainer also keeps the original path when there is no replica axis or when using optimizer swap, persistent quantized weights or live worker recovery.
+
+The following Trainer fragment assumes a mixed Muon and AdamW model. The optimizer partitions FP32 master weights and state across replicas of each local model shard. The model layout, gradient reduction and clipping stay unchanged.
+
+```yaml
+fsdp_config:
+  mix_precision:
+    reduce_dtype: float32
+optimizer:
+  _target_: hyper_parallel.components.optim.Muon
+  fp32_main_params: true
+  muon_config:
+    muon_lr: 3.0e-5
+    muon_overlap_shard_comm: true
+  adamw_config:
+    adamw_lr: 1.0e-5
+  replica_dedup:
+    enabled: true
+    dedup_size:
+      dense: -1
+      expert: -1
+      vocab: -1
+    overlap_dedup_gather: true
+    bucket_size_mib: 128
+checkpoint:
+  save_optimizer: true
+  restore_optimizer: true
+  partial_load_mode: none
+  dcp_consistency_check: true
+```
+
+Override only the fields that differ from the defaults. To measure overlap, keep `dedup_size`, `bucket_size_mib` and `muon_overlap_shard_comm` fixed and set only `overlap_dedup_gather` to `false`. This preserves ownership and synchronizes weights after the optimizer chain finishes. Setting `enabled` to `false` makes each replica update its own parameters. Standalone Muon retains shard-axis computation and communication. Replica deduplication requires the outer sharded optimizer.
+
+#### Optimizer deduplication group sizes by replica domain
+
+FSDP partitions model weights along the shard axis. For each model shard, the optimizer groups ranks along the replica axis. Each group maintains one copy of the optimizer state and optional FP32 master weights.
+
+All three settings default to `-1`, which puts all replicas in the domain into one group. For example, suppose an expert weight has eight model shards with four replicas each. The following configuration groups the four replicas of each shard into two pairs. The model retains its eight shards. Dense and vocabulary weights keep the default behavior.
+
+```yaml
+optimizer:
+  replica_dedup:
+    dedup_size:
+      expert: 2
+```
+
+| Field | Weights | Replica axis |
+| --- | --- | --- |
+| `dedup_size.dense` | Ordinary FSDP weights | `fsdp_replicate` or a compatible dense axis |
+| `dedup_size.expert` | Expert FSDP weights | `edp_replicate` |
+| `dedup_size.vocab` | Weights with a dedicated vocabulary layout | `vdp_replicate` |
+
+- Each parameter's replica axis determines its setting, even within one optimizer. Embeddings on the dense mesh follow the dense setting. Parameters without a replica axis update locally.
+- The group size R counts replicas sharing one copy of optimizer state. A value other than `-1` must be a positive divisor of the replica count P. R=1 updates locally. Model sharding and gradient reduction stay unchanged.
+- If cross-node weight transfers limit throughput and memory permits, try a smaller R. With P=8, `dedup_size.dense=4` creates two copies of distributed state and doubles average state and update work per rank. Post-update transfers stay local to a node only if each contiguous group of four replica ranks shares a node.
+- With `hsdp_replica_count` set, `dedup_size=-1` on a domain uses the inferred size. An explicit positive size must match the inferred size for that domain. Omit `hsdp_replica_count` to choose sizes independently.
+
+Standalone loops accept the same structure, for example `build_sharded_optimizer(model, leaves, replica_dedup={"dedup_size": {"expert": 2}})`.
+
+#### Updates and communication
+
+- The optimizer integration determines ownership. Muon owns whole parameters and retains shard-axis matrix operations. HP and Torch AdamW and dense SGD own flat intervals. Native FP32 parameters share model storage. Disable `fp32_main_params` to partition only optimizer state.
+- Each owned parameter with a gradient is updated once per step. Replica synchronization uses model precision. Flat intervals use all-gather and whole parameters use broadcast.
+- `overlap_dedup_gather` defaults to true. In eager CUDA or NPU training, a separate stream synchronizes replica weights while later independent updates run in the same step. Graph parameter views, CPU and custom policies without staged execution retain synchronous updates. Muon's internal `muon_overlap_shard_comm` is independent.
+- Each independent stage or leaf can submit transfers after its update. With step hooks or custom update callbacks, submission waits for the entire chain. Whole broadcasts follow the window and source order. Flat uses the planned buckets and offsets, pads uneven sends and copies back only valid intervals.
+- `OptimizerPipeline` calls the native optimizer for up to four stages per leaf. Whole keeps complete windows together. Flat updates each local interval before its first transfer, even if it spans multiple buckets. All ranks submit stages in the same order, including empty stages. Stages share the logical optimizer state and advance each group once. DCP keys and LR schedulers remain independent of the stage count. Muon packing within each stage can change floating-point results. Register hooks consistently across ranks.
+- Set `ShardingPolicy(..., supports_staged_step=True)` only for independent updates. The factory must preserve groups and parameter identity, support empty groups and create lazy state. Group counters must advance even for empty groups. The default is false. With third-party FSDP, supply the replica groups and reduced gradients. Transfers can overlap later stages without adding read hooks to the FSDP implementation.
+- `bucket_size_mib` defaults to 128 MiB. It caps the output of each Flat all-gather on each rank, including padding for uneven splits. The extra send buffer is bounded by this limit divided by subgroup size R. With R=4 each rank sends up to 32 MiB and receives up to 128 MiB. Whole broadcasts carry up to 256 MiB each by default. Larger local shards span multiple broadcasts without changing their owner.
+- Large dense weights can span multiple buckets. Each rank updates its owned interval once and transfers it in segments. Bucket size does not affect optimizer state or DCP partitioning. Host Engram tables use a separate CPU SparseAdam optimizer.
+- Trainer and standalone loops both call `optimizer.step()`. Before returning, the calling stream waits for every replica write. The same stream can then read weights, update an EMA or save a checkpoint.
+- In a standalone loop, initialize distributed training and apply HSDP to both models before constructing the optimizer. Use identical layouts for restart. Finish gradient synchronization, unscaling and clipping before stepping. All replicas must agree on missing gradients and skipped steps. Plain tensors update locally by default. Supply `replica_groups={name: process_group}` for local tensors or ambiguous meshes.
+
+```python
+import torch
+from hyper_parallel.core import distributed_checkpoint as dcp
+from hyper_parallel.core.optimizer import OptimizerLeaf, build_sharded_optimizer
+
+def make_optimizer(model):
+    params = [p for p in model.parameters() if p.requires_grad]
+    leaf = OptimizerLeaf(torch.optim.AdamW, [{"params": params, "lr": 1e-4}])
+    return build_sharded_optimizer(model, {"adamw": leaf}, fp32_main_params=True)
+
+optimizer = make_optimizer(model)
+optimizer.zero_grad()
+loss_fn(model(inputs), targets).backward()
+optimizer.step()
+dcp.save({"model": model.state_dict(), "optimizer": optimizer.state_dict()}, checkpoint_id=path)
+
+restored = make_optimizer(restored_model)
+target = {"model": restored_model.state_dict(), "optimizer": restored.load_template()}
+dcp.load(target, checkpoint_id=path)
+restored_model.load_state_dict(target["model"])
+restored.load_state_dict(target["optimizer"])
+```
+
+Use collective HP DCP on all ranks. The optimizer exports local views. DCP chooses one writer per logical chunk across subgroups without gathering full masters. For asynchronous saves, call `dcp.async_save` and wait on `persist_completion.result()` before exiting or using the checkpoint. Exact continuation also requires scheduler, data and RNG state. Strict restore requires complete moments and masters. For weights-only loading, call `reload_model_params()` to initialize masters from the loaded model.
+
+Built-in and third-party optimizers use the same [`ShardingPolicy`](../api/api_reference.md#optimizerpipeline-and-shardingpolicy). Pass a `states(group)` function when state depends on group options. For example, SGD declares `momentum_buffer` only for groups with momentum enabled.
+
+For third-party optimizers use `OptimizerLeaf(factory, groups, policy)`. The factory receives local groups and must accept empty parameter lists. Map each persistent slot in `ShardingPolicy.states` to `StateSpec.like_parameter()`, `scalar_per_parameter(dtype)` or `custom(dtype=..., allocate=..., project=...)`. A custom projector returns a tensor of the local state's shape with DCP `chunk_info`. Declare flat only for independent elementwise updates. The adapter must implement any cross-parameter statistics and special communication. Optimizer swap, persistent quantized weights, live worker recovery, strided or ragged shards and closures are currently unsupported in this path.
 
 ## gradient scaling factor + clip_grad
 

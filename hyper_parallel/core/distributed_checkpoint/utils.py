@@ -32,6 +32,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     ChunkStorageMetadata,
     MetadataIndex,
     CHUNK_INFO,
+    FlatChunkInfo,
     ChunkInfo,
 )
 from hyper_parallel.core.distributed_checkpoint.planner import SavePlan
@@ -201,6 +202,24 @@ def infer_intersection(
     return tuple(intersection)
 
 
+def _full_tensor_chunk(obj: Union[Tensor, DTensor]) -> ChunkStorageMetadata:
+    """Describe a tensor for which no explicit shard geometry is available."""
+    shape = obj.shape if hasattr(obj, "shape") else obj.to_local().shape
+    return ChunkStorageMetadata(offsets=(0,) * len(shape), sizes=tuple(shape))
+
+
+def _plain_tensor_chunks(obj: Tensor) -> list[ChunkStorageMetadata]:
+    """Resolve explicit optimizer chunks or describe the entire unsharded tensor."""
+    if not hasattr(obj, CHUNK_INFO):
+        return [_full_tensor_chunk(obj)]
+    info = getattr(obj, CHUNK_INFO)
+    if isinstance(info, FlatChunkInfo):
+        return list(info.chunks)
+    if isinstance(info, ChunkInfo):
+        return [info.chunk]
+    raise ValueError("The attr CHUNK_INFO should be a ChunkInfo instance")
+
+
 def create_chunk_list_for_tensor(obj: Union[Tensor, DTensor]) -> list[ChunkStorageMetadata]:
     """
     Create list of local chunks for the given object (DTensor or plain tensor).
@@ -217,8 +236,7 @@ def create_chunk_list_for_tensor(obj: Union[Tensor, DTensor]) -> list[ChunkStora
     if isinstance(obj, DTensor):
         layout = obj.layout
         if layout is None:
-            shape = obj.shape if hasattr(obj, "shape") else obj.to_local().shape
-            return [ChunkStorageMetadata(offsets=(0,) * len(shape), sizes=tuple(shape))]
+            return [_full_tensor_chunk(obj)]
         if layout.ragged_shard is not None:
             return [
                 ChunkStorageMetadata(offsets=box.offsets, sizes=box.sizes)
@@ -230,8 +248,7 @@ def create_chunk_list_for_tensor(obj: Union[Tensor, DTensor]) -> list[ChunkStora
         rank_list = getattr(layout, "rank_list", None) or getattr(layout, "_rank_list", None)
 
         if mesh_shape is None or tensor_map is None or rank_list is None:
-            shape = obj.shape if hasattr(obj, "shape") else obj.to_local().shape
-            return [ChunkStorageMetadata(offsets=(0,) * len(shape), sizes=tuple(shape))]
+            return [_full_tensor_chunk(obj)]
 
         current_rank = dist.get_rank()
         if current_rank not in rank_list:
@@ -249,15 +266,7 @@ def create_chunk_list_for_tensor(obj: Union[Tensor, DTensor]) -> list[ChunkStora
         return [ChunkStorageMetadata(offsets=offsets, sizes=sizes)]
 
     if isinstance(obj, Tensor):
-        # handle Tensor with shard information
-        if hasattr(obj, CHUNK_INFO):
-            if not isinstance(getattr(obj, CHUNK_INFO), ChunkInfo):
-                raise ValueError("The attr CHUNK_INFO should be a ChunkInfo instance")
-            chunk = getattr(obj, CHUNK_INFO).chunk
-            return [chunk]
-        # torch.Tensor has exactly one chunk in metadata (full tensor)
-        shape = tuple(obj.shape)
-        return [ChunkStorageMetadata(offsets=(0,) * len(shape), sizes=shape)]
+        return _plain_tensor_chunks(obj)
 
     raise ValueError(f"Not support type {type(obj)} for creating chunk list ")
 

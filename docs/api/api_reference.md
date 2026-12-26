@@ -669,11 +669,35 @@ class Muon(torch.optim.Optimizer):
     )
 ```
 
-`hsdp_replica_count` sets the target size of each Muon HSDP replicate subgroup
-when topology detection enables splitting. The default `None` lets Muon infer
-whether to split and choose the subgroup size. See
-[Muon HSDP replica deduplication](../guide/optimizer.md#muon-hsdp-replica-deduplication)
-for when an explicit value takes effect.
+Standalone Muon keeps each replica's local momentum. For `hsdp_replica_count=N` with positive N, `ShardedOptimizer` uses `min(N, P)` ranks on each replica axis of size P across the chain. This size must divide P and match any explicit positive `dedup_size` for that domain. See [Muon HSDP replica deduplication](../guide/optimizer.md#muon-hsdp-replica-deduplication).
+
+---
+
+### `ReplicaDedupConfig` and `build_sharded_optimizer`
+
+Import both from `hyper_parallel.core.optimizer`. Trainer's `optimizer.replica_dedup` and the standalone builder's `replica_dedup` argument share the same fields. Python callers can pass a config object or a dictionary.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `True` | Enable deduplication for supported Trainer builders. The standalone builder requires this to be true. |
+| `dedup_size.dense`, `dedup_size.expert`, `dedup_size.vocab` | `-1` each | Use each dense, expert or vocabulary replica domain in full, or set a positive divisor of its replica count. |
+| `overlap_dedup_gather` | `True` | Overlap Whole broadcasts and Flat all-gathers with later independent updates within the same step. The calling stream waits for all writes before `step()` returns. |
+| `bucket_size_mib` | `128` | Maximum Flat all-gather output per rank in MiB, including padding. |
+
+Call `build_sharded_optimizer(model, leaves, *, fp32_main_params=False, replica_dedup=None, replica_groups=None)` after wrapping the model with HSDP. Map names to `OptimizerLeaf` instances in `leaves`. For local tensors or ambiguous replica axes, supply process groups keyed by parameter or fully qualified name in `replica_groups`. See the [optimizer guide](../guide/optimizer.md) for in-step overlap and checkpoint examples.
+
+---
+
+### `OptimizerPipeline` and `ShardingPolicy`
+
+`OptimizerPipeline(optimizer, factory, stages, prepare=None)` executes disjoint sets of parameters in order. `step(submit)` calls `submit(stage_index)` after each native step, including empty local stages. The caller handles synchronization. Logical parameter groups and optimizer state remain the checkpoint and scheduler interface.
+
+`ShardingPolicy(mode, states, supports_staged_step=False, group_step=False, bind_stage=None, prepare_stage=None)` describes both built-in and third-party optimizers. Enable staged updates only when updates are independent and the factory preserves group order, accepts empty groups and creates state lazily. Flat also requires elementwise updates.
+
+- Each optimizer leaf has one `mode`. Use `"whole"` for complete parameters or `"flat"` for contiguous element ranges.
+- `states` accepts a dictionary mapping slot names to `StateSpec` objects or a function that takes a parameter group and returns that dictionary. Restore applies the saved group options before resolving the schema.
+- `group_step=True` initializes missing group step counters to zero. The native optimizer must advance the counter even for empty groups.
+- `bind_stage(leaf, worker)` runs once after worker validation. `prepare_stage(leaf, worker)` runs before each stage update. Both require staged updates to be enabled.
 
 ---
 
@@ -688,6 +712,7 @@ class ChainedOptimizer:
         model: nn.Module,
         optimizers: Dict[str, Optimizer],
         flatten: bool = False,
+        stage_factories: Optional[Dict[str, Callable]] = None,
     )
 
     def step(self) -> None

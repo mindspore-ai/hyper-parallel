@@ -15,6 +15,7 @@
 """HyperParallel optimizer module."""
 from importlib import import_module as _import_module  # pylint: disable=invalid-name
 
+from functools import partial
 import inspect
 import logging
 from typing import Any, Callable, Dict, List, Optional
@@ -30,7 +31,18 @@ logger.setLevel(logging.INFO)
 
 # Optimizer implementations import torch at module load. Keep them off the
 # eager path so importing the package does not pull in torch.
+_SHARDING_EXPORTS = {
+    "ReplicaDedupConfig": ".replica_dedup_config",
+    "ReplicaDedupSizes": ".replica_dedup_config",
+    "OptimizerLeaf": ".replica_dedup_planner",
+    "OptimizerPipeline": ".optimizer_pipeline",
+    "ShardingPolicy": ".replica_dedup_planner",
+    "StateSpec": ".replica_dedup_planner",
+    "ShardedOptimizer": ".replica_dedup_optimizer",
+    "build_sharded_optimizer": ".replica_dedup_optimizer",
+}
 _LAZY_EXPORTS = {
+    **_SHARDING_EXPORTS,
     "AdamW": ".adamw",
     "Muon": ".muon",
     "Sinkhorn": ".sinkhorn",
@@ -56,9 +68,7 @@ def __dir__():  # pylint: disable=invalid-name
 
 def _load_torch_optimizer_runtime():
     """Import torch-only optimizer helpers used by the factory APIs."""
-    # pylint: disable=import-outside-toplevel,unused-import
-    import hyper_parallel.core.optimizer.utils  # noqa: F401 - install rank0 logging helpers
-
+    # pylint: disable=import-outside-toplevel
     from hyper_parallel.core.optimizer.adamw import AdamW
     from hyper_parallel.core.optimizer.dtensor_compat import detect_dtensor_backend
     from hyper_parallel.core.optimizer.muon import Muon, _resolve_ns_coefficients
@@ -121,9 +131,10 @@ def _build_configured_optimizer(
         optimizer_class: Any,
         param_groups: Any,
         configured_values: Dict[str, Any],
-) -> Any:
-    """Construct one leaf optimizer and log its effective configuration."""
-    optimizer = optimizer_class(param_groups, **configured_values)
+) -> tuple[Any, Callable]:
+    """Return a configured leaf and its matching constructor for independent stages."""
+    factory = partial(optimizer_class, **configured_values)
+    optimizer = factory(param_groups)
     logger.info_rank0(
         f"Effective {optimizer_name} config: %s",
         _effective_optimizer_config(
@@ -132,7 +143,7 @@ def _build_configured_optimizer(
             optimizer,
         ),
     )
-    return optimizer
+    return optimizer, factory
 
 
 def _configure_muon_gram_ns(optimizer: Any, resolve_coefficients: Callable[..., Any], backend: str) -> None:
@@ -180,7 +191,9 @@ def get_hyper_optimizer(
         model: The neural network model.
         muon_params: Param groups for Muon. Empty list disables Muon.
         adamw_params: Param groups for AdamW. Empty list disables AdamW.
-        muon_kwargs: Dedicated configurations dict for Muon.
+        muon_kwargs: Dedicated configurations dict for Muon. When wrapped by
+            ``ShardedOptimizer``, ``muon_hsdp_replica_count`` limits the group size
+            on each replica axis for the entire chain.
         adamw_kwargs: Dedicated configurations dict for AdamW.
         muon_ns_backend: ``"native"`` (default) preserves the configured Muon callback.
             ``"gram"`` uses the upstream Torch path on CPU/CUDA. ``"gram_quack"``
@@ -208,7 +221,6 @@ def get_hyper_optimizer(
             'muon_ns_steps': 5,
             'muon_ns_variant': 'asym5',
             'muon_nesterov': True,
-            'muon_hsdp_replica_count': 2
         }
 
         optimizer = get_hyper_optimizer(
@@ -228,10 +240,11 @@ def get_hyper_optimizer(
     filtered_adamw_config = _filter_optimizer_config("adamw", AdamW, adamw_kwargs)
     filtered_muon_config = _filter_optimizer_config("muon", Muon, muon_kwargs)
     optimizers = {}
+    factories = {}
     detect_dtensor_backend(adamw_params or sinkhorn_params or [], muon_params)
 
     if adamw_params:
-        optimizers["adamw"] = _build_configured_optimizer(
+        optimizers["adamw"], factories["adamw"] = _build_configured_optimizer(
             "adamw",
             AdamW,
             adamw_params,
@@ -239,7 +252,7 @@ def get_hyper_optimizer(
         )
 
     if muon_params:
-        optimizers["muon"] = _build_configured_optimizer(
+        optimizers["muon"], factories["muon"] = _build_configured_optimizer(
             "muon",
             Muon,
             muon_params,
@@ -252,20 +265,15 @@ def get_hyper_optimizer(
     if sinkhorn_params:
         sinkhorn_class = __getattr__("Sinkhorn")
         filtered_sinkhorn_config = _filter_optimizer_config("sinkhorn", sinkhorn_class, sinkhorn_kwargs)
-        optimizers["sinkhorn"] = _build_configured_optimizer(
+        optimizers["sinkhorn"], factories["sinkhorn"] = _build_configured_optimizer(
             "sinkhorn", sinkhorn_class, sinkhorn_params, filtered_sinkhorn_config,
         )
 
-    flatten = len(optimizers) > 1
-
-    return ChainedOptimizer(
-        model,
-        optimizers=optimizers,
-        flatten=flatten,
-    )
+    return ChainedOptimizer(model, optimizers, flatten=len(optimizers) > 1, stage_factories=factories)
 
 
 __all__ = [
+    *_SHARDING_EXPORTS,
     'SwapOptimizer',
     'SwapOptimizerConfig',
     'get_hyper_optimizer',

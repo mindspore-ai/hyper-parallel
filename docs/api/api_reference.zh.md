@@ -663,9 +663,40 @@ class Muon(torch.optim.Optimizer):
         ns_steps: int = 5,
         nesterov: bool = True,
         weight_decay: float = 0.1,
+        hsdp_replica_count: int | None = None,
         ...
     )
 ```
+
+单独使用 Muon 时，每个副本保留本地动量。指定正整数 `hsdp_replica_count=N` 后，`ShardedOptimizer` 按整条链上各参数的实际副本数 P 推导分组大小 `min(N, P)`。该值须整除 P，并与对应域显式设置的正整数 `dedup_size` 一致。参见[优化器指南](../guide/optimizer.zh.md)。
+
+---
+
+### `ReplicaDedupConfig` 和 `build_sharded_optimizer`
+
+从 `hyper_parallel.core.optimizer` 导入这两个接口。Trainer 的 `optimizer.replica_dedup` 与独立训练循环的 `replica_dedup` 参数使用相同的字段。Python 入口可以传配置对象或字典。
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `True` | Trainer 对已接入的优化器启用去冗余。独立构建器要求该值为真。 |
+| `dedup_size.dense`、`dedup_size.expert`、`dedup_size.vocab` | 各为 `-1` | 按普通、专家、独立词表权重的实际复制域分别切满。也可指定各域副本数的正因数。 |
+| `overlap_dedup_gather` | `True` | 允许 Whole 广播和 Flat AllGather 与同一步内后续独立更新并发。`step()` 返回前调用流等待全部回填。 |
+| `bucket_size_mib` | `128` | Flat 每卡单次 AllGather 输出的 MiB 上限，含填充。 |
+
+`build_sharded_optimizer(model, leaves, *, fp32_main_params=False, replica_dedup=None, replica_groups=None)` 在 HSDP 包装后调用。`leaves` 按名称映射到 `OptimizerLeaf`。普通张量或多复制轴布局可通过 `replica_groups` 按参数对象或全名指定进程组。参见[优化器指南](../guide/optimizer.zh.md)中的步内通信掩盖和断点恢复示例。
+
+---
+
+### `OptimizerPipeline` 和 `ShardingPolicy`
+
+`OptimizerPipeline(optimizer, factory, stages, prepare=None)` 按顺序执行互不重叠的参数集合。`step(submit)` 在每个阶段完成后调用 `submit(stage_index)`，包括本地没有参数的阶段。调用方负责通信和等待。
+
+`ShardingPolicy(mode, states, supports_staged_step=False, group_step=False, bind_stage=None, prepare_stage=None)` 描述内置和第三方优化器。只有参数更新相互独立、工厂保留组顺序、支持空组且按需创建状态时，才能开启分阶段更新。Flat 还要求各元素独立。
+
+- 每个叶优化器使用一个 `mode`。`"whole"` 按完整参数分配更新任务，`"flat"` 按连续元素区间分配。
+- `states` 可传状态名到 `StateSpec` 的字典，也可传接收当前参数组并返回该字典的函数。恢复时先应用检查点中的组选项，再确定状态字段。
+- `group_step=True` 为缺少 `step` 的参数组设置初值 0。原生优化器负责推进计数，空组也必须推进。
+- `bind_stage(leaf, worker)` 在阶段参数校验通过后执行一次。`prepare_stage(leaf, worker)` 在每次阶段更新前执行。两个回调均要求开启分阶段更新。
 
 ---
 
@@ -680,6 +711,7 @@ class ChainedOptimizer:
         model: nn.Module,
         optimizers: Dict[str, Optimizer],
         flatten: bool = False,
+        stage_factories: Optional[Dict[str, Callable]] = None,
     )
 
     def step(self) -> None

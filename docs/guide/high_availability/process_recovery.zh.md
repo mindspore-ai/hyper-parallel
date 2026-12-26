@@ -106,9 +106,9 @@ flowchart TB
 
 ### 如何选择等价副本
 
-`ReplicaTopology` 从各参数的 DeviceMesh 和 placements 推导候选副本。候选 rank 只能在 `Replicate` 维度改变坐标，TP、EP 等分片坐标必须一致。框架对所有本地参数的候选集合取交集，再按优化器状态的实际归属筛选完整副本。每个需要恢复的 rank 都必须有一个同时持有整套本地参数分片和对应优化器状态的供体。
+`ReplicaTopology` 从各参数的 DeviceMesh 和 placements 推导候选副本。候选 rank 只能在 `Replicate` 维度改变坐标，TP、EP 等分片坐标必须一致。框架对所有本地参数的候选集合取交集。原始 worker 交换实际布局和优化器状态归属，校验候选组内所有成员都持有完整副本。每个需要恢复的 rank 都必须有一个同时持有整套本地参数分片和对应优化器状态的供体。
 
-以 8 卡 HSDP 为例，mesh 为 `[[0, 1, 2, 3], [4, 5, 6, 7]]`，布局为 `[Replicate(), Shard(0)]`，模型候选域为 `(0, 4)`、`(1, 5)`、`(2, 6)`、`(3, 7)`。如果 rank 1 和 rank 5 也持有相同归属的优化器状态，rank 5 就能作为 rank 1 的供体。使用 Muon 时，要进一步检查 `hsdp_replica_count` 对应的实际去重分组。四个模型副本分为两个大小为 2 的去重子组时，可在组间匹配相同的 owner。如果两个模型副本把优化器状态完全分摊在彼此之间，绑定训练状态时会因缺少完整供体而报错。快恢沿用已有的 Muon 分组配置。
+以 8 卡 HSDP 为例，mesh 为 `[[0, 1, 2, 3], [4, 5, 6, 7]]`，布局为 `[Replicate(), Shard(0)]`，模型候选域为 `(0, 4)`、`(1, 5)`、`(2, 6)`、`(3, 7)`。如果 rank 1 和 rank 5 也持有相同归属的优化器状态，rank 5 就能作为 rank 1 的供体。在线恢复时，Trainer 使用独立 Muon，各模型副本持有完整的本地动量。启用外层优化器去冗余时请使用 DCP 断点续训。
 
 原始 worker 在绑定阶段交换布局描述，检查副本关系是否对称、优化器归属是否一致，并要求各副本域的成员数相同。替代 worker 根据原有的 mesh 和优化器分组在本地推导同样的关系，修复接收时再校验实际发送的布局和归属。每个目标 rank 从一个完整供体接收状态，同一个供体可以在保持有效版本的前提下修复多个目标。
 
@@ -273,7 +273,7 @@ HP_RUN_TEXT_TRAINER_RECOVERY_ST=1 HP_RECOVERY_FAULT_PHASE=forward \
 
 | 现象 | 核对项 |
 |------|--------|
-| 绑定时出现 `no complete device replica` | 检查是否有 `Replicate` 维度、各分片坐标是否匹配，以及实际 Muon owner 是否在其他 rank 有完整副本。若提示 `uniform replica counts`，检查各完整副本域的成员数。 |
+| 绑定时出现 `no complete device replica` | 检查是否有 `Replicate` 维度、各分片坐标是否匹配，以及其他 rank 是否持有完整的本地优化器状态。若提示 `uniform replica counts`，检查各完整副本域的成员数。 |
 | 替代进程迟迟没有进入恢复等待 | 对照原 rank 的启动参数、Controller 地址和 `LOCAL_RANK`。检查 Store 是否可达、HCCL 是否使用懒初始化，并定位自定义构造代码是否在 `attach()` 前等待其他 rank 参加集合通信。 |
 | 部分 rank 缺少 `Recovery groups rebuilt` | 核对默认组、训练组及优化器组是否按原顺序创建和登记，检查自定义组是否绕过了受管建组入口。 |
 | 报 `MetadataMirrorError` 或 `exact training metadata unavailable` | 对照元信息组成员和各 rank 的提交记录。前者表示本步镜像失败，后者表示请求的原 rank 和步号没有可用镜像。 |

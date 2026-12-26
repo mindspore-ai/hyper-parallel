@@ -709,6 +709,7 @@ class HSDPParamV2:
         self.sharded_param.requires_grad_(param.requires_grad)
         self._setattr_on_modules(self.sharded_param)
         # after init, self.sharded_param replaces original param, gradients must accumulate to this Parameter's grad
+        self.sharded_param._hsdp_replica_mesh_dim = self._spmd_replicate_mesh_dim
         self.sharded_param._hsdp_param_initialized = True
         self.sharded_state = ShardedState.SHARDED
         self.param_dtype = None
@@ -1002,6 +1003,7 @@ class HSDPParamV2:
             self.sharded_param = new_param
             if not getattr(self.sharded_param, "_hsdp_param_initialized", None):
                 # reset _hsdp_param_initialized flag.
+                self.sharded_param._hsdp_replica_mesh_dim = self._spmd_replicate_mesh_dim
                 self.sharded_param._hsdp_param_initialized = True
         # If new_param is a plain Tensor, keep the existing 'self.sharded_param' ref;
         # only its _local_tensor / _sharded_param_data are refreshed below.
