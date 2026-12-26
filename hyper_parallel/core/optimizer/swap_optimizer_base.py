@@ -111,6 +111,62 @@ class SwapSlot:
         return self.cpu_tensor if self.cpu_tensor is not None else self.tensor
 
 
+@dataclass(frozen=True)
+class ParameterBindingMetadata:
+    """Layout facts supplied by the owner of an optimizer parameter binding."""
+
+    owns_storage: bool
+    local_shape: Tuple[int, ...]
+    valid_local_shape: Optional[Tuple[int, ...]] = None
+    layout: Any = None
+    mesh: Any = None
+    placements: Tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class ParameterSwapBinding:
+    """Explicit association between an optimizer main parameter and its model parameter."""
+
+    optimizer_param: Any
+    model_param: Any
+    metadata: ParameterBindingMetadata
+    fqn: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PlaceholderStorage:
+    """Storage description retained while a parameter slot is host-resident."""
+
+    storage: Any
+    storage_nbytes: int
+    shape: Tuple[int, ...]
+    stride: Tuple[int, ...]
+    dtype: Any
+    device: Any
+
+
+@dataclass
+class ParameterSwapSlot:
+    """Independent lifecycle record for one offloadable FP32 main parameter."""
+
+    optimizer_param: Any
+    model_param: Any
+    binding_meta: ParameterBindingMetadata
+    placeholder_storage: PlaceholderStorage
+    fqn: Optional[str] = None
+    cpu_mirror: Optional[Any] = None
+    staging_view: Optional[Any] = None
+    residency: str = "device"
+    binding_state: str = "device_view"
+    event: Optional[Any] = None
+    swap_eligible: bool = True
+
+    @property
+    def name(self) -> str:
+        """Return the stable diagnostic name when one was provided."""
+        return self.fqn or getattr(self.optimizer_param, "model_name", "<unnamed>")
+
+
 class SwapUpdateUnit(Protocol):
     """Minimal contract the pipeline runtime requires of an update unit.
 
@@ -170,6 +226,131 @@ class PipelineSwapRuntime:
     def set_packed_slot_bind_hook(self, hook: Callable[[SwapSlot], None]) -> None:
         """Install the adapter hook that republishes a packed slot's live view."""
         self._packed_slot_bind_hook = hook
+
+    @torch.no_grad()
+    def offload_initial_parameter_slots(self, slots: Iterable[ParameterSwapSlot]) -> None:
+        """Copy explicitly registered parameter slots to host, then release storage.
+
+        This method is intentionally separate from optimizer construction and
+        state-slot initialization. Callers must first finish parameter layout
+        binding and register the final optimizer/model parameter identities.
+        """
+        slot_list = list(slots)
+        if not slot_list:
+            return
+        if self._packed_batch_plans or self._packed_tail_event is not None or any(
+                arena is not None for arena in self._staging_arenas):
+            raise RuntimeError("Cannot offload main parameters while packed staging is active.")
+        if any(slot.residency != "device" for slot in slot_list):
+            raise RuntimeError("Initial parameter offload requires device-resident parameter slots.")
+
+        for slot in slot_list:
+            source = self._storage_tensor(slot.optimizer_param)
+            storage_size = source.untyped_storage().size()
+            storage = source.untyped_storage()
+            registered_storage = slot.placeholder_storage.storage
+            storage_changed = (
+                storage._cdata != registered_storage._cdata
+                or storage_size != slot.placeholder_storage.storage_nbytes
+            )
+            if source.device.type == "cpu" or storage_changed:
+                raise RuntimeError(f"Parameter slot {slot.name!r} no longer has its registered device storage.")
+            try:
+                slot.cpu_mirror = torch.empty_like(source, device="cpu", pin_memory=True)
+            except RuntimeError:
+                slot.cpu_mirror = torch.empty_like(source, device="cpu")
+
+        copy_stream = self._get_copy_stream()
+        compute_event = self._record_current_stream_event()
+        try:
+            with self.stream_context(copy_stream):
+                self.wait_event(compute_event, copy_stream)
+                for slot in slot_list:
+                    source = self._storage_tensor(slot.optimizer_param)
+                    slot.cpu_mirror.copy_(source.detach(), non_blocking=True)
+                transfer_event = self.record_event(copy_stream)
+            self.wait_event(transfer_event, None)
+        except BaseException:
+            copy_stream.synchronize()
+            for slot in slot_list:
+                slot.event = None
+            raise
+
+        released = []
+        try:
+            for slot in slot_list:
+                slot.placeholder_storage.storage.resize_(0)
+                slot.residency = "host"
+                slot.binding_state = "placeholder"
+                slot.event = None
+                released.append(slot)
+        except BaseException:
+            for slot in reversed(released):
+                slot.placeholder_storage.storage.resize_(slot.placeholder_storage.storage_nbytes)
+                self._storage_tensor(slot.optimizer_param).copy_(slot.cpu_mirror, non_blocking=False)
+                slot.residency = "device"
+                slot.binding_state = "device_view"
+            raise
+
+    @torch.no_grad()
+    def activate_parameter_slot(self, slot: ParameterSwapSlot) -> None:
+        """Restore a host-resident parameter into its original device storage."""
+        if slot.residency == "device":
+            return
+        if slot.residency != "host" or slot.cpu_mirror is None:
+            raise RuntimeError(f"Parameter slot {slot.name!r} cannot be activated from {slot.residency!r}.")
+        slot.placeholder_storage.storage.resize_(slot.placeholder_storage.storage_nbytes)
+        local = self._storage_tensor(slot.optimizer_param)
+        local.copy_(slot.cpu_mirror, non_blocking=False)
+        slot.residency = "device"
+        slot.binding_state = "device_view"
+
+    @torch.no_grad()
+    def commit_parameter_slot(self, slot: ParameterSwapSlot) -> None:
+        """Copy a final parameter value to its model parameter and clear padding."""
+        if slot.residency != "device":
+            raise RuntimeError(f"Parameter slot {slot.name!r} must be device-resident before commit.")
+        source = self._storage_tensor(slot.optimizer_param)
+        valid_shape = slot.binding_meta.valid_local_shape
+        if valid_shape and source.ndim and valid_shape[0] < source.shape[0]:
+            source[valid_shape[0]:].zero_()
+
+        target = self._storage_tensor(slot.model_param)
+        if target.shape == source.shape:
+            target.copy_(source.to(dtype=target.dtype), non_blocking=False)
+        else:
+            valid_rows = valid_shape[0] if valid_shape else min(target.shape[0], source.shape[0])
+            target[:valid_rows].copy_(source[:valid_rows].to(dtype=target.dtype), non_blocking=False)
+            if valid_shape and valid_shape[0] < target.shape[0]:
+                target[valid_shape[0]:].zero_()
+
+    @torch.no_grad()
+    def finish_parameter_slot(self, slot: ParameterSwapSlot) -> None:
+        """Copy an updated device parameter to its mirror and release its storage."""
+        if slot.residency != "device":
+            raise RuntimeError(f"Parameter slot {slot.name!r} must be device-resident before finish.")
+        source = self._storage_tensor(slot.optimizer_param)
+        if slot.cpu_mirror is None:
+            try:
+                slot.cpu_mirror = torch.empty_like(source, device="cpu", pin_memory=True)
+            except RuntimeError:
+                slot.cpu_mirror = torch.empty_like(source, device="cpu")
+        slot.cpu_mirror.copy_(source.detach(), non_blocking=False)
+        slot.placeholder_storage.storage.resize_(0)
+        slot.residency = "host"
+        slot.binding_state = "placeholder"
+
+    @torch.no_grad()
+    def rollback_parameter_slot(self, slot: ParameterSwapSlot) -> None:
+        """Restore the latest complete host value after an interrupted update."""
+        if slot.cpu_mirror is None:
+            return
+        if slot.residency == "host":
+            self.activate_parameter_slot(slot)
+        local = self._storage_tensor(slot.optimizer_param)
+        local.copy_(slot.cpu_mirror, non_blocking=False)
+        self.commit_parameter_slot(slot)
+        self.finish_parameter_slot(slot)
 
     def _bind_packed_slot(self, slot: SwapSlot, tensor: Any) -> None:
         """Bind a packed view and notify the owning state adapter."""
@@ -1545,6 +1726,7 @@ class StateSwapAdapter:
         self._checkpoint_active = False
         self._checkpoint_broadcasted = False
         self._checkpoint_state_bindings: List[Tuple[Any, str, Any]] = []
+        self.parameter_slots: Dict[int, ParameterSwapSlot] = {}
         self.runtime.set_packed_slot_bind_hook(self.on_packed_slot_bound)
 
     def iter_update_units(self, step_context: Dict[str, Any]) -> List[UpdateUnit]:
@@ -1602,7 +1784,68 @@ class StateSwapAdapter:
             step_context: Any,
     ) -> None:
         """Run the family update through the shared swap pipeline."""
-        self.runtime.run_pipeline(batches, step_context, self.step_batch)
+        if not getattr(self, "supports_parameter_batch_lifecycle", False):
+            self.runtime.run_pipeline(batches, step_context, self.step_batch)
+            return
+
+        def step_parameter_batch(batch: List[UpdateUnit], context: Any) -> None:
+            """Activate, update and offload main parameters used by one batch."""
+            slots = self.parameter_slots_for_batch(batch)
+            activated_slots = []
+            try:
+                for slot in slots:
+                    activated_slots.append(slot)
+                    self.runtime.activate_parameter_slot(slot)
+                self.step_batch(batch, context)
+                self.after_parameter_batch(batch, context)
+                for slot in slots:
+                    self.runtime.commit_parameter_slot(slot)
+                    self.runtime.finish_parameter_slot(slot)
+                return None
+            except BaseException:
+                for slot in reversed(activated_slots):
+                    self.runtime.rollback_parameter_slot(slot)
+                raise
+
+        self.runtime.run_pipeline(batches, step_context, step_parameter_batch)
+
+    def parameter_slots_for_batch(self, batch: Sequence[UpdateUnit]) -> List[ParameterSwapSlot]:
+        """Return main-parameter slots read or written by this batch."""
+        slots = []
+        seen = set()
+        for unit in batch:
+            params = []
+            param = getattr(unit, "param", None)
+            if param is not None and getattr(unit, "grad", None) is not None:
+                params.append(param)
+            params.extend(getattr(unit, "params", ()))
+            assignment = getattr(unit, "hsdp_assign", None)
+            if assignment is not None:
+                params.extend(record.param for record in assignment.all_records)
+            for param in params:
+                slot = self.parameter_slots.get(id(param))
+                if slot is not None and id(slot) not in seen:
+                    slots.append(slot)
+                    seen.add(id(slot))
+        return slots
+
+    def parameter_slots_for_batches(
+            self, batches: Sequence[Sequence[UpdateUnit]],
+    ) -> List[ParameterSwapSlot]:
+        """Return each main-parameter slot used by a step exactly once."""
+        slots = []
+        seen = set()
+        for batch in batches:
+            for slot in self.parameter_slots_for_batch(batch):
+                if id(slot) in seen:
+                    continue
+                slots.append(slot)
+                seen.add(id(slot))
+        return slots
+
+    def after_parameter_batch(self, batch: Sequence[UpdateUnit], step_context: Any) -> None:
+        """Wait for family communication that consumes batch parameters."""
+        del batch, step_context
 
     def step_batch(self, batch: List[SwapUpdateUnit], step_context: Any) -> Any:
         """Update one resident batch; optimizer-family adapters must implement it."""
@@ -2303,8 +2546,18 @@ class SwapOptimizer(torch.optim.Optimizer):
 
     _is_swap_optimizer = True
 
-    def __init__(self, optimizer: Any, config: Any, adapter_factory: AdapterFactory) -> None:
+    def __init__(
+            self,
+            optimizer: Any,
+            config: Any,
+            adapter_factory: AdapterFactory,
+            parameter_bindings: Optional[Sequence[ParameterSwapBinding]] = None,
+    ) -> None:
         """Wrap a leaf with its family adapter and independent transfer runtime."""
+        if getattr(config, "fp32_main_offload", False) and parameter_bindings is None:
+            raise ValueError(
+                "FP32 main parameter offload requires explicit parameter_bindings for each optimizer leaf."
+            )
         # Do not call ``torch.optim.Optimizer.__init__``: the wrapped base
         # optimizer already owns param_groups/state/defaults. Inheriting keeps
         # PyTorch LR schedulers and isinstance checks happy while this wrapper
@@ -2319,12 +2572,132 @@ class SwapOptimizer(torch.optim.Optimizer):
         self.runtime = PipelineSwapRuntime(config)
         self.adapter = adapter_factory(optimizer, config, self.runtime)
         self.adapter.validate()
+        self.parameter_slots: Dict[int, ParameterSwapSlot] = {}
+        self.parameter_slots_by_fqn: Dict[str, ParameterSwapSlot] = {}
+        self._parameter_bindings_registered = False
         # Torch Adam states are normally lazy, but callers may materialize them
         # before wrapping to avoid first-step initialization in the measured loop.
         initial_slots = tuple(self.adapter.initial_slots())
         self.runtime.offload_initial_slots(initial_slots)
         self.runtime.prepare_packed_host(initial_slots)
         self.adapter.publish_packed_state()
+        if getattr(config, "fp32_main_offload", False):
+            self.register_parameter_bindings(parameter_bindings)
+
+    def register_parameter_bindings(self, bindings: Sequence[ParameterSwapBinding]) -> None:
+        """Register eligible main-parameter bindings without moving their storage.
+
+        Registration is explicit so Trainer construction and leaf wrapping never
+        release model-owned storage. Call :meth:`offload_initial_parameter_slots`
+        separately after every binding and packed state layout is final.
+        """
+        if not getattr(self.config, "fp32_main_offload", False):
+            raise RuntimeError("FP32 main parameter offload is disabled in SwapOptimizerConfig.")
+        if (self._step_active or self._reset_active or self._export_active or self._reset_required
+                or self.adapter._checkpoint_active or self.runtime._packed_batch_plans
+                or self.runtime._packed_tail_event is not None
+                or any(arena is not None for arena in self.runtime._staging_arenas)):
+            raise RuntimeError("Cannot register parameter bindings during a step, checkpoint or transfer.")
+        if self._parameter_bindings_registered:
+            raise RuntimeError("Main parameter bindings have already been registered.")
+
+        optimizer_params = {
+            id(param) for group in self.param_groups for param in group.get("params", ())
+        }
+        staged_slots: Dict[int, ParameterSwapSlot] = {}
+        staged_fqns: Dict[str, ParameterSwapSlot] = {}
+        seen_bindings: set[int] = set()
+        seen_storage_ptrs: set[int] = set()
+        for binding in bindings:
+            param = binding.optimizer_param
+            if id(param) in seen_bindings:
+                raise ValueError("Parameter bindings contain a duplicate optimizer parameter.")
+            seen_bindings.add(id(param))
+            if id(param) not in optimizer_params:
+                raise ValueError("Parameter binding optimizer_param is not in this leaf optimizer.")
+            if param is binding.model_param or not binding.metadata.owns_storage:
+                continue
+            if getattr(param, "dtype", None) != torch.float32:
+                raise ValueError("Only independent FP32 main parameters can receive parameter swap slots.")
+            local = self.runtime._storage_tensor(param)
+            if tuple(local.shape) != tuple(binding.metadata.local_shape):
+                raise ValueError("Parameter binding local_shape does not match optimizer parameter storage.")
+            if local.storage_offset() != 0 or not self.runtime.is_swappable_tensor(local, self.config.min_numel):
+                continue
+            storage_ptr = local.untyped_storage().data_ptr()
+            if storage_ptr in seen_storage_ptrs:
+                continue
+            seen_storage_ptrs.add(storage_ptr)
+            placeholder = PlaceholderStorage(
+                storage=local.untyped_storage(),
+                storage_nbytes=self.runtime.storage_nbytes(local),
+                shape=tuple(local.shape),
+                stride=tuple(local.stride()),
+                dtype=local.dtype,
+                device=local.device,
+            )
+            slot = ParameterSwapSlot(
+                optimizer_param=param,
+                model_param=binding.model_param,
+                binding_meta=binding.metadata,
+                placeholder_storage=placeholder,
+                fqn=binding.fqn,
+            )
+            staged_slots[id(param)] = slot
+            if binding.fqn is not None:
+                if binding.fqn in staged_fqns:
+                    raise ValueError(f"Duplicate parameter binding FQN {binding.fqn!r}.")
+                staged_fqns[binding.fqn] = slot
+
+        self.parameter_slots = staged_slots
+        self.parameter_slots_by_fqn = staged_fqns
+        self.adapter.parameter_slots = staged_slots
+        self._parameter_bindings_registered = True
+
+    def offload_initial_parameter_slots(self) -> None:
+        """Explicitly offload registered main parameters after bindings settle."""
+        if not getattr(self.config, "fp32_main_offload", False):
+            raise RuntimeError("FP32 main parameter offload is disabled in SwapOptimizerConfig.")
+        if not self._parameter_bindings_registered:
+            raise RuntimeError("Register main-parameter bindings before initial offload.")
+        if (self._step_active or self._reset_active or self._export_active or self._reset_required
+                or self.adapter._checkpoint_active or self.runtime._packed_batch_plans
+                or self.runtime._packed_tail_event is not None):
+            raise RuntimeError("Cannot offload main parameters during a step, checkpoint or transfer.")
+        self.runtime.offload_initial_parameter_slots(self.parameter_slots.values())
+
+    def clear_parameter_bindings(self) -> None:
+        """Clear registration after returning every slot to device residency."""
+        if any(slot.residency != "device" for slot in self.parameter_slots.values()):
+            raise RuntimeError("Cannot clear main-parameter bindings while a parameter is host-resident.")
+        for slot in self.parameter_slots.values():
+            slot.cpu_mirror = None
+        self.parameter_slots.clear()
+        self.parameter_slots_by_fqn.clear()
+        self.adapter.parameter_slots = {}
+        self._parameter_bindings_registered = False
+
+    def activate_parameter_slot(self, optimizer_param: Any) -> None:
+        """Materialize one registered parameter slot on its original device."""
+        slot = self.parameter_slots.get(id(optimizer_param))
+        if slot is None:
+            raise KeyError("Optimizer parameter has no registered main-parameter swap slot.")
+        self.runtime.activate_parameter_slot(slot)
+
+    def commit_parameter_slot(self, optimizer_param: Any) -> None:
+        """Copy one updated parameter to its model parameter and host mirror."""
+        slot = self.parameter_slots.get(id(optimizer_param))
+        if slot is None:
+            raise KeyError("Optimizer parameter has no registered main-parameter swap slot.")
+        self.runtime.commit_parameter_slot(slot)
+        self.runtime.finish_parameter_slot(slot)
+
+    def rollback_parameter_slot(self, optimizer_param: Any) -> None:
+        """Restore the latest complete mirror for one registered parameter."""
+        slot = self.parameter_slots.get(id(optimizer_param))
+        if slot is None:
+            raise KeyError("Optimizer parameter has no registered main-parameter swap slot.")
+        self.runtime.rollback_parameter_slot(slot)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate unknown attributes to the base optimizer."""
@@ -2375,6 +2748,8 @@ class SwapOptimizer(torch.optim.Optimizer):
                 or self.runtime._packed_batch_plans or self.runtime._packed_tail_event is not None
                 or any(slot.state in ("h2d", "d2h") for slot in slots)):
             raise RuntimeError("Cannot reset optimizer parameters during a step, checkpoint or transfer.")
+        if self.parameter_slots:
+            raise RuntimeError("Reset optimizer parameters before registering main-parameter swap slots.")
         self._reset_active = True
         self._reset_required = True
         try:
@@ -2428,12 +2803,38 @@ class SwapOptimizer(torch.optim.Optimizer):
             raise ValueError("Swap optimizer does not support closure.")
 
         with self._no_grad_context():
-            step_context = self.adapter.prepare_step()
-            units = self.adapter.iter_update_units(step_context)
-            batches = self.adapter.partition_update_units(units, step_context)
-            self.adapter.prepare_pipeline(batches, step_context)
-            self.adapter.run_pipeline(batches, step_context)
-            return self.adapter.finish_step(step_context)
+            if (getattr(self.config, "fp32_main_offload", False)
+                    and not self._parameter_bindings_registered):
+                raise RuntimeError(
+                    "FP32 main parameter offload is enabled. Register bindings explicitly after swap attachment "
+                    "and final graph parameter binding."
+                )
+            parameter_slots = ()
+            batch_parameter_lifecycle = False
+            try:
+                step_context = self.adapter.prepare_step()
+                units = self.adapter.iter_update_units(step_context)
+                batches = self.adapter.partition_update_units(units, step_context)
+                self.adapter.prepare_pipeline(batches, step_context)
+                parameter_slots = tuple(self.adapter.parameter_slots_for_batches(batches))
+                batch_parameter_lifecycle = bool(parameter_slots) and bool(
+                    getattr(self.adapter, "supports_parameter_batch_lifecycle", False)
+                )
+                if parameter_slots and not batch_parameter_lifecycle:
+                    for slot in parameter_slots:
+                        self.runtime.activate_parameter_slot(slot)
+                self.adapter.run_pipeline(batches, step_context)
+                result = self.adapter.finish_step(step_context)
+                if not batch_parameter_lifecycle:
+                    for slot in parameter_slots:
+                        self.runtime.commit_parameter_slot(slot)
+                        self.runtime.finish_parameter_slot(slot)
+                return result
+            except BaseException:
+                if not batch_parameter_lifecycle:
+                    for slot in reversed(parameter_slots):
+                        self.runtime.rollback_parameter_slot(slot)
+                raise
 
     def _check_reset_complete(self) -> None:
         """Prevent using a partially rebuilt optimizer after reset failed."""

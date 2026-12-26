@@ -199,7 +199,12 @@ class ChainedOptimizer:
         for opt in self.chained_optimizers:
             opt.step(closure=closure)
         if self.parameter_views is not None:
-            self.parameter_views.clear_padding()
+            swap_managed_param_ids = {
+                id(slot.optimizer_param)
+                for opt in self.chained_optimizers
+                for slot in getattr(opt, "parameter_slots", {}).values()
+            }
+            self.parameter_views.clear_padding(swap_managed_param_ids)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear gradients for all sub-optimizers.

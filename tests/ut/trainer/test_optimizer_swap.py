@@ -134,6 +134,7 @@ class TestOptimizerSwapConfig(unittest.TestCase):
         swap = OptimizerSwapConfig()
 
         self.assertFalse(swap.enabled)
+        self.assertFalse(swap.fp32_main_offload)
         self.assertEqual(swap.swap_times, 16)
         self.assertEqual(swap.min_numel, 1024)
         self.assertIsNone(swap.state_keys)
@@ -182,6 +183,7 @@ class TestOptimizerSwapConfig(unittest.TestCase):
         """
         swap_node = {
             "enabled": True,
+            "fp32_main_offload": True,
             "swap_times": 4,
             "min_numel": 8,
             "state_keys": ["exp_avg"],
@@ -193,12 +195,28 @@ class TestOptimizerSwapConfig(unittest.TestCase):
                 "_target_": _ADAMW_TARGET,
                 "no_decay_params": ["bias", "norm", "ln_"],
                 "adamw_config": {"adamw_lr": 1.0e-5, "adamw_weight_decay": 0.01},
+                "fp32_main_params": True,
                 "swap": swap_node,
             },
+            "fsdp_config": {"mix_precision": {"reduce_dtype": "float32"}},
         })
 
         self.assertEqual(config.optimizer.swap, OptimizerSwapConfig(**swap_node))
         self.assertEqual(config.optimizer.to_dict()["swap"], swap_node)
+
+    def test_main_parameter_offload_requires_fp32_main_parameters(self):
+        """Feature: main-parameter swap configuration dependency.
+        Description: enable main-parameter offload without requesting main weights.
+        Expectation: Trainer configuration rejects the invalid combination early.
+        """
+        model = _Model()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        with self.assertRaisesRegex(ValueError, "fp32_main_params=true"):
+            _trainer_config(
+                _builder_target(optimizer),
+                OptimizerSwapConfig(enabled=True, fp32_main_offload=True),
+                fp32_main_params=False,
+            )
 
     def test_rejects_invalid_yaml_swap_values(self):
         """Feature: optimizer.swap YAML validation.
@@ -314,6 +332,47 @@ class TestOptimizerSwapBuildPath(unittest.TestCase):
         self.assertEqual(passed.min_numel, 64)
         self.assertEqual(list(passed.state_keys), ["exp_avg"])
         self.assertIs(passed.packed_swap, True)
+
+    def test_main_parameter_offload_is_disabled_when_state_swap_is_disabled(self):
+        """Feature: state-swap gate for main-parameter offload.
+        Description: set fp32_main_offload while leaving the outer swap gate off.
+        Expectation: translated core config does not enable main-parameter offload.
+        """
+        translated = _to_swap_optimizer_config(
+            OptimizerSwapConfig(fp32_main_offload=True, enabled=False)
+        )
+
+        self.assertFalse(translated.fp32_main_offload)
+
+        enabled = _to_swap_optimizer_config(
+            OptimizerSwapConfig(enabled=True, fp32_main_offload=True)
+        )
+        self.assertTrue(enabled.fp32_main_offload)
+
+    def test_swap_wrapper_registers_main_parameters_at_attach(self):
+        """Feature: trainer-managed main-parameter registration.
+        Description: build FP32 main parameters and attach optimizer state swap.
+        Expectation: attachment registers bindings and offloads eligible device slots.
+        """
+        model = nn.Linear(4, 4, dtype=torch.bfloat16)
+        leaf_optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, fused=True)
+        optimizer = ChainedOptimizer(model, {"adamw": leaf_optimizer})
+        config = _trainer_config(
+            _builder_target(optimizer),
+            OptimizerSwapConfig(enabled=True, fp32_main_offload=True),
+            fp32_main_params=True,
+        )
+
+        built = _build_optimizer(config, model)
+        leaf = built.chained_optimizers[0]
+        main_params = list(leaf.param_groups[0]["params"])
+        storage_sizes = [param.untyped_storage().size() for param in main_params]
+
+        self.assertTrue(leaf._parameter_bindings_registered)
+        self.assertEqual(leaf.parameter_slots, {})
+        self.assertEqual(leaf.parameter_slots_by_fqn, {})
+        self.assertTrue(all(size > 0 for size in storage_sizes))
+        self.assertEqual([param.untyped_storage().size() for param in main_params], storage_sizes)
 
     def test_unspecified_packed_swap_keeps_the_backend_default(self):
         """Feature: swap config translation.
