@@ -58,9 +58,7 @@ from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText, qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.module_build import model_weight_mapping
-from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpTextParallelBatch
-from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
-from hyper_parallel.models.qwen4_exp.components.decoder import Qwen4ExpTextDecoderLayer, build_residual
+from hyper_parallel.models.qwen4_exp.checkpoint_mapping import convert_gdn_state
 from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
     Qwen4ExpCPGatedDeltaNet,
     Qwen4ExpTextGatedDeltaNet,
@@ -69,10 +67,14 @@ from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
 from hyper_parallel.models.qwen4_exp.components.moe import (
     Qwen4ExpTextSparseMoeBlock,
 )
-from hyper_parallel.models.qwen4_exp.components.vision import (
+from hyper_parallel.models.qwen4_exp.data.batch import Qwen4ExpTextParallelBatch
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
+    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpTextDecoderLayer,
     Qwen4ExpVisionPatchProjection,
+    build_residual,
+    load_model,
 )
-from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
 from hyper_parallel.trainer.config.parser import load_training_config
@@ -83,10 +85,11 @@ from tests.ut.auto_models.models.qwen4_exp.test_encoder_parallel import single_c
 def _training_model(directory: str, recipe: str = "qwen4_exp.yaml") -> torch.nn.Module:
     setup = DistributedSetup()
     path = Path(qwen4_exp.__file__).parent / "recipe" / recipe
-    settings = load_training_config(path)
-    normalize_distributed_setup_overrides(setup, settings)
-    config = settings.model.config.replace(pretrained_model_name_or_path=directory)
-    return settings.model.build(config=config, model_init_dtype="float32", distributed_setup=setup)
+    normalize_distributed_setup_overrides(setup, load_training_config(path))
+    return load_model(
+        directory, load_base_model=False, mtp_loss_weight=0.1,
+        model_init_dtype="float32", distributed_setup=setup,
+    )
 
 
 class TestDirectModel(unittest.TestCase):
@@ -207,7 +210,7 @@ class TestDirectModel(unittest.TestCase):
         outputs = []
         for rank in range(2):
             module.cp = Mock(size=2, rank=rank)
-            with patch("hyper_parallel.models.qwen4_exp.components.decoder.exchange_convolution_halo",
+            with patch("hyper_parallel.models.qwen4_exp.modeling_qwen4_exp.exchange_convolution_halo",
                        return_value=halo if rank else torch.zeros_like(halo)) as exchange:
                 outputs.append(module(hidden.chunk(2, 1)[rank], ids, None, conv_mask=mask.chunk(2, 1)[rank]))
             self.assertEqual(exchange.call_args.args[1], width)
@@ -268,7 +271,7 @@ class TestDirectModel(unittest.TestCase):
 
     def test_public_api(self) -> None:
         """Expose each HF model and accept its positional and keyword arguments."""
-        self.assertEqual(set(qwen4_exp.__all__), set(hf.__all__))
+        self.assertEqual(set(qwen4_exp.__all__), set(hf.__all__) | {"get_adapter_spec", "load_model"})
         for name in hf.__all__:
             with self.subTest(model=name):
                 candidate = inspect.signature(getattr(qwen4_exp, name).forward)
@@ -397,17 +400,17 @@ class TestDirectModel(unittest.TestCase):
 
     def test_recipe_indexer_requires_sparse_attention(self) -> None:
         """Reject an incompatible KL objective even when the checkpoint lacks training fields."""
-        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
-        target = load_training_config(recipe).model
         with TemporaryDirectory() as directory:
             config = tiny_config()
             for sparse, dropout in ((False, 0.0), (True, 0.1)):
                 with self.subTest(sparse=sparse, dropout=dropout):
                     config.text_config.attention_dropout = dropout
                     config.save_pretrained(directory)
-                    source = target.config.replace(pretrained_model_name_or_path=directory)
                     with self.assertRaisesRegex(ValueError, "Indexer KL requires"):
-                        target.build(config=source, sparse_attention=sparse, indexer_loss_coeff=0.01)
+                        load_model(
+                            directory, load_base_model=False, sparse_attention=sparse,
+                            indexer_loss_coeff=0.01, local_files_only=True,
+                        )
 
     def test_recipe_materialization(self) -> None:
         """Rebuild the recipe on meta twice and catch uninitialized router or draft weights."""
@@ -489,7 +492,7 @@ class TestDirectModel(unittest.TestCase):
 
     def test_encoder_parallel_training(self) -> None:
         """Compare the recipe, transport, multimodal RoPE, PLE and MTP against ordinary training."""
-        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "train_encoder_parallel.yaml"
+        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
         config = load_training_config(recipe)
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
@@ -758,3 +761,37 @@ class TestDirectModel(unittest.TestCase):
                             self.assertLessEqual(error.abs().max().item(), 2e-4)
         with self.assertRaisesRegex(ValueError, "complete"):
             candidate(torch.zeros(1, 3, 2, 32, 16, dtype=dtype))
+
+    def test_load_model_modes(self) -> None:
+        """Exercise unified multimodal and text loading, including force_hf."""
+        config = tiny_config()
+        with TemporaryDirectory() as directory:
+            HFModel(config).save_pretrained(directory)
+            setup = DistributedSetup()
+            options = {"local_files_only": True, "model_init_dtype": "float32", "distributed_setup": setup}
+            multimodal = load_model(directory, load_base_model=True, mtp_loss_weight=0.0, **options)
+            self.assertIsInstance(multimodal, Qwen4ExpForConditionalGeneration)
+            self.assertEqual(multimodal.config.hp_mtp_loss_weight, 0.0)
+            native = load_model(directory, load_base_model=True, force_hf=True, **options)
+            self.assertIs(type(native), HFModel)
+        with TemporaryDirectory() as directory:
+            config.text_config.save_pretrained(directory)
+            options = {"local_files_only": True, "model_init_dtype": "float32", "distributed_setup": DistributedSetup()}
+            text = load_model(
+                directory, task="text", load_base_model=False, indexer_loss_coeff=0.01,
+                attn_implementation="eager", **options,
+            )
+            self.assertIsInstance(text, qwen4_exp.Qwen4ExpForCausalLM)
+            self.assertEqual(text.config.indexer_loss_coeff, 0.01)
+
+    def test_force_hf_skips_sharding_planner(self) -> None:
+        """Native HF single-card loading must not enter the HP sharding planner."""
+        with TemporaryDirectory() as directory:
+            HFModel(tiny_config()).save_pretrained(directory)
+            setup = DistributedSetup(mesh_context=MeshContext(device_mesh=object()))
+            with patch.object(ShardingPlanner, "plan", side_effect=AssertionError("unexpected planner call")):
+                model = load_model(
+                    directory, force_hf=True, load_base_model=True, model_init_dtype="float32",
+                    distributed_setup=setup, local_files_only=True,
+                )
+            self.assertIs(type(model), HFModel)

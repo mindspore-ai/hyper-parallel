@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""qwen4_exp model integration package."""
+"""Qwen4 Exp model integration package."""
 # pylint: disable=undefined-all-variable
 
 from importlib import import_module
+from typing import Any
 
 __all__ = [
     "Qwen4ExpForCausalLM",
@@ -24,7 +25,16 @@ __all__ = [
     "Qwen4ExpPreTrainedModel",
     "Qwen4ExpTextModel",
     "Qwen4ExpVisionModel",
+    "get_adapter_spec",
+    "load_model",
 ]
+
+
+def get_adapter_spec() -> Any:
+    """Return the Qwen4 Exp multimodal adapter specification through the shared registry."""
+    from hyper_parallel.models.registry import get_model_adapter  # pylint: disable=import-outside-toplevel
+
+    return get_model_adapter("qwen4_exp")
 
 
 def _load_model_class(name: str) -> type:
