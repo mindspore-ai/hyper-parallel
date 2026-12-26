@@ -48,7 +48,7 @@ from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.trainer.text_trainer import TextTrainer
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
 from tests.torch.compile._fsdp_replay import (
-    ReplayCommunication, compare_windows, expected_events, logical_shard, shard_abs_max,
+    ReplayCommunication, check_gather_order, compare_windows, expected_events, logical_shard, shard_abs_max,
 )
 
 
@@ -483,6 +483,8 @@ class _AccumulationObserver(_TrainingObserver):
         self.stack = stack
         self.progress = progress
         self.graph = None
+        self.variants = {}
+        self.executions = []
         self.trace = None
         self.windows = []
         self.rank = dist.get_rank()
@@ -548,6 +550,29 @@ class _AccumulationObserver(_TrainingObserver):
         # Exclude tracing and pass-time collectives even on the lazy first call.
         if self.progress is not None:
             print(f"batch={self.checked_batches} graph ready for execution", file=self.progress)
+        compiler = self.trainer.graph_compiler
+        window = compiler._gradient_window
+        assert window is not None and window.variants[False, False] is compiler.joint_graph.graph_module
+        config = self.trainer.config.fsdp_config
+        count = self.trainer.num_micro_batches
+        step, micro = divmod(self.checked_batches - 1, count)
+        last = micro == count - 1
+        key = (not config.requires_grad_sync and not last, not config.reshard_after_backward and micro > 0)
+        module = window.variants[key]
+        if not self.variants:
+            self.variants = window.variants.copy()
+            for variant, graph in self.variants.items():
+                result = check_gather_order(graph, reshard=config.reshard_after_backward, reuse=variant[1])
+                self.summary.append(f"variant={variant} {result}")
+        assert module is self.variants[key]
+
+        def record_execution(actual, args):
+            assert actual is module and args[-1] is window
+            assert window.last == last and (window.delay and not window.last, bool(window.gathers)) == key
+            self.executions.append(key)
+            self.summary.append(f"step={step + 1} micro={micro} executed={key} topology_checked=True")
+
+        self.stack.enter_context(module.register_forward_pre_hook(record_execution))
         self.trace = self.stack.enter_context(ReplayCommunication())
 
     def on_micro_step_end(self, state: TrainerState, loss_dict: dict[str, Any], **kwargs: Any) -> None:
@@ -560,6 +585,10 @@ class _AccumulationObserver(_TrainingObserver):
         sync = config.requires_grad_sync or micro == count - 1
         if compiler is not None:
             assert compiler.is_compiled
+            assert len(self.executions) == self.checked_batches
+            window = compiler._gradient_window
+            assert bool(window.full) == (not sync)
+            assert bool(window.gathers) == (not config.reshard_after_backward and micro < count - 1)
             if self.graph is None:
                 self.graph = compiler.joint_graph
             else:

@@ -46,7 +46,7 @@ Responsibilities:
 5. Reshard (``fsdp_reshard_after_forward``): sink each AllGather to its first
    forward use, free the replicated parameter after its last forward read,
    and, for parameters the backward still needs, re-gather plus rematerialize
-   the saved view chain just before the first backward consumer. Peak memory
+   each saved view once its inputs are available. Peak memory
    tracks the forward working set instead of every replicated parameter.
 
 All DP logic (which parameters, the collectives, and the sharding itself)
@@ -1473,23 +1473,23 @@ class FSDPPass(GraphPass):
 
         # A later rematerialized view may also read an earlier gather through
         # a non-alias input (functional set clones self before binding source).
-        # Finalize forward storage lifetimes only after all clones are wired.
+        # Finalize both storage lifetimes only after all clones are wired.
         graph = graph_module.graph
         releasable = []
         for param_node in param_nodes:
             record = self._unsharded_params.get(param_node.name)
-            if record is not None and self._reshard_param(graph, record):
-                releasable.append(record)
+            if record is not None:
+                for wait in self._reshard_param(graph, record):
+                    releasable.append((record, wait))
 
         order = {node: index for index, node in enumerate(graph.nodes)}
-        for record in releasable:
-            wait = record.wait_node
-            backward = self._feeds_backward(wait, self._alias_descendants(wait))
+        for record, wait in releasable:
+            backward = wait is not record.wait_node or self._feeds_backward(wait, self._alias_descendants(wait))
             self._insert_reshard_free(graph, wait, record, order, backward=backward)
         return graph_module
 
-    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam) -> bool:
-        """Rebuild backward uses and indicate whether the forward gather can be released."""
+    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam) -> Tuple[fx.Node, ...]:
+        """Rebuild backward uses and return the gathers eligible for release."""
         alias_nodes = self._alias_descendants(record.wait_node)
         order = {n: i for i, n in enumerate(graph.nodes)}
         return self._rematerialize_for_backward(graph, record, alias_nodes, order)
@@ -1500,18 +1500,12 @@ class FSDPPass(GraphPass):
         record: _UnshardedParam,
         alias_nodes: Set[fx.Node],
         order: Dict[fx.Node, int],
-    ) -> bool:
-        """Re-gather ahead of the first backward consumer and remat views.
-
-        The saved forward view chain is cloned against the re-gathered
-        parameter so the backward reads identical values from a fresh,
-        correctly-sized tensor.
+    ) -> Tuple[fx.Node, ...]:
+        """Re-gather before the first backward consumer and rebuild saved views.
 
         Returns:
-            ``True`` when the free may proceed — no backward consumer exists,
-            or every one of them was rewired onto rematerialized storage.
-            ``False`` when the storage cannot be recreated safely; the caller must
-            keep the unsharded parameter resident.
+            Wait nodes eligible for release after their final readers. An unsafe
+            view chain keeps the original storage resident and returns no nodes.
         """
         wait = record.wait_node
         needed = [
@@ -1521,7 +1515,7 @@ class FSDPPass(GraphPass):
             u for n in needed for u in n.users if u.meta.get("autograd_backward", False)
         ]
         if not backward_users:
-            return True
+            return (wait,)
 
         # A void Tensor[] write has no aliasing result to follow. Inspect
         # writable input edges separately, including writes to sibling views.
@@ -1537,23 +1531,18 @@ class FSDPPass(GraphPass):
                 [n.format_node() for n in uncloneable],
                 record.param_node.meta.get("param_name"),
             )
-            return False
+            return ()
 
         anchor = min(backward_users, key=lambda u: order.get(u, len(order)))
         wait2 = self._insert_backward_gather(graph, record, anchor)
 
         recreate: Dict[fx.Node, fx.Node] = {wait: wait2}
         last_inserted = wait2
-        for node in sorted(
-            (n for n in needed if n is not wait), key=lambda n: order[n]
-        ):
-            last_inserted = self._clone_with_remap(
-                graph, node, recreate, wait, wait2, last_inserted
-            )
+        for node in sorted((n for n in needed if n is not wait), key=order.__getitem__):
+            last_inserted = self._clone_with_remap(graph, node, recreate, last_inserted)
 
         self._rewire_backward_users(recreate)
-        self._insert_reshard_free(graph, wait2, record, order, backward=True)
-        return True
+        return wait, wait2
 
     @staticmethod
     def _cloneable(node: fx.Node) -> bool:
@@ -1607,15 +1596,19 @@ class FSDPPass(GraphPass):
         graph: fx.Graph,
         node: fx.Node,
         recreate: Dict[fx.Node, fx.Node],
-        wait: fx.Node,
-        wait2: fx.Node,
-        insert_after: fx.Node,
+        previous: fx.Node,
     ) -> fx.Node:
-        """Clone ``node`` after ``insert_after``, remapping args to re-gathers."""
-        args = tuple(self._remap_arg(a, recreate, wait, wait2) for a in node.args)
-        kwargs = {
-            k: self._remap_arg(v, recreate, wait, wait2) for k, v in node.kwargs.items()
-        }
+        """Preserve view order while waiting for every remapped input."""
+
+        def remap(source: fx.Node) -> fx.Node:
+            return recreate.get(source, source)
+
+        # A side input can follow the gather's first backward consumer. Since
+        # views are visited in original order, all earlier views' inputs also
+        # precede this view's consumers.
+        insert_after = max(previous, *(remap(source) for source in node.all_input_nodes))
+        args = fx.map_arg(node.args, remap)
+        kwargs = fx.map_arg(node.kwargs, remap)
         with graph.inserting_after(insert_after):
             clone = graph.call_function(node.target, args=args, kwargs=kwargs)
         self._copy_recreated_meta(node, clone)
@@ -1764,27 +1757,6 @@ class FSDPPass(GraphPass):
                     last_pos = pos
                     last = user
         return last
-
-    @classmethod
-    def _remap_arg(
-        cls,
-        arg: Any,
-        recreate: Dict[fx.Node, fx.Node],
-        wait: fx.Node,
-        wait2: fx.Node,
-    ) -> Any:
-        """Rewrite an op arg for a rematerialized clone (nested containers)."""
-        if arg is wait:
-            return wait2
-        if isinstance(arg, fx.Node):
-            return recreate.get(arg, arg)
-        if isinstance(arg, tuple):
-            return tuple(cls._remap_arg(a, recreate, wait, wait2) for a in arg)
-        if isinstance(arg, list):
-            return [cls._remap_arg(a, recreate, wait, wait2) for a in arg]
-        if isinstance(arg, dict):
-            return {k: cls._remap_arg(v, recreate, wait, wait2) for k, v in arg.items()}
-        return arg
 
     @staticmethod
     def _copy_recreated_meta(original: fx.Node, clone: fx.Node) -> None:

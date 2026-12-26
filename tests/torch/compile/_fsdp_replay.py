@@ -23,6 +23,7 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
+from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
 
 
 _KINDS = {
@@ -37,6 +38,73 @@ _OPS = {
     torch.ops._c10d_functional.reduce_scatter_tensor.default: "RS",
     torch.ops._c10d_functional.all_reduce.default: "AR",
 }
+
+
+def _gather_users(root):
+    """Follow storage edges across both phases, separating reads from releases."""
+    aliases = {root}
+    pending = [root]
+    readers = set()
+    frees = []
+    while pending:
+        source = pending.pop()
+        for user in source.users:
+            if user.meta.get("comm_type", "").startswith("fsdp_reshard_free"):
+                frees.append(user)
+            elif FSDPPass._propagates_alias(user, source):
+                if user not in aliases:
+                    aliases.add(user)
+                    pending.append(user)
+            else:
+                readers.add(user)
+    return aliases, readers, frees
+
+
+def check_gather_order(module: torch.fx.GraphModule, *, reshard: bool, reuse: bool) -> str:
+    """Check real gather lifetimes and report a multi-consumer backward path."""
+    module.graph.lint()
+    order = {node: index for index, node in enumerate(module.graph.nodes)}
+    samples = []
+    late_inputs = 0
+    releases = 0
+    for node in order:
+        kind = node.meta.get("comm_type")
+        if kind in ("fsdp_all_gather", "fsdp_all_gather_backward"):
+            assert not reuse
+            root, = node.users
+            assert root.target == torch.ops._c10d_functional.wait_tensor and root.args == (node,)
+            name = node.meta["param_name"]
+        elif node.target == "load_gather":
+            assert reuse
+            root, name = node, node.args[1]
+        else:
+            continue
+
+        aliases, readers, frees = _gather_users(root)
+        if frees:
+            free, = frees
+            assert reshard and free.args[0] is root
+            last = max(aliases | readers, key=order.get)
+            assert order[last] < order[free], f"{name}: {last} reads {root} after {free}"
+            releases += 1
+        if reshard and kind != "fsdp_all_gather_backward":
+            continue
+        if reshard:
+            assert frees, f"Missing backward release for {name} at {root}"
+        backward = sorted((r for r in readers if r.meta.get("autograd_backward")), key=order.get)
+        if len(backward) > 1:
+            views = [(v.name, order[v], [order[arg] for arg in v.all_input_nodes])
+                     for v in sorted(aliases - {root}, key=order.get) if v.meta.get("autograd_backward")]
+            late = sum(arg not in aliases and order[arg] > order[backward[0]]
+                       for view in aliases - {root} for arg in view.all_input_nodes)
+            late_inputs += late
+            samples.append((late, name, order[root], views, [(r.name, order[r]) for r in backward],
+                            order[frees[0]] if frees else None))
+    assert samples, f"Expected multiple backward readers of a DeepSeek parameter, reshard={reshard}, reuse={reuse}"
+    assert bool(releases) == reshard, f"reshard={reshard}, releases={releases}"
+    sample = max(samples, key=lambda item: (item[0], len(item[3])))
+    return (f"multi_reader_params={len(samples)} releases={releases} late_input_edges={late_inputs} "
+            f"(late,param,root,views/inputs,reads,free)={sample}")
 
 
 def _signature(op, group, shape, dtype):

@@ -342,6 +342,8 @@ def _saved_weight_case(device: torch.device, count: int, reshard: bool, case: st
     assert joint.graph_module.fsdp_sharded_param_names == ({"0.a", "0.weight"} if other is not None else {"0.weight"})
     window = compiler._gradient_window
     assert window.delay
+    for variant in window.variants.values():
+        variant.graph.lint()
     assert ((False, True) in window.variants) == (not reshard)
     if case in ("_unsafe_view", "late_slice"):
         _check_saved_view(window, case)
