@@ -127,6 +127,7 @@ class DistributedDataLoader(Iterator[Any]):
             log_balance: bool = False,
             accumulation_steps: int = 1,
             balance_window_size: int = 1,
+            exchange_window_bytes: int = 0,
             device_prefetch_depth: int = 1,
             use_data_process: bool = True,
             device: Any = "cpu",
@@ -155,6 +156,7 @@ class DistributedDataLoader(Iterator[Any]):
             planner=planner, data_constructor=data_constructor, initial_epoch=initial_epoch,
             initial_consumed_samples=initial_consumed_samples, broadcast_plan=broadcast_plan,
             log_balance=log_balance, accumulation_steps=accumulation_steps, balance_window_size=balance_window_size,
+            exchange_window_bytes=exchange_window_bytes,
         )
         self._batches_since_checkpoint = 0
         self._accumulation_steps = accumulation_steps
@@ -451,7 +453,11 @@ class DistributedDataLoader(Iterator[Any]):
         }
 
     def load_repeat_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
-        """Restore the wrapped source cursor, then replay only unpublished balanced rounds."""
+        """Restore the wrapped source cursor, then replay only unpublished balanced rounds.
+
+        Args:
+            checkpoint: Repeat-loader state including the source cursor and delivery progress.
+        """
         state = checkpoint["dataloader"]
         sampler = get_sampler_checkpoint_state(state)
         if has_torchdata_state(state):

@@ -22,7 +22,7 @@ from hyper_parallel.data.distributed.balancing_algorithm import (
     LPTBalancingAlgorithm,
 )
 from hyper_parallel.data.distributed.cost_model import (
-    BackboneFlopsConfig, CausalAttentionCostModel, CostModel, DefaultCostModel,
+    BackboneFlopsConfig, CausalAttentionCostModel, CostModel, DefaultCostModel, PackedCausalAttentionCostModel,
 )
 from hyper_parallel.data.distributed.data_constructor import default_collate_fn, default_pack_fn
 from hyper_parallel.data.distributed.distributed_dataloader import DistributedDataLoader
@@ -31,6 +31,8 @@ from hyper_parallel.data.distributed.model_batch import TensorFieldSpec
 from hyper_parallel.data.distributed.indexed_text import (
     collate_indexed_text_sequences,
     pack_indexed_text_samples,
+    packed_causal_metadata_from_offsets,
+    packed_causal_text_metadata,
     split_packed_text_sample,
 )
 from hyper_parallel.data.distributed.packed_balancing import LocalBalancingDataLoader, build_local_balancing_dataloader
@@ -56,6 +58,7 @@ __all__ = [
     "ExternalStepSource",
     "FeasibleLPTBalancingAlgorithm",
     "LocalBalancingDataLoader",
+    "PackedCausalAttentionCostModel",
     "PackingBinPlan",
     "PackingConstraints",
     "SampleKey",
@@ -70,5 +73,7 @@ __all__ = [
     "format_balance_stats",
     "log_balance_stats",
     "pack_indexed_text_samples",
+    "packed_causal_metadata_from_offsets",
+    "packed_causal_text_metadata",
     "split_packed_text_sample",
 ]

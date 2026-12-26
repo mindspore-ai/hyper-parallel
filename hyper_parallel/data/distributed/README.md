@@ -24,6 +24,104 @@ native BatchSampler
   -> commit consumed progress -> Trainer
 ```
 
+## Coalescing native online records
+
+For intact records, set the same options on every rank.
+
+```yaml
+dataloader:
+  load_balance:
+    balance_window_size: 4
+    exchange_window_bytes: 16777216
+```
+
+The byte target defaults to zero, preserving per-round exchange. A positive
+value requires the native online sampler without splitting or repacking.
+For an accepted built-in LPT makespan plan with one record per rank the loader
+keeps one record per distinct reader in each round. With multiple records per
+rank it swaps entire local batches in a single pass over rank pairs whenever
+this increases the number of local records. This preserves each round's sample
+set and maximum cost, but can change rank-local RNG assignment. Custom
+objectives keep their placement. Local records bypass the codec, so consumers
+should treat dataset outputs as immutable. Fully local windows skip payload
+collectives. Use deterministic callbacks and identical options across ranks.
+
+The target counts encoded remote bytes across all participants per bulk
+all-to-all. A round larger than the target travels alone. This bounds
+coalescing, not peak host memory. The reader buffers one window and the
+exchange stages remote frames on the host. Optimizer and epoch boundaries
+still clip windows and checkpoints retain the existing delivery semantics.
+
+With precomputed metadata, leave the byte target at zero. An indexable
+metadata provider may expose `get_metadata_batch(indices)` to read all
+selected metadata in one call. Return a `SampleMetadata` per occurrence in
+the requested order, including repeated indices. Only destination ranks read
+the actual sample data.
+
+The [Qwen3 example](../../../examples/training_demo/qwen3/train_packed_cp.yaml)
+uses `metadata_mode: true` with `exchange_window_bytes: 0`. The Arrow dataset
+reads only the selected `cu_seqlens` column for planning. Use this path
+when all readers can access the same indexed records. For online reading,
+set `metadata_mode: false` and choose a positive byte target to enable
+coalescing. Both paths preserve the optimizer step's record occurrences.
+The model-parallel batch broadcast and per-layer KV communication still run.
+For Qwen3 packed text, each row is a full record with pre-shifted labels and
+masked document ends. The collator checks row boundaries, then the input
+adapter flattens the logical micro-batch into a single token sequence for
+packed attention. CP divides the total tokens evenly. The sampler and Trainer
+still count original records. For example, with global batch size 8, DP size 2
+and micro-batch size 2, one optimizer step contains two rounds per DP rank.
+
+### Reading native GPT records by index
+
+For native pretraining, keep the existing indexed dataset and tokenizer.
+Select `build_indexed_text_dataset` with one prefix or an ordered list
+such as `data_path: ["1", "/data/a", "2", "/data/b"]`. Keep weights quoted.
+Use a full-length, eagerly indexed `GPTDataset` or a weighted blend of these
+datasets. All readers must have access to the same records and index mappings.
+Use the following settings with the indexed collator and packed runtime.
+
+```yaml
+dataset:
+  data_config:
+    data_lazy_load: false
+    simple_blend: "no"
+    inter_document_masking: true
+    labels_are_shifted: true
+    create_attention_mask_in_dataloader: false
+    create_ltor_fields_in_dataloader: false
+dataloader:
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_indexed_collate_fn
+  get_batch:
+    source_type: offline
+    attention_mode: compressed
+  cost_model:
+    _target_: hyper_parallel.data.distributed.PackedCausalAttentionCostModel
+  load_balance:
+    repack_sequences: false
+    metadata_mode: true
+    exchange_window_bytes: 0
+```
+
+The sampler chooses occurrences before planning. Each reader maps them
+through the blend, shuffle, sample and document indices to compute lengths.
+Repeated indices keep their multiplicity. An explicit metadata provider takes
+precedence. Partial GPT records and attention across document boundaries are
+unsupported in this mode. The destination reads the original dataset item,
+including any extra next-token label at the end of a record. Do not shift it
+again. With `eod_mask_loss: true`, the mask excludes input EOD positions.
+Preserve the dataset, seed, packing settings and reader topology on resume.
+
+For full records with the default makespan objective and no additional
+packing budgets, single-record slots use a stable descending cost order.
+For multiple records per slot a heap tracks the least loaded available slot,
+breaking ties by record count and slot index. The planner still compares the
+sum of round maxima against the original window and applies `min_balance_gain`.
+Custom placement policies retain their existing assignment logic.
+
+## Model-parallel broadcast
+
 Model-parallel batch broadcast uses only tensor collectives. Each peer declares
 an identical `model_batch_spec` locally: container structure, tensor dtypes,
 fixed dimensions and static values never travel over the network. A small int64

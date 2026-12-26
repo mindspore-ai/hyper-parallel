@@ -26,6 +26,7 @@ from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
     IndexedBoundaryResolver,
     OnlineBoundaryResolver,
+    PackedAttentionRuntime,
     RuntimeInputAdapter,
 )
 from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping, flatten_packed_batch
@@ -36,7 +37,7 @@ from hyper_parallel.data.constants import (
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.offline.data_config import resolve_dataset_type
-from hyper_parallel.data.offline.dataset import SFTFromMRDataset
+from hyper_parallel.data.offline.dataset import GPTDataset, SFTFromMRDataset
 from hyper_parallel.data.parallel import (
     CPBatchSharder,
     DataLoaderParallelContext,
@@ -281,9 +282,6 @@ class TextParallelBatch:
         self.tokenizer = tokenizer
         self.data_config = dict(data_config)
         self.source_type = source_type
-        dataset_spec = data_config.get("low_level_dataset")
-        self.is_sft_dataset = (source_type == "offline" and dataset_spec is not None
-                               and issubclass(resolve_dataset_type(dataset_spec), SFTFromMRDataset))
         self.causal = causal
         self.sliding_window = sliding_window
 
@@ -303,7 +301,10 @@ class TextParallelBatch:
             self.data_config.get("create_attention_mask_in_dataloader", attention_mode == "dense")
         )
         self.eod_mask_loss = eod_mask_loss or bool(self.data_config.get("eod_mask_loss", False))
+        self.is_sft_dataset = self._check_offline_dataset()
         self._validate_attention_inputs(attention_mode, create_attention_mask)
+        if self.balance_cp_inputs:
+            self._validate_packed_cp_inputs(mesh_context, pp_shared_data, attention_mode, causal, sliding_window)
         self.cp_sharder = CPBatchSharder(self.parallel_context)
         self.tp_broadcaster = TPBatchBroadcaster(self.parallel_context, device)
 
@@ -339,6 +340,32 @@ class TextParallelBatch:
             return boundary_resolver
 
         raise ValueError(f"Unsupported batch source type: {source_type!r}")
+
+    @property
+    def balance_cp_inputs(self) -> bool:
+        """Whether this adapter changes token ownership before the model runs."""
+        return (isinstance(self.runtime_input_adapter, PackedAttentionRuntime)
+                and self.runtime_input_adapter.cp_load_balance != "none")
+
+    def _validate_packed_cp_inputs(self, mesh_context: Any, pp_shared_data: bool, attention_mode: str,
+                                   causal: bool, sliding_window: int | None) -> None:
+        """Reject token sharding when the surrounding parallel axes cannot preserve the layout."""
+        if (self.parallel_context.tp_world_size != 1 or self.parallel_context.cp_world_size < 2
+                or pp_shared_data or getattr(mesh_context, "pp_size", 1) != 1):
+            raise ValueError("Packed CP input balancing requires CP > 1, TP = PP = 1 and no shared pipeline data")
+        if attention_mode != "compressed" or not causal or sliding_window is not None:
+            raise ValueError("Packed CP input balancing requires compressed full causal attention")
+
+    def _check_offline_dataset(self) -> bool:
+        """Validate the indexed label contract and identify prepared SFT records."""
+        dataset_spec = self.data_config.get("low_level_dataset")
+        if self.source_type != "offline" or dataset_spec is None:
+            return False
+        dataset_type = resolve_dataset_type(dataset_spec)
+        if (dataset_type is GPTDataset and not self.labels_are_shifted
+                and isinstance(self.runtime_input_adapter, PackedAttentionRuntime)):
+            raise ValueError("Indexed GPT records already carry next-token targets, use labels_are_shifted=True")
+        return issubclass(dataset_type, SFTFromMRDataset)
 
     def _validate_attention_inputs(self, attention_mode: str, create_attention_mask: bool) -> None:
         """Require shifted labels and document isolation for prepared text records."""
@@ -380,20 +407,24 @@ class TextParallelBatch:
                 eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
             )
         cp_input = canonical_batch
+        packed_text = isinstance(self.runtime_input_adapter, PackedAttentionRuntime) and (
+            self.source_type == "packed_text" or self.balance_cp_inputs
+        )
         if (canonical_batch is not None and self.runtime_input_adapter is not None
-                and self.runtime_input_adapter.requires_flattened_packed_batch
+                and (packed_text or self.runtime_input_adapter.requires_flattened_packed_batch)
                 and canonical_batch["input_ids"].shape[0] > 1):
             if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
                 cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
             cp_input = flatten_packed_batch(
                 self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
                 reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
+                generate_position_ids=not (packed_text and self.reset_position_ids),
             )
-        cp_local_batch = self.cp_sharder.shard(cp_input)
-        parallel_batch = self.tp_broadcaster.broadcast(
-            cp_local_batch,
-            cu_seq_lens,
-        )
+        if self.balance_cp_inputs:
+            parallel_batch = self._balanced_text_batch(cp_input, cu_seq_lens)
+        else:
+            cp_local_batch = self.cp_sharder.shard(cp_input)
+            parallel_batch = self.tp_broadcaster.broadcast(cp_local_batch, cu_seq_lens)
         self._log_batch_flow(canonical_batch, parallel_batch)
 
         if "position_ids" not in parallel_batch:
@@ -411,6 +442,28 @@ class TextParallelBatch:
         )
 
         return model_inputs, loss_inputs
+
+    def _balanced_text_batch(self, batch: Mapping[str, Any], cu_seq_lens: torch.Tensor) -> dict[str, Any]:
+        """Shift in logical order, then select one rank's physical token and position rows."""
+        if batch.get("attention_mask") is not None:
+            raise ValueError("Packed CP input balancing does not accept an explicit attention mask")
+        boundaries = tuple(cu_seq_lens.tolist())
+        layout = self.runtime_input_adapter.build_cp_layout(
+            boundaries, self.parallel_context, self.device,
+        )
+        if not self.labels_are_shifted and "shift_labels" not in batch:
+            batch = flatten_packed_batch(
+                {**batch, "loss_mask": self._build_loss_mask(batch)}, cu_seq_lens,
+                reset_position_ids=self.reset_position_ids, labels_are_shifted=False, generate_position_ids=False,
+            )
+        local = self.cp_sharder.shard(batch, layout=layout)
+        if "position_ids" not in local:
+            local["position_ids"] = layout.position_ids(self.reset_position_ids)
+        # PackedAttentionRuntime reads the host tuple. Avoid a device round trip for offsets.
+        result = self.tp_broadcaster.broadcast(local)
+        result["cu_seq_lens"] = cu_seq_lens
+        result["packed_cp_layout"] = layout
+        return result
 
     def _build_runtime_inputs(
             self,
@@ -485,11 +538,28 @@ class TextParallelBatch:
     ) -> Any:
         """Resolve global leading-zero cumulative sequence boundaries."""
         if canonical_batch is None:
-            cu_seq_lens = None
-        else:
-            cu_seq_lens = self.boundary_resolver.resolve(canonical_batch)
-
-        return cu_seq_lens
+            return None
+        offsets = canonical_batch.get("cu_seq_lens")
+        # Native default collation keeps a row dimension even for one packed record.
+        if self.balance_cp_inputs or (
+            self.source_type == "packed_text" and isinstance(self.runtime_input_adapter, PackedAttentionRuntime)
+            and (canonical_batch["input_ids"].shape[0] > 1 or getattr(offsets, "ndim", 0) == 2)
+        ):
+            # Validate before an adapter can cast fractional offsets or infer boundaries from EOD.
+            ids = canonical_batch["input_ids"]
+            if ids.ndim != 2 or ids.numel() == 0:
+                raise ValueError("Packed CP input balancing requires nonempty [batch, sequence] input_ids")
+            if not isinstance(offsets, torch.Tensor) or offsets.dtype not in (torch.int32, torch.int64):
+                raise ValueError("Packed CP input balancing requires explicit integer global cu_seq_lens")
+            if offsets.ndim == 1 and ids.shape[0] > 1:
+                # Keep the original precision until flatten_packed_batch validates every row boundary.
+                return offsets
+            if offsets.ndim == 1:
+                offsets = offsets.unsqueeze(0)
+            if offsets.ndim != 2:
+                raise ValueError("Packed CP requires global or per-row cu_seq_lens")
+            return IndexedBoundaryResolver(None).resolve({"input_ids": ids, "cu_seq_lens": offsets})
+        return self.boundary_resolver.resolve(canonical_batch)
 
     def _build_local_position_ids(
             self,
@@ -565,7 +635,12 @@ class TextParallelBatch:
             "position_ids": parallel_batch["position_ids"],
         }
         if "shift_labels" in parallel_batch or self.labels_are_shifted:
-            model_inputs["shift_labels"] = parallel_batch.get("shift_labels", parallel_batch["labels"])
+            targets = parallel_batch.get("shift_labels", parallel_batch["labels"])
+            if isinstance(self.runtime_input_adapter, PackedAttentionRuntime):
+                # Transformers computes the numerator from shift_labels inside the model.
+                # Keep the reader's labels intact and use the same exclusions as the Trainer count.
+                targets = targets.masked_fill(parallel_batch["loss_mask"] == 0, -100)
+            model_inputs["shift_labels"] = targets
 
         runtime_inputs = runtime_inputs or {}
         collisions = set(model_inputs).intersection(runtime_inputs)

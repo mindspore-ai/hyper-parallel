@@ -20,7 +20,7 @@ import unittest
 
 import torch
 
-from hyper_parallel.distributed.context_parallel import indexer_balance
+from hyper_parallel.distributed.context_parallel import indexer_balance, query_balance
 from tests.common.mark_utils import arg_mark
 
 
@@ -50,7 +50,7 @@ class TestIndexerBalance(unittest.TestCase):
         indexer_balance.indexer_route.cache_clear()
         indexer_balance.indexer_route_tasks.cache_clear()
         indexer_balance.indexer_task_plan.cache_clear()
-        indexer_balance._initial_tasks.cache_clear()
+        query_balance._initial_tasks.cache_clear()
         indexer_balance._device_rows.cache_clear()
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
@@ -129,10 +129,10 @@ class TestIndexerBalance(unittest.TestCase):
         Expectation: All initial blocks have four rows, with a single separate remainder across the pool.
         """
         task = indexer_balance.IndexerTask
-        _, blocks, tail = indexer_balance._initial_tasks((16, 1, 3, 4, 4), 4, 4, 16)
+        _, blocks, tail = query_balance._initial_tasks((16, 1, 3, 4, 4), 4, 4, 16)
         self.assertEqual(blocks, ((task(3, 0, 4),), (task(4, 0, 4),), (task(2, 0, 3), task(1, 0, 1))))
         self.assertFalse(tail)
-        _, blocks, tail = indexer_balance._initial_tasks((10, 3, 1), 2, 4, None)
+        _, blocks, tail = query_balance._initial_tasks((10, 3, 1), 2, 4, None)
         self.assertEqual(blocks, ((task(0, 2, 6),), (task(0, 6, 10),), (task(1, 0, 3), task(0, 0, 1))))
         self.assertEqual(tail, (task(0, 1, 2), task(2, 0, 1)))
 

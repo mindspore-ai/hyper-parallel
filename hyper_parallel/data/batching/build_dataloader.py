@@ -37,7 +37,9 @@ from hyper_parallel.data.batching.dynamic_batch import (
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
 from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state, reshard_online_state
+from hyper_parallel.data.batching.indexed_metadata import packed_index_metadata
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.offline.blended_dataset import BlendedDataset
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
     get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
@@ -48,9 +50,11 @@ from hyper_parallel.data.distributed import (
     CostModel,
     DistributedDataLoader,
     DistributedDatasetConfig,
+    PackedCausalAttentionCostModel,
     SampleMetadata,
     TensorFieldSpec,
     build_distributed_dataloader,
+    packed_causal_text_metadata,
 )
 
 logger = get_dataset_logger(__name__)
@@ -205,7 +209,7 @@ def _native_dataloader_kwargs(dataloader_target: Any) -> dict[str, Any]:
     }
 
 
-def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping[str, Any]) -> Any:
+def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping[str, Any], dataset: Any) -> Any:
     """Resolve declared model fields without reading samples on model peers."""
     configured = getattr(target, "model_batch_spec", None)
 
@@ -233,6 +237,9 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
     if collate_fn is default_collate and not data_config.get("is_instruction_dataset", False):
         spec = {name: TensorFieldSpec((None, None), torch.int64) for name in ("input_ids", "labels")}
 
+        if dataset.__class__ is BlendedDataset:
+            spec["dataset_id"] = TensorFieldSpec((None,), torch.int64)
+
         if data_config.get("inter_document_masking", False):
             spec["cu_seq_lens"] = TensorFieldSpec((None, None), torch.int32)
 
@@ -246,6 +253,26 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
         return spec
 
     return None
+
+
+def _resolve_native_metadata_fn(config: DistributedDatasetConfig, policy: CostModel | None,
+                                metadata_fn: Callable[[Any], SampleMetadata] | None
+                                ) -> Callable[[Any], SampleMetadata] | None:
+    """Select the full-record scorer only for unrepacked online data."""
+    packed_cost = isinstance(policy, PackedCausalAttentionCostModel)
+    if packed_cost and config.repack_sequences:
+        raise ValueError("PackedCausalAttentionCostModel requires repack_sequences=False")
+    if config.metadata_mode or metadata_fn is not None:
+        return metadata_fn
+    return packed_causal_text_metadata if packed_cost else _native_text_metadata
+
+
+def _native_metadata_provider(dataset: Any, policy: CostModel | None) -> Any:
+    """Prefer explicit dataset metadata and limit index inference to the built-in causal policy."""
+    provider = getattr(dataset, "metadata", None)
+    if provider is None and policy.__class__ is PackedCausalAttentionCostModel:
+        return packed_index_metadata(dataset)
+    return provider
 
 
 def _build_native_sampler_loader(
@@ -294,22 +321,19 @@ def _build_native_sampler_loader(
     if device_type != "cpu":
         communication_device = torch.device(device_type, getattr(torch, device_type).current_device())
 
-    effective_metadata_fn = metadata_fn
-
-    if not config.metadata_mode and effective_metadata_fn is None:
-        effective_metadata_fn = _native_text_metadata
+    effective_cost_model = _resolve_policy(dataloader_target, "cost_model", cost_model, model_config)
+    effective_metadata_fn = _resolve_native_metadata_fn(config, effective_cost_model, metadata_fn)
 
     if isinstance(collate_fn, TextPackingCollator) and not collate_fn.independent_rows:
         collate_fn = replace(collate_fn, independent_rows=True)
 
-    effective_cost_model = _resolve_policy(dataloader_target, "cost_model", cost_model, model_config)
     return build_distributed_dataloader(
         dataset, mesh_context.device_mesh, config,
         batch_sampler=batch_sampler, metadata_fn=effective_metadata_fn,
-        metadata=getattr(dataset, "metadata", None) if config.metadata_mode else None,
+        metadata=_native_metadata_provider(dataset, effective_cost_model) if config.metadata_mode else None,
         collate_fn=None if config.repack_sequences else collate_fn,
         model_batch_spec=_trainer_model_batch_spec(
-            dataloader_target, None if config.repack_sequences else collate_fn, data_config,
+            dataloader_target, None if config.repack_sequences else collate_fn, data_config, dataset,
         ),
         dataloader_kwargs=_native_dataloader_kwargs(dataloader_target),
         device=communication_device,
@@ -379,9 +403,11 @@ def build_dataloader(
         default_seed: Seed used when no training seed is configured.
         metadata_fn: Native physical sample metadata for online
             ``dataloader.load_balance``. Defaults to complete GPT output
-            lengths; VLMTrainer supplies image metadata. Offline mode uses the
-            ``dataset.metadata`` instead: an indexable SampleMetadata sequence
-            aligned one-to-one with that Dataset split's logical outputs.
+            lengths; VLMTrainer supplies image metadata. Offline mode reads
+            ``dataset.metadata``, an indexable SampleMetadata sequence aligned
+            with the split's logical outputs. Without an explicit provider the
+            packed causal policy can infer full, document-isolated records from
+            native GPT and weighted GPT blend indices.
         model_config: Effective model dimensions for the default workload estimator.
             Unsupported architectures require an explicit cost model.
         cost_model: Optional workload callback overriding the configured cost-model target.

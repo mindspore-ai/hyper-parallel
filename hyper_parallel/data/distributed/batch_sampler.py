@@ -179,7 +179,7 @@ class BatchSamplerReader:
                 keys = tuple(samples)
             metadata = [self._metadata_fn(samples[key]) for key in keys]
         else:
-            metadata = [self._metadata[key.dataset_index] for key in keys]
+            metadata = self._read_metadata(keys)
         if self._split_fn is None:
             original_batches = tuple(tuple((key,) for key in batch) for batch in source_batches)
         if any(not isinstance(item, SampleMetadata) for item in metadata):
@@ -190,6 +190,16 @@ class BatchSamplerReader:
             sampler_state=copy.deepcopy(self._sampler.state_dict()),
             original_batches=original_batches,
         )
+
+    def _read_metadata(self, keys: tuple[SampleKey, ...]) -> list[SampleMetadata]:
+        """Preserve sampler order and duplicate indices even for a vectorized metadata provider."""
+        fetch = getattr(self._metadata, "get_metadata_batch", None)
+        if not callable(fetch):
+            return [self._metadata[key.dataset_index] for key in keys]
+        metadata = list(fetch(tuple(key.dataset_index for key in keys)))
+        if len(metadata) != len(keys):
+            raise ValueError("get_metadata_batch must return one entry per requested occurrence.")
+        return metadata
 
     def _read_window_keys(self, window_micro_batch_num: int) -> tuple[tuple[SampleKey, ...], ...]:
         source_batches = []
