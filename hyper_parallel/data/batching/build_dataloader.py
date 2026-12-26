@@ -807,6 +807,7 @@ class _DynamicBatchLoader(ABC):
             "pin_memory": pin_memory,
             "prefetch_factor": prefetch_factor,
         }
+        self._merged_workers = None
         self.source_dataloader = FixedBatchDataLoader(**self._source_options)
         self.resume_pending = False
 
@@ -988,6 +989,8 @@ class _DynamicBatchLoader(ABC):
             "buffer_token_count": self.candidate_buffer.buffer_token_count,
         }
 
+        if self._merged_workers:
+            state["merged_workers"] = self._merged_workers
         if getattr(sampler, "micro_batch_size", self.batch_size) != self.batch_size:
             state["source_micro_batch_size"] = sampler.micro_batch_size
         if self._draining:
@@ -1109,12 +1112,33 @@ class _DynamicBatchLoader(ABC):
         if restored_token_count != checkpoint_state["buffer_token_count"]:
             raise ValueError("buffer_token_count does not match the restored dynamic buffer")
 
-        self.source_dataloader.load_state_dict(checkpoint_state["source_dataloader"])
+        self._restore_source(checkpoint_state)
         self.candidate_buffer.buffer = restored_buffer
         self.candidate_buffer.buffer_output_indices = restored_indices
         self.candidate_buffer.buffer_token_count = restored_token_count
         self.resume_pending = True
         self._batch_iterator = None
+
+    def _restore_source(self, checkpoint: Mapping[str, Any]) -> None:
+        """Restore the saved pass before applying its source cursor."""
+        options = self._source_options
+        saved = checkpoint["source_dataloader"]
+        snapshot = saved.get("_snapshot") or {}
+        previous = snapshot.get("_main_snapshot", {}).get("_num_workers", 0)
+        count = checkpoint.get("merged_workers")
+        dataset = options["dataset"]
+        if count or (previous > 1 and options["num_workers"] == 1 and hasattr(dataset, "merge_workers")):
+            if (options["num_workers"] != 1 or options["sampler_type"] != "single"
+                    or options["batch_sampler"] is not None or saved.get("_steps_since_snapshot", 0)):
+                raise ValueError("Worker migration requires one worker and a complete single-pass snapshot")
+            self._merged_workers = count or previous
+            merged = dataset.merge_workers(self._merged_workers, None if count else snapshot)
+            self.source_dataloader = FixedBatchDataLoader(**{**options, "dataset": merged})
+            if not count:
+                return
+        if self.repeat and options["sampler_type"] == "cyclic" and _is_iterable_dataset(dataset):
+            self.source_dataloader.set_epoch(self.source_repeat_num)
+        self.source_dataloader.load_state_dict(saved)
 
     def set_epoch(self, epoch: int) -> None:
         """Forward training epochs only for finite iteration.
