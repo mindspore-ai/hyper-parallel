@@ -14,42 +14,83 @@ attention = CompressedSparseAttention2(
     config=config,  # V4.1 config with compression ratios and source-layer IDs
     layer_idx=layer_idx,
     mesh=mesh_context,  # an existing job mesh; omit for local construction
-    use_fused_ops=True,
 )
 ```
 
 To retain loaded weights, pass `module=source_attention` instead of `config`. Parameter construction does not create process groups. When construction only receives a logical parallel context, the generic model builder applies parameter layouts and binds the existing job resources before the first forward.
 
-| CP degree | `use_fused_ops` | Selected implementation |
-| --- | --- | --- |
-| 1 | false | Local reference CSA2 |
-| 1 | true | Local fused CSA2 |
-| >1 | false | CP reference CSA2 |
-| >1 | true | CP fused CSA2 |
-
-The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fusion and Indexer load balancing currently require TP=1. Reference TP and TP sequence parallel use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+CP degree selects the local or parallel module. Configure Indexer, attention and KL
+independently through [OpSelect](../../../../../docs/guide/op_select.md).
+For a Torch reference run set all three keys below to `native`. Omitted keys use `auto`.
+Use reference kernels for tensor parallelism and candidate pools. Load balancing requires TP=1.
 
 ## Model configuration
 
 [The V4.1 model spec](../../../../models/deepseek_v41/deepseek_v41_spec.py) declares this family as the default attention replacement. A Trainer override can select fusion and communication options:
 
 ```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
 plan_overrides:
   - match: "model.layers.*.self_attn"
-    module_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
     replace:
       kind: module
+      source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
       implementation:
         _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-        use_fused_ops: true
         main_kv_comm: all_to_all_v
+        index_k_comm: all_to_all_v
         indexer_load_balance: greedy
         indexer_balance_block_size: 2048
 ```
 
-`main_kv_comm` accepts `all_gather` (default) and document-prefix `all_to_all_v`. SWA raw KV uses the existing document-aware halo A2AV path. Index K uses the existing gather path. `indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`. Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires `indexer_zigzag_min_length`. These options preserve the current task planning, low-rank `qr` transport and owner-side KL semantics.
+`main_kv_comm` and `index_k_comm` independently accept `all_gather` (default) and
+document-prefix `all_to_all_v`. SWA raw KV uses the document-aware halo A2AV path.
+Index K dispatch covers both worker selection and original-owner KL demand;
+only the latter contributes gradients. Balanced selection retains a restricted
+reverse route with FP32 owner accumulation for half-precision gradients. Without
+balancing, Index K uses public differentiable A2AV and ordinary packing autograd
+in the input dtype, as does floating-point main KV. Full/Reindex consumers must use matching
+dispatch settings. Prefix dispatch rejects candidate pools and quantized Index K
+caches; the existing quantized AG transport is retained.
+
+Ordinary TND selection packs disjoint or repeated prefixes with one indexed
+read using cached row addresses. Consecutive prefixes still use a view. The
+packed result retains duplicate key rows. Selection and CP sends each cache
+up to 32 row-index vectors within separate 64 MiB budgets per process. Each
+layer or replay reads the current bank. SMLA and KL keep their existing differentiable
+packing independently of this selection-only optimization.
+
+`indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`.
+Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires
+`indexer_zigzag_min_length`. These options preserve low-rank `qr` transport and
+owner-side KL semantics. See the [CP guide](../../../../../docs/guide/deepseek_v41_indexer_cp.md)
+for complete configuration and optional immutable host batch plans. Trainer
+prefetch is not part of this interface.
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
+
+## Packed micro-batches and context parallelism
+
+The standard text and Omni data pipelines support logical `micro_batch_size > 1`
+with `DeepseekV41Runtime`. The runtime requests the common packed-batch conversion;
+no additional YAML switch is needed. On each data source, token fields are flattened
+before CP slicing, then the CP-local batch is broadcast within its TP group.
+
+For example, `[2, 4096]` becomes `[1, 8192]` before CP2 and `[1, 4096]` on each CP
+rank. The logical micro-batch remains two samples. Global document boundaries,
+explicit positions and per-row target alignment are preserved. Original row ends
+remain document boundaries, and existing padding is retained. Logical sample
+counts remain available to Trainer metrics and checkpoint continuation.
+
+For VLM inputs, image coordinates `(batch_index, token_start)` become
+`(0, batch_index * row_length + token_start)` before encoder planning. Image payload
+order stays unchanged, and Encoder DP/CP routes features using those global token
+coordinates. The conversion preserves the existing attention TP/fusion constraints.
+Model callers bypassing the data pipeline must provide the same flattened inputs
+and global packed metadata themselves.
 
 ## Quantized Linear modules
 
@@ -57,7 +98,7 @@ CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`
 or `linear_format: hif8` and explicitly list a non-empty `quantized_linears`
 collection of relative Linear module paths. No targets are selected automatically.
 The format controls both weights and activations in the native quantized
-Linear implementation. It is independent of `use_fused_ops` and supports both
+Linear implementation. It is independent of the attention kernels and supports both
 local and CP members through the same quantized construction entry.
 
 ```yaml
@@ -67,7 +108,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
         linear_format: mxfp8
         quantized_linears:
           - q_a_proj
@@ -134,7 +174,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
         linear_format: mxfp8
         quantized_linears:
           - q_a_proj
@@ -163,22 +202,12 @@ Its reference member preserves FP32 normalization, the cast before scale multipl
 and the existing scale Parameter. The V4.1 initializer restores these scales to one after
 meta materialization. Adopting a source attention preserves its existing child modules.
 
-CSA2 `use_fused_ops` controls Indexer, attention and KL, independently of normalization.
-To select fused normalization explicitly, add an RMSNorm replacement, for example:
+Use `ops.rms_norm` to select normalization independently of the three CSA2 kernels.
 
-```yaml
-plan_overrides:
-  - match: "model.layers.*.self_attn.q_a_norm"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.RMSNorm
-        use_fused_ops: true
-```
-
-The same rule can target `kv_norm`, `compressor.norm` or `indexer.k_norm` where present.
-Changing normalization kernels needs its own numerical comparison; the refactor keeps
-the reference normalization default.
+An adopted source must already implement the V4.1 source-layer contract and
+must not carry V4's `q_b_norm`. Construction rejects obsolete or incomplete
+sources before adopting any child modules. It does not silently delete source
+normalization or other registered state.
 
 ## Parameter and activation sharding
 
@@ -259,7 +288,7 @@ supported topology.
 - [CP member](cp_compressed_sparse_attention2.py): raw halo, compressed boundary/bank exchange, Indexer input/TopK dispatch and launch/wait ordering. It also binds the reference path's TP head SUM before TopK and teacher normalization; TP/SP ports use the common boundary executor.
 - [Compressor](compressor.py): learned non-overlapping pooling and normalization. The CP subclass completes projected boundary rows inside the managed compressor call.
 - [Indexer](indexer.py): owner/worker projections and reference/fused selection. The CP subclass schedules key exchange and selection dispatch inside the managed Indexer call, retaining FSDP/checkpoint boundaries.
-- [Indexer KL](indexer_kl_loss.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
+- [Indexer KL](../../../ops/impl/dsa/indexer_kl.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
 - [Document layout](document_layout.py): immutable document boundaries, local complete-block plans, prepared indices and graph-packing representations. Communication is explicit in the CP member, not hidden in metadata preparation.
 - [Family](compressed_sparse_attention2_family.py): allowlisted selection, parameter/port sharding and validation of the runtime stage protocol.
 
@@ -296,4 +325,10 @@ Execution uses class-defined stages rather than assigning a CP wrapper to `forwa
 Old checked-in codegen output is removed with the obsolete wrapper; generate a fresh
 bundle from the current training YAML instead of importing the old artifact.
 
-The native operator adapters, teacher formula, Q chunk size and candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local sequence length; RoPE position IDs may reset within a document and are not used as communication addresses. Packed local/global bounds are still validated. This refactor does not add fused TP, paged Index K or new communication scheduling policies.
+The teacher formula, Q chunk size and candidate-pool restrictions retain their
+existing behavior. CP row addresses are derived from the CP rank and local
+sequence length; RoPE position IDs may reset within a document and are not used
+as communication addresses. Packed local/global bounds are still validated.
+An optional `cp_batch_plan` is validated and carried by the current call, never
+stored as mutable module state. Index K dispatch, TND selection packing and AG
+de-padding do not change the existing collective submission order or add fused TP.

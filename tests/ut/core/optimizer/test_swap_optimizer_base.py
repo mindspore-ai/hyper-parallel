@@ -1001,6 +1001,39 @@ class TestSwapRuntimeOffloadWindow(unittest.TestCase):
         self.assertEqual([slot.state for slot in slots], ["host", "host", "host"])
         self.assertEqual(runtime.to_device, [])
 
+    def test_prefetch_failure_drains_copy_stream_before_rolling_back_storage(self):
+        """A partial H2D submission is drained before restored storage is released."""
+        runtime = _DummySwapRuntime()
+        copy_stream = mock.Mock()
+        runtime._copy_stream = copy_stream
+        runtime._record_current_stream_event = mock.Mock(return_value=object())
+        runtime.wait_event = mock.Mock()
+        slots = [
+            SwapSlot(name=name, tensor=object(), cpu_tensor=object(), storage_nbytes=16, state="host")
+            for name in ("first", "second")
+        ]
+        trace = []
+
+        def _copy_to_device(slot: SwapSlot) -> None:
+            trace.append(f"copy:{slot.name}")
+            if slot is slots[1]:
+                raise RuntimeError("injected H2D failure")
+            slot.state = "h2d"
+
+        copy_stream.synchronize.side_effect = lambda: trace.append("synchronize")
+        runtime.copy_to_device = _copy_to_device
+        runtime.release_device_storage = lambda slot: trace.append(f"release:{slot.name}")
+
+        with self.assertRaisesRegex(RuntimeError, "injected H2D failure"):
+            runtime.prefetch([_unit(slots)])
+
+        self.assertEqual(
+            trace,
+            ["copy:first", "copy:second", "synchronize", "release:second", "release:first"],
+        )
+        self.assertEqual([slot.state for slot in slots], ["host", "host"])
+        self.assertTrue(all(slot.event is None for slot in slots))
+
     def test_prefetch_copies_each_slot_alias_once(self):
         """State reachable through several units is transferred a single time."""
         runtime = _DummySwapRuntime()
@@ -1034,6 +1067,36 @@ class TestSwapRuntimeOffloadWindow(unittest.TestCase):
         self.assertEqual(host_slot.state, "host")
         self.assertEqual(tiny_slot.state, "device")
         self.assertEqual(live_slot.state, "d2h")
+
+    def test_offload_failure_drains_copy_stream_before_restoring_device_state(self):
+        """A partial D2H submission is drained before its slots return to device state."""
+        runtime = _DummySwapRuntime()
+        copy_stream = mock.Mock()
+        runtime._copy_stream = copy_stream
+        runtime._record_current_stream_event = mock.Mock(return_value=object())
+        runtime.wait_event = mock.Mock()
+        slots = [
+            SwapSlot(name=name, tensor=object(), storage_nbytes=16, state="device")
+            for name in ("first", "second")
+        ]
+        trace = []
+
+        def _copy_to_cpu(slot: SwapSlot) -> None:
+            trace.append(f"copy:{slot.name}")
+            if slot is slots[1]:
+                raise RuntimeError("injected D2H failure")
+            slot.cpu_tensor = object()
+            slot.state = "d2h"
+
+        copy_stream.synchronize.side_effect = lambda: trace.append("synchronize")
+        runtime.copy_to_cpu = _copy_to_cpu
+
+        with self.assertRaisesRegex(RuntimeError, "injected D2H failure"):
+            runtime.offload([_unit(slots)])
+
+        self.assertEqual(trace, ["copy:first", "copy:second", "synchronize"])
+        self.assertEqual([slot.state for slot in slots], ["device", "device"])
+        self.assertTrue(all(slot.event is None for slot in slots))
 
     def test_synchronize_cpu_mirrors_requires_host_slots_to_keep_a_mirror(self):
         """Checkpointing fails loudly when a host slot lost its CPU mirror."""

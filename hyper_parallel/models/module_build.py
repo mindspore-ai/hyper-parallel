@@ -30,6 +30,7 @@ from hyper_parallel.components.modules.module_family import (
     FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh, collect_family_modules, resolve_family,
     validate_family_context,
 )
+from hyper_parallel.components.quantization.config import _uses_low_precision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_context import collect_module_contexts, context_with_config
 from hyper_parallel.models.registry import _normalize_family_key, get_model_adapter
@@ -75,6 +76,7 @@ def build_module_context(
     dtype: Any = None,
     model_spec: ModelAdapterSpec | None = None,
     config: Any = None,
+    graph_compiler: bool = False,
 ) -> Mapping[str, Any]:
     """Create the read-only logical context for family selection and model preparation.
 
@@ -85,13 +87,14 @@ def build_module_context(
         dtype: Target model dtype, if already known.
         model_spec: Already resolved per-build model facts.
         config: Full model configuration, before pipeline partitioning.
+        graph_compiler: Whether the model will use the joint GraphCompiler path.
 
     Returns:
         Logical axes and target constraints, without creating groups or workspaces.
     """
     mesh = getattr(distributed_setup, "mesh_context", None)
     result = {}
-    for axis in ("tp", "cp", "ep", "pp"):
+    for axis in ("tp", "cp", "ep", "pp", "vp"):
         size = getattr(mesh, f"{axis}_size", 1)
         actual_type = type(size)
         if actual_type is not int or size < 1:
@@ -106,6 +109,7 @@ def build_module_context(
                                                           "_hp_legacy_low_precision_targets", False))
     result["sequence_parallel"] = bool(getattr(mesh, "sequence_parallel", False))
     result["loss_parallel"] = bool(getattr(mesh, "loss_parallel", False))
+    result["graph_compiler"] = graph_compiler
     result["mesh_dim_names"] = tuple(getattr(getattr(mesh, "device_mesh", None), "mesh_dim_names", ()) or ())
     result["mesh"] = mesh
     result["model_spec"] = model_spec
@@ -181,7 +185,8 @@ def _prepare_family_member(
         validate_family_context(source, context)
         return source, info
     context = _context_from_mesh(None, context)
-    member = resolve_family(info.request, context=context)
+    member = resolve_family(info.request, context=context, config=info.config_snapshot,
+                            module=None if info.origin == "direct" else source)
     previous = info.resolved
     axis = member.family.parallel_axis
     same_topology = axis is None or member.axis_sizes[axis] == previous.axis_sizes[axis]
@@ -325,31 +330,18 @@ def _validate_low_precision_targets(
 ) -> None:
     """Validate a policy after direct members and model-owned defaults are known."""
     low_precision = context.get("low_precision")
-    if low_precision is None:
+    if low_precision is None or context.get("legacy_low_precision_targets"):
         return
-    if context.get("legacy_low_precision_targets"):
+    if context.get("module_replacement_requests") is None and context.get("module_replacements"):
         return
-    requests = context.get("module_replacement_requests")
-    if requests is None:
-        if context.get("module_replacements"):
+    if hasattr(low_precision, "active_direct_formats") and low_precision.active_direct_formats():
+        return
+    for boundary in collect_family_modules(model):
+        info = boundary.info
+        if _uses_low_precision(info.request.target, info.resolved.selectors):
             return
-    elif requests:
-        return
-    family = collect_family_modules(model)
-    if not family:
-        return
-    if any(boundary.info.resolved.selectors.get("precision", "inherit") != "inherit"
-           for boundary in family):
-        return
-    direct_formats = (low_precision.active_direct_formats()
-                      if hasattr(low_precision, "active_direct_formats") else frozenset())
     for target in plan.targets:
         request = target.spec.request
-        if request is None:
-            continue
-        if direct_formats & frozenset(getattr(request.target, "low_precision_formats", ())):
-            return
-        if (request.kwargs.get("precision", "inherit") != "inherit"
-                or request.kwargs.get("use_mxfp8") is True):
+        if request is not None and _uses_low_precision(request.target, request.kwargs):
             return
     raise ValueError("low_precision is enabled but no low-precision family or module replacement is configured")

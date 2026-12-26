@@ -28,12 +28,12 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.components.modules.attention.linear_attention_utils.parallel_layout import (
     linear_attention_local_spec, linear_attention_sharding, validate_state_packets,
 )
-from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
+from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_state_options
 from hyper_parallel.models.replacement import module_replacement
 from .kimi_delta_attention import KimiDeltaAttentionModule
 
 
-def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: str) -> None:
+def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: str | None) -> None:
     """Keep state protocol qualifications separate from layout validation."""
     protocol = options.get("state_cp_method", "p2p")
     if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
@@ -43,14 +43,14 @@ def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: st
         raise ValueError("allgather_group_size must divide state CP size")
     if group != 1 and protocol != "grouped_allgather_p2p":
         raise ValueError("allgather_group_size is only valid for grouped_allgather_p2p")
-    if cp > degree and backend == "eager":
+    if cp > degree and backend is None:
         raise NotImplementedError("Eager KDA supports local/pure Ulysses only; state CP requires Triton or Ascend C")
 
 
 def validate_kda_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Check this family's supported algorithms before constructing parameters or groups."""
     del context
-    backend = validate_backend_options(member.arguments)
+    backend = validate_state_options(member.arguments)
     cp = member.axis_sizes["cp"]
     degree = member.arguments.get("ulysses_degree", 1)
     degree = cp if degree is None else degree
@@ -98,23 +98,22 @@ def kda_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
-    backend: str = "eager", conv_backend: str | None = None, chunk_size: int = 64,
+    state_backend: str | None = None, chunk_size: int = 64,
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
-    del p2p_head_chunks, reuse_cp_state_on_recompute
-    return KimiDeltaAttentionModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
-                                     chunk_size=chunk_size, input_layout=input_layout)
+    del p2p_head_chunks, reuse_cp_state_on_recompute, state_backend
+    return KimiDeltaAttentionModule(config=config, module=module, chunk_size=chunk_size, input_layout=input_layout)
 
 
 # Public factories follow the ModuleFamily class-style naming convention.
 @module_replacement
 def KimiDeltaAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-    context: Any = None, mesh: Any = None, backend: str = "eager", conv_backend: str | None = None,
+    context: Any = None, mesh: Any = None, state_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
@@ -131,15 +130,15 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         module_fqn: Path supplied by model replacement.
         context: Logical parallel degrees for selection without process groups.
         mesh: Existing runtime mesh for layout and resource binding.
-        backend: Explicit eager, triton or ascendc attention implementation.
-        conv_backend: Independent convolution implementation; omission preserves scheduling defaults.
+        state_backend: Triton or Ascend C for cross-rank recurrent state exchange only.
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
         state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
-        reuse_cp_state_on_recompute: Retain the native CP entry across outer checkpoint replay; default False.
+        reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
+            across outer checkpoint replay; default False.
         hidden_size: Legacy direct-construction model width; exclusive with config and module.
         num_heads: Query/key head count for direct construction.
         num_v_heads: Value head count; defaults to num_heads.
@@ -159,7 +158,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
                                  gate_lower_bound=gate_lower_bound, use_full_rank_gate=use_full_rank_gate,
                                  rms_norm_eps=rms_norm_eps, layer_idx=layer_idx)
     return build_family(KimiDeltaAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
+                        context=context, mesh=mesh, state_backend=state_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)

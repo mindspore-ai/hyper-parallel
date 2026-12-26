@@ -21,6 +21,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping, Optional
 
+from hyper_parallel.distributed.mesh import validate_vocab_degree
 from hyper_parallel.models.validation_spec import TopologyConstraint
 from hyper_parallel.trainer.config.parallelism import FullCheckpointConfig
 
@@ -28,6 +29,8 @@ _TOPOLOGY_DEFAULTS = {
     "tp": 1,
     "cp": 1,
     "ep": 1,
+    "vp": 1,
+    "vfsdp": 1,
     "fsdp": 1,
     "sequence_parallel": False,
     "recompute_layer": [],
@@ -36,6 +39,8 @@ _PARALLEL_TOPOLOGY_FIELDS = (
     "tp",
     "cp",
     "ep",
+    "vp",
+    "vfsdp",
     "fsdp",
     "sequence_parallel",
 )
@@ -58,17 +63,33 @@ class ValidationCase:
 
 def _case_name(topology: Mapping[str, Any], prefix: str = "") -> str:
     """Build a stable case name from the topology fields present."""
+    topology = _effective_vocab_topology(topology)
     ordered = (*_PARALLEL_TOPOLOGY_FIELDS, "recompute_layer")
     pieces = []
     for name in ordered:
         if name not in topology:
             continue
         value = topology[name]
+        if name in ("vp", "vfsdp") and value == 1:
+            continue
         if name == "recompute_layer":
             value = "off" if not value else "layers" + "-".join(str(index) for index in value)
         pieces.append(f"{name}{value}")
     name = "_".join(str(piece).replace("/", "-") for piece in pieces)
     return f"{prefix}_{name}" if prefix else name
+
+
+def _case_key(topology: Mapping[str, Any]) -> str:
+    """Deduplicate by the effective vocabulary degrees."""
+    return json.dumps({"vp": 1, "vfsdp": 1, **_effective_vocab_topology(topology)}, sort_keys=True)
+
+
+def _effective_vocab_topology(topology: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the vocabulary degrees the runtime will use for this case."""
+    effective = dict(topology)
+    if effective.get("vp", 1) == 1 and "vfsdp" in effective:
+        effective["vfsdp"] = 1
+    return effective
 
 
 def _validate_recompute_layers(value: Any, path: str) -> list[int | str]:
@@ -94,6 +115,8 @@ def _validate_topology(topology: Mapping[str, Any], path: str) -> dict[str, Any]
         raise ValueError(
             f"{path} contains unsupported fields {unsupported}; supported fields: {supported}"
         )
+    for field_name in ("vp", "vfsdp"):
+        validate_vocab_degree(f"{path}.{field_name}", resolved.get(field_name, 1))
     if "recompute_layer" in resolved:
         resolved["recompute_layer"] = _validate_recompute_layers(
             resolved["recompute_layer"],
@@ -107,6 +130,8 @@ def _acceptance_class(
         candidate: Mapping[str, Any],
 ) -> str:
     """Classify tolerances from the parallel topology actually launched."""
+    baseline = _effective_vocab_topology(baseline)
+    candidate = _effective_vocab_topology(candidate)
     for field_name in _PARALLEL_TOPOLOGY_FIELDS:
         default = _TOPOLOGY_DEFAULTS[field_name]
         if baseline.get(field_name, default) != candidate.get(field_name, default):
@@ -133,10 +158,10 @@ def _axis_cases(
             )
         if not isinstance(values, list) or not values:
             raise ValueError(f"matrix.axes.{axis} must be a non-empty list")
-        for value in values:
+        for index, value in enumerate(values):
             topology = dict(baseline)
-            topology[axis] = value
-            key = json.dumps(topology, sort_keys=True)
+            topology.update(_validate_topology({axis: value}, f"matrix.axes[{index}]"))
+            key = _case_key(topology)
             if key in seen:
                 continue
             seen.add(key)
@@ -158,7 +183,7 @@ def _combined_cases(
             raise ValueError("matrix.combined entries must be mappings")
         topology = dict(baseline)
         topology.update(_validate_topology(combined, f"matrix.combined[{index}]"))
-        key = json.dumps(topology, sort_keys=True)
+        key = _case_key(topology)
         if key in seen:
             continue
         seen.add(key)
@@ -189,7 +214,7 @@ def _recompute_cases(
             )
         )
         topology["recompute_layer"] = recompute_layers
-        key = json.dumps(topology, sort_keys=True)
+        key = _case_key(topology)
         if key in seen:
             continue
         seen.add(key)
@@ -293,15 +318,16 @@ def _finalize_cases(
     """Apply topology constraints and classify each case acceptance profile."""
     resolved_cases = []
     for case in cases:
+        topology = _effective_vocab_topology(case.topology)
         for constraint in topology_constraints:
-            if not constraint.predicate(case.topology):
+            if not constraint.predicate(topology):
                 raise ValueError(
                     f"case {case.name!r} violates topology constraint "
                     f"{constraint.name!r}: {constraint.remediation}"
                 )
         metadata = dict(case.metadata)
         metadata["acceptance"] = _acceptance_class(baseline, case.topology)
-        resolved_cases.append(dataclasses.replace(case, metadata=metadata))
+        resolved_cases.append(dataclasses.replace(case, topology=topology, metadata=metadata))
     return tuple(resolved_cases)
 
 
@@ -315,7 +341,7 @@ def generate_validation_cases(
         raise ValueError("matrix.baseline is required")
     baseline = _validate_topology(baseline, "matrix.baseline")
     cases = [ValidationCase("baseline", baseline, compare_to="baseline")]
-    seen = {json.dumps(baseline, sort_keys=True)}
+    seen = {_case_key(baseline)}
     cases.extend(_axis_cases(matrix, baseline, seen))
     cases.extend(_combined_cases(matrix, baseline, seen))
     if matrix.get("recompute_layers"):

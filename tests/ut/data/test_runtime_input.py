@@ -25,6 +25,7 @@ import torch
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
+    IndexedBoundaryResolver,
     PackedAttentionRuntime,
     RuntimeInputAdapter,
     RuntimeInputContext,
@@ -63,6 +64,42 @@ class _CollidingRuntimeAdapter(RuntimeInputAdapter):
         """Attempt to replace canonical token IDs."""
         del context
         return {"input_ids": batch["input_ids"]}
+
+
+class TestIndexedBoundaryResolver(unittest.TestCase):
+    """Check global document offsets recovered from Indexed inputs."""
+
+    def test_strided_cpu_ids_avoid_index_range(self) -> None:
+        """Keep adjacent EODs, count row ends once and handle rows without EOD."""
+        input_ids = torch.tensor(
+            [[1, 9, 2, 9, 3, 9, 4], [9, 0, 9, 0, 1, 0, 9], [1, 0, 9, 0, 2, 0, 3]],
+            dtype=torch.int64,
+            device="cpu",
+        )[:, ::2]
+        with patch.object(torch, "arange", wraps=torch.arange) as arange:
+            actual = IndexedBoundaryResolver(9).resolve({"input_ids": input_ids})
+
+        arange.assert_not_called()
+        expected = torch.tensor([0, 4, 5, 6, 8, 10, 12], dtype=torch.int32, device="cpu")
+        torch.testing.assert_close(actual, expected)
+
+    def test_other_input_types_keep_masked_indexing(self) -> None:
+        """Avoid changing dispatch for INT32 tokens and Tensor subclasses."""
+        ids = torch.tensor([[1, 9, 2]], dtype=torch.int64, device="cpu")
+        for tokens in (ids.int(), torch.nn.Parameter(ids, requires_grad=False)):
+            with self.subTest(dtype=tokens.dtype, cls=type(tokens)):
+                with patch.object(torch, "nonzero", wraps=torch.nonzero) as nonzero:
+                    actual = IndexedBoundaryResolver(9).resolve({"input_ids": tokens})
+                nonzero.assert_not_called()
+                self.assertEqual(actual.tolist(), [0, 2, 3])
+
+    def test_disabled_eod_and_explicit_boundaries(self) -> None:
+        """Use row ends when EOD is disabled and honor explicit boundaries over EOD."""
+        batch = {"input_ids": torch.tensor([[9, 1, 2]], dtype=torch.int64, device="cpu")}
+        self.assertEqual(IndexedBoundaryResolver(None).resolve(batch).tolist(), [0, 3])
+
+        batch["cu_seq_lens"] = torch.tensor([0, 2, 3], dtype=torch.int64, device="cpu")
+        self.assertEqual(IndexedBoundaryResolver(9).resolve(batch).tolist(), [0, 2, 3])
 
 
 class TestRuntimeInputAdapter(unittest.TestCase):

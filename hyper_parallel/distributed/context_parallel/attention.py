@@ -16,7 +16,7 @@
 """context_parallel.attention: CP attention-layout adaptations.
 
 Model-side CP adaptations on top of the collectives in
-context_parallel/collectives.py: MoME halo exchange, MLA/DSA all-to-all
+context_parallel/collectives.py: MLA/DSA all-to-all
 layouts, head/tail load-balanced attention and the D-04 offset-aware
 causal mask.
 
@@ -65,47 +65,6 @@ _DSA_KL_SIGNATURE = inspect.Signature(
     inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     for name in _DSA_KL_ARGUMENTS
 )
-
-
-def _mome_cp_halo_exchange(attention_module, context):
-    """Configure cross-rank halo exchange for MoME convolution."""
-    original = getattr(attention_module, "_apply_mome")
-    if getattr(original, _ULYSSES_WRAPPED_FLAG, False):
-        return
-
-    @functools.wraps(original)
-    def apply_mome_with_halo(
-        hidden_states: Tensor,
-        mome_mask: Tensor,
-        conv: Any,
-        use_fused: bool,
-    ) -> Tensor:
-        """Run MoME convolution with the previous rank's halo rows prepended."""
-        halo = conv.kernel_size[0] - 1
-        if halo == 0:
-            return original(hidden_states, mome_mask, conv, use_fused)
-        if hidden_states.size(1) < halo:
-            raise ValueError(
-                f"local sequence {hidden_states.size(1)} is shorter than "
-                f"MOME halo {halo}")
-        tails = differentiable_all_gather(
-            hidden_states[:, -halo:].contiguous(), group=context.group)
-        mask_tail = mome_mask[:, -halo:].to(
-            hidden_states.dtype).contiguous()
-        masks = differentiable_all_gather(mask_tail, group=context.group)
-        if context.rank == 0:
-            left_states = tails[-1] * 0
-            left_mask = torch.zeros_like(mask_tail, dtype=torch.bool)
-        else:
-            left_states = tails[context.rank - 1]
-            left_mask = masks[context.rank - 1].bool()
-        output = original(
-            torch.cat((left_states, hidden_states), dim=1),
-            torch.cat((left_mask, mome_mask.bool()), dim=1), conv, use_fused)
-        return output[:, halo:].contiguous()
-
-    setattr(apply_mome_with_halo, _ULYSSES_WRAPPED_FLAG, True)
-    setattr(attention_module, "_apply_mome", apply_mome_with_halo)
 
 
 def _mla_cp_alltoall(attention_functions, context):

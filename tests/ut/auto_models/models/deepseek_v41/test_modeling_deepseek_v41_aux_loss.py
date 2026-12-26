@@ -28,7 +28,6 @@ import yaml
 from torch.nn import functional
 try:
     from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4SparseMoeBlock
 except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
@@ -36,19 +35,16 @@ from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bi
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
-from hyper_parallel.core.activation_memory import checkpoint
 from hyper_parallel.distributed.apply import apply_sharding_plan
+from hyper_parallel.distributed._builder.parameter_sharding import ParameterSourceMeshes
 from hyper_parallel.distributed.plan import ShardingPlan
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
-    deepseek_v41_ep_compute_fn,
-    deepseek_v41_megamoe_compute_fn,
-)
-from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_deepseek_v41_validation_config
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
+from hyper_parallel.core.activation_memory.api import checkpoint
+from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions, build_config
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM,
-    DeepseekV41TopKRouter,
-    _v41_sparse_moe_forward,
+    deepseek_v41_gate,
+    DeepseekV41MoE,
 )
 from hyper_parallel.trainer.config import PlanOverride, entries_to_plan_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
@@ -67,7 +63,7 @@ plan_overrides:
       kind: method
       implementation:
         _target_: >-
-          hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+          hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
         use_grouped_gemm: true
 """
 
@@ -94,25 +90,45 @@ def tiny_config(coefficient: float = 0.1) -> DeepseekV4Config:
 class TestV41RouterAuxLoss(unittest.TestCase):
     """Verify the learned text/image router against an independent objective."""
 
-    def test_aux_loss_uses_original_graph_when_recomputation_is_disabled(self) -> None:
-        """Replay the router while keeping its auxiliary collective and gradients."""
+    def test_checkpoint_preserves_router_gradients(self) -> None:
+        """Exercise the shared checkpoint exclusion for a V4.1 learned gate."""
         config = tiny_config()
         config.router_bias_update_rate = 0.0
-        config.router_skip_aux_recompute = True
-        actual = DeepseekV41TopKRouter(config)
+        actual = deepseek_v41_gate(config=config)
         torch.nn.init.normal_(actual.weight)
         expected = copy.deepcopy(actual)
-        expected.skip_aux_recompute = False
         inputs = torch.randn(2, 3, config.hidden_size, requires_grad=True)
-        reference_input = inputs.detach().clone().requires_grad_()
-        actual_weights = checkpoint(actual, inputs)[1]
-        expected_weights = expected(reference_input)[1]
-        torch.testing.assert_close(actual.last_aux_loss, expected.last_aux_loss)
-        actual_weights.square().sum().backward()
-        expected_weights.square().sum().backward()
-        torch.testing.assert_close(actual_weights, expected_weights)
-        torch.testing.assert_close(inputs.grad, reference_input.grad)
+        reference = inputs.detach().clone().requires_grad_()
+        weights = checkpoint(actual, inputs)[1]
+        reference_weights = expected(reference)[1]
+        torch.testing.assert_close(weights, reference_weights)
+        weights.square().sum().backward()
+        reference_weights.square().sum().backward()
+        torch.testing.assert_close(inputs.grad, reference.grad)
         torch.testing.assert_close(actual.weight.grad, expected.weight.grad)
+
+    def test_router_family_resolves_bias_from_model_config(self) -> None:
+        """Feature: V4.1 expert bias configuration during direct construction.
+        Description: Override a zero update rate with and without an explicit switch.
+        Expectation: Only enabled gates with a positive rate change their bias.
+        """
+        source_config = SimpleNamespace(
+            hidden_size=4, num_local_experts=4, num_experts_per_tok=1,
+            scoring_func="softmax", routed_scaling_factor=1.0, router_bias_update_rate=0.0,
+        )
+        for rate, switch, enabled in ((0.1, None, True), (0.1, False, False), (0.0, True, True)):
+            with self.subTest(rate=rate, switch=switch):
+                config = {"moe_router_bias_update_rate": rate}
+                if switch is not None:
+                    config["moe_router_enable_expert_bias"] = switch
+                gate = deepseek_v41_gate(config=source_config, context={"module_configs": (config,)})
+                with torch.no_grad():
+                    gate.weight.copy_(torch.eye(4))
+                self.assertEqual(gate.enable_expert_bias, enabled)
+                gate(torch.eye(4)[:1])[1].sum().backward()
+                gate.update_expert_bias()
+                expected = torch.tensor([-rate, rate, rate, rate]) if enabled else torch.zeros(4)
+                torch.testing.assert_close(gate.bias, expected)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_router_gradient_matches_explicit_full_score_loss(self) -> None:
@@ -127,7 +143,7 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                 config = tiny_config()
                 config.scoring_func = scoring
                 config.v41_vision_enabled = True
-                actual = DeepseekV41TopKRouter(config)
+                actual = deepseek_v41_gate(config=config)
                 torch.nn.init.normal_(actual.weight)
                 with torch.no_grad():
                     actual.bias.copy_(torch.tensor([2., 1., -2., -3.]))
@@ -138,8 +154,8 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                 reference_input = hidden.detach().clone().requires_grad_()
                 image_mask = torch.tensor([[True, False, False], [False, True, True]])
                 valid = torch.tensor([[True, True, False], [True, True, True]])
-                _, weights, indices = actual(hidden, image_mask, valid)
-                logits, reference_weights, reference_indices = expected(reference_input, image_mask)
+                _, weights, indices = actual(hidden, image_mask=image_mask, token_mask=valid)
+                logits, reference_weights, reference_indices = expected(reference_input, image_mask=image_mask)
                 torch.testing.assert_close(weights, reference_weights)
                 torch.testing.assert_close(indices, reference_indices)
                 if scoring == "sqrtsoftplus":
@@ -156,10 +172,12 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                     route_map = functional.one_hot(  # pylint: disable=not-callable
                         unbiased_indices[sample, selected], config.num_local_experts,
                     ).sum(1).float()
-                    frequency = route_map.mean(0) / config.num_experts_per_tok
-                    probabilities = functional.normalize(scores[sample, selected], p=1, dim=-1).mean(0)
-                    sample_losses.append(config.num_local_experts * torch.dot(frequency, probabilities))
-                aux = torch.stack(sample_losses).mean()
+                    probabilities = functional.normalize(scores[sample, selected], p=1, dim=-1)
+                    sample_losses.append(torch.dot(route_map.sum(0), probabilities.sum(0)))
+                length = valid.sum() // len(sample_losses)
+                aux = torch.stack(sample_losses).mean() * config.num_local_experts / (
+                    config.num_experts_per_tok * length.square()
+                )
                 upstream = torch.randn_like(weights)
                 (weights * upstream).sum().backward()
                 ((reference_weights * upstream).sum() + config.router_aux_loss_coef * aux).backward()
@@ -188,7 +206,7 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                 ([-1., 1.], [-1., 1.], [1, 1]),
         ):
             with self.subTest(routed=routed):
-                router = DeepseekV41TopKRouter(config)
+                router = deepseek_v41_gate(config=config)
                 with torch.no_grad():
                     router.weight.copy_(torch.log(torch.expm1(torch.tensor([[0.81], [0.01]]))))
                     router.bias.copy_(torch.tensor(text_bias))
@@ -215,13 +233,13 @@ class TestV41RouterAuxLoss(unittest.TestCase):
         Description: Disabled/eval paths clear metrics and skip all auxiliary work.
         Expectation: Eval/zero coefficient disables aux; negative and non-finite coefficients are rejected.
         """
-        router = DeepseekV41TopKRouter(tiny_config())
+        router = deepseek_v41_gate(config=tiny_config())
         torch.nn.init.normal_(router.weight)
         inputs = torch.randn(1, 3, 16)
         router(inputs)
         self.assertIsNotNone(router.last_aux_loss)
         router.eval()
-        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.sequence_load_balancing_loss") as loss:
+        with patch("hyper_parallel.components.modules.moe.router.sequence_load_balancing_loss") as loss:
             router(inputs)
             self.assertIsNone(router.last_aux_loss)
             router.train()
@@ -229,8 +247,8 @@ class TestV41RouterAuxLoss(unittest.TestCase):
             router(inputs)
             loss.assert_not_called()
         for coefficient in (-0.1, float("nan"), float("inf")):
-            with self.assertRaisesRegex(ValueError, "router_aux_loss_coef"):
-                DeepseekV41TopKRouter(tiny_config(coefficient))
+            with self.assertRaisesRegex(ValueError, "moe_aux_loss_coeff"):
+                deepseek_v41_gate(config=tiny_config(coefficient))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_compute_factory_reduces_only_token_partition_axes(self) -> None:
@@ -260,7 +278,7 @@ class TestV41RouterAuxLoss(unittest.TestCase):
             router_fn(target, states)
             return torch.zeros_like(states)
 
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         expert_mesh = Mock()
         expert_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
         with self.assertRaisesRegex(ValueError, "active ep_mesh"):
@@ -289,46 +307,27 @@ class TestV41NativeAuxLoss(unittest.TestCase):
         self.addCleanup(kernel.stop)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_cropped_config_preserves_aux_coefficient_and_upstream_structure(self) -> None:
+    def test_recipe_preserves_router_options(self) -> None:
+        """Feature: V4.1 router configuration.
+        Description: Build the router with default and explicit model.config fields.
+        Expectation: Router options match the recipe and model dimensions stay unchanged.
         """
-        Feature: Auxiliary-loss training lifecycle.
-        Description: Aux settings survive the refactored builder without undoing its crop.
-        Expectation: Both balancing knobs are set without changing the requested crop structure.
-        """
-        base = tiny_config()
-        text = base.to_dict()
-        text.update(
-            num_hidden_layers=3, rope_scaling=base.rope_scaling, qk_rope_head_dim=4,
-            engram_head_dim=4, compress_ratios=[0, 2, 2],
-            kv_source_layer_ids=[1], index_source_layer_ids=[1],
-        )
-        source = {
-            "model_type": "deepseek_v41", "text_config": text, "pad_token_id": 0,
-            "bos_token_id": 1, "eos_token_id": 2, "image_token_id": 3,
-            "vision_config": {
-                "num_hidden_layers": 5, "hidden_size": 16, "num_attention_heads": 4,
-                "intermediate_size": 24, "patch_size": 2, "rope_theta": 10000,
-                "downsample_ratio": 2, "max_image_tokens": 16, "min_pixels": 4, "max_wh_ratio": 4,
-            },
-        }
+        text = tiny_config().to_dict()
+        text.update(v41_engram_head_dim=2, v41_engram_layer_ids=[])
         assets = {
             "source_model_type": "deepseek_v41", "num_hidden_layers": 3,
             "head_dim": 2, "layer_ids": [], "num_embeddings": [], "bucket_base": 16,
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "config.json").write_text(json.dumps(source), encoding="utf-8")
             assets_path = root / "engram.json"
             assets_path.write_text(json.dumps(assets), encoding="utf-8")
             for options in ({}, {"moe_aux_loss_coeff": 0.125},
                             {"moe_router_force_load_balancing": True},
                             {"moe_aux_loss_coeff": 0.0, "moe_router_bias_update_rate": 0.0}):
                 with self.subTest(options=options):
-                    config = build_deepseek_v41_validation_config(
-                        str(root), str(assets_path), text_parameter_divisor=2,
-                        vision_parameter_divisor=2, enable_vision=True, num_routed_experts=4, **options,
-                    )
-                    router = DeepseekV41TopKRouter(config)
+                    config = build_config({**text, **options}, str(assets_path))
+                    router = deepseek_v41_gate(config=config)
                     self.assertEqual(router.aux_loss_coeff, options.get("moe_aux_loss_coeff", 0.0))
                     self.assertEqual(router.expert_bias_update_rate, options.get("moe_router_bias_update_rate", 0.0))
                     self.assertEqual(config.moe_aux_loss_coeff, router.aux_loss_coeff)
@@ -336,12 +335,8 @@ class TestV41NativeAuxLoss(unittest.TestCase):
                     self.assertEqual(config.moe_router_force_load_balancing,
                                      options.get("moe_router_force_load_balancing", False))
                     self.assertEqual(router.enable_expert_bias, router.expert_bias_update_rate > 0)
-                    self.assertEqual(config.hidden_size, 8)
-                    self.assertEqual(config.o_groups, 2)
-                    self.assertEqual(config.v41_compress_ratios, [0, 2, 2])
-                    self.assertEqual(config.num_hidden_layers, 3)
-                    self.assertEqual(config.v41_vision_num_hidden_layers, 5)
-                    self.assertEqual(config.v41_vision_hidden_size, 8)
+                    self.assertEqual(config.hidden_size, text["hidden_size"])
+                    self.assertEqual(config.v41_compress_ratios, text["v41_compress_ratios"])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_native_forward_backward_preserves_logits_and_checkpoint_keys(self) -> None:
@@ -383,7 +378,7 @@ class TestV41NativeAuxLoss(unittest.TestCase):
         Expectation: The production EP router carrier delivers a finite nonzero auxiliary gradient.
         """
         torch.manual_seed(12)
-        router = DeepseekV41TopKRouter(tiny_config())
+        router = deepseek_v41_gate(config=tiny_config())
         torch.nn.init.normal_(router.weight)
         module = SimpleNamespace(
             gate=router, experts=SimpleNamespace(_apply_gate=None, limit=1.5),
@@ -399,7 +394,7 @@ class TestV41NativeAuxLoss(unittest.TestCase):
             _, weights = router_fn(target, inputs)
             return weights.sum(-1).reshape(*inputs.shape[:-1], 1).expand_as(inputs)
 
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         with patch(f"{prefix}.bind_local_expert_forward"), patch(f"{prefix}.ep_routed_forward", side_effect=_dispatch):
             compute = deepseek_v41_ep_compute_fn(module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=ep_mesh)
             output = compute(module, torch.randn(1, 4, 16), router_token_mask=torch.tensor([[True, True, False, True]]))
@@ -469,10 +464,10 @@ class TestV41NativeAuxLoss(unittest.TestCase):
                     plan = ShardingPlan(modules={"mlp": spec}, mesh_dim_names=())
                     expert_mesh = Mock()
                     expert_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-                    prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+                    prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
                     with (
                         patch("hyper_parallel.distributed.apply._resolve_parameter_source_meshes",
-                              return_value=(expert_mesh, None, None)),
+                              return_value=ParameterSourceMeshes(expert_mesh, None, None, None)),
                         patch(f"{prefix}.bind_local_expert_forward"),
                         patch(f"{prefix}.ep_routed_forward", side_effect=dispatch),
                     ):
@@ -489,135 +484,13 @@ class TestV41NativeAuxLoss(unittest.TestCase):
             self.assertIsNone(ep_spec.inner_wrapper)
 
 
-class TestV41MegaMoeAuxLoss(unittest.TestCase):
-    """Run real router training state around a CPU replacement for native experts."""
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_megamoe_preserves_router_loss_gradients_and_loads(self) -> None:
-        """Keep packed IDs, masks and independent aux switches through MegaMoe.
-
-        Feature: MegaMoe auxiliary-loss integration.
-        Description: Compare its real router with a direct router reference on CPU.
-        Expectation: Outputs, gradients, auxiliary loss and modality counts match.
-        """
-        torch.manual_seed(47)
-        for vision_enabled in (False, True):
-            for coefficient, rate in ((0., 0.), (0.1, 0.), (0., 0.001), (0.1, 0.001)):
-                for packed in (False, True):
-                    with self.subTest(vision=vision_enabled, aux=coefficient, bias=rate, packed=packed):
-                        config = tiny_config(coefficient)
-                        config.v41_vision_enabled = vision_enabled
-                        config.router_bias_update_rate = rate
-                        router = DeepseekV41TopKRouter(config)
-                        torch.nn.init.normal_(router.weight)
-                        reference = copy.deepcopy(router)
-
-                        def execute(
-                                states: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor,
-                        ) -> torch.Tensor:
-                            """Emulate only the native expert gradient carrier on CPU."""
-                            del indices
-                            return weights.sum(-1).reshape(*states.shape[:-1], 1).expand_as(states)
-
-                        experts = Mock(spec=DeepseekV41MegaMoeExperts, swiglu_limit=1.5, side_effect=execute)
-                        module = SimpleNamespace(
-                            gate=router, experts=experts, is_hash=False, forward=_v41_sparse_moe_forward,
-                            shared_experts=Mock(limit=1.5, side_effect=torch.zeros_like),
-                        )
-                        compute = deepseek_v41_megamoe_compute_fn(
-                            module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=None,
-                        )
-                        states = torch.randn(1, 4, 16, requires_grad=True)
-                        reference_states = states.detach().clone().requires_grad_()
-                        images = torch.tensor([[False, True, False, True]]) if vision_enabled else None
-                        valid = torch.tensor([[True, False, True, True]])
-                        ids = torch.tensor([[0, 1, 1, 1]]) if packed else None
-                        count = 2 if packed else None
-                        actual = compute(
-                            module, states, image_mask=images, router_token_mask=valid,
-                            router_sequence_ids=ids, router_num_sequences=count,
-                        )
-                        _, weights, indices = reference(
-                            reference_states, image_mask=images, token_mask=valid,
-                            sequence_ids=ids, num_sequences=count,
-                        )
-                        expected = execute(reference_states, indices, weights)
-                        upstream = torch.randn_like(actual)
-                        (actual * upstream).sum().backward()
-                        (expected * upstream).sum().backward()
-                        torch.testing.assert_close(actual, expected)
-                        torch.testing.assert_close(states.grad, reference_states.grad)
-                        torch.testing.assert_close(router.weight.grad, reference.weight.grad)
-                        torch.testing.assert_close(router.tokens_per_expert, reference.tokens_per_expert)
-                        if coefficient:
-                            torch.testing.assert_close(router.last_aux_loss, reference.last_aux_loss)
-                        else:
-                            self.assertIsNone(router.last_aux_loss)
-                        self.assertEqual(router.tokens_per_expert.sum().item(), 6 if rate else 0)
-                        experts.configure.assert_called_once_with(None, 2)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_megamoe_aligns_tp_metadata_and_statistics_groups(self) -> None:
-        """Align all metadata and preserve separate sequence and bias domains.
-
-        Feature: MegaMoe auxiliary-loss integration.
-        Description: Feed CP-local metadata into the second TP shard of a two-row batch.
-        Expectation: Router receives sliced masks/IDs, contiguous image mask and CP/TP groups.
-        """
-        for fixed in (False, True):
-            with self.subTest(fixed=fixed):
-                self._check_megamoe_metadata(fixed)
-
-    def _check_megamoe_metadata(self, fixed: bool) -> None:
-        """Keep CP/TP/DP metadata independent of the synthetic dispatch destinations."""
-        tp, cp, dp = Mock(), Mock(), Mock()
-        for axis in (tp, cp, dp):
-            axis.size.return_value = 2
-        tp.get_local_rank.return_value = 1
-        mesh = Mock(mesh_dim_names=("dp", "cp", "tp"))
-        mesh.__getitem__ = Mock(side_effect={"dp": dp, "cp": cp, "tp": tp}.__getitem__)
-        ep = Mock()
-        ep.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-        router = Mock(num_experts=4, top_k=2,
-                      return_value=(torch.empty(4, 4), torch.ones(4, 2), torch.zeros(4, 2).long()))
-        experts = Mock(spec=DeepseekV41MegaMoeExperts, swiglu_limit=1.5, sequence_parallel=True)
-        experts.side_effect = lambda states, unused_indices, unused_weights: torch.zeros_like(states)
-        module = SimpleNamespace(
-            gate=router, experts=experts, is_hash=False, forward=_v41_sparse_moe_forward,
-            shared_experts=Mock(limit=1.5, side_effect=torch.zeros_like),
-        )
-        states = torch.randn(2, 2, 16)
-        images = torch.tensor([[False, True, False, True], [True, False, True, False]])
-        valid = torch.tensor([[True, True, False, True], [True, False, True, True]])
-        ids = torch.tensor([[0, 0, 1, 1], [2, 2, 3, 3]])
-        compute = deepseek_v41_megamoe_compute_fn(
-            module=module, mesh=mesh, tp_mesh=tp, cp_mesh=cp, ep_mesh=ep, fix_router=fixed,
-        )
-        compute(module, states, image_mask=images, router_token_mask=valid,
-                router_sequence_ids=ids, router_num_sequences=4)
-        actual = router.call_args.kwargs
-        torch.testing.assert_close(actual["image_mask"], images[:, 2:])
-        torch.testing.assert_close(actual["token_mask"], valid[:, 2:])
-        torch.testing.assert_close(actual["sequence_ids"], ids[:, 2:])
-        self.assertTrue(actual["image_mask"].is_contiguous())
-        self.assertEqual(actual["num_sequences"], 4)
-        self.assertEqual(actual["sequence_partition_groups"], (cp.get_group(), tp.get_group()))
-        self.assertEqual(router.expert_bias_update_groups, (dp.get_group(), cp.get_group(), tp.get_group()))
-        expected_indices = torch.tensor([[0, 2], [1, 3], [0, 2], [1, 3]]) if fixed else torch.zeros(4, 2).long()
-        torch.testing.assert_close(experts.call_args.args[1], expected_indices)
-        self.assertIs(experts.call_args.args[2], router.return_value[1])
-
-
-class _RouterCarrier(DeepseekV4SparseMoeBlock):
+class _RouterCarrier(DeepseekV41MoE):
     """Minimal MLP boundary exercising the production router callable."""
 
     def __init__(self) -> None:
         """Construct a router with initialized parameters."""
         config = tiny_config()
-        super().__init__(config, 0)
-        self.gate = DeepseekV41TopKRouter(config)
+        super().__init__(config, context=None, options=DeepseekV41BuildOptions())
         for parameter in self.parameters():
             if parameter.requires_grad:
                 torch.nn.init.normal_(parameter)
-
-    forward = _v41_sparse_moe_forward

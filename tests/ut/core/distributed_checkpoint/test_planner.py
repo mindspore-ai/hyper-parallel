@@ -38,20 +38,20 @@ class TestPlanner(unittest.TestCase):
         """
         Feature: WriteItemType enum values.
         Description: Compare enum members to expected string values.
-        Expectation: TENSOR and BYTE_IO match torch-aligned identifiers.
+        Expectation: TENSOR and BYTES match checkpoint item identifiers.
         """
         self.assertEqual(WriteItemType.TENSOR.value, "tensor")
-        self.assertEqual(WriteItemType.BYTE_IO.value, "byte_io")
+        self.assertEqual(WriteItemType.BYTES.value, "bytes")
 
     def test_write_item_tensor_storage_size_non_tensor(self):
         """
         Feature: WriteItem.tensor_storage_size for non-tensor items.
-        Description: Call tensor_storage_size on a BYTE_IO WriteItem.
+        Description: Call tensor_storage_size on a BYTES WriteItem.
         Expectation: Returns None because the item is not a tensor write.
         """
         item = WriteItem(
             index=MetadataIndex(fqn="opt"),
-            type=WriteItemType.BYTE_IO,
+            type=WriteItemType.BYTES,
         )
         self.assertIsNone(item.tensor_storage_size())
 
@@ -144,7 +144,7 @@ class TestLoadPlanIdentity(unittest.TestCase):
                 lengths=(2, 4),
             ),
             ReadItem(
-                type=LoadItemType.BYTE_IO,
+                type=LoadItemType.BYTES,
                 dest_index=MetadataIndex(fqn="opt"),
                 dest_offsets=(0,),
                 storage_index=MetadataIndex(fqn="opt"),

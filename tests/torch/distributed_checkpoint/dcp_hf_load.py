@@ -130,7 +130,7 @@ def _save_with_torch(checkpoint_dir: Path, tensors: dict[str, torch.Tensor]) -> 
 
 def _load_and_check(reader_type: Any, checkpoint_dir: Path, reference: dict[str, torch.Tensor]) -> None:
     """
-    Load ``checkpoint_dir`` twice into float32 DTensors on a (dp, tp) = (2, 2) mesh, and compare.
+    Reject dtype mismatches, then load matching DTensors on a (dp, tp) = (2, 2) mesh.
 
     The first load keeps the default collectives, where a shard several ranks hold on the device is
     read by one of them and broadcast; the second passes use_collectives=False, where every rank
@@ -139,20 +139,32 @@ def _load_and_check(reader_type: Any, checkpoint_dir: Path, reference: dict[str,
     Args:
         reader_type (Any): The storage reader class to load through.
         checkpoint_dir (Path): The checkpoint directory.
-        reference (dict[str, torch.Tensor]): What every tensor has to come back as, before it is
-            converted to float32.
+        reference (dict[str, torch.Tensor]): Expected values and dtypes of the restored tensors.
     """
     mesh = init_device_mesh(device_type=_DEVICE_TYPE, mesh_shape=(2, 2), mesh_dim_names=("dp", "tp"))
     for load_kwargs in ({}, {"use_collectives": False}):
-        state_dict = {
+        mismatched = {
             name: DTensor.from_local(to_device(torch.zeros(*local_shape), _DEVICE_TYPE), mesh, placements)
             for name, (_, _, placements, local_shape, _) in _tensor_specs().items()
+        }
+        with pytest.raises(ValueError, match=r"Checkpoint dtype mismatch: model\.embed_tokens\.weight"):
+            load(mismatched, storage_reader=reader_type(checkpoint_dir), **load_kwargs)
+        for name, dtensor in mismatched.items():
+            local = dtensor.to_local()
+            assert torch.equal(local, torch.zeros_like(local)), \
+                f"{name} changed after dtype rejection: expected zeros, got={local}"
+
+        state_dict = {
+            name: DTensor.from_local(to_device(torch.zeros(*local_shape, dtype=dtype), _DEVICE_TYPE), mesh, placements)
+            for name, (_, dtype, placements, local_shape, _) in _tensor_specs().items()
         }
         load(state_dict, storage_reader=reader_type(checkpoint_dir), **load_kwargs)
 
         for name, dtensor in state_dict.items():
             loaded = dtensor.full_tensor().cpu()
-            expected = reference[name].to(torch.float32)
+            expected = reference[name]
+            assert loaded.dtype == expected.dtype, \
+                f"{name} dtype mismatch: expected={expected.dtype}, got={loaded.dtype}"
             assert torch.equal(loaded, expected), \
                 (f"{name} mismatch after loading through {reader_type.__name__} with {load_kwargs}: "
                  f"expected={expected}, got={loaded}")
@@ -164,11 +176,11 @@ def test_dcp_hf_load_resharded() -> None:
     Description:
         1. Rank 0 writes four tensors, one of them bfloat16, into two safetensors files and a
            model.safetensors.index.json, beside a stray safetensors file the index does not name.
-        2. Every rank loads them into float32 DTensors on a (dp, tp) = (2, 2) mesh, sharded over dp,
-           over tp, over both and over neither: once with the default collectives, and once with
-           use_collectives=False.
-    Expectation: Both loads rebuild every tensor exactly, converted to float32, and the stray file
-        is never read.
+        2. Every rank rejects loading bfloat16 into float32 without modifying any target.
+        3. Load matching-dtype DTensors on a (dp, tp) = (2, 2) mesh, sharded over dp, over tp,
+           over both and over neither, with default collectives and use_collectives=False.
+    Expectation: Dtype mismatches fail before writes; matching loads rebuild every tensor exactly,
+        preserve dtype, and never read the stray file.
     """
     init_backend(_DEVICE_TYPE)
     rank = dist.get_rank()
@@ -196,10 +208,12 @@ def test_dcp_torch_sharded_load_resharded() -> None:
            HuggingFaceStorageWriter(save_distributed=True): three sharded over the four ranks along
            different dimensions and one replicated. Every rank writes a file of its own, and no
            index is written.
-        2. Every rank loads them into float32 DTensors of hyper on a (dp, tp) = (2, 2) mesh, so that
+        2. Every rank rejects mismatched dtypes before writing any target, then loads matching-dtype
+           DTensors of hyper on a (dp, tp) = (2, 2) mesh, so that
            the shards a rank loads are put together out of more than one file: once with the default
            collectives, and once with use_collectives=False.
-    Expectation: Both loads rebuild every tensor exactly, converted to float32. The case is skipped
+    Expectation: Dtype mismatches fail; matching loads rebuild every tensor exactly with its saved dtype.
+        The case is skipped
         on a torch whose HuggingFaceStorageWriter cannot save_distributed.
     """
     if _TORCH_HF_WRITER is None or "save_distributed" not in inspect.signature(_TORCH_HF_WRITER).parameters:

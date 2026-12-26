@@ -14,7 +14,7 @@
 
 ## 1. Scope and Overall Approach
 
-This plan focuses on HyperParallel pretraining and fine-tuning; inference and RL are currently excluded.
+This plan focuses on HyperParallel pretraining and fine-tuning; inference is currently excluded.
 It develops four core capabilities—**usability and decoupling, parallelism for complex models, high availability at 100,000 devices, and a multicore parallel development framework**—using the structure **2027 trends → key challenges → technical competitiveness goals → concrete work**.
 
 Responsibilities of the four capabilities:

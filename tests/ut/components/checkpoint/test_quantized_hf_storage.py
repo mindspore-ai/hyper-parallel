@@ -28,16 +28,17 @@ from torch import nn
 from transformers.core_model_loading import Concatenate, MergeModulelist
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
-from hyper_parallel.components.checkpoint.huggingface_load_planner import _load_in_process
+from hyper_parallel.core.distributed_checkpoint.api import load
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.checkpoint.remap_planner import RemapBlock, RemapLoadPlanner
 from hyper_parallel.components.checkpoint.quantized_hf_storage import (
     QuantizedHuggingFaceStorageReader, build_quantized_hf_reader,
 )
 from hyper_parallel.models._transformers.auto_model import HyperAutoModelForImageTextToText
-from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
+from hyper_parallel.components.modules.engram.host_source import allocate_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import ExternalLoadContext
+from tests.common.engram_family import mock_vp_group
 
 
 _QUANTIZATION = {"quant_method": "fp8", "weight_block_size": [32, 32],
@@ -158,7 +159,7 @@ class TestQuantizedReader(unittest.TestCase):
             block = RemapBlock(offsets=(0, 0), lengths=(47, 33), source=_EXPERT,
                                base=(1, 3), coeff=((0, 1), (1, 0)))
             planner = RemapLoadPlanner({"fused": [block]})
-            _load_in_process({"fused": target}, reader, planner)
+            load({"fused": target}, storage_reader=reader, planner=planner, no_dist=True)
             self.assertTrue(torch.equal(target, expected[1:34, 3:50].T.float()))
 
     def test_hf_checkpointer_decodes_before_expert_merge(self):
@@ -283,7 +284,7 @@ class TestQuantizedReader(unittest.TestCase):
     def test_host_engram_decodes_to_fp32_owner_rows(self):
         """Feature: Online HF checkpoint dequantization.
 
-        Description: The separate Host materialization path uses the same native decoding.
+        Description: Host weights join the common HF reader after allocating CPU storage.
         Expectation: Exact reference values load successfully, or invalid inputs fail explicitly.
         """
         with tempfile.TemporaryDirectory() as directory:
@@ -294,11 +295,11 @@ class TestQuantizedReader(unittest.TestCase):
             model.layers[1].engram = nn.Module()
             table = HostEngramTable(source_weight=nn.Parameter(torch.empty((35, 64), device="meta")),
                                     logical_rows=35)
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1)
             model.layers[1].engram.embed = table
-            sources = materialize_owner_rows(model, {"layers.1.engram.embed": table},
-                                              ExternalLoadContext(True, str(root), []))
-            self.assertEqual(sources, frozenset({"layers.1.engram.embed.weight"}))
+            allocate_owner_rows(model, {"layers.1.engram.embed": table},
+                                   ExternalLoadContext(True, str(root), []))
+            HuggingFaceCheckpointer(weights_mapping=[]).load(str(root), {"model": model})
             self.assertEqual(table.weight.dtype, torch.float32)
             self.assertTrue(torch.equal(table.weight, expected.float()))
 
@@ -306,9 +307,9 @@ class TestQuantizedReader(unittest.TestCase):
         """Feature: Host Engram loading from floating HF checkpoints.
 
         Description: Read a nonzero EP owner interval from BF16 or FP32 source tables.
-        Expectation: Preserve parameter identity, convert to FP32 and reject encoded integers.
+        Expectation: Preserve parameter identity and convert to FP32.
         """
-        for dtype in (torch.bfloat16, torch.float32, torch.int8):
+        for dtype in (torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = torch.arange(32).reshape(8, 4).to(dtype)
@@ -320,19 +321,15 @@ class TestQuantizedReader(unittest.TestCase):
                 table = HostEngramTable(source_weight=nn.Parameter(torch.empty((8, 4), device="meta")),
                                         logical_rows=8)
                 table.weight = nn.Parameter(torch.empty((4, 4), device="meta"))
-                table.bind_planned_shard(ep_rank=1, ep_size=2, ep_group=object())
+                table.bind_planned_shard(vp_rank=1, vp_size=2, vp_group=mock_vp_group(2, 1))
                 model.layers[1].engram.embed = table
                 identity = id(table.weight)
-                if dtype == torch.int8:
-                    with self.assertRaisesRegex(ValueError, "requires BF16/FP32"):
-                        materialize_owner_rows(model, {"layers.1.engram.embed": table},
-                                               ExternalLoadContext(True, str(root), []))
-                else:
-                    materialize_owner_rows(model, {"layers.1.engram.embed": table},
-                                           ExternalLoadContext(True, str(root), []))
-                    self.assertEqual(id(table.weight), identity, "Loading must preserve the planned parameter")
-                    self.assertEqual(table.weight.dtype, torch.float32, "Host parameters must remain FP32")
-                    self.assertTrue(torch.equal(table.weight, source[4:8].float()), "Read only this owner's rows")
+                allocate_owner_rows(model, {"layers.1.engram.embed": table},
+                                       ExternalLoadContext(True, str(root), []))
+                HuggingFaceCheckpointer(weights_mapping=[]).load(str(root), {"model": model})
+                self.assertEqual(id(table.weight), identity, "Loading must preserve the planned parameter")
+                self.assertEqual(table.weight.dtype, torch.float32, "Host parameters must remain FP32")
+                self.assertTrue(torch.equal(table.weight, source[4:8].float()), "Read only this owner's rows")
 
     def test_host_engram_rejects_different_quantized_global_shape(self):
         """Feature: Host Engram checkpoint shape validation.
@@ -348,11 +345,12 @@ class TestQuantizedReader(unittest.TestCase):
             model.layers[1].engram = nn.Module()
             table = HostEngramTable(source_weight=nn.Parameter(torch.empty((34, 64), device="meta")),
                                     logical_rows=34)
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1)
             model.layers[1].engram.embed = table
-            with self.assertRaisesRegex(ValueError, "source shape mismatch"):
-                materialize_owner_rows(model, {"layers.1.engram.embed": table},
-                                       ExternalLoadContext(True, str(root), []))
+            allocate_owner_rows(model, {"layers.1.engram.embed": table},
+                                   ExternalLoadContext(True, str(root), []))
+            with self.assertRaisesRegex(ValueError, "Shape mismatch.*layers.1.engram.embed.weight"):
+                HuggingFaceCheckpointer(weights_mapping=[]).load(str(root), {"model": model})
 
     def test_synthetic_fp8_block128_uses_the_same_reader(self):
         """Feature: Online HF checkpoint dequantization.

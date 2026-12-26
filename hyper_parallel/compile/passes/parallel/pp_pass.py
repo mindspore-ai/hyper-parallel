@@ -57,11 +57,13 @@ reduce_scatter nodes land inside its slices untouched, while foreign
 stages' collectives are simply never copied. Splitting first (PP before
 FSDP) would instead hand ``FSDPPass`` two subgraphs and a loss-less output
 list, breaking its grad-index contract. This ordering is also what makes
-the PP+DP hybrid work with no extra machinery: with the 2-D ``(pp, DP)``
-mesh (``GraphCompiler._init_pp_dp_mesh``), ``FSDPPass`` shards parameters
-over the intra-stage DP group and ``PpPass`` pipelines each DP replica with
-the same DP replica of the neighbouring stages over the cross-stage
-``"pp"`` group. FSDP's backward re-gather / remat nodes are tagged
+the PP+DP hybrid work with no extra machinery: with the eager
+``MeshContext.pp_mesh`` (reused by ``GraphCompiler._init_pp_from_context``)
+or the self-built 2-D ``(pp, DP)`` fallback
+(``GraphCompiler._init_pp_dp_mesh``), ``FSDPPass`` shards parameters over the
+intra-stage DP group and ``PpPass`` pipelines each DP replica with the same DP
+replica of the neighbouring stages over the cross-stage ``"pp"`` group.
+FSDP's backward re-gather / remat nodes are tagged
 ``autograd_backward`` by ``FSDPPass`` precisely so this pass classifies
 them into the backward slice (lazy re-gather), and forward-phase reshard
 nodes stay in the forward slice.
@@ -70,6 +72,7 @@ nodes stay in the forward slice.
 __all__ = ["PpPass", "_auto_stage_split"]
 
 import logging
+import operator
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
@@ -77,10 +80,11 @@ import torch
 import torch.distributed as dist
 from torch import fx, nn
 from torch.distributed.distributed_c10d import _resolve_process_group
+from torch.utils._pytree import tree_flatten
 
+from ....models.pipeline import resolve_pipeline_layers_fqn
 from ...pass_config import PassConfig, normalize_dp_mode
 from ..base import GraphPass
-from ...graph_parallel_plan import GraphParallelPlan
 from .pp_schedule import (
     PipelineScheduleBase,
     ScheduleInterleaved1F1B,
@@ -91,6 +95,41 @@ _LOG = logging.getLogger(__name__)
 
 _FWD = "fwd"
 _BWD = "bwd"
+
+# FSDP/EDP gradient-reduction machinery inserted by ``FSDPPass`` (and refined by
+# the overlap passes). These nodes are always stage-local: they reduce a
+# parameter gradient over the *per-stage* DP group and are never the inter-stage
+# activation/gradient payload. ``PpPass`` must pin them to the owning parameter's
+# stage and never treat them as P2P boundary values — a reduce_scatter mis-placed
+# on a neighbouring stage would run on the wrong DP group, and its c10d output
+# carries no FakeTensor ``val`` meta to size a receive buffer in the first
+# place. ``fsdp_grad_reduction_prepare`` tags the scale/pad/contiguous nodes that
+# feed either reduction branch so the walk crosses them too.
+#
+# The wait node is identified by the dedicated ``fsdp_grad_reduction_wait``
+# marker, NOT the generic ``wait_for`` field: FSDP forward/backward AllGather
+# waits set ``wait_for`` too (see ``fsdp_pass._insert_all_gather_for_params`` /
+# ``_insert_backward_gather`` and the bucketing pass), so keying on ``wait_for``
+# would wrongly exclude legitimate inter-stage AllGather boundaries from the P2P
+# crossing set. Only the gradient-reduction producers set the dedicated marker.
+_FSDP_GRAD_COMM_TYPES = frozenset((
+    "fsdp_reduce_scatter",
+    "fsdp_all_reduce",
+    "dp_all_reduce",
+    "source_all_reduce",
+    "fsdp_grad_pad",
+))
+
+
+def _is_fsdp_grad_machinery(node: fx.Node) -> bool:
+    """Whether ``node`` is part of an FSDP gradient-reduction chain."""
+    meta = node.meta
+    return (
+        meta.get("comm_type") in _FSDP_GRAD_COMM_TYPES
+        or meta.get("fsdp_grad_reduction_wait") is True
+        or meta.get("fsdp_reduce_scatter_prepare") is not None
+        or meta.get("fsdp_grad_reduction_prepare") is not None
+    )
 
 
 def _sanitize(name: str) -> str:
@@ -111,25 +150,24 @@ def _iter_node_args(node: fx.Node) -> Iterator[fx.Node]:
             stack.extend(item.values())
 
 
-def _tensor_arg_stages(node: fx.Node, node_stage: Dict[fx.Node, int]) -> List[int]:
-    """Stages of ``node``'s TENSOR-valued resolved args.
+def _preferred_arg_stages(node: fx.Node, node_stage: Dict[fx.Node, int]) -> List[int]:
+    """Prefer tensor dependencies, falling back to scalar stages for shape arithmetic.
 
-    Shape-metadata args (dynamic-shape ``sym_size`` scalars) are excluded:
-    they are born wherever shapes are known, carry no data dependency, and
-    would otherwise drag a node's placement against its dataflow (e.g. a
-    boundary-gradient view whose ``sym_size`` args are stage-0 born while
-    the gradient itself is born downstream).
+    Shape arguments must not override tensor placement. Scalar-only runtime
+    checks still need a producer stage to avoid moving ragged sizes across PP.
     """
     stages = []
+    scalar_stages = []
     for arg in _iter_node_args(node):
         stage = node_stage.get(arg)
         if stage is None:
             continue
         val = arg.meta.get("val")
         if val is not None and not isinstance(val, torch.Tensor):
-            continue
-        stages.append(stage)
-    return stages
+            scalar_stages.append(stage)
+        else:
+            stages.append(stage)
+    return stages or scalar_stages
 
 
 def _innermost_fqns(node: fx.Node) -> List[str]:
@@ -189,8 +227,8 @@ def _auto_stage_split(model: nn.Module, pp_degree: int) -> List[List[str]]:
         if len(children) < pp_degree:
             raise ValueError(
                 f"Cannot split {len(children)} top-level children across "
-                f"{pp_degree} PP stages; provide a manual stage plan via "
-                f"GraphParallelPlan.pp_stage()"
+                f"{pp_degree} PP stages; provide pp_split_points with a "
+                f"pipeline-adapter model"
             )
         return _even_split(children, pp_degree)
 
@@ -206,6 +244,169 @@ def _auto_stage_split(model: nn.Module, pp_degree: int) -> List[List[str]]:
     stages = _even_split(elem_keys, pp_degree, prefix=f"{container}.")
     stages[0] = before + stages[0]
     stages[-1] = stages[-1] + after
+    return stages
+
+
+def _require_untied_pipeline_endpoints(model: nn.Module) -> None:
+    """Reject tied input/output embeddings, which PP cannot split across ranks.
+
+    Tied ``lm_head``/``embed_tokens`` share one parameter, but pipeline
+    parallelism places them on the first and last stages (different ranks).
+    Without cross-stage weight replication and gradient sync, the per-rank
+    copies diverge after the first optimizer step, so every graph PP path
+    (manual plan, explicit split points, auto split) must refuse them.
+    """
+    config = getattr(model, "config", None)
+    if getattr(config, "tie_word_embeddings", False):
+        raise ValueError(
+            "Graph pipeline parallelism requires untied input/output embeddings: "
+            "tied lm_head/embed_tokens share one parameter but PP places them on "
+            "different stages, so their per-rank copies would diverge without "
+            "cross-stage gradient sync. Set tie_word_embeddings=False or run "
+            "without pipeline parallelism."
+        )
+    # The config flag can be absent or stale on a custom model that still
+    # wires one ``Parameter`` into both endpoints, so also compare identities.
+    get_input = getattr(model, "get_input_embeddings", None)
+    get_output = getattr(model, "get_output_embeddings", None)
+    input_weight = getattr(get_input() if callable(get_input) else None, "weight", None)
+    output_weight = getattr(get_output() if callable(get_output) else None, "weight", None)
+    if input_weight is not None and input_weight is output_weight:
+        raise ValueError(
+            "Graph pipeline parallelism requires untied input/output embeddings: "
+            "this model's input embedding and output head share the same weight "
+            "parameter but PP places them on different stages. Set "
+            "tie_word_embeddings=False / use separate parameters, or run "
+            "without pipeline parallelism."
+        )
+
+
+def _container_element_keys(container: nn.Module, container_fqn: str) -> List[str]:
+    """Return child keys for a ``ModuleList`` / ``ModuleDict`` container."""
+    if isinstance(container, nn.ModuleDict):
+        return list(container.keys())
+    if isinstance(container, nn.ModuleList):
+        return [str(index) for index in range(len(container))]
+    raise ValueError(
+        f"PP layer container '{container_fqn}' must be a ModuleList or "
+        f"ModuleDict, got {type(container).__name__}"
+    )
+
+
+def _resolve_stage_boundaries(
+    layer_count: int,
+    num_stages: int,
+    split_points: Optional[List[int]],
+) -> List[int]:
+    """Return ``num_stages + 1`` ordered boundaries over the decoder layers."""
+    if num_stages > layer_count:
+        raise ValueError(
+            f"PP stage count ({num_stages}) must not exceed the number of "
+            f"decoder layers ({layer_count})"
+        )
+    points = (
+        list(split_points)
+        if split_points is not None
+        else [layer_count * index // num_stages for index in range(1, num_stages)]
+    )
+    if len(points) != num_stages - 1:
+        raise ValueError(
+            f"pp_split_points must contain {num_stages - 1} cuts for "
+            f"{num_stages} stages, got {len(points)}"
+        )
+    boundaries = [0, *points, layer_count]
+    if any(left >= right for left, right in zip(boundaries, boundaries[1:])):
+        raise ValueError(
+            "pp_split_points must define one nonempty ordered layer range per "
+            f"pipeline stage, got {points!r}"
+        )
+    return boundaries
+
+
+def _attach_container_siblings(
+    model: nn.Module,
+    container_fqn: str,
+    stages: List[List[str]],
+) -> None:
+    """Move pre/post-container siblings onto the first/last stage in order."""
+    path = container_fqn.split(".")
+    # Endpoint siblings registered before/after the container along the FQN
+    # path join the first/last stage. Keep them in forward-execution order:
+    # shallower "before" modules run first; deeper "after" modules run before
+    # their shallower ancestors' trailing siblings (e.g. model.norm before
+    # lm_head for a ``model.layers`` container).
+    before_parts: List[List[str]] = []
+    after_parts: List[List[str]] = []
+    for depth, branch in enumerate(path):
+        parent_fqn = ".".join(path[:depth])
+        parent = model.get_submodule(parent_fqn) if parent_fqn else model
+        children = [name for name, _ in parent.named_children()]
+        if branch not in children:
+            raise ValueError(
+                f"PP layer container '{container_fqn}' has no child '{branch}' "
+                f"under '{parent_fqn or '<root>'}'"
+            )
+        index = children.index(branch)
+        prefix = f"{parent_fqn}." if parent_fqn else ""
+        before_parts.append([f"{prefix}{name}" for name in children[:index]])
+        after_parts.append([f"{prefix}{name}" for name in children[index + 1 :]])
+    before = [name for part in before_parts for name in part]
+    after = [name for part in reversed(after_parts) for name in part]
+    stages[0] = before + stages[0]
+    stages[-1] = stages[-1] + after
+
+
+def _container_stage_plan(
+    model: nn.Module,
+    container_fqn: str,
+    num_stages: int,
+    split_points: Optional[List[int]] = None,
+) -> List[List[str]]:
+    """Split an explicit decoder container into pipeline stage FQN lists.
+
+    Mirrors eager ``partition_model``: ``split_points`` are global decoder
+    indices (relative to ``container_fqn``) after stage zero; the module
+    adapter owns the same container (e.g. ``model.layers``). Sibling modules
+    registered before/after the container along the FQN path join the first
+    and last stages respectively, so embeddings and norm/head ownership agree
+    with eager stages even for nested HF layouts.
+
+    Note:
+        Sibling placement is the generic "before container -> first stage,
+        after container -> last stage" rule. Adapters whose eager ``install``
+        does more than reorder siblings (e.g. replicating a shared module onto
+        every stage) still diverge from eager here; keep those models out of
+        the generic graph split until the adapter hook is honoured.
+
+    Args:
+        model: Live model before any stage pruning.
+        container_fqn: Adapter-declared decoder layer container FQN.
+        num_stages: Physical stages times virtual chunks.
+        split_points: Cut indices, or ``None`` for an even contiguous split.
+
+    Returns:
+        ``num_stages`` lists of module FQNs.
+    """
+    if num_stages < 2:
+        raise ValueError(f"PP stage count must be >= 2, got {num_stages}")
+    try:
+        container = model.get_submodule(container_fqn)
+    except AttributeError as exc:
+        raise ValueError(
+            f"PP layer container '{container_fqn}' does not exist on the model"
+        ) from exc
+    elements = _container_element_keys(container, container_fqn)
+    boundaries = _resolve_stage_boundaries(
+        len(elements), num_stages, split_points
+    )
+    stages = [
+        [
+            f"{container_fqn}.{elements[index]}"
+            for index in range(boundaries[stage], boundaries[stage + 1])
+        ]
+        for stage in range(num_stages)
+    ]
+    _attach_container_siblings(model, container_fqn, stages)
     return stages
 
 
@@ -227,6 +428,7 @@ class _RunContext:
     chunks: int
     num_stages: int
     stage_indices: List[int]
+    split_points: Optional[List[int]] = None
 
 
 @dataclass
@@ -238,7 +440,7 @@ class _StageGraphs:
     bwd_gm: fx.GraphModule
     boundaries: "_Boundaries"
     state_indices: List[int]
-    num_trainable: int
+    trainable_indices: List[int]
 
 
 @dataclass
@@ -314,22 +516,23 @@ class _SubgraphBuilder:
     env: Dict[fx.Node, fx.Node]
     foreign: Dict[fx.Node, fx.Node]
 
+    def resolve(self, value: fx.Node, consumer: str) -> fx.Node:
+        """Resolve a local node or an incoming boundary placeholder."""
+        if value in self.env:
+            return self.env[value]
+        if value in self.foreign:
+            return self.foreign[value]
+        raise ValueError(
+            f"Node '{consumer}' references '{value.name}' which lies "
+            f"outside this stage's slice — boundary detection or "
+            f"the stage plan is inconsistent"
+        )
+
 
 class PpPass(GraphPass):
     """Pipeline-parallel partitioning pass (graph-level stage split)."""
 
     name = "pp_parallel"
-
-    def __init__(self, parallel_plan: Optional[GraphParallelPlan] = None) -> None:
-        """Initialize PP pass state.
-
-        Args:
-            parallel_plan: Declarative plan; ``pp_module_fqns_per_stage`` (from
-                ``pp_stage()``) overrides the automatic even-by-layers
-                split.
-        """
-        super().__init__()
-        self._parallel_plan = parallel_plan
 
     def run(
         self,
@@ -345,7 +548,9 @@ class PpPass(GraphPass):
                 resolves to ``world_size``) and ``pp_microbatch_size`` are
                 read directly.
             **kwargs: Must include ``model`` (the live ``nn.Module``); may
-                include ``parallel_plan``.
+                include ``pp_grad_reduction``
+                (``"mean"`` / ``"sum"``, default ``"mean"``) and
+                ``pp_num_microbatches`` (whole-step micro-list entry).
 
         Returns:
             The same graph module, rewritten into a stage stub whose
@@ -358,8 +563,26 @@ class PpPass(GraphPass):
             return graph_module
 
         split = self._classify_stage(graph_module, run_ctx)
-        self._build_and_install_stage(graph_module, pass_config, run_ctx, split)
+        self._build_and_install_stage(
+            graph_module,
+            pass_config,
+            run_ctx,
+            split,
+            grad_reduction=str(kwargs.get("pp_grad_reduction", "mean")),
+            num_microbatches=kwargs.get("pp_num_microbatches"),
+            grad_dtypes=kwargs.get("pp_grad_dtypes"),
+        )
         return graph_module
+
+    @staticmethod
+    def is_active(pass_config: PassConfig) -> bool:
+        """Whether the pipeline will split the graph and slice full batches."""
+        return (
+            pass_config.pp_enabled
+            and pass_config.pp_degree != 1
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        )
 
     def _resolve_run_context(
         self,
@@ -373,8 +596,8 @@ class PpPass(GraphPass):
             (distributed not initialized, ``world_size == 1``, or
             ``pp_degree < 2``).
         """
-        if not dist.is_initialized() or dist.get_world_size() == 1:
-            _LOG.info("Skipped: distributed not initialized or world_size=1")
+        if not self.is_active(pass_config):
+            _LOG.info("Skipping pipeline partitioning without multiple active stages")
             return None
 
         model = kwargs.get("model")
@@ -383,14 +606,7 @@ class PpPass(GraphPass):
                 "PpPass requires the live model via kwargs (model=...) so it "
                 "can resolve the stage plan and prune foreign-stage modules"
             )
-        self._parallel_plan = kwargs.get("parallel_plan", self._parallel_plan)
 
-        # Skip BEFORE _resolve_group_and_stage so a disabled pass does not
-        # execute the collective dist.new_group.
-        pp_degree = pass_config.pp_degree or dist.get_world_size()
-        if pp_degree < 2:
-            _LOG.info("Skipped: pp_degree=%s < 2", pp_degree)
-            return None
         pp_degree, group, stage_idx = self._resolve_group_and_stage(pass_config, kwargs)
         chunks = pass_config.pp_chunks
         num_stages = pp_degree * chunks
@@ -411,6 +627,7 @@ class PpPass(GraphPass):
             chunks=chunks,
             num_stages=num_stages,
             stage_indices=stage_indices,
+            split_points=pass_config.pp_split_points,
         )
 
     def _classify_stage(
@@ -434,7 +651,9 @@ class PpPass(GraphPass):
         state_is_param = self._require_is_param(graph_module, state_fqns)
         num_state_inputs = getattr(graph_module, "num_state_inputs", len(state_fqns))
 
-        stage_plan = self._resolve_stage_plan(run_ctx.model, run_ctx.num_stages)
+        stage_plan = self._resolve_stage_plan(
+            run_ctx.model, run_ctx.num_stages, run_ctx.split_points
+        )
         stage_of_fqn = {fqn: s for s, fqns in enumerate(stage_plan) for fqn in fqns}
 
         graph_cls = self._classify_graph(
@@ -455,7 +674,12 @@ class PpPass(GraphPass):
         self._propagate_anchor_stages(
             graph_module, graph_cls.node_stage, graph_cls.node_phase
         )
-        self._validate_adjacent_dataflow(graph_module, graph_cls.node_stage)
+        self._validate_adjacent_dataflow(
+            graph_module,
+            graph_cls.node_stage,
+            graph_cls.node_phase,
+            set(graph_cls.user_input_phs),
+        )
 
         return _StageSplit(
             state_fqns=state_fqns,
@@ -477,6 +701,9 @@ class PpPass(GraphPass):
         pass_config: PassConfig,
         run_ctx: _RunContext,
         split: _StageSplit,
+        grad_reduction: str = "mean",
+        num_microbatches: Optional[int] = None,
+        grad_dtypes: Optional[Dict[str, torch.dtype]] = None,
     ) -> None:
         """Build the owned virtual-stage subgraphs, prune, and install the stub.
 
@@ -489,6 +716,11 @@ class PpPass(GraphPass):
             pass_config: Parallel configuration (microbatch size read).
             run_ctx: This rank's PP execution context.
             split: Stage plan and per-node classification.
+            grad_reduction: Microbatch combination the schedule must apply.
+            grad_dtypes: Accumulation dtype by original parameter name.
+            num_microbatches: When set, the Trainer whole-step entry supplies
+                every user input once per microbatch (micro-list mode); the
+                stub then takes one placeholder per (field, microbatch).
         """
         trainable_indices = self._trainable_state_indices(
             split.state_fqns, split.state_is_param, run_ctx.model
@@ -496,7 +728,71 @@ class PpPass(GraphPass):
         state_positions = {
             idx: pos for pos, idx in enumerate(split.stage_state_indices)
         }
+        metric_nodes = self._exportable_metric_nodes(
+            graph_module, split, run_ctx.num_stages
+        )
+        user_input_ndims = self._user_input_ndims(split.user_input_phs)
 
+        stage_graphs = self._build_owned_stage_graphs(
+            graph_module, split, run_ctx, trainable_indices, metric_nodes
+        )
+
+        keep_fqns: List[str] = []
+        for stage_idx in run_ctx.stage_indices:
+            keep_fqns.extend(split.stage_plan[stage_idx])
+        self._prune_live_model(run_ctx.model, keep_fqns)
+
+        sched = self._build_schedule(
+            stage_graphs,
+            pass_config,
+            run_ctx,
+            split,
+            trainable_indices,
+            state_positions,
+            grad_reduction,
+            len(metric_nodes),
+            user_input_ndims,
+            num_microbatches=num_microbatches,
+        )
+        if grad_dtypes is not None:
+            # Match each backward graph's parameter outputs before VPP reorders them.
+            sched.grad_dtypes = [
+                tuple(grad_dtypes[split.state_fqns[i]] for i in stage.trainable_indices)
+                for stage in stage_graphs
+            ]
+        micro_list = num_microbatches is not None
+        stub_user_inputs = len(split.user_input_phs) * (num_microbatches or 1)
+        self._install_stub(
+            graph_module,
+            sched,
+            split.stage_state_fqns,
+            split.state_is_param,
+            split.stage_state_indices,
+            stub_user_inputs,
+            exported_metrics=len(metric_nodes),
+            micro_list=micro_list,
+        )
+
+        _LOG.info(
+            "Completed: rank %s owns virtual stages %s, %d state entries, "
+            "%d trainable params, %d metric output(s), reduction=%s",
+            run_ctx.stage_idx,
+            run_ctx.stage_indices,
+            len(split.stage_state_fqns),
+            sum(len(stage.trainable_indices) for stage in stage_graphs),
+            len(metric_nodes),
+            grad_reduction,
+        )
+
+    def _build_owned_stage_graphs(
+        self,
+        graph_module: fx.GraphModule,
+        split: _StageSplit,
+        run_ctx: _RunContext,
+        trainable_indices: List[int],
+        metric_nodes: List[fx.Node],
+    ) -> List[_StageGraphs]:
+        """Build the forward/backward subgraphs for every owned virtual stage."""
         stage_graphs: List[_StageGraphs] = []
         for stage_idx in run_ctx.stage_indices:
             boundaries = self._find_boundaries(
@@ -523,6 +819,7 @@ class PpPass(GraphPass):
                 run_ctx.num_stages,
                 stage_state_indices,
                 trainable_indices,
+                metric_nodes,
             )
             stage_graphs.append(
                 _StageGraphs(
@@ -531,40 +828,10 @@ class PpPass(GraphPass):
                     bwd_gm=bwd_gm,
                     boundaries=boundaries,
                     state_indices=stage_state_indices,
-                    num_trainable=len(stage_trainable),
+                    trainable_indices=stage_trainable,
                 )
             )
-
-        keep_fqns: List[str] = []
-        for stage_idx in run_ctx.stage_indices:
-            keep_fqns.extend(split.stage_plan[stage_idx])
-        self._prune_live_model(run_ctx.model, keep_fqns)
-
-        sched = self._build_schedule(
-            stage_graphs,
-            pass_config,
-            run_ctx,
-            split,
-            trainable_indices,
-            state_positions,
-        )
-        self._install_stub(
-            graph_module,
-            sched,
-            split.stage_state_fqns,
-            split.state_is_param,
-            split.stage_state_indices,
-            len(split.user_input_phs),
-        )
-
-        _LOG.info(
-            "Completed: rank %s owns virtual stages %s, %d state entries, "
-            "%d trainable params",
-            run_ctx.stage_idx,
-            run_ctx.stage_indices,
-            len(split.stage_state_fqns),
-            sum(stage.num_trainable for stage in stage_graphs),
-        )
+        return stage_graphs
 
     def _build_stage_graphs(
         self,
@@ -575,6 +842,7 @@ class PpPass(GraphPass):
         num_stages: int,
         stage_state_indices: List[int],
         trainable_indices: List[int],
+        metric_nodes: Sequence[fx.Node] = (),
     ) -> Tuple[fx.GraphModule, fx.GraphModule]:
         """Build one virtual stage's forward and backward subgraphs."""
         stage_state_fqns = [split.state_fqns[i] for i in stage_state_indices]
@@ -586,6 +854,7 @@ class PpPass(GraphPass):
             num_stages,
             stage_state_indices,
             stage_state_fqns,
+            metric_nodes,
         )
         bwd_gm = self._build_bwd_graph(
             graph_module,
@@ -646,6 +915,109 @@ class PpPass(GraphPass):
                 return first
         return None
 
+    @staticmethod
+    def _loss_dict_nodes(graph_module: fx.GraphModule) -> List[fx.Node]:
+        """The traced ``loss_dict`` output nodes (trailing graph outputs).
+
+        The tracer emits them after the gradients (``run_traced_graph`` slices
+        them off the tail), so they are the last ``len(loss_dict_keys)``
+        entries of the joint graph's output tuple:
+        ``(loss, *grads, *loss_dict_values)``. A non-node tail means the traced
+        output layout no longer matches that contract, so fail loudly instead
+        of silently mislabeling trailing gradient outputs as metrics.
+        """
+        keys = list(getattr(graph_module, "loss_dict_keys", None) or ())
+        if not keys:
+            return []
+        output = next((n for n in graph_module.graph.nodes if n.op == "output"), None)
+        returned = output.args[0] if output is not None else ()
+        if not isinstance(returned, (list, tuple)) or len(returned) <= len(keys):
+            raise ValueError(
+                "Joint graph output layout mismatch: expected a "
+                "(loss, *grads, *loss_dict) tuple with more than "
+                f"{len(keys)} output(s) for loss_dict keys "
+                f"({', '.join(keys)}), got {returned!r}. The tracer must emit "
+                "loss_dict outputs after the loss and gradient outputs; update "
+                "PpPass._loss_dict_nodes if that contract changed."
+            )
+        tail = returned[len(returned) - len(keys) :]
+        if not all(isinstance(node, fx.Node) for node in tail):
+            raise ValueError(
+                "Joint graph output layout mismatch: the trailing "
+                f"{len(keys)} output(s) expected to be the loss_dict values "
+                f"({', '.join(keys)}) are not FX nodes. The tracer must emit "
+                "loss_dict outputs after the gradient outputs; update "
+                "PpPass._loss_dict_nodes if that contract changed."
+            )
+        return list(tail)
+
+    def _exportable_metric_nodes(
+        self,
+        graph_module: fx.GraphModule,
+        split: "_StageSplit",
+        num_stages: int,
+    ) -> List[fx.Node]:
+        """Metric nodes the last stage's forward subgraph can export.
+
+        A traced ``loss_dict`` value is exportable when it is a forward-phase
+        node owned by the last virtual stage. Non-exportable values are dropped
+        individually and ``loss_dict_keys`` is filtered to the same order, so
+        the schedule's trailing outputs stay aligned with the keys
+        ``run_traced_graph`` consumes. The loss-family values are themselves
+        last-stage forward nodes, so a non-exportable diagnostic no longer
+        drops them.
+        """
+        nodes = self._loss_dict_nodes(graph_module)
+        keys = list(getattr(graph_module, "loss_dict_keys", None) or ())
+        if not nodes:
+            if keys:
+                _LOG.warning(
+                    "loss_dict output(s) %s are not graph outputs of the last "
+                    "PP stage — graph PP cannot export them; dropping the "
+                    "traced metrics for this run",
+                    ", ".join(keys),
+                )
+                graph_module.loss_dict_keys = []
+            return []
+        last_stage = num_stages - 1
+        exported_nodes: List[fx.Node] = []
+        exported_keys: List[str] = []
+        dropped_keys: List[str] = []
+        for node, key in zip(nodes, keys):
+            if (
+                split.node_phase.get(node) == _FWD
+                and split.node_stage.get(node) == last_stage
+            ):
+                exported_nodes.append(node)
+                exported_keys.append(key)
+            else:
+                dropped_keys.append(key)
+        if dropped_keys:
+            _LOG.warning(
+                "loss_dict output(s) %s are not forward values of the last PP "
+                "stage — graph PP cannot export them; keeping %s",
+                ", ".join(dropped_keys),
+                ", ".join(exported_keys) or "<no metrics>",
+            )
+            graph_module.loss_dict_keys = exported_keys
+        return exported_nodes
+
+    @staticmethod
+    def _user_input_ndims(
+        user_input_phs: Sequence[fx.Node],
+    ) -> List[Optional[int]]:
+        """Traced rank of every flattened user input (``None`` when unknown).
+
+        A 0-dim entry marks a per-microbatch scalar (the Trainer's token
+        counts): the schedule indexes those per microbatch instead of slicing
+        them along a batch dim.
+        """
+        ndims: List[Optional[int]] = []
+        for ph in user_input_phs:
+            val = ph.meta.get("val")
+            ndims.append(val.ndim if isinstance(val, torch.Tensor) else None)
+        return ndims
+
     # ------------------------------------------------------------------
     # Group / plan resolution
     # ------------------------------------------------------------------
@@ -657,17 +1029,20 @@ class PpPass(GraphPass):
 
         Two layouts are supported:
 
-        - **PP+DP hybrid** (``pp_group_name`` kwarg, registered by
-          ``GraphCompiler._init_pp_dp_mesh``): the group spans one rank per
-          stage at this rank's DP position, so the stage index is simply this
-          rank's position within the group and every DP replica of a stage
-          pipelines with the same DP replica of its neighbours. Requires
-          ``pp_degree * dp_degree == world_size`` (validated here).
+        - **PP+DP hybrid** (``pp_group_name`` kwarg): the group spans one rank
+          per stage at this rank's DP position, so the stage index is simply
+          this rank's position within the group and every DP replica of a stage
+          pipelines with the same DP replica of its neighbours. Registered
+          either from the eager ``MeshContext.pp_mesh``
+          (``GraphCompiler._init_pp_from_context``, ``pp_from_context=True`` —
+          already validated, so HSDP/TP/CP are allowed) or from the self-built
+          2-D ``(pp, DP)`` mesh (``_init_pp_dp_mesh``, which requires
+          ``pp_degree * dp_degree == world_size`` and rejects HSDP).
         - **Pure PP** (no ``pp_group_name``): the group is the whole world and
           each rank owns one or more virtual stages. ``fsdp_enabled`` is
           rejected here — a 1-D fallback FSDP mesh spans the whole world and
           would shard parameters across stage boundaries; the hybrid must go
-          through the 2-D mesh path.
+          through a pp group (eager mesh or the 2-D fallback).
 
         A single PP process group carries both forward activations and
         backward gradients; the schedule keeps the two ends of every
@@ -676,7 +1051,11 @@ class PpPass(GraphPass):
         """
         pp_group_name = kwargs.get("pp_group_name")
         if pp_group_name is not None:
-            return self._resolve_from_pp_group(pass_config, pp_group_name)
+            return self._resolve_from_pp_group(
+                pass_config,
+                pp_group_name,
+                from_context=bool(kwargs.get("pp_from_context", False)),
+            )
 
         world_size = dist.get_world_size()
         rank = dist.get_rank()
@@ -687,14 +1066,16 @@ class PpPass(GraphPass):
                 f"Without a pp process group only pure-PP is supported: "
                 f"pp_degree={pp_degree} must equal world_size={world_size} "
                 f"(or be 1 to disable PP). For the PP+DP hybrid pass "
-                f"pp_group_name (registered by GraphCompiler's 2-D pp mesh)."
+                f"pp_group_name: GraphCompiler registers the cross-stage 'pp' "
+                f"group from MeshContext.pp_mesh or a self-built 2-D "
+                f"(pp, DP) mesh."
             )
         if pass_config.fsdp_enabled:
             raise ValueError(
-                "PP+FSDP hybrid requires a 2-D (pp, DP) mesh expressing both "
-                "dimensions: let GraphCompiler build it (fsdp_enabled=True + "
-                "pp_enabled=True, which registers the cross-stage 'pp' group "
-                "and passes pp_group_name to this pass). The 1-D fallback "
+                "PP+FSDP hybrid requires a cross-stage 'pp' group expressing "
+                "both dimensions: let GraphCompiler register it "
+                "(fsdp_enabled=True + pp_enabled=True, which passes "
+                "pp_group_name to this pass). The 1-D fallback "
                 "FSDP mesh spans the whole world and cannot host PP — FSDP "
                 "would shard parameters across stage boundaries. Run pure-PP "
                 "(fsdp_enabled=False, pp_degree == world_size) or the mesh "
@@ -710,14 +1091,23 @@ class PpPass(GraphPass):
         return pp_degree, group, stage_idx
 
     def _resolve_from_pp_group(
-        self, pass_config: PassConfig, group_name: str
+        self,
+        pass_config: PassConfig,
+        group_name: str,
+        *,
+        from_context: bool = False,
     ) -> Tuple[int, Any, int]:
         """Resolve stage/pp-degree from the registered ``"pp"`` group.
 
-        Validates the hybrid topology: the configured ``pp_degree`` (when
-        set) must match the group size, and with the DP axis enabled
-        ``pp_degree * dp_degree`` must tile the world. HSDP needs a 3-D mesh
-        and is rejected outright.
+        The configured ``pp_degree`` (when set) must always match the group
+        size. When the group came from an eager ``MeshContext`` (``from_context``
+        — its ``pp_mesh``), the DP/HSDP/TP/CP topology was already validated by
+        ``MeshContext.build_meshs``, so HSDP is allowed and the ``pp_degree *
+        dp_degree == world_size`` cross-check is skipped (it only holds for the
+        self-built 2-D fallback where the DP degree defines the world tiling).
+
+        Without a context (the isolated 2-D fallback), HSDP needs a 3-D mesh and
+        is rejected outright, and ``pp_degree * dp_degree`` must tile the world.
         """
         group = _resolve_process_group(group_name)
         pp_degree = dist.get_world_size(group)
@@ -730,13 +1120,13 @@ class PpPass(GraphPass):
                 f"registered pp group size ({pp_degree})"
             )
 
-        if pass_config.fsdp_enabled:
+        if pass_config.fsdp_enabled and not from_context:
             dp_mode = normalize_dp_mode(pass_config.dp_mode)
             if dp_mode == "hsdp":
                 raise ValueError(
                     "PP + HSDP requires a 3-D (pp, dp_replicate, fsdp_shard) "
-                    "mesh, which is not supported yet; run PP with "
-                    "dp_mode='fsdp' or 'ddp'"
+                    "mesh; supply an eager MeshContext (pp_mesh) or run PP "
+                    "with dp_mode='fsdp' or 'ddp'"
                 )
             dp_degree = (
                 pass_config.fsdp_degree
@@ -764,32 +1154,31 @@ class PpPass(GraphPass):
         )
         return pp_degree, group, stage_idx
 
-    def _resolve_stage_plan(self, model: nn.Module, num_stages: int) -> List[List[str]]:
-        """Resolve the per-virtual-stage module FQN lists (manual or auto)."""
-        manual = (
-            self._parallel_plan.pp_module_fqns_per_stage
-            if self._parallel_plan is not None
-            else None
-        )
-        if manual is not None:
-            if len(manual) != num_stages:
-                raise ValueError(
-                    f"Manual PP plan declares {len(manual)} stages but the "
-                    f"pipeline has {num_stages} virtual stages "
-                    f"(pp_degree * pp_chunks)"
-                )
-            seen: Set[str] = set()
-            for s, fqns in enumerate(manual):
-                for fqn in fqns:
-                    if fqn in seen:
-                        raise ValueError(
-                            f"Module '{fqn}' is assigned to multiple stages "
-                            f"(stage {s} repeats it)"
-                        )
-                    seen.add(fqn)
-            stage_plan = [list(fqns) for fqns in manual]
+    def _resolve_stage_plan(
+        self,
+        model: nn.Module,
+        num_stages: int,
+        split_points: Optional[List[int]] = None,
+    ) -> List[List[str]]:
+        """Resolve the per-virtual-stage module FQN lists.
+
+        Eager ``PipelineConfig.split_points`` (resolved against the model
+        adapter's ``layers_fqn``) takes precedence, then the auto split. The
+        auto split prefers the model adapter's decoder container (mirroring
+        eager ``partition_model``'s empty-``split_points`` behaviour) and only
+        falls back to the generic top-level scan when the model declares no
+        pipeline adapter.
+        """
+        _require_untied_pipeline_endpoints(model)
+        if split_points:
+            stage_plan = _container_stage_plan(
+                model,
+                resolve_pipeline_layers_fqn(model),
+                num_stages,
+                split_points,
+            )
         else:
-            stage_plan = _auto_stage_split(model, num_stages)
+            stage_plan = self._auto_stage_plan(model, num_stages)
 
         known = dict(model.named_modules())
         for s, fqns in enumerate(stage_plan):
@@ -798,6 +1187,24 @@ class PpPass(GraphPass):
                     raise ValueError(f"Stage {s} declares unknown module '{fqn}'")
         self._warn_unassigned_modules(model, stage_plan)
         return stage_plan
+
+    @staticmethod
+    def _auto_stage_plan(model: nn.Module, num_stages: int) -> List[List[str]]:
+        """Even-split the adapter container, else the generic top-level scan.
+
+        Eager ``partition_model`` splits the model adapter's ``layers_fqn``
+        evenly when no cut points are given. The generic ``_auto_stage_split``
+        only scans top-level children, so on a nested HF layout (e.g. root
+        ``model`` + ``lm_head``) it would cut on the wrong boundary. Prefer
+        the adapter container and fall back to the generic scan only when the
+        model declares no pipeline adapter (``resolve_pipeline_layers_fqn``
+        raises for models that are not pipeline-partitionable).
+        """
+        try:
+            container_fqn = resolve_pipeline_layers_fqn(model)
+        except (AttributeError, TypeError, ValueError):
+            return _auto_stage_split(model, num_stages)
+        return _container_stage_plan(model, container_fqn, num_stages)
 
     @staticmethod
     def _warn_unassigned_modules(model: nn.Module, stage_plan: List[List[str]]) -> None:
@@ -830,7 +1237,7 @@ class PpPass(GraphPass):
         _LOG.warning(
             "No PP stage declares modules %s — their nodes ride with the "
             "dataflow attribution (consumer stage, then last stage). "
-            "Declare them via GraphParallelPlan.pp_stage() if that is not intended.",
+            "Declare them via pp_split_points if that is not intended.",
             shown,
         )
 
@@ -904,7 +1311,7 @@ class PpPass(GraphPass):
             graph, state_ph_set, stage_of_fqn, num_stages, node_stage, node_phase
         )
         self._classify_backward_nodes(
-            graph, state_ph_set, num_stages, node_stage, node_phase
+            graph, state_ph_set, num_stages, node_stage, node_phase, stage_of_fqn
         )
         user_input_stages, user_input_stage_sets = self._route_user_inputs(
             user_input_phs, node_stage, num_stages
@@ -1047,8 +1454,8 @@ class PpPass(GraphPass):
         """Assign stages to forward nodes in topological order.
 
         Anchors: module stack, then state-ph args, then max-args over
-        TENSOR args (data flows forward; shape-metadata scalars carry no
-        data dependency). Leftover root-level glue rides with its
+        tensor inputs, falling back to resolved scalar inputs when no
+        tensor stage is known. Leftover root-level glue rides with its
         consumers (reverse topo), else the last stage.
         """
         floating: List[fx.Node] = []
@@ -1071,9 +1478,7 @@ class PpPass(GraphPass):
                 else:
                     node_stage[node] = stage
 
-        self._assign_floating_fwd_nodes(
-            graph, floating, num_stages, node_stage, node_phase
-        )
+        self._assign_floating_nodes(floating, num_stages, node_stage)
 
     def _resolve_fwd_stage(
         self,
@@ -1085,31 +1490,27 @@ class PpPass(GraphPass):
         """Resolve a forward node's stage anchor.
 
         Priority: module stack, then state-ph args, then max-args over
-        TENSOR args (data flows forward; shape-metadata scalars carry no
-        data dependency). ``None`` means root-level glue to be resolved
-        from its consumers (see ``_assign_floating_fwd_nodes``).
+        tensor inputs, falling back to resolved scalar inputs when no
+        tensor stage is known. ``None`` means root-level glue to be resolved
+        from its consumers (see ``_assign_floating_nodes``).
         """
         stage = self._stage_from_stack(node, stage_of_fqn)
         if stage is None:
             stage = self._stage_from_state_arg(node, node_stage, state_ph_set)
         if stage is None:
-            arg_stages = _tensor_arg_stages(node, node_stage)
+            arg_stages = _preferred_arg_stages(node, node_stage)
             if arg_stages:
                 stage = max(arg_stages)
         return stage
 
     @staticmethod
-    def _assign_floating_fwd_nodes(
-        graph: fx.Graph,
+    def _assign_floating_nodes(
         floating: List[fx.Node],
         num_stages: int,
         node_stage: Dict[fx.Node, int],
-        node_phase: Dict[fx.Node, str],
     ) -> None:
-        """Leftover fwd glue: consumers first (reverse topo), else last."""
-        for node in reversed(list(graph.nodes)):
-            if node not in floating or node_phase[node] != _FWD:
-                continue
+        """Resolve unanchored nodes in reverse topological order once their users have stages."""
+        for node in reversed(floating):
             consumer_stages = {
                 node_stage[u]
                 for u in node.users
@@ -1126,34 +1527,44 @@ class PpPass(GraphPass):
         num_stages: int,
         node_stage: Dict[fx.Node, int],
         node_phase: Dict[fx.Node, str],
+        stage_of_fqn: Dict[str, int],
     ) -> None:
         """Assign stages to backward nodes in topological order.
 
-        A bwd node runs where its earliest TENSOR input lives: gradients
+        Recomputed nodes follow their original forward stage so that ragged
+        routing stays local. Other nodes follow the earliest tensor input, falling back
+        to scalar inputs for shape arithmetic. Gradients
         born downstream are shipped down during the backward sweep, and
         upstream activations arrive as replayed forward outputs. Weight-
         gradient nodes that consume early activations are corrected by
         the positional anchor (the param's stage owns its grad).
         """
+        floating: List[fx.Node] = []
+        forward_stages = {
+            node.name: stage for node, stage in node_stage.items() if node_phase.get(node) == _FWD
+        }
         for node in graph.nodes:
             if node.op in ("placeholder", "output"):
                 continue
             if node_phase[node] != _BWD:
                 continue
-            stage = self._stage_from_state_arg(node, node_stage, state_ph_set)
+            original = node.meta.get("ac_recomputed_from")
+            if original is not None:
+                stage = forward_stages.get(original)
+                if stage is None:
+                    # Checkpointing can erase the original after redirecting its last user.
+                    stage = self._resolve_fwd_stage(node, node_stage, state_ph_set, stage_of_fqn)
+            else:
+                stage = self._stage_from_state_arg(node, node_stage, state_ph_set)
+                if stage is None:
+                    stage = min(_preferred_arg_stages(node, node_stage), default=None)
             if stage is None:
-                arg_stages = _tensor_arg_stages(node, node_stage)
-                if arg_stages:
-                    stage = min(arg_stages)
-            if stage is None:
-                # Dead-end bwd glue: ride with consumers if any, else last.
-                consumer_stages = {
-                    node_stage[u]
-                    for u in node.users
-                    if u.op != "output" and node_stage.get(u) is not None
-                }
-                stage = min(consumer_stages) if consumer_stages else num_stages - 1
-            node_stage[node] = stage
+                # Input-free factories such as topk backward's zeros need the scatter's stage.
+                floating.append(node)
+            else:
+                node_stage[node] = stage
+
+        self._assign_floating_nodes(floating, num_stages, node_stage)
 
     def _assign_deferred_state(
         self,
@@ -1251,19 +1662,98 @@ class PpPass(GraphPass):
         own args. The previous iterate-to-fixpoint loop was quadratic in
         the worst case on large joint graphs.
         """
+        # Validate the proposed moves before committing any of them. A
+        # downstream backward cannot wait for an upstream stage to re-gather
+        # its parameters, and moving the gather would orphan its local shard.
+        moves: Dict[fx.Node, int] = {}
         for node in reversed(list(graph_module.graph.nodes)):
             if node.op in ("placeholder", "output"):
                 continue
             if node_phase.get(node) != _BWD:
                 continue
-            stage = node_stage.get(node)
+            stage = moves.get(node, node_stage.get(node))
             if stage is None:
                 continue
             for arg in _iter_node_args(node):
                 if node_phase.get(arg) != _BWD or node_stage.get(arg) is None:
                     continue
-                if node_stage[arg] < stage:
-                    node_stage[arg] = stage
+                if moves.get(arg, node_stage[arg]) >= stage:
+                    continue
+                if arg.meta.get("comm_type") == "fsdp_all_gather_backward" or _is_fsdp_grad_machinery(arg):
+                    raise ValueError(
+                        f"Backward node '{node.name}' on stage {stage} requires "
+                        f"stage-local FSDP node '{arg.name}' for parameter "
+                        f"'{arg.meta.get('param_name')}' on stage {node_stage[arg]}. "
+                        "Backward values cannot flow to a later pipeline stage."
+                    )
+                moves[arg] = stage
+        node_stage.update(moves)
+        PpPass._localize_boundary_projections(graph_module.graph, node_stage, node_phase)
+
+    @staticmethod
+    def _localize_boundary_projections(
+        graph: fx.Graph, node_stage: Dict[fx.Node, int], node_phase: Dict[fx.Node, str]
+    ) -> None:
+        """Project on the sender unless the same receiver needs the whole sequence."""
+        for source in graph.nodes:
+            if source.op in ("placeholder", "output") or not isinstance(source.meta.get("val"), (tuple, list)):
+                continue
+            owner = node_stage[source]
+            remote: Dict[int, List[fx.Node]] = {}
+            for user in source.users:
+                if user.op != "output" and node_stage[user] != owner:
+                    remote.setdefault(node_stage[user], []).append(user)
+            for receiver, users in remote.items():
+                if all(user.target is operator.getitem and isinstance(user.args[1], int) for user in users):
+                    PpPass._move_projections(graph, source, users, node_stage, node_phase)
+                else:
+                    PpPass._reuse_received_sequence(graph, source, receiver, node_stage, node_phase)
+
+    @staticmethod
+    def _reuse_received_sequence(
+        graph: fx.Graph, source: fx.Node, receiver: int,
+        node_stage: Dict[fx.Node, int], node_phase: Dict[fx.Node, str],
+    ) -> None:
+        """Read already-projected items from a sequence the receiver gets anyway."""
+        for item in list(source.users):
+            if item.target is not operator.getitem or node_stage.get(item) != node_stage[source]:
+                continue
+            if not isinstance(item.args[1], int):
+                continue
+            for user in list(item.users):
+                if user.op == "output" or node_stage[user] != receiver:
+                    continue
+                with graph.inserting_before(user):
+                    local = graph.call_function(operator.getitem, item.args)
+                local.meta = item.meta.copy()
+                node_stage[local] = receiver
+                node_phase[local] = node_phase[user]
+                user.replace_input_with(item, local)
+
+    @staticmethod
+    def _move_projections(
+        graph: fx.Graph, source: fx.Node, users: List[fx.Node],
+        node_stage: Dict[fx.Node, int], node_phase: Dict[fx.Node, str],
+    ) -> None:
+        """Keep direct gradient outputs anchored to their parameter stage."""
+        owner = node_stage[source]
+        for node in users:
+            index = node.args[1]
+            if any(user.op == "output" for user in node.users):
+                with graph.inserting_before(node):
+                    projection = graph.call_function(operator.getitem, (source, index))
+                projection.meta = node.meta.copy()
+                node_phase[projection] = node_phase[source]
+                node_stage[projection] = owner
+                if isinstance(node.meta.get("val"), torch.Tensor):
+                    node.target = torch.ops.aten.alias.default
+                    node.args = (projection,)
+                else:
+                    # Preserve the output node for non-tensor projections too.
+                    node.args = ((projection,), 0)
+            else:
+                node_stage[node] = owner
+                node_phase[node] = node_phase[source]
 
     # ------------------------------------------------------------------
     # Boundary detection
@@ -1273,44 +1763,81 @@ class PpPass(GraphPass):
     def _validate_adjacent_dataflow(
         graph_module: fx.GraphModule,
         node_stage: Dict[fx.Node, int],
+        node_phase: Dict[fx.Node, str],
+        user_input_phs: Optional[Set[fx.Node]] = None,
     ) -> None:
-        """Reject skip-stage dataflow before it reaches the slice copy.
+        """Reject dataflow v1 cannot ship before it reaches the slice copy.
 
-        v1 ships boundary values between NEIGHBOURING stages only: a value
-        produced on stage ``j`` and consumed on stage ``k`` with
-        ``abs(j - k) > 1`` has no route (it would have to transit
-        intermediate stages untouched). Without this check such graphs die
-        later inside ``_copy_node`` / the fwd-output assembly with a
-        generic "outside this stage's slice" error that hides the root
-        cause.
+        v1 ships forward activations toward HIGHER stages and backward
+        gradients toward LOWER stages, between NEIGHBOURING stages only. Two
+        shapes have no route and must fail up front instead of dying later
+        inside ``_copy_node`` / the fwd-output assembly with a generic
+        "outside this stage's slice" error:
+
+        * ``abs(producer - consumer) > 1`` — the value would have to transit
+          intermediate stages untouched (e.g. a dense skip across 2+ cuts).
+        * a forward-phase value produced on stage ``j`` and consumed on stage
+          ``k < j`` — the forward pass never moves activations backwards. This
+          is exactly the shape produced when a decoder-loop-shared module (a
+          RoPE/position-embedding sibling consumed by every layer) is pinned to
+          a single later stage by the stage plan; such a module has to be
+          recomputed on every stage or kept out of the pipeline split.
+
+        Backward-phase edges are exempt from the direction check: gradients
+        legitimately flow from a later stage's producer to an earlier stage's
+        consumer, and the ``abs`` rule already bounds the distance.
+
+        User-input placeholders are exempt from both checks: every rank
+        receives the full flattened input list, so ``_route_user_inputs``
+        intentionally replicates an input consumed by several (possibly
+        non-adjacent) stages instead of shipping it over P2P. State
+        placeholders are still checked (a parameter must stay on the stage the
+        plan assigned it to).
 
         Raises:
-            ValueError: When any producer-consumer pair spans more than
-                one stage cut (e.g. a dense skip connection across two
-                stages, or a stage plan that leaves a module's nodes to
-                the dataflow fallbacks).
+            ValueError: When any producer-consumer pair spans more than one
+                stage cut, or when a forward value crosses a cut backwards.
         """
+        user_input_phs = user_input_phs or set()
         for node in graph_module.graph.nodes:
             if node.op == "output":
                 continue
             producer = node_stage.get(node)
             if producer is None:
                 continue
+            replicated = node in user_input_phs
             for user in node.users:
                 if user.op == "output":
                     continue
                 consumer = node_stage.get(user)
-                if consumer is None or abs(consumer - producer) <= 1:
+                if consumer is None:
                     continue
-                raise ValueError(
-                    f"Value '{node.name}' is produced on stage {producer} "
-                    f"but consumed on stage {consumer}: v1 ships boundary "
-                    f"values between neighbouring stages only. A skip "
-                    f"connection spanning 2+ stages or a stage plan that "
-                    f"leaves modules unattributed produces this — adjust "
-                    f"GraphParallelPlan.pp_stage() so the dataflow crosses one cut "
-                    f"at a time."
-                )
+                if not replicated and abs(consumer - producer) > 1:
+                    raise ValueError(
+                        f"Value '{node.name}' is produced on stage {producer} "
+                        f"but consumed on stage {consumer}: v1 ships boundary "
+                        f"values between neighbouring stages only. A skip "
+                        f"connection spanning 2+ stages or a stage plan that "
+                        f"leaves modules unattributed produces this — adjust "
+                        f"pipeline.split_points so the dataflow crosses one cut "
+                        f"at a time."
+                    )
+                if (
+                    not replicated
+                    and node_phase.get(node) == _FWD
+                    and node_phase.get(user) == _FWD
+                    and consumer < producer
+                ):
+                    raise ValueError(
+                        f"Forward value '{node.name}' is produced on stage "
+                        f"{producer} but consumed on the earlier stage "
+                        f"{consumer}: the forward pass only ships activations "
+                        f"toward higher stages. A module shared across the "
+                        f"decoder loop (e.g. a rotary/position-embedding "
+                        f"sibling of the layer container) is assigned to a "
+                        f"single later stage by the stage plan; recompute it "
+                        f"on every stage or keep it out of the pipeline split."
+                    )
 
     def _anchor_grad_outputs(
         self,
@@ -1344,6 +1871,80 @@ class PpPass(GraphPass):
             pstage = self._state_stage(state_fqns[trainable[i]], stage_of_fqn)
             if pstage is not None:
                 node_stage[grad_node] = pstage
+                self._pin_grad_reduction_chain(grad_node, pstage, node_stage)
+
+    @staticmethod
+    def _pin_grad_reduction_chain(
+        grad_node: fx.Node, stage: int, node_stage: Dict[fx.Node, int]
+    ) -> None:
+        """Pin an FSDP gradient-reduction chain to its parameter's stage.
+
+        ``FSDPPass._build_grad_reduction_nodes`` emits ``mul``/pad ->
+        ``reduce_scatter`` (or replicated ``all_reduce``) -> ``wait`` after the
+        autograd gradient and tags each node with ``comm_type`` /
+        ``fsdp_reduce_scatter_prepare`` / ``fsdp_grad_reduction_prepare`` /
+        ``wait_for``. The autograd node's ``nn_module_stack`` reflects the
+        forward op that produced the *output* gradient, so at a stage cut the
+        whole reduction chain can be classified onto the downstream stage while
+        the parameter it shards lives upstream. Pinning every tagged node in the
+        chain to the parameter's stage keeps the collective on the correct
+        (per-stage) DP group; the untagged autograd values feeding the chain
+        stay where they are and cross as ordinary boundary gradients.
+
+        Args:
+            grad_node: The gradient-output node (after FSDP reduction).
+            stage: The stage owning the parameter this gradient belongs to.
+            node_stage: Per-node stage map updated in place.
+        """
+        stack = [grad_node]
+        while stack:
+            node = stack.pop()
+            if not _is_fsdp_grad_machinery(node):
+                continue
+            if node_stage.get(node) != stage:
+                node_stage[node] = stage
+            for arg in node.args:
+                if isinstance(arg, fx.Node):
+                    stack.append(arg)
+
+    @staticmethod
+    def _crossing_values(
+        nodes: List[fx.Node],
+        node_stage: Dict[fx.Node, int],
+        node_phase: Dict[fx.Node, str],
+        producer: int,
+        consumer: int,
+        phase: Optional[str],
+    ) -> List[fx.Node]:
+        """Values produced by ``producer`` and consumed by ``consumer``.
+
+        FSDP/EDP gradient-reduction machinery is skipped: it is stage-local and
+        must never be shipped as an inter-stage boundary value.
+
+        Args:
+            nodes: Candidate graph nodes (placeholders/outputs excluded).
+            node_stage: Per-node stage map.
+            node_phase: Per-node ``fwd``/``bwd`` phase map.
+            producer: Stage that produces the value.
+            consumer: Stage that consumes it.
+            phase: ``"fwd"``/``"bwd"`` filter, or ``None`` to match either
+                (backward crossings may carry gradients as well as
+                functionalized forward views).
+
+        Returns:
+            Crossing nodes in graph topological order.
+        """
+        found: List[fx.Node] = []
+        for node in nodes:
+            if node_stage.get(node) != producer:
+                continue
+            if _is_fsdp_grad_machinery(node):
+                continue
+            if phase is not None and node_phase.get(node) != phase:
+                continue
+            if any(node_stage.get(user) == consumer for user in node.users):
+                found.append(node)
+        return found
 
     def _find_boundaries(  # pylint: disable=too-many-locals
         self,
@@ -1373,18 +1974,14 @@ class PpPass(GraphPass):
         ) -> List[fx.Node]:
             """Values produced by one stage and consumed by another.
 
-            ``phase=None`` matches any phase (backward crossings may carry
-            gradients as well as functionalized fwd views).
+            Args:
+                producer: Stage that produces the value.
+                consumer: Stage that consumes it.
+                phase: Optional phase filter (``"fwd"``/``"bwd"``).
             """
-            found = []
-            for v in nodes:
-                if node_stage[v] != producer:
-                    continue
-                if phase is not None and node_phase[v] != phase:
-                    continue
-                if any(node_stage.get(u) == consumer for u in v.users):
-                    found.append(v)
-            return found
+            return self._crossing_values(
+                nodes, node_stage, node_phase, producer, consumer, phase
+            )
 
         # FWD-phase only: values born in this stage's forward sweep and
         # consumed downstream. Bwd-phase values cannot ship forward (they
@@ -1463,7 +2060,11 @@ class PpPass(GraphPass):
                 # inputs (e.g. gradient-shape sym_size scalars).
                 if node_phase.get(arg) != _FWD and arg not in act_in_set:
                     continue
-                if arg.op == "placeholder" and arg not in stage_owned_phs:
+                if arg.op == "placeholder":
+                    if arg not in stage_owned_phs:
+                        continue
+                elif node_stage[arg] > stage_idx:
+                    # Downstream forward values arrive via grad_in during backward.
                     continue
                 seen.add(arg)
                 saved.append(arg)
@@ -1509,17 +2110,7 @@ class PpPass(GraphPass):
 
         def map_fn(a: Any) -> Any:
             """Remap a single arg: env first, then foreign placeholders."""
-            if isinstance(a, fx.Node):
-                if a in builder.env:
-                    return builder.env[a]
-                if a in builder.foreign:
-                    return builder.foreign[a]
-                raise ValueError(
-                    f"Node '{node.name}' references '{a.name}' which lies "
-                    f"outside this stage's slice — boundary detection or "
-                    f"the stage plan is inconsistent"
-                )
-            return a
+            return builder.resolve(a, node.name) if isinstance(a, fx.Node) else a
 
         new_args = fx.map_arg(node.args, map_fn)
         new_kwargs = fx.map_arg(node.kwargs, map_fn)
@@ -1536,11 +2127,12 @@ class PpPass(GraphPass):
         num_stages: int,
         state_indices: Sequence[int],
         state_fqns: Sequence[str],
+        metric_nodes: Sequence[fx.Node] = (),
     ) -> Tuple[fx.GraphModule, List[fx.Node]]:
         """Build one virtual stage's forward subgraph.
 
         Outputs: ``(*act_out, *saved)`` for non-last stages, ``(loss,
-        *saved)`` for the last stage — where ``saved`` contains every
+        *saved, *metrics)`` for the last one — where ``saved`` contains every
         forward-phase value the backward references that is not already
         crossing. The schedule ships the crossing prefix and replays the
         full output tuple into the backward subgraph.
@@ -1566,7 +2158,11 @@ class PpPass(GraphPass):
 
         loss_node = self._loss_node(graph_module)
         out_orig = self._resolve_fwd_outputs(
-            boundaries.act_out, boundaries.saved, loss_node, is_last
+            boundaries.act_out,
+            boundaries.saved,
+            loss_node,
+            is_last,
+            metric_nodes if is_last else (),
         )
         out_nodes = [
             builder.env[n] if n in builder.env else builder.foreign[n] for n in out_orig
@@ -1617,8 +2213,14 @@ class PpPass(GraphPass):
         saved: List[fx.Node],
         loss_node: Optional[fx.Node],
         is_last: bool,
+        metric_nodes: Sequence[fx.Node] = (),
     ) -> List[fx.Node]:
-        """Order the fwd subgraph's outputs: boundary values first, then saved."""
+        """Order the fwd subgraph's outputs: boundary values first, then saved.
+
+        The last stage additionally exports the traced ``loss_dict`` metrics
+        at the very tail, so the schedule can reduce and publish them next to
+        the loss.
+        """
         if is_last:
             if loss_node is None:
                 raise ValueError("Last PP stage requires a loss node in the output")
@@ -1636,6 +2238,11 @@ class PpPass(GraphPass):
             if id(node) in crossing_ids or (is_last and node is loss_node):
                 continue
             out_orig.append(node)
+        if is_last:
+            # Append every metric at the very tail (even one that repeats an
+            # earlier output) so the schedule's trailing ``num_metric_outputs``
+            # slice always lines up with the traced ``loss_dict_keys`` order.
+            out_orig.extend(metric_nodes)
         return out_orig
 
     def _build_bwd_graph(
@@ -1692,7 +2299,8 @@ class PpPass(GraphPass):
             self._copy_node(builder, node)
 
         out_nodes = [builder.env[gn] for gn in stage_grad_nodes]
-        out_nodes.extend(builder.env[gn] for gn in boundaries.grad_out)
+        # Forward values sent upstream are replayed through saved placeholders.
+        out_nodes.extend(builder.resolve(gn, f"stage {stage_idx} grad_out") for gn in boundaries.grad_out)
         builder.g.output(tuple(out_nodes))
         return fx.GraphModule(nn.Module(), builder.g)
 
@@ -1890,28 +2498,43 @@ class PpPass(GraphPass):
         and are shipped as 0-d int64 tensors, unwrapped via ``item()``.
         Scalars carry no device of their own — the schedule anchors them to
         the first tensor entry's device, so a non-empty list must contain
-        at least one tensor.
+        at least one tensor. Whole sequences retain their pytree structure
+        in the descriptor so only their non-None leaves need communication.
         """
-        spec: List[Tuple[Any, ...]] = []
-        for v in nodes:
-            val = v.meta.get("val")
-            if isinstance(val, torch.Tensor):
-                # int(s): trace-time dims are SymInts (symbolic over the
-                # sample input); the schedule allocates real buffers from
-                # this spec, and ATen rejects symbolic sizes at runtime.
-                # Training uses static shapes per compile, so the hinted
-                # concrete values are stable.
-                shape = tuple(int(s) for s in val.shape)
-                spec.append(("tensor", shape, val.dtype, val.device))
-            elif val is None:
+
+        def describe(value: Any, name: str) -> Tuple[Any, ...]:
+            """Describe a single wire value, keeping optional slots local."""
+            if isinstance(value, torch.Tensor):
+                return ("tensor", tuple(int(dim) for dim in value.shape), value.dtype, value.device)
+            if value is None:
+                return ("none",)
+            try:
+                operator.index(value)
+            except TypeError as exc:
                 raise ValueError(
-                    f"Boundary {kind} value '{v.name}' on stage {stage_idx} "
-                    f"has no 'val' meta (traced without FakeTensor "
-                    f"metadata) — cannot size the P2P receive buffer"
+                    f"Boundary {kind} value '{name}' on stage {stage_idx} "
+                    f"is a non-integer scalar ({type(value).__name__})"
+                ) from exc
+            return ("scalar",)
+
+        spec = []
+        has_tensor = False
+        for node in nodes:
+            value = node.meta.get("val")
+            if value is None:
+                raise ValueError(
+                    f"Boundary {kind} value '{node.name}' on stage {stage_idx} "
+                    "has no 'val' meta (traced without FakeTensor metadata) — cannot size the P2P receive buffer"
                 )
+            if isinstance(value, (tuple, list)):
+                leaves, structure = tree_flatten(value)
+                entries = [describe(leaf, node.name) for leaf in leaves]
+                spec.append(("tree", structure, entries))
+                has_tensor |= any(entry[0] == "tensor" for entry in entries)
             else:
-                spec.append(("scalar",))
-        if nodes and not any(entry[0] == "tensor" for entry in spec):
+                spec.append(describe(value, node.name))
+                has_tensor |= isinstance(value, torch.Tensor)
+        if nodes and not has_tensor:
             raise ValueError(
                 f"Boundary {kind} list on stage {stage_idx} carries only "
                 f"scalar values — no tensor entry to anchor the P2P "
@@ -1927,13 +2550,18 @@ class PpPass(GraphPass):
         split: _StageSplit,
         trainable_indices: Sequence[int],
         state_positions: Dict[int, int],
+        grad_reduction: str = "mean",
+        num_metric_outputs: int = 0,
+        user_input_ndims: Optional[Sequence[Optional[int]]] = None,
+        num_microbatches: Optional[int] = None,
     ) -> PipelineScheduleBase:
         """Assemble this rank's pipeline schedule (``pass_config.pp_schedule``).
 
         Receive descriptors come from the boundary values' fake-tensor
         ``val`` metas; the send side packs by value type at runtime. The
         single-stage schedules take one graph pair; the interleaved schedule
-        takes every virtual stage this rank owns.
+        takes every virtual stage this rank owns. ``num_microbatches`` selects
+        the micro-list input contract (see ``PipelineScheduleBase``).
         """
         schedule_cls = get_schedule_class(pass_config.pp_schedule)
         if issubclass(schedule_cls, ScheduleInterleaved1F1B):
@@ -1945,6 +2573,10 @@ class PpPass(GraphPass):
                 split,
                 trainable_indices,
                 state_positions,
+                grad_reduction,
+                num_metric_outputs,
+                user_input_ndims,
+                num_microbatches=num_microbatches,
             )
         if run_ctx.chunks != 1:
             raise ValueError(
@@ -1957,6 +2589,10 @@ class PpPass(GraphPass):
             pass_config,
             run_ctx,
             split,
+            grad_reduction,
+            num_metric_outputs,
+            user_input_ndims,
+            num_microbatches=num_microbatches,
         )
 
     def _build_single_stage_schedule(
@@ -1966,6 +2602,10 @@ class PpPass(GraphPass):
         pass_config: PassConfig,
         run_ctx: _RunContext,
         split: _StageSplit,
+        grad_reduction: str = "mean",
+        num_metric_outputs: int = 0,
+        user_input_ndims: Optional[Sequence[Optional[int]]] = None,
+        num_microbatches: Optional[int] = None,
     ) -> PipelineScheduleBase:
         """Build one of the single-virtual-stage schedules (GPipe / 1F1B)."""
         boundaries = stage.boundaries
@@ -1986,7 +2626,7 @@ class PpPass(GraphPass):
             stage_idx=stage_idx,
             pp_degree=run_ctx.num_stages,
             num_state=len(split.stage_state_fqns),
-            num_trainable=stage.num_trainable,
+            num_trainable=len(stage.trainable_indices),
             num_send=len(boundaries.act_out),
             grad_send_count=len(boundaries.grad_out),
             microbatch_size=pass_config.pp_microbatch_size,
@@ -1995,6 +2635,10 @@ class PpPass(GraphPass):
             grad_recv_spec=grad_recv_spec,
             user_input_stages=split.user_input_stages,
             user_input_stage_sets=split.user_input_stage_sets,
+            grad_reduction=grad_reduction,
+            num_metric_outputs=num_metric_outputs,
+            user_input_ndims=user_input_ndims,
+            num_microbatches=num_microbatches,
         )
 
     def _build_interleaved_schedule(  # pylint: disable=too-many-locals
@@ -2006,6 +2650,10 @@ class PpPass(GraphPass):
         split: _StageSplit,
         trainable_indices: Sequence[int],
         state_positions: Dict[int, int],
+        grad_reduction: str = "mean",
+        num_metric_outputs: int = 0,
+        user_input_ndims: Optional[Sequence[Optional[int]]] = None,
+        num_microbatches: Optional[int] = None,
     ) -> PipelineScheduleBase:
         """Build the VPP schedule from this rank's virtual-stage graph list."""
         owned_pos = {v: i for i, v in enumerate(run_ctx.stage_indices)}
@@ -2033,7 +2681,7 @@ class PpPass(GraphPass):
             pp_degree=run_ctx.pp_degree,
             state_positions=state_positions_per_stage,
             num_states=[len(stage.state_indices) for stage in stage_graphs],
-            num_trainables=[stage.num_trainable for stage in stage_graphs],
+            num_trainables=[len(stage.trainable_indices) for stage in stage_graphs],
             num_sends=[len(stage.boundaries.act_out) for stage in stage_graphs],
             grad_send_counts=[len(stage.boundaries.grad_out) for stage in stage_graphs],
             microbatch_size=pass_config.pp_microbatch_size,
@@ -2043,6 +2691,10 @@ class PpPass(GraphPass):
             user_input_stages=split.user_input_stages,
             user_input_stage_sets=split.user_input_stage_sets,
             grad_owner=grad_owner,
+            grad_reduction=grad_reduction,
+            num_metric_outputs=num_metric_outputs,
+            user_input_ndims=user_input_ndims,
+            num_microbatches=num_microbatches,
         )
 
     def _recv_spec_for(
@@ -2070,6 +2722,8 @@ class PpPass(GraphPass):
         state_is_param: Sequence[bool],
         stage_state_indices: List[int],
         num_user_inputs: int,
+        exported_metrics: int = 0,
+        micro_list: bool = False,
     ) -> None:
         """Rewrite the graph module into a schedule-dispatching stub.
 
@@ -2081,6 +2735,12 @@ class PpPass(GraphPass):
         the inputs routed to this stage. ``state_fqns`` /
         ``state_is_param`` are updated IN PLACE (the JointGraph shares the
         list objects).
+
+        ``loss_dict_keys`` stays attached when the last stage exports the
+        traced metrics (the schedule returns them after the gradients, which
+        is exactly what ``run_traced_graph`` slices). ``_exportable_metric_nodes``
+        keeps it aligned with the exported subset before this point; the check
+        below only guards an unexpected mismatch.
         """
         g = fx.Graph()
         used: Set[str] = set()
@@ -2103,4 +2763,19 @@ class PpPass(GraphPass):
             state_is_param[i] for i in stage_state_indices
         ]
         graph_module.num_state_inputs = len(stage_state_fqns)
+        if micro_list:
+            # Runtime inputs replace every single-microbatch leaf with a list
+            # over microbatches, so the traced pytree spec no longer matches.
+            # ``PipelineScheduleBase._split_inputs`` validates the arity.
+            graph_module.user_inputs_spec = None
+        loss_dict_keys = list(getattr(graph_module, "loss_dict_keys", None) or ())
+        if len(loss_dict_keys) != exported_metrics:
+            _LOG.warning(
+                "PP graph schedule exports %d loss_dict output(s) but %d key(s) "
+                "remain (%s); truncating the keys to the exported tail",
+                exported_metrics,
+                len(loss_dict_keys),
+                ", ".join(loss_dict_keys),
+            )
+            graph_module.loss_dict_keys = loss_dict_keys[:exported_metrics]
         graph_module.recompile()

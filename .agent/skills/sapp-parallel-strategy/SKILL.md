@@ -152,7 +152,8 @@ an answer trustworthy where ND's order was never checked against timed runs.
 7. **Which layers can skip recompute**, for a layout already chosen: `python <this skill's folder>/scripts/plan.py`
    with the same run flags plus `--layout "EP=2,OP=32"` (TP, CP and PP are 1 unless given). It states the
    budget from the cluster's measured reserve, since ND prices allocated memory and a run dies on reserved,
-   lets ND choose each layer's mode, and writes the plan into `launch.yaml` (`activation_checkpoint.layers`).
+   lets ND choose each layer's mode, and writes the plan into `launch.yaml`
+   (`activation_checkpoint.full.recompute_layer`).
    Give the plan, the budget and how it was derived, and the allocator note it prints; never the gain.
 8. **Time the layouts worth timing**, when the asker wants the fastest layout and the status line says ND's order
    was not checked, or a near tie needs a round: `python <this skill's folder>/scripts/launch.py <run folder>`,

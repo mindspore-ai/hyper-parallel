@@ -62,6 +62,7 @@ from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegr
 from hyper_parallel.core.distributed_checkpoint import (
     save as dcp_save,
 )
+from tests.common.mark_utils import arg_mark
 
 
 def tearDownModule() -> None:  # pylint: disable=invalid-name
@@ -505,6 +506,7 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         self.assertIs(optimizer.param_groups[0]["params"][0], main_param)
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_adamw_step_preserves_dtensor_grad_and_state(
             self,
             mock_get_rank: Any,
@@ -557,6 +559,7 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         )
         trainer = SimpleNamespace(
             optimizer=optimizer,
+            model=model,
             lr_scheduler=None,
             model_integration=DisabledModelIntegrationSession(),
         )
@@ -719,6 +722,24 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         self.assertIsNone(model.fp32.grad)
         self.assertIsNone(model.fp32.main_grad)
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_extension_receives_writeback_without_rebuilding_main_weights(self) -> None:
+        """Feature: Extension writeback with an independent main parameter.
+
+        Description: Mark a model tensor as an extension and update its main weight.
+        Expectation: Writeback runs, while reload never reconstructs the FP32 main weight.
+        """
+        model, optimizer = _build_optimizer()
+        model.low._hp_fsdp_extension = True
+        before = model.low.main_param.detach().clone()
+        model.low.main_grad = torch.ones(2, dtype=torch.float32)
+        optimizer.step()
+        updated = model.low.main_param.detach().clone()
+        self.assertFalse(torch.equal(updated, before))
+        optimizer.reload_model_params()
+        torch.testing.assert_close(model.low.main_param, updated)
+        torch.testing.assert_close(model.low, updated.to(torch.bfloat16))
+
     def test_reload_model_params_uses_current_model_value(self):
         """Reload main parameters from model storage.
 
@@ -818,25 +839,26 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         "hyper_parallel.core.distributed_checkpoint.api.dist.get_rank",
         return_value=0,
     )
-    def test_dcp_ordinary_optimizer_state_reloads_main_params(
+    def test_dcp_ordinary_optimizer_state_requires_main_params(
             self,
             mock_get_rank,
             mock_get_world_size,
             mock_barrier,
     ):
-        """Load an ordinary optimizer checkpoint into the fp32 wrapper.
+        """Reject missing main weights when optimizer loading is strict.
 
-        Feature: Coexisting optimizer checkpoint formats.
-        Description: Restore a checkpoint without the mixed-precision subtree.
-        Expectation: Inner state loads and main params reload from model values.
+        Feature: Optimizer checkpoint completeness.
+        Description: Request main weights absent from an ordinary checkpoint.
+        Expectation: Planning fails before model or main weights are changed.
         """
         del mock_get_rank, mock_get_world_size, mock_barrier
         source_model = _MixedDtypeModel()
         with torch.no_grad():
             source_model.low.fill_(4.5)
+        optimizer_model = _MixedDtypeModel().float()
         source_optimizer = ChainedOptimizer(
-            source_model,
-            {"adamw": CoreAdamW(source_model.parameters(), lr=0.01)},
+            optimizer_model,
+            {"adamw": CoreAdamW(optimizer_model.parameters(), lr=0.01)},
         )
 
         with tempfile.TemporaryDirectory() as checkpoint_path:
@@ -853,19 +875,14 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
                 "model": restored_model.state_dict(),
                 "optimizer": restored_optimizer.state_dict(),
             }
-            DistributedCheckpointer().load(checkpoint_path, load_state)
+            expected_model = torch.clone(restored_model.low)
+            expected_main = torch.clone(restored_model.low.main_param)
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete.*_mixed_precision_optimizer"):
+                DistributedCheckpointer().load(checkpoint_path, load_state)
 
-        self.assertNotIn("_mixed_precision_optimizer", load_state["optimizer"])
-        restored_model.load_state_dict(load_state["model"])
-        with self.assertLogs(
-                "hyper_parallel.components.optim.mixed_precision_optimizer",
-                level="WARNING",
-        ):
-            restored_optimizer.load_state_dict(load_state["optimizer"])
-        torch.testing.assert_close(
-            restored_model.low.main_param,
-            restored_model.low.float(),
-        )
+        self.assertIn("_mixed_precision_optimizer", load_state["optimizer"])
+        torch.testing.assert_close(restored_model.low, expected_model, rtol=0, atol=0)
+        torch.testing.assert_close(restored_model.low.main_param, expected_main, rtol=0, atol=0)
 
     @patch("hyper_parallel.core.distributed_checkpoint.api.dist.barrier")
     @patch(
@@ -904,7 +921,7 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
             )
             restored_optimizer = _build_two_parameter_optimizer()
             load_state = {"optimizer": restored_optimizer.state_dict()}
-            with self.assertRaisesRegex(RuntimeError, "checkpoint is incomplete"):
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete"):
                 DistributedCheckpointer().load(checkpoint_path, load_state)
 
     def test_ordinary_optimizer_state_has_no_main_param_branch(self):

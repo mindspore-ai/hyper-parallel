@@ -25,8 +25,11 @@ without guessing which output of an operator is a weight gradient.
 __all__ = ["overlap_grad_comm"]
 
 import logging
+import operator
+from collections import Counter
 from dataclasses import dataclass
 
+import torch
 from torch import fx
 from torch.ops import _c10d_functional, aten
 
@@ -36,6 +39,11 @@ from .utils import bucket_preparation, is_barrier, is_collective, is_op, is_view
 _LOG = logging.getLogger(__name__)
 _PARAM_GATHERS = ("fsdp_all_gather", "fsdp_all_gather_backward")
 _STORAGE_RELEASES = ("fsdp_reshard_free", "fsdp_reshard_free_backward")
+_FSDP_PREPARATION_OPS = (torch.mul, torch.constant_pad_nd, aten.mul.Tensor, aten.constant_pad_nd.default)
+_SYMBOLIC_OPS = (torch.sym_sum, torch.sym_ite, operator.eq, operator.ge, operator.le)
+_SHAPE_SCALARS = (int, bool, torch.SymInt, torch.SymBool)
+_RUNTIME_GUARDS = {"aten::_assert_async", "aten::_assert_scalar", "aten::sym_constrain_range",
+                   "aten::sym_constrain_range_for_size"}
 
 
 @dataclass
@@ -73,6 +81,40 @@ def _is_input_release(node: fx.Node, match: _Reduction) -> bool:
     )
 
 
+def _reduction_preparation(launch: fx.Node) -> list[fx.Node]:
+    """Follow only private, explicitly owned FSDP scale and pad operations."""
+    layout = rs_layout_preparation(launch)
+    if not layout:
+        return layout
+    chain = list(layout)
+    consumer = chain[0]
+    while len(consumer.all_input_nodes) == 1:
+        candidate = consumer.all_input_nodes[0]
+        if (
+            set(candidate.users) != {consumer}
+            or candidate.meta.get("fsdp_reduce_scatter_prepare") != launch.name
+            or not candidate.meta.get("autograd_backward")
+            or candidate.target not in _FSDP_PREPARATION_OPS
+        ):
+            break
+        chain.insert(0, candidate)
+        consumer = candidate
+    return chain
+
+
+def _wait_realization(wait: fx.Node) -> set[fx.Node]:
+    """Find the wait and its view users that must move together."""
+    realization = {wait}
+    stack = [wait]
+    while stack:
+        node = stack.pop()
+        for user in node.users:
+            if is_view(user) and user not in realization:
+                realization.add(user)
+                stack.append(user)
+    return realization
+
+
 def _collect_reductions(graph: fx.Graph) -> tuple[list[_Reduction], int]:
     """Collect reductions and normalize their private method preparations."""
     order = {node: index for index, node in enumerate(graph.nodes)}
@@ -88,15 +130,8 @@ def _collect_reductions(graph: fx.Graph) -> tuple[list[_Reduction], int]:
         users = list(launch.users)
         if len(users) != 1 or not is_op(users[0], _c10d_functional.wait_tensor):
             continue
-        realization = {users[0]}
-        stack = [users[0]]
-        while stack:
-            node = stack.pop()
-            for user in node.users:
-                if is_view(user) and user not in realization:
-                    realization.add(user)
-                    stack.append(user)
-        preparation = bucket_preparation(launch, order) or rs_layout_preparation(launch)
+        realization = _wait_realization(users[0])
+        preparation = bucket_preparation(launch, order) or _reduction_preparation(launch)
         for source in preparation:
             if source.op == "call_method":
                 # Only a matched backward RS owns this default Tensor method.
@@ -116,7 +151,97 @@ def _group(node: fx.Node) -> object:
     return node.meta.get("comm_group", node.kwargs.get("group_name", node.args[-1] if node.args else None))
 
 
-def _launch_boundaries(nodes: list[fx.Node], matches: list[_Reduction]) -> dict[fx.Node, int]:
+def _is_schedule_barrier(node: fx.Node) -> bool:
+    """Keep observable effects and runtime validation in order."""
+    if (node.meta.get("fsdp_reduce_scatter_prepare") and node.meta.get("autograd_backward")
+            and node.target in _FSDP_PREPARATION_OPS):
+        return False
+    if getattr(getattr(node.target, "_schema", None), "name", None) in _RUNTIME_GUARDS:
+        return True
+    return is_barrier(node)
+
+
+def _is_shape_arithmetic(node: fx.Node) -> bool:
+    """Allow scalar shape expressions while preserving their runtime guards."""
+    return (
+        node.target in _SYMBOLIC_OPS
+        and isinstance(node.meta.get("val"), _SHAPE_SCALARS)
+        and all(isinstance(arg.meta.get("val"), _SHAPE_SCALARS) for arg in node.all_input_nodes)
+    )
+
+
+def _is_private_mask_update(node: fx.Node) -> bool:
+    """A comparison creates fresh storage used only by its mask update."""
+    if not is_op(node, aten.logical_and_) or not node.args:
+        return False
+    mask = node.args[0]
+    return isinstance(mask, fx.Node) and mask.target in (aten.ge.Scalar, aten.le.Scalar) and set(mask.users) == {node}
+
+
+def _unique_input_storages(inputs: list[fx.Node]) -> set[fx.Node]:
+    """Use fake tensor storage identities to catch aliases between inputs."""
+    storages = {}
+    for node in inputs:
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor) and value.layout == torch.strided:
+            storages[node] = value.untyped_storage()._cdata  # pylint: disable=protected-access
+    usage = Counter(storages.values())
+    return {node for node, storage in storages.items() if usage[storage] == 1}
+
+
+def _is_counter_accumulation(node: fx.Node, view: fx.Node) -> bool:
+    """Identify the scatter/add pair for a counter without consumers of the mutated view."""
+    return (
+        node.target == aten.add_.Tensor and not node.users and len(node.args) >= 2 and node.args[0] is view
+        and isinstance(node.args[1], fx.Node) and node.args[1].target == aten.scatter_add.default
+    )
+
+
+def _counter_view_writes(counter: fx.Node) -> set[fx.Node]:
+    """Collect writes only when every alias has no reads of the counter data."""
+    writes = set()
+    for view in counter.users:
+        if not is_op(view, aten.view):
+            return set()
+        for user in view.users:
+            if is_op(user, aten.zeros_like):
+                continue
+            if not _is_counter_accumulation(user, view):
+                return set()
+            writes.add(user)
+    return writes
+
+
+def _router_counter_writes(module: fx.GraphModule) -> set[fx.Node]:
+    """Recognize writes to isolated router counters."""
+    inputs = [node for node in module.graph.nodes if node.op == "placeholder"]
+    state_names = getattr(module, "state_fqns", None) or ()
+    is_parameter = getattr(module, "state_is_param", None) or ()
+    if len(state_names) != len(is_parameter) or len(state_names) > len(inputs):
+        return set()
+
+    independent = _unique_input_storages(inputs)
+    writes = set()
+    for name, parameter, node in zip(state_names, is_parameter, inputs):
+        if (not parameter and name.rsplit(".", 1)[-1] == "tokens_per_expert"
+                and node in independent and node.meta["val"].dtype == torch.int64):
+            writes.update(_counter_view_writes(node))
+    return writes
+
+
+def _blocking_effects(module: fx.GraphModule) -> set[fx.Node]:
+    """Keep only operations that may affect a moved reduction or its wait."""
+    local_writes = _router_counter_writes(module)
+    return {
+        node for node in module.graph.nodes
+        if _is_schedule_barrier(node) and node not in local_writes
+        and not _is_private_mask_update(node) and not _is_shape_arithmetic(node)
+    }
+
+
+def _launch_boundaries(
+    nodes: list[fx.Node], matches: list[_Reduction], effects: set[fx.Node],
+) -> dict[fx.Node, int]:
     """Find the last effect, phase boundary or unowned same-group collective.
 
     Owned FSDP gathers and reductions may interleave in a new deterministic
@@ -136,7 +261,7 @@ def _launch_boundaries(nodes: list[fx.Node], matches: list[_Reduction]) -> dict[
         elif node.op not in ("placeholder", "get_attr", "output"):
             if node.meta.get("comm_type") in _STORAGE_RELEASES:
                 releases.append((index, node))
-            if is_barrier(node) or not node.meta.get("autograd_backward", False):
+            if node in effects or not node.meta.get("autograd_backward", False):
                 last_effect = index
             if is_collective(node) and node.meta.get("comm_type") not in _PARAM_GATHERS:
                 group = _group(node)
@@ -145,11 +270,11 @@ def _launch_boundaries(nodes: list[fx.Node], matches: list[_Reduction]) -> dict[
     return boundaries
 
 
-def _advance_launches(graph: fx.Graph, matches: list[_Reduction]) -> int:
+def _advance_launches(graph: fx.Graph, matches: list[_Reduction], effects: set[fx.Node]) -> int:
     """Launch each reduction after its inputs and communication boundaries are ready."""
     nodes = list(graph.nodes)
     order = {node: index for index, node in enumerate(nodes)}
-    boundaries = _launch_boundaries(nodes, matches)
+    boundaries = _launch_boundaries(nodes, matches, effects)
     moving = {node for match in matches for node in [*match.preparation, match.launch]}
     moves = []
     for match in matches:
@@ -172,7 +297,7 @@ def _advance_launches(graph: fx.Graph, matches: list[_Reduction]) -> int:
     return len(moves)
 
 
-def _sink_waits(graph: fx.Graph, matches: list[_Reduction]) -> int:
+def _sink_waits(graph: fx.Graph, matches: list[_Reduction], effects: set[fx.Node]) -> int:
     """Delay reduction wait/alias DAGs while protecting effects and input storage."""
     changed = 0
     order = {node: index for index, node in enumerate(graph.nodes)}
@@ -191,7 +316,7 @@ def _sink_waits(graph: fx.Graph, matches: list[_Reduction]) -> int:
                 successors.append(next_realization)
             target = min(successors, key=positions.get)
             for between in nodes[positions[node] + 1:positions[target]]:
-                if is_barrier(between) or _is_input_release(between, match) or (
+                if between in effects or _is_input_release(between, match) or (
                     between.op != "output" and not between.meta.get("autograd_backward", False)
                 ):
                     target = between
@@ -225,8 +350,9 @@ def overlap_grad_comm(graph_module: fx.GraphModule, pass_config: PassConfig) -> 
     graph.lint()
     before = {node: index for index, node in enumerate(graph.nodes)} if _LOG.isEnabledFor(logging.DEBUG) else {}
     matches, normalized = _collect_reductions(graph)
-    advanced = _advance_launches(graph, matches)
-    sunk = _sink_waits(graph, matches)
+    effects = _blocking_effects(graph_module)
+    advanced = _advance_launches(graph, matches, effects)
+    sunk = _sink_waits(graph, matches, effects)
     graph.lint()
     if normalized or advanced or sunk:
         graph_module.recompile()

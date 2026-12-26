@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from hyper_parallel.trainer.config import MemoryConfig, ProfilingConfig
+from hyper_parallel.trainer.config.monitor import ExpertMonitorConfig
 from hyper_parallel.trainer.config.parser import parse_training_args
 from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
@@ -73,6 +74,50 @@ class TestConfigOverrides(unittest.TestCase):
             yaml_path = Path(tmpdir) / "train.yaml"
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
             return parse_training_args([str(yaml_path), *overrides])
+
+    def test_dry_run_overrides_merge_before_validating(self) -> None:
+        """Feature: Dry-run CLI override merge. Description: Apply rank/world overrides together.
+        Expectation: Order-independent; no intermediate validation failure.
+        """
+        block = "dry_run:\n  rank_id: 3\n  world_size: 4\n"
+        for tokens in (
+            ("--dry_run.rank_id=5", "--dry_run.world_size=8"),
+            ("--dry_run.world_size=8", "--dry_run.rank_id=5"),
+        ):
+            with self.subTest(tokens=tokens):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    yaml_path = Path(tmpdir) / "train.yaml"
+                    yaml_path.write_text(
+                        _SAMPLE_YAML.format(module=__name__) + block, encoding="utf-8"
+                    )
+                    config = parse_training_args([str(yaml_path), *tokens])
+                self.assertEqual(
+                    (config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size),
+                    (1, 5, 8),
+                )
+                self.assertEqual(config._cli_overrides, list(tokens))
+
+    def test_dry_run_cli_creation_and_returned_overrides(self) -> None:
+        """Feature: Dry-run CLI creation. Description: Options before the recipe path.
+        Expectation: Remaining overrides exclude the recipe positional.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "train.yaml"
+            yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
+            config = parse_training_args([
+                "--memory.enable=true",
+                str(yaml_path),
+                "--dry_run.rank_id=3",
+                "--dry_run.world_size=4",
+            ])
+        self.assertEqual(
+            (config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size),
+            (1, 3, 4),
+        )
+        self.assertEqual(
+            config._cli_overrides,
+            ["--memory.enable=true", "--dry_run.rank_id=3", "--dry_run.world_size=4"],
+        )
 
     def test_worker_recovery_defaults_and_overrides(self) -> None:
         """Resolve the nested recovery switch and Controller endpoint overrides."""
@@ -123,6 +168,75 @@ class TestConfigOverrides(unittest.TestCase):
         self.assertEqual(config.pipeline.local_stage_count, 2)
         with self.assertRaisesRegex(ValueError, "HF export"):
             self._parse(*options, "--checkpoint.save_hf_weights=true")
+
+    def test_monitor_is_disabled_unless_explicitly_enabled(self) -> None:
+        """Feature: Monitor defaults.
+
+        Description: Parse an omitted or explicit monitoring switch.
+        Expectation: Monitoring is opt-in.
+        """
+        config = self._parse()
+        self.assertFalse(config.monitor.enabled)
+        self.assertFalse(config.to_dict()["monitor"]["enabled"])
+        self.assertTrue(self._parse("--monitor.enabled=true").monitor.enabled)
+        self.assertFalse(self._parse("--monitor.enabled=false").monitor.enabled)
+
+    def test_monitor_configuration_has_one_sampling_vocabulary(self) -> None:
+        """Feature: Monitor YAML. Description: Typed overrides. Expectation: No duplicate cadence keys."""
+        config = self._parse(
+            "--monitor.local_loss=true", "--monitor.local_grad_norm=true", "--monitor.log_tflops=true",
+            "--monitor.report_to=[console,wandb]", "--monitor.wandb.mode=offline",
+            "--monitor.datasets.top_n_tokens=8", "--monitor.datasets.log_level=warn",
+        )
+        self.assertIs(config.monitor.local_loss, True)
+        self.assertIs(config.monitor.local_grad_norm, True)
+        self.assertNotIn("check_fsdp_runtime", config.to_dict()["monitor"])
+        self.assertEqual(config.monitor.datasets.log_level, "warn")
+        self.assertEqual(config.to_dict()["debug"], {"check_fsdp_runtime": False})
+        self.assertNotIn("wandb", config.to_dict())
+        self.assertTrue(config.monitor.log_tflops)
+        self.assertNotIn("log_tflops", config.to_dict()["training"])
+        self.assertEqual(config.monitor.wandb.mode, "offline")
+        self.assertEqual(config.monitor.datasets.top_n_tokens, 8)
+        self.assertIs(config.to_dict()["monitor"]["local_loss"], True)
+        for override in ("--monitor.sinks=[console]", "--monitor.timing=true",
+                         "--monitor.report_rank=[0,1]",
+                         "--training.log_tflops=true", "--debug.check_nan_inf=true", "--debug.check_dataset=debug",
+                         "--wandb.enabled=true", "--monitor.datasets.log_level=invalid",
+                         "--monitor.check_fsdp_runtime=true", "--monitor.mfu=true",
+                         "--monitor.logging_steps=2", "--monitor.sampler_steps=2",
+                         "--monitor.local_loss.every_n_steps=2", "--monitor.moe.include_children=true",
+                         "--monitor.local_loss.enabled=true", "--monitor.local_loss.sampler_steps=2",
+                         "--monitor.local_grad_norm.enabled=true", "--monitor.local_grad_norm.sampler_steps=2",
+                         "--monitor.local_loss={enabled: true}", "--monitor.local_grad_norm.modules=[]",
+                         "--monitor.local_grad_norm.modules=[model.layers.0]"):
+            with self.subTest(override=override), self.assertRaises(ConfigResolutionError):
+                self._parse(override)
+
+    def test_monitor_parameter_selector_and_writer_rank(self) -> None:
+        """Parse bool, regex and regex-list selectors plus a single optional writer rank."""
+        for value, expected in (("false", False), ("weight$", "weight$"), ("[weight$, bias$]", ["weight$", "bias$"])):
+            with self.subTest(value=value):
+                config = self._parse(f"--monitor.local_grad_norm={value}", "--monitor.report_rank=3")
+                self.assertEqual(config.monitor.local_grad_norm, expected)
+                self.assertEqual(config.monitor.report_rank, 3)
+        self.assertIsNone(self._parse().monitor.report_rank)
+        with self.assertRaisesRegex(ValueError, "monitor.report_to"):
+            self._parse("--monitor.report_to=[jsonl]")
+        for value in ("[]", "123", "['[']"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "local_grad_norm"):
+                self._parse(f"--monitor.local_grad_norm={value}")
+
+    def test_monitor_moe_layer_selection_configuration(self) -> None:
+        """Layer selection defaults to all and accepts only unique non-negative integer IDs."""
+        self.assertIsNone(self._parse().monitor.moe.layers)
+        config = self._parse("--monitor.moe.layers=[0,5,10]")
+        self.assertEqual(config.to_dict()["monitor"]["moe"]["layers"], [0, 5, 10])
+        for layers in ([], [-1], [1, 1], [True], [1.5], "0,5", ["0"]):
+            with self.subTest(layers=layers), self.assertRaisesRegex(ValueError, "monitor.moe.layers"):
+                ExpertMonitorConfig(layers=layers)
+        with self.assertRaisesRegex(ValueError, "sampler_steps"):
+            ExpertMonitorConfig(sampler_steps=0)
 
     def test_reads_yaml_without_overrides(self) -> None:
         """YAML values survive, and the callable default is filled in."""
@@ -331,15 +445,15 @@ class TestConfigOverrides(unittest.TestCase):
         ):
             self._parse("--model.width=[unclosed")
 
-    def test_dynamic_joint_graph_mapping(self) -> None:
-        """Typed configuration accepts nested tensor paths and both dimension forms."""
+    def test_dynamic_joint_graph(self) -> None:
+        """Typed configuration enables the dynamic graph tracer."""
         config = self._parse(
             "--compile.enabled=true",
             "--compile.use_joint_graph=true",
-            "--compile.dynamic_arg_dims={model_inputs.input_ids: [0, 1], labels: 0}",
+            "--compile.dynamic=true",
         )
         self.assertTrue(config.compile.selects_graph_compiler())
-        self.assertEqual(config.compile.dynamic_arg_dims, {"model_inputs.input_ids": [0, 1], "labels": 0})
+        self.assertTrue(config.compile.dynamic)
 
     def test_ops_overrides_preserve_other_families(self) -> None:
         """Family overrides merge into selections and later values replace earlier ones."""

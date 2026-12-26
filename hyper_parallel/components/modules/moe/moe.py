@@ -53,7 +53,7 @@ class MoE(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, *, correction_bias: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None, sequence_ids: torch.Tensor | None = None,
-        num_sequences: int | None = None,
+        num_sequences: int | None = None, global_partition_groups: tuple | None = None,
     ) -> torch.Tensor:
         """Route the tokens and add the optional shared expert contribution.
 
@@ -63,6 +63,7 @@ class MoE(nn.Module):
             token_mask: Boolean mask selecting tokens for balancing statistics.
             sequence_ids: Logical sample IDs for packed sequences.
             num_sequences: Number of logical samples when sequence_ids is provided.
+            global_partition_groups: Optional global DP/CP/TP groups for global_aux_loss.
 
         Returns:
             Expert output in the original token shape and order.
@@ -70,6 +71,7 @@ class MoE(nn.Module):
         _, weights, indices = self.gate(
             hidden_states, correction_bias=correction_bias, token_mask=token_mask,
             sequence_ids=sequence_ids, num_sequences=num_sequences,
+            global_partition_groups=global_partition_groups,
         )
         routed = self.experts(hidden_states, indices, weights)
         if self.shared_experts is None:

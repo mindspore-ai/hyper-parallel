@@ -25,10 +25,6 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ScheduleMPipeTranspose",
            "init_process_group", "destroy_process_group", "get_process_group_ranks", "get_backend", "split_group",
            "get_group_local_rank", "mark_created_groups",
-           "ContextParallel", "AsyncContextParallel",
-           "AsyncDSAIndexerContextParallel", "AsyncDSAIndexerLossContextParallel",
-           "AsyncDSASparseAttentionContextParallel",
-           "DSAIndexerContextParallel", "DSAIndexerLossContextParallel", "DSASparseAttentionContextParallel",
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",
@@ -64,16 +60,6 @@ from hyper_parallel.core.shard.api import shard_module
 from hyper_parallel.core.shard.custom_shard import custom_shard
 from hyper_parallel.collectives.cc import (init_process_group, destroy_process_group, get_process_group_ranks,
                                            get_backend, split_group, get_group_local_rank, mark_created_groups)
-from hyper_parallel.core.context_parallel import (
-    AsyncDSAIndexerContextParallel,
-    AsyncDSAIndexerLossContextParallel,
-    AsyncDSASparseAttentionContextParallel,
-    ContextParallel,
-    AsyncContextParallel,
-    DSAIndexerContextParallel,
-    DSAIndexerLossContextParallel,
-    DSASparseAttentionContextParallel,
-)
 from hyper_parallel.core.tensor_parallel import (
     ColwiseParallel,
     NoParallel,

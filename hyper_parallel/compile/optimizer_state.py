@@ -28,7 +28,6 @@ import torch.distributed as dist
 
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
-from hyper_parallel.core.dtensor.placement_types import StridedShard
 
 from .checkpoint_metadata import canonical_parameter_names, has_strided_placement
 
@@ -51,6 +50,122 @@ def iter_optimizer_leaves(optimizer: Any) -> Iterator[Any]:
         yield from iter_optimizer_leaves(inner)
         return
     yield optimizer
+
+
+def _prune_optimizer_state(state: Any, removed_ids: set[int]) -> None:
+    """Drop state entries keyed by a parameter the pruned model no longer owns.
+
+    Args:
+        state: One leaf optimizer's parameter-keyed state mapping.
+        removed_ids: Identities of model parameters removed by partitioning.
+    """
+    if not isinstance(state, dict):
+        return
+    for parameter in list(state.keys()):
+        if isinstance(parameter, torch.Tensor) and id(parameter) in removed_ids:
+            state.pop(parameter, None)
+
+
+def _prune_optimizer_groups(groups: Any, removed_ids: set[int]) -> int:
+    """Remove pruned parameters from one leaf optimizer's parameter groups.
+
+    Args:
+        groups: Leaf optimizer parameter groups.
+        removed_ids: Identities of model parameters removed by partitioning.
+
+    Returns:
+        The number of stale parameter slots removed.
+    """
+    if not isinstance(groups, list):
+        return 0
+    removed = 0
+    for group in groups:
+        params = group.get("params")
+        if not isinstance(params, list):
+            continue
+        kept = [parameter for parameter in params if id(parameter) not in removed_ids]
+        if len(kept) != len(params):
+            removed += len(params) - len(kept)
+            group["params"] = kept
+    return removed
+
+
+def _removed_optimizer_param_ids(optimizers: Any, removed_model_ids: set[int]) -> set[int]:
+    """Extend the removed model-param ids with any mapped optimizer-owned params.
+
+    A precision wrapper (e.g. ``Float16OptimizerWithFloat16Params``) keeps
+    FP32 main parameters registered in the leaf optimizer groups instead of the
+    model parameters. When its identity map is already populated, a removed
+    model parameter's main parameter must be pruned too, or checkpoint
+    state-dict building still sees a group entry with no model FQN.
+
+    Args:
+        optimizers: One optimizer or a list of optimizer wrappers.
+        removed_model_ids: Identities of model parameters removed by PP.
+
+    Returns:
+        ``removed_model_ids`` plus the identities of their mapped main params.
+    """
+    entries = optimizers if isinstance(optimizers, (list, tuple)) else [optimizers]
+    ids = set(removed_model_ids)
+    stack = list(entries)
+    seen: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        mapping = getattr(obj, "model_param_by_optimizer_param", None)
+        if isinstance(mapping, dict):
+            for optimizer_param, model_param in mapping.items():
+                if id(model_param) in removed_model_ids:
+                    ids.add(id(optimizer_param))
+        children = getattr(obj, "chained_optimizers", None)
+        if children:
+            stack.extend(children)
+        inner = getattr(obj, "optimizer", None)
+        if inner is not None and inner is not obj:
+            stack.append(inner)
+    return ids
+
+
+def prune_optimizer_parameters(compiler: Any, optimizers: Any) -> int:
+    """Drop model parameters removed by graph partitioning from optimizer groups.
+
+    ``PpPass`` prunes foreign-stage modules from the live model, but the
+    optimizer is built from the full model before the lazy compile. Its leaf
+    ``param_groups`` still reference the removed parameters, so the distributed
+    checkpoint optimizer state-dict builder cannot map their saved IDs onto the
+    pruned model and the first checkpoint save raises ``KeyError``. Remove those
+    parameters, and any state keyed by them, once the live model is known.
+
+    Only parameters present before partitioning and absent afterwards are
+    removed, together with any precision-wrapper main parameters map to them,
+    so optimizer-owned tensors with no model backing are left untouched.
+
+    Args:
+        compiler: Compiled graph compiler owning the pruned live model.
+        optimizers: One optimizer or a list of optimizers whose leaf parameter
+            groups should be aligned with the live model.
+
+    Returns:
+        The number of stale parameter slots removed.
+    """
+    registered = {id(parameter) for parameter in compiler.model.parameters()}
+    previous = getattr(compiler, "_pre_compile_parameter_ids", None)
+    removed_ids = (previous - registered) if previous is not None else set()
+    if not removed_ids:
+        return 0
+    removed_ids = _removed_optimizer_param_ids(optimizers, removed_ids)
+    entries = optimizers if isinstance(optimizers, (list, tuple)) else [optimizers]
+    removed = 0
+    for optimizer in entries:
+        for leaf in iter_optimizer_leaves(optimizer):
+            _prune_optimizer_state(getattr(leaf, "state", None), removed_ids)
+            removed += _prune_optimizer_groups(
+                getattr(leaf, "param_groups", None), removed_ids
+            )
+    return removed
 
 
 def reshard_state_tensor(
@@ -167,10 +282,10 @@ def _optimizer_reshard_plans(
         if tuple(parameter.shape) == tuple(full_shape):
             continue
         entry = (name, tuple(full_shape))
-        if has_strided_placement(layout):
+        if has_strided_placement(layout) and not getattr(layout, "tensor_map", None):
             strided[parameter] = entry
             continue
-        if not _is_plain_dim0_shard(layout):
+        if not any(placement.is_shard(0) for placement in (layout.placements or ())):
             off_axis[parameter] = entry
             continue
         plan = _optimizer_reshard_plan(parameter, name, full_shape, padded, layout)
@@ -208,7 +323,9 @@ def _optimizer_reshard_plan(
     area = infer_slice_area_by_layout(
         layout, rank_list.index(rank), tuple(layout.tensor_shape)
     )
-    offset = int(area[0][0])
+    # Restored moments are source-local: TP/EP has already sliced them before
+    # compilation. Remove the source block offset before applying FSDP.
+    offset = int(area[0][0]) % n_pad
     if offset % local_size:
         return None
     return (tuple(full_shape), offset // local_size, degree, n, n_pad)
@@ -308,7 +425,7 @@ def _reject_strided_resume(
     entry: Tuple[str, Tuple[int, ...]],
     slots: Any,
 ) -> None:
-    """Fail loudly when dense state cannot map onto a strided dim-0 shard."""
+    """Fail loudly when strided state has no resolved tensor-map geometry."""
     name, full_shape = entry
     if not isinstance(slots, dict):
         return
@@ -316,9 +433,8 @@ def _reject_strided_resume(
         return
     raise RuntimeError(
         f"Cannot reshard restored optimizer state for {name!r}: its dim-0 "
-        "FSDP shard is strided (for example TP and FSDP shard the same axis), "
-        "so the dense state has no single contiguous slice to map onto. "
-        "Resume with a layout that does not combine strided dim-0 shards."
+        "FSDP shard is strided but has no resolved tensor map. "
+        "The source-local checkpoint slice cannot be determined safely."
     )
 
 
@@ -334,10 +450,8 @@ def _reject_offaxis_resume(
         return
     raise RuntimeError(
         f"Cannot reshard restored optimizer state for {name!r}: its FSDP "
-        "shard is not a single contiguous dim-0 block (it shards another "
-        "axis or spans several mesh dims), so the dense state has no single "
-        "contiguous slice to map onto. Resume with a layout whose FSDP shard "
-        "uses one non-strided dim-0 placement."
+        "shard has no dim-0 placement. Source-local optimizer resharding "
+        "requires FSDP to slice dimension zero."
     )
 
 
@@ -366,15 +480,4 @@ def _has_dense_slot(slots: Dict[Any, Any], full_shape: Tuple[int, ...]) -> bool:
     return any(
         isinstance(value, torch.Tensor) and tuple(value.shape) == full_shape
         for value in slots.values()
-    )
-
-
-def _is_plain_dim0_shard(layout: Any) -> bool:
-    """Whether dim 0 is sharded by exactly one non-strided placement."""
-    placements = tuple(layout.placements or ())
-    shard_axes = [
-        index for index, placement in enumerate(placements) if placement.is_shard(0)
-    ]
-    return len(shard_axes) == 1 and not isinstance(
-        placements[shard_axes[0]], StridedShard
     )

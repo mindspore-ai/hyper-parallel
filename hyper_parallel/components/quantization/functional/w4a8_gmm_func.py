@@ -90,7 +90,13 @@ class W4A8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Quantize expert weights for the native W4A8 weight role."""
+        """Select the optimizer-maintained packed MXFP4 weight buffers.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
         return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,

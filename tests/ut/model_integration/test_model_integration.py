@@ -16,12 +16,10 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import tempfile
 import unittest
-import weakref
 from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,16 +28,9 @@ from unittest import mock
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
-    SharedCompressedAttentionState,
-)
-from hyper_parallel.models.deepseek_v41.adapter.validation import (
-    shared_state_trace as shared_state_trace_module,
-)
-from hyper_parallel.models.deepseek_v41.adapter.validation.shared_state_trace import (
-    begin_shared_state_trace,
-    finish_shared_state_trace,
-)
+from hyper_parallel.data.parallel import DataLoaderParallelContext
+from hyper_parallel.models.qwen3_5.data.batch import QwenHFVLMParallelBatch
+from hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec import QWEN3_5_MOE_SPEC
 from hyper_parallel.tools.model_integration.checkpoint_coverage import build_checkpoint_coverage
 from hyper_parallel.tools.model_integration.data_contract import (
     modality_gradient_parameters,
@@ -75,9 +66,6 @@ from hyper_parallel.tools.model_integration.integration_validator import (
     resolve_model_validation_spec,
     validate_final_model,
     validate_state_invariants,
-)
-from hyper_parallel.models.deepseek_v41.adapter.validation.model_validation_spec import (
-    _run_native_module_parity,
 )
 from hyper_parallel.models.validation_spec import (
     CheckpointValidationSpec,
@@ -517,35 +505,6 @@ class TestModelIntegrationContracts(unittest.TestCase):
 
         self.assertEqual(report["status"], "PASS")
 
-    def test_native_parity_requires_zero_subprocess_returncode(self) -> None:
-        """Reject a native harness that writes a report and then exits nonzero."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            context = SimpleNamespace(
-                manifest=SimpleNamespace(reference_path=root, reference={}),
-                evidence_store=EvidenceStore(root / "evidence"),
-                device="cpu",
-                dtype="float32",
-            )
-
-            def _failed_process(command, **_kwargs):
-                output_path = Path(command[command.index("--output") + 1])
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(
-                    json.dumps({"summary": {"pass": 3, "fail": 0, "error": 0}}),
-                    encoding="utf-8",
-                )
-                return SimpleNamespace(returncode=7, stdout="", stderr="crashed")
-
-            with mock.patch(
-                "hyper_parallel.models.deepseek_v41.adapter.validation.model_validation_spec.subprocess.run",
-                side_effect=_failed_process,
-            ):
-                report = _run_native_module_parity(context)
-
-        self.assertEqual(report["status"], "FAIL")
-        self.assertEqual(report["returncode"], 7)
-
     def test_case_generator_forces_ep1_and_single_axis_cases(self) -> None:
         """An EP production baseline always gains an EP1 control."""
         cases = generate_validation_cases(
@@ -569,6 +528,26 @@ class TestModelIntegrationContracts(unittest.TestCase):
                     "axes": {"mbs": [1, 2]},
                 }
             )
+
+    def test_case_generator_keeps_engram_axes_independent(self) -> None:
+        """Vary storage for active VP and deduplicate inactive storage settings."""
+        cases = generate_validation_cases({
+            "baseline": {"ep": 1, "fsdp": 8},
+            "axes": {"vp": [1, 2], "vfsdp": [1, 4]},
+            "combined": [{"vp": 1, "vfsdp": 1}, {"vp": 2, "vfsdp": 4}],
+        })
+        self.assertEqual([(case.topology.get("vp", 1), case.topology.get("vfsdp", 1)) for case in cases],
+                         [(1, 1), (2, 1), (2, 4)])
+        self.assertTrue(all(case.topology["ep"] == 1 for case in cases))
+        self.assertTrue(all(case.metadata["acceptance"] == "cross_topology" for case in cases[1:]))
+
+    def test_cross_topology_restore_requires_an_effective_vocab_change(self) -> None:
+        """An unused storage setting does not turn VP1 restore into a topology comparison."""
+        with self.assertRaisesRegex(ValueError, "cross_topology_resume must change"):
+            generate_validation_cases({
+                "baseline": {"vp": 1, "fsdp": 2},
+                "cross_topology_resume": {"vfsdp": 4},
+            })
 
     def test_validate_wraps_invalid_matrix_as_manifest_error(self) -> None:
         """Keep user configuration errors on the CLI's traceback-free path."""
@@ -719,6 +698,51 @@ class TestModelIntegrationContracts(unittest.TestCase):
             InputIdentityRecorder._canonical_global_hash(baseline),  # pylint: disable=protected-access
             InputIdentityRecorder._canonical_global_hash(sharded),  # pylint: disable=protected-access
         )
+
+    def test_qwen_moe_vlm_input_identity_is_invariant_to_cp(self) -> None:
+        """Hash replicated Qwen images once and rebuild the logical sequence."""
+        validation_spec = QWEN3_5_MOE_SPEC.validation()
+        batch = {
+            "input_ids": torch.arange(128).view(1, -1),
+            "labels": torch.arange(128).view(1, -1),
+            "mm_token_type_ids": torch.zeros(1, 128, dtype=torch.long),
+            "pixel_values": torch.arange(16, dtype=torch.float32).view(4, 4),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+        }
+
+        def global_hash(cp_size: int) -> str:
+            payloads = []
+            for cp_rank in range(cp_size):
+                mesh = SimpleNamespace(cp_size=cp_size, cp_rank=cp_rank, tp_size=1, sequence_parallel=False)
+                batcher = QwenHFVLMParallelBatch(
+                    mesh_context=mesh,
+                    device="cpu",
+                    dataloader_context=DataLoaderParallelContext(
+                        distributed_enabled=True, cp_rank=cp_rank, cp_world_size=cp_size,
+                    ),
+                )
+                session = TrainerModelIntegrationSession.__new__(TrainerModelIntegrationSession)
+                session.mode = "runtime"
+                session.global_rank = 1
+                session.validation_spec = validation_spec
+                session._observed_forward_fields = False  # pylint: disable=protected-access
+                session.input_identity = InputIdentityRecorder(
+                    mesh, session.validation_spec.data.cp_replicated_forward_fields,
+                )
+                model_inputs, loss_inputs = batcher(None, external_batch=batch)
+                session.record_batch(model_inputs, loss_inputs)
+                self.assertIn("labels", loss_inputs)
+                self.assertTrue(session._modality_fields_observed)  # pylint: disable=protected-access
+                payloads.append({
+                    "coordinates": {"dp": 0, "cp": cp_rank, "tp": 0, "pp": 0},
+                    "entries": session.input_identity._entries,  # pylint: disable=protected-access
+                })
+            return InputIdentityRecorder._canonical_global_hash(payloads)  # pylint: disable=protected-access
+
+        baseline = global_hash(1)
+        self.assertEqual(baseline, global_hash(2))
+        batch["pixel_values"][0, 0] += 1
+        self.assertNotEqual(baseline, global_hash(2))
 
     def test_parameter_summary_does_not_rebuild_uneven_dtensor(self) -> None:
         """Inspect an empty FSDP shard without requesting unsupported redistribution."""
@@ -1317,59 +1341,6 @@ class TestModelIntegrationContracts(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, error):
                         session._finish_shared_state_trace()  # pylint: disable=protected-access
                 self.assertIsNone(session._shared_trace_token)  # pylint: disable=protected-access
-
-    def test_shared_state_trace_records_producer_consumer_identity(self) -> None:
-        """Expose CSA2 cross-layer dependencies without retaining tensor values."""
-        original_publish = SharedCompressedAttentionState.publish_compressed_kv
-        token = begin_shared_state_trace()
-        self.assertIsNot(
-            SharedCompressedAttentionState.publish_compressed_kv,
-            original_publish,
-        )
-        state = SharedCompressedAttentionState()
-        value = torch.ones(1)
-        state.publish_compressed_kv(1, value)
-        self.assertIs(state.require_compressed_kv(1, 2), value)
-        events = finish_shared_state_trace(token)
-
-        self.assertEqual([event["action"] for event in events], ["publish", "consume"])
-        self.assertEqual(len({event["state_id"] for event in events}), 1)
-        self.assertIs(
-            SharedCompressedAttentionState.publish_compressed_kv,
-            original_publish,
-        )
-
-    def test_shared_state_trace_uses_unique_ids_without_retaining_states(self) -> None:
-        """Separate micro-batches without retaining their activation state."""
-        token = begin_shared_state_trace()
-        state = SharedCompressedAttentionState()
-        state_reference = weakref.ref(state)
-        state.publish_compressed_kv(1, torch.ones(1))
-
-        del state
-        gc.collect()
-        self.assertIsNone(state_reference())
-
-        next_state = SharedCompressedAttentionState()
-        next_state.publish_compressed_kv(1, torch.ones(1))
-        events = finish_shared_state_trace(token)
-        self.assertEqual(len({event["state_id"] for event in events}), 2)
-
-    def test_shared_state_trace_has_a_diagnostic_memory_bound(self) -> None:
-        """Fail explicitly instead of retaining an unbounded diagnostic trace."""
-        token = begin_shared_state_trace()
-        try:
-            state = SharedCompressedAttentionState()
-            with mock.patch.object(
-                shared_state_trace_module,
-                "_MAX_SHARED_STATE_TRACE_EVENTS",
-                1,
-            ):
-                state.publish_compressed_kv(1, torch.ones(1))
-                with self.assertRaisesRegex(RuntimeError, "shared-state validation trace exceeded"):
-                    state.require_compressed_kv(1, 2)
-        finally:
-            finish_shared_state_trace(token)
 
     def test_trainer_reuses_clip_result_for_runtime_diagnostics(self) -> None:
         """Derive the post-clip norm without a second full-model reduction."""

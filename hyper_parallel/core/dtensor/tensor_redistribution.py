@@ -232,7 +232,7 @@ class TensorRedistribution:
         return normal_layout
 
     def _redistribute_ragged(self, input_x: DTensor, to_layout: Layout) -> DTensor:
-        """Adapt RaggedShard layouts to the supported redistribution primitives."""
+        """Adapt _RaggedShard layouts to the supported redistribution primitives."""
         from_layout = input_x.layout
         source_info = from_layout.ragged_shard
         target_info = to_layout.ragged_shard
@@ -339,7 +339,7 @@ class TensorRedistribution:
         source = input_x.layout
         area = infer_slice_area_by_rank(
             source.mesh_shape, source.tensor_map, source.rank_list.index(source.mesh.rank),
-            tuple(input_x.shape), source.uneven_shard_mesh_dims,
+            tuple(input_x.shape), source.uneven_shard_mesh_dims, source.shard_block_sizes,
         )
         expected_shape = tuple(end - start for start, end in area)
         local_shape = tuple(input_x.to_local().shape)
@@ -382,7 +382,8 @@ class TensorRedistribution:
                 ranks = source.mesh.get_devices_for_axis(mesh_dim, rank)
                 areas = [
                     infer_slice_area_by_rank(
-                        source.mesh_shape, tensor_map, source.rank_list.index(peer), full_shape, uneven_dims,
+                        source.mesh_shape, tensor_map, source.rank_list.index(peer),
+                        full_shape, uneven_dims, source.shard_block_sizes,
                     ) for peer in ranks
                 ]
                 sizes = [area[tensor_dim][1] - area[tensor_dim][0] for area in areas]
@@ -429,11 +430,11 @@ class TensorRedistribution:
 
     @staticmethod
     def ragged_to_normal(input_x: DTensor, to_layout: Layout) -> DTensor:
-        """Gather one flat RaggedShard into its Replicate normal view."""
+        """Gather one flat _RaggedShard into its Replicate normal view."""
         from_layout = input_x.layout
         info = from_layout.ragged_shard
         if not isinstance(info, RaggedShardInfo):
-            raise ValueError("ragged_to_normal requires a RaggedShard source layout")
+            raise ValueError("ragged_to_normal requires a _RaggedShard source layout")
         global_shape = tuple(input_x.shape)
         output_splits = _compute_ragged_splits(global_shape, from_layout)
         local_tensor = input_x.to_local()
@@ -454,7 +455,7 @@ class TensorRedistribution:
 
     @staticmethod
     def normal_to_ragged(input_x: DTensor, to_layout: Layout) -> DTensor:
-        """Slice a normal-view tensor into the target flat RaggedShard."""
+        """Slice a normal-view tensor into the target flat _RaggedShard."""
         global_shape = tuple(input_x.shape)
         local_slice = _compute_ragged_slice(global_shape, to_layout)
         flat_tensor = input_x.to_local().reshape((-1,))
@@ -473,7 +474,7 @@ class TensorRedistribution:
         replicate_layout: Layout,
         to_layout: Layout,
     ) -> DTensor:
-        """Redistribute different RaggedShard dims through a Replicate layout."""
+        """Redistribute different _RaggedShard dims through a Replicate layout."""
         from_layout = input_x.layout
         if (
             from_layout.mesh_shape != to_layout.mesh_shape
@@ -488,7 +489,7 @@ class TensorRedistribution:
 
     @staticmethod
     def ragged_to_ragged(input_x: DTensor, to_layout: Layout) -> DTensor:
-        """Redistribute a local-units-only RaggedShard change with variable all-to-all."""
+        """Redistribute a local-units-only _RaggedShard change with variable all-to-all."""
         from_layout = input_x.layout
         source_info = from_layout.ragged_shard
         if (
@@ -507,7 +508,7 @@ class TensorRedistribution:
 
         if flat_input.shape[0] != sum(input_splits):
             raise ValueError(
-                "RaggedShard source storage does not match all-to-all splits, "
+                "_RaggedShard source storage does not match all-to-all splits, "
                 f"got local_numel={flat_input.shape[0]}, input_splits={input_splits!r}"
             )
         if len(input_splits) == 1:
@@ -522,7 +523,7 @@ class TensorRedistribution:
             )
         if flat_output.shape[0] != sum(output_splits):
             raise ValueError(
-                "RaggedShard target storage does not match all-to-all splits, "
+                "_RaggedShard target storage does not match all-to-all splits, "
                 f"got local_numel={flat_output.shape[0]}, output_splits={output_splits!r}"
             )
         return DTensor.from_local_with_layout(

@@ -35,6 +35,7 @@ from hyper_parallel.components.quantization.config import (
     LowPrecisionDtypeScheme,
 )
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
+from hyper_parallel.distributed.mesh import validate_vocab_degree
 from hyper_parallel.models.replacement import (
     MethodReplacementSpec,
     ModuleReplacementFactory,
@@ -44,7 +45,7 @@ from hyper_parallel.models.replacement import (
     module_replacement,
 )
 
-from hyper_parallel.components.modules.family import get_module_family
+from hyper_parallel.components.modules.module_family import get_module_family
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 
@@ -62,6 +63,11 @@ class AcceleratorConfig:
     sequence_parallel: bool = False
     loss_parallel: bool = False
     encoder_parallel: EncoderParallelConfig = field(default_factory=EncoderParallelConfig)
+    vp_size: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate the degree for explicitly declared vocabulary-parallel parameters."""
+        validate_vocab_degree("vp_size", self.vp_size)
 
 
 _LAYER_RANGE_PATTERN = re.compile(r"^(\d+)-(\d+)$")
@@ -577,7 +583,7 @@ class PlanOverride:
             ``*`` spans dots, so ``"*.self_attn"`` hits
             ``model.layers.0.self_attn``.
         when: optional activation condition. Sharding actions accept ``"cp"``
-            (active when cp_size>1), ``"ep"`` (ep_size>1),
+            (active when cp_size>1), ``"ep"`` (ep_size>1), ``"vp"`` (vp_size>1),
             ``"sequence_parallel"``, or ``"low_precision"`` (active when
             online low precision is enabled). Module replacement accepts only
             ``"low_precision"`` and cannot depend on the parallel topology.
@@ -618,7 +624,7 @@ class PlanOverride:
     match: Union[str, List[str]]
     replace: Optional[ReplaceAction] = None
     when: Optional[Literal[
-        "cp", "ep", "sequence_parallel", "low_precision"
+        "cp", "ep", "vp", "sequence_parallel", "low_precision"
     ]] = None
     low_precision_dtype_scheme: Optional[str] = None
     region_dispatch: Optional[bool] = None
@@ -835,7 +841,7 @@ class PlanOverride:
         }
 
 
-_WHEN_CONDITIONS = ("cp", "ep", "sequence_parallel", "low_precision")
+_WHEN_CONDITIONS = ("cp", "ep", "vp", "sequence_parallel", "low_precision")
 
 
 def _import_module_type(path: str) -> type[nn.Module]:
@@ -926,7 +932,7 @@ def _target_method_factory(target: Target[Any]):
 
 
 def entries_to_method_replacements(
-    entries: List[PlanOverride], *, cp_size: int = 1, ep_size: int = 1,
+    entries: List[PlanOverride], *, cp_size: int = 1, ep_size: int = 1, vp_size: int = 1,
     sequence_parallel: bool = False, low_precision_enabled: bool = False,
 ) -> tuple[MethodReplacementSpec, ...]:
     """Resolve active non-forward method actions into executable rules.
@@ -935,6 +941,7 @@ def entries_to_method_replacements(
         entries: Trainer plan override declarations.
         cp_size: Active context parallel degree.
         ep_size: Active expert parallel degree.
+        vp_size: Active degree for explicitly declared vocabulary-parallel parameters.
         sequence_parallel: Whether sequence parallelism is active.
         low_precision_enabled: Whether online low precision is enabled.
 
@@ -952,6 +959,7 @@ def entries_to_method_replacements(
             None: True,
             "cp": cp_size > 1,
             "ep": ep_size > 1,
+            "vp": vp_size > 1,
             "sequence_parallel": sequence_parallel,
             "low_precision": low_precision_enabled,
         }[entry.when]
@@ -1161,7 +1169,7 @@ def _validate_override_transport(entry):
 
 
 def entries_to_plan_overrides(
-        entries: "List[PlanOverride]", *, cp_size: int = 1, ep_size: int = 1,
+        entries: "List[PlanOverride]", *, cp_size: int = 1, ep_size: int = 1, vp_size: int = 1,
         sequence_parallel: bool = False,
         low_precision_enabled: bool = False,
 ) -> "dict[str, Any]":
@@ -1171,6 +1179,7 @@ def entries_to_plan_overrides(
         entries: Raw YAML planner override entries.
         cp_size: Context-parallel degree.
         ep_size: Expert-parallel degree.
+        vp_size: Degree for explicitly declared vocabulary-parallel parameters.
         sequence_parallel: Whether decoder sequence parallelism is active.
         low_precision_enabled: Whether low-precision rules are active.
 
@@ -1195,6 +1204,7 @@ def entries_to_plan_overrides(
             active = {
                 "cp": cp_size > 1,
                 "ep": ep_size > 1,
+                "vp": vp_size > 1,
                 "sequence_parallel": sequence_parallel,
                 "low_precision": low_precision_enabled,
             }[entry.when]
@@ -1259,6 +1269,7 @@ def normalize_distributed_setup_overrides(
         entries,
         cp_size=getattr(mesh_context, "cp_size", 1),
         ep_size=getattr(mesh_context, "ep_size", 1),
+        vp_size=getattr(mesh_context, "vp_size", 1),
         sequence_parallel=getattr(mesh_context, "sequence_parallel", False),
         low_precision_enabled=low_precision_enabled,
     )
@@ -1267,6 +1278,7 @@ def normalize_distributed_setup_overrides(
             entries,
             cp_size=getattr(mesh_context, "cp_size", 1),
             ep_size=getattr(mesh_context, "ep_size", 1),
+            vp_size=getattr(mesh_context, "vp_size", 1),
             sequence_parallel=getattr(mesh_context, "sequence_parallel", False),
             low_precision_enabled=low_precision_enabled,
         )

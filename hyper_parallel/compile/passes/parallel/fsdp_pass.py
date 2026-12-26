@@ -34,8 +34,7 @@ This is how expert parameters use their own EDP topology: shard on
 ``edp_replicate`` — the same chain as HSDP but on expert-only groups.
 
 Responsibilities:
-1. Identify parameter placeholders belonging to DP-wrapped modules
-   (via GraphParallelPlan, exact FQN or pattern)
+1. Identify trainable parameter placeholders
 2. Insert AllGather after each such placeholder (Shard -> Replicate), so the
    computation body operates on full parameters while the graph input stays
    sharded (skipped for ``"ddp"``)
@@ -54,7 +53,7 @@ All DP logic (which parameters, the collectives, and the sharding itself)
 lives in this pass; the trainer simply feeds ``model.parameters()``.
 """
 
-__all__ = ["FSDPPass", "FsdpParamSpec", "FsdpPlan"]
+__all__ = ["FSDPPass", "SourceGradientReductionPass", "FsdpParamSpec", "FsdpPlan"]
 
 import logging
 import operator
@@ -70,7 +69,6 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.fx.node import _side_effectful_functions
 from torch.ops import _c10d_functional, prims
 
-from ...graph_parallel_plan import GraphParallelPlan
 from ...pass_config import GradientReduction, PassConfig, normalize_dp_mode
 from ..base import GraphPass
 from ..overlap.utils import rs_layout_preparation
@@ -149,6 +147,9 @@ def tag_gradient_identity(wait: fx.Node, param_name: str, state_idx: int) -> Non
         node.meta.update(param_name=param_name, state_idx=state_idx)
         if not node.args or not isinstance(node.args[0], fx.Node):
             break
+        if node.meta.get("comm_type") == "source_all_reduce":
+            node = node.args[0].args[0]  # Skip the source collective's contiguous input.
+            continue
         node = node.args[0]
 
 
@@ -159,6 +160,9 @@ def _annotate_rs_spec(node: fx.Node, degree: int) -> None:
     if preparation:
         # Contiguous changes strides, not the padded shape/dtype/device.
         source = preparation[0].args[0]
+    # Pre-reduction scaling preserves the gradient layout.
+    if source.target == torch.ops.aten.mul.Tensor and source.meta.get("fsdp_reduce_scatter_prepare") == node.name:
+        source = source.args[0]
     value = source.meta.get("val")
     spec = source.meta.get("fsdp_padded_input_spec")
     if spec is None and value is not None and hasattr(value, "shape"):
@@ -305,16 +309,11 @@ class _DpParamClassification:
       directly; non-divisible ones are pad-sharded (see ``_PaddedParam``).
     - ``replicated_indices``: state indices of parameters kept replicated (never
       chunked) whose gradient is averaged over the DP group with ``all_reduce``
-      instead of reduce-scattered — a marked 0-dim scalar (cannot be sharded), or
-      a partial-plan leftover that falls back to DDP.
-    - ``unmarked_trainable``: ``(state_idx, fqn)`` for the partial-plan leftovers
-      (a subset of ``replicated_indices``), kept only so the caller can log that
-      the plan did not cover them.
+      instead of reduce-scattered — a 0-dim scalar cannot be sharded.
     """
 
     sharded_nodes: List[fx.Node]
     replicated_indices: Set[int]
-    unmarked_trainable: List[Tuple[int, str]]
 
 
 @dataclass
@@ -399,23 +398,16 @@ class FSDPPass(GraphPass):
 
     name = "fsdp_parallel"
 
-    def __init__(
-        self,
-        fsdp_group_name: Optional[str] = None,
-        parallel_plan: Optional[GraphParallelPlan] = None,
-    ) -> None:
+    def __init__(self, fsdp_group_name: Optional[str] = None) -> None:
         """Initialize FSDP pass state.
 
         Args:
             fsdp_group_name: Process-group name registered for FSDP
                 collectives. Defaults to ``"fsdp"``. May be overridden
                 per-run via the ``fsdp_group_name`` kwarg in ``run``.
-            parallel_plan: Declarative plan identifying which modules to
-                shard. When ``None``, all parameters are sharded.
         """
         super().__init__()
         self._fsdp_group_name = fsdp_group_name or "fsdp"
-        self._parallel_plan = parallel_plan
         # Resolved from ``pass_config.fsdp_degree`` (or world_size) at
         # ``run`` entry; left as ``None`` here so a stray access before
         # ``run`` fails loudly instead of silently using a wrong default.
@@ -454,8 +446,8 @@ class FSDPPass(GraphPass):
                 read directly; ``None`` falls back to ``world_size`` (the
                 FSDP-only path). A ``TypeError`` here means a non-Protocol
                 config was passed — fix at the caller, do not paper over.
-            **kwargs: Must include ``model`` (the live ``nn.Module``) and
-                ``fsdp_group_name`` / ``parallel_plan`` as needed.
+            **kwargs: Must include ``model`` (the live ``nn.Module``);
+                ``fsdp_group_name`` may override the pass default.
 
         Returns:
             The transformed graph module.
@@ -489,6 +481,7 @@ class FSDPPass(GraphPass):
         graph_module.fsdp_sharded_param_names = frozenset(
             node.meta["param_name"] for node in param_nodes
         )
+        self._validate_initialized_shards(model, graph_module.fsdp_sharded_param_names)
         graph_module.fsdp_padded_params = {
             name: (info.n, info.n_pad) for name, info in self._padded_params.items()
         }
@@ -502,16 +495,8 @@ class FSDPPass(GraphPass):
             num_state_inputs,
         )
 
-        # A partial plan that leaves trainable params unmarked keeps their local
-        # gradient (never reduced) — a silent divergence source across DP ranks,
-        # so warn loudly before continuing.
-        if classification.unmarked_trainable:
-            self._warn_unmarked_trainable(classification.unmarked_trainable)
-
         if not param_nodes and not classification.replicated_indices and not self._gradient_reductions:
-            _LOG.warning(
-                "No DP parameters found, check GraphParallelPlan or model structure"
-            )
+            _LOG.warning("No DP parameters found, check model structure")
             return graph_module
 
         graph_module = self._apply_dp_transforms(
@@ -540,7 +525,7 @@ class FSDPPass(GraphPass):
 
         Reads ``dp_mode`` / ``fsdp_degree`` / ``dp_replicate_degree`` off
         ``pass_config`` (the last two fall back to ``world_size`` when unset)
-        and the group names / ``parallel_plan`` / ``model`` off ``kwargs``.
+        and the group names / ``model`` off ``kwargs``.
 
         Returns:
             The live ``nn.Module`` to physically shard.
@@ -559,6 +544,8 @@ class FSDPPass(GraphPass):
         self._fsdp_plan = kwargs.get("fsdp_plan")
         self._gradient_reductions = dict(kwargs.get("gradient_reductions", {}))
         self._source_gradient_groups = dict(kwargs.get("source_gradient_groups", {}))
+        self._defer_replica_all_reduce = kwargs.get("defer_replica_all_reduce", False)
+        self._defer_fused_grad_writeback = self._defer_replica_all_reduce and kwargs.get("comm_fusion", False)
         self._dp_replicate_group_name = kwargs.get(
             "dp_replicate_group_name", self._dp_replicate_group_name
         )
@@ -590,7 +577,6 @@ class FSDPPass(GraphPass):
                 self._fsdp_group_name,
                 self._fsdp_degree,
             )
-        self._parallel_plan = kwargs.get("parallel_plan", self._parallel_plan)
         model = kwargs.get("model")
         if model is None:
             raise ValueError(
@@ -694,29 +680,22 @@ class FSDPPass(GraphPass):
         """Classify parameter placeholders by how DP handles their gradient.
 
         Parameters are the leading ``num_state_inputs`` placeholders of the
-        joint graph, in ``state_fqns`` order. A parameter is DP-marked when any
-        ancestor module FQN (e.g. ``layers.0.attention.wq`` for
-        ``layers.0.attention.wq.weight``) is marked in the GraphParallelPlan —
-        either exactly or via pattern (e.g. ``layers.*``).
+        joint graph, in ``state_fqns`` order.
 
         Buffers (e.g. RoPE's non-persistent ``cache``) and frozen parameters
         are skipped: the tracer omits them from the gradient list and the
-        live-model sharder leaves them full-size. The pad-shard and unmarked-
-        fallback decisions are delegated to ``_marked_param_stays_replicated``
-        and ``_unmarked_disposition``.
+        live-model sharder leaves them full-size. The pad-shard decision is
+        delegated to ``_marked_param_stays_replicated``.
 
         Returns:
             A ``_DpParamClassification`` (see its docstring).
         """
         sharded_nodes: List[fx.Node] = []
         replicated_indices: Set[int] = set()
-        unmarked_trainable: List[Tuple[int, str]] = []
 
         placeholders = [n for n in graph_module.graph.nodes if n.op == "placeholder"]
         if len(placeholders) < num_state_inputs:
-            return _DpParamClassification(
-                sharded_nodes, replicated_indices, unmarked_trainable
-            )
+            return _DpParamClassification(sharded_nodes, replicated_indices)
 
         # Build a FQN -> Parameter lookup so the divisibility gate uses the
         # same source of truth as ``_shard_live_model_params`` (which iterates
@@ -729,6 +708,7 @@ class FSDPPass(GraphPass):
             else {}
         )
 
+        init_shards = getattr(model, "_graph_init_shards", {})
         for idx in range(num_state_inputs):
             fqn, param, skip = self._resolve_dp_param(
                 idx, state_fqns, state_is_param, param_lookup, model
@@ -740,15 +720,13 @@ class FSDPPass(GraphPass):
             if spec.mode == "skip":
                 continue
             _, degree = self._param_group(fqn)
+            shard = init_shards.get(fqn)
+            if shard is not None:
+                if spec.mode != "shard" or degree != shard.degree:
+                    raise ValueError(f"Graph FSDP shard plan changed after initializing {fqn}")
+                param = placeholders[idx].meta["val"]
             if spec.mode == "replicate":
                 replicated_indices.add(idx)
-                continue
-
-            fallback = self._unmarked_disposition(fqn, param, model)
-            if fallback is not None:
-                if fallback:
-                    replicated_indices.add(idx)
-                    unmarked_trainable.append((idx, fqn))
                 continue
 
             if self._marked_param_stays_replicated(fqn, param):
@@ -759,9 +737,14 @@ class FSDPPass(GraphPass):
                 self._mark_sharded_param(idx, fqn, degree, placeholders[idx], param)
             )
 
-        return _DpParamClassification(
-            sharded_nodes, replicated_indices, unmarked_trainable
-        )
+        return _DpParamClassification(sharded_nodes, replicated_indices)
+
+    @staticmethod
+    def _validate_initialized_shards(model: Optional[nn.Module], sharded_names: frozenset[str]) -> None:
+        """Reject pre-sharded parameters that would be skipped or replicated."""
+        missing = getattr(model, "_graph_init_shards", {}).keys() - sharded_names
+        if missing:
+            raise ValueError(f"Graph FSDP plan does not shard pre-initialized parameters: {sorted(missing)}")
 
     def _resolve_dp_param(
         self,
@@ -804,35 +787,12 @@ class FSDPPass(GraphPass):
         node.meta["fsdp_degree"] = degree
         node.meta["is_param"] = True
         # Record the TP-local, unsharded size before live-model FSDP slicing.
-        # Newly inserted collective nodes have no shape-propagated ``val``.
         value = param if param is not None else node.meta.get("val")
         if isinstance(value, torch.Tensor) and isinstance(value.numel(), int):
             dtype = node.meta.get("fsdp_compute_dtype", value.dtype)
             node.meta["fsdp_unsharded_nbytes"] = value.numel() * dtype.itemsize
         self._fsdp_modules.add(self._get_parent_module_fqn(fqn))
         return node
-
-    def _unmarked_disposition(
-        self,
-        fqn: str,
-        param: Optional[nn.Parameter],
-        model: Optional[nn.Module],
-    ) -> Optional[bool]:
-        """Decide how a trainable param a partial plan left unmarked is handled.
-
-        Rather than leave it with a local, unreduced gradient (silent
-        divergence across DP ranks), fall it back to DDP: keep it replicated
-        and average its gradient over the DP group.
-
-        Returns:
-            ``True`` to replicate it and warn the caller, ``False`` to skip it
-            silently (``param is None`` with a live model means a buffer, only
-            reachable when an old trace lacks ``state_is_param``), or ``None``
-            when the param is marked and the caller should shard it normally.
-        """
-        if self._parallel_plan is None or self._param_belongs_to_fsdp_module(fqn):
-            return None
-        return model is None or param is not None
 
     def _marked_param_stays_replicated(
         self, fqn: str, param: Optional[nn.Parameter]
@@ -889,26 +849,6 @@ class FSDPPass(GraphPass):
         )
         return False
 
-    @staticmethod
-    def _warn_unmarked_trainable(entries: List[Tuple[int, str]]) -> None:
-        """Report trainable params a partial plan left unmarked.
-
-        They are not FSDP-sharded, so they fall back to DDP: kept replicated and
-        their gradient averaged over the DP group. The warning is informational —
-        the plan simply did not cover them, and they cost no sharded memory but a
-        replicated gradient all-reduce.
-        """
-        shown = [fqn for _, fqn in entries[:10]]
-        remaining = len(entries) - len(shown)
-        _LOG.warning(
-            "%d trainable parameter(s) are not marked for DP; falling back to "
-            "DDP (kept replicated, gradient all-reduced over the DP group): "
-            "%s%s. Mark them via GraphParallelPlan.fsdp_mark()/"
-            "fsdp_mark_pattern() to FSDP-shard them instead.",
-            len(entries),
-            ", ".join(shown),
-            f" (+{remaining} more)" if remaining > 0 else "",
-        )
 
     def _shard_live_model_params(self, model: nn.Module) -> None:
         """
@@ -922,7 +862,9 @@ class FSDPPass(GraphPass):
         # lazily per distinct group so a replicated-only mode (DDP) never
         # touches the dense "fsdp" group, which is not registered in that mode.
         group_ranks = {}
+        group_members = {}
         sharded_count = 0
+        init_shards = getattr(model, "_graph_init_shards", {})
 
         for name, param in model.named_parameters():
             if not param.requires_grad:
@@ -933,26 +875,21 @@ class FSDPPass(GraphPass):
                 continue
             group_name, degree = spec.group_name, spec.degree
 
-            # Same plan gate as ``_classify_dp_params``: only parameters inside
-            # FSDP-marked modules are sharded. Skipping the gate here would
-            # shard params the graph still expects full-rank
-            # (no AllGather inserted), causing a shape mismatch at
-            # ``run_traced_graph`` time on any non-``*`` plan.
-            if (
-                self._parallel_plan is not None
-                and not self._param_belongs_to_fsdp_module(name)
-            ):
-                _LOG.info(
-                    "Skip %s: not in an FSDP-wrapped module",
-                    name,
-                )
-                continue
-
             if group_name not in group_ranks:
-                group_ranks[group_name] = dist.get_rank(
-                    group=_resolve_process_group(group_name)
-                )
+                group = _resolve_process_group(group_name)
+                group_ranks[group_name] = dist.get_rank(group=group)
+                if init_shards:
+                    group_members[group_name] = tuple(dist.get_process_group_ranks(group))
             rank = group_ranks[group_name]
+            initialized = init_shards.get(name)
+            if initialized is not None:
+                expected_shape = (initialized.rows_per_rank, *initialized.shape[1:])
+                expected = (initialized.rank, initialized.degree, expected_shape, initialized.group_ranks)
+                actual = (rank, degree, tuple(param.shape), group_members[group_name])
+                if actual != expected:
+                    raise ValueError(f"Graph FSDP shard layout changed after initializing {name}")
+                sharded_count += 1
+                continue
 
             # Pad-shard a non-divisible param (recorded by
             # ``_classify_dp_params``): zero-pad dim 0 to a multiple of the
@@ -962,13 +899,7 @@ class FSDPPass(GraphPass):
             pad_info = self._padded_params.get(name)
             if pad_info is not None:
                 original_shape = param.shape
-                full = param.detach()
-                if pad_info.dim0_pad:
-                    full = torch.cat(
-                        [full, full.new_zeros((pad_info.dim0_pad, *full.shape[1:]))],
-                        dim=0,
-                    )
-                param.data = full.chunk(degree, dim=0)[rank].clone()
+                self._materialize_padded_shard(param, pad_info.dim0_pad, degree, rank)
                 sharded_count += 1
                 _LOG.info(
                     "Pad-sharded %s: %s -> %s",
@@ -1000,27 +931,13 @@ class FSDPPass(GraphPass):
 
         _LOG.info("Total sharded parameters: %d", sharded_count)
 
-    def _param_belongs_to_fsdp_module(self, param_fqn: str) -> bool:
-        """Check if a parameter FQN belongs to an FSDP-wrapped module.
-
-        The parameter's own module FQN (``layers.0.attention.wq.weight`` ->
-        ``layers.0.attention.wq``) plus every ancestor (``layers.0``, ...) is
-        tested, so both ``fsdp_mark("layers.0.attention.wq")`` and
-        ``fsdp_mark_pattern("layers.*")`` match.
-
-        A parameter directly on the root (``weight``) has no module ancestor;
-        its own FQN is still tested first so it can be marked by its name
-        (``fsdp_mark("weight")``) or by a ``*`` pattern.
-        """
-        if self._parallel_plan.is_marked_for_fsdp(param_fqn):
-            return True
-
-        parts = param_fqn.split(".")
-        for i in range(len(parts) - 1, 0, -1):
-            module_fqn = ".".join(parts[:i])
-            if self._parallel_plan.is_marked_for_fsdp(module_fqn):
-                return True
-        return False
+    @staticmethod
+    def _materialize_padded_shard(param: nn.Parameter, padding: int, degree: int, rank: int) -> None:
+        """Materialize an equal-length local shard for a dimension-zero pad."""
+        full = param.detach()
+        if padding:
+            full = torch.cat([full, full.new_zeros((padding, *full.shape[1:]))], dim=0)
+        param.data = full.chunk(degree, dim=0)[rank].clone()
 
     def _get_parent_module_fqn(self, param_fqn: str) -> str:
         """
@@ -1030,6 +947,19 @@ class FSDPPass(GraphPass):
         """
         parts = param_fqn.split(".")
         return ".".join(parts[:-1]) if len(parts) > 1 else param_fqn
+
+    def _set_gather_metadata(self, gather: fx.Node, wait: fx.Node) -> None:
+        """Describe the full gathered buffer without allocating real parameter storage."""
+        # The traced placeholder still describes the full TP-local parameter.
+        # The gather input also reflects any pre-collective compute cast.
+        value = gather.args[0].meta.get("val")
+        if not isinstance(value, FakeTensor):
+            return
+        padding = self._padded_params.get(gather.meta.get("param_name"))
+        shape = (padding.n_pad, *value.shape[1:]) if padding is not None else value.shape
+        gathered = value.new_empty(shape)
+        gather.meta["val"] = gathered
+        wait.meta["val"] = gathered
 
     def _insert_all_gather_for_params(
         self,
@@ -1106,6 +1036,7 @@ class FSDPPass(GraphPass):
                     args=(ag_node,),
                 )
                 wait_node.meta["wait_for"] = ag_node.name
+            self._set_gather_metadata(ag_node, wait_node)
 
             param_node.meta["fsdp_sharded"] = True
             param_node.meta["fsdp_ag_node"] = ag_node.name
@@ -1130,6 +1061,8 @@ class FSDPPass(GraphPass):
                     )
                 replacement.meta["param_name"] = param_node.meta.get("param_name")
                 replacement.meta["state_idx"] = param_node.meta.get("state_idx")
+                if "val" in wait_node.meta:
+                    replacement.meta["val"] = wait_node.meta["val"].narrow(0, 0, pad_info.n)
 
             for user in list(param_node.users):
                 if user in (gather_input, ag_node, wait_node):
@@ -1215,6 +1148,7 @@ class FSDPPass(GraphPass):
         )
 
         new_returned = list(returned)
+        deferred = {}
         # ``train_fn`` may append the traced ``loss_dict`` outputs AFTER the
         # gradients (see ``trace_model_graph``); those are not gradients and
         # must stay outside the reduce_scatter range.
@@ -1243,7 +1177,6 @@ class FSDPPass(GraphPass):
             spec = self._param_spec(fqn)
             if spec.mode == "skip":
                 continue
-            group_name, degree = spec.group_name, spec.degree
             if state_idx in sharded_param_indices:
                 replicated = False
                 pad_info = self._padded_params.get(fqn)
@@ -1253,17 +1186,13 @@ class FSDPPass(GraphPass):
             elif spec.mode == "replicate":
                 replicated = True
                 pad_info = None
-            elif degree == 1 and fqn in self._gradient_reductions:
+            elif spec.degree == 1 and fqn in self._gradient_reductions:
                 replicated = True
                 pad_info = None
             else:
                 continue
 
-            reduction_info = _GradReductionInfo(
-                group_name, degree, self._gradient_reductions.get(fqn, _DEFAULT_GRADIENT_REDUCTION),
-                replicate_group_name=spec.replicate_group_name,
-                replicate_degree=spec.replicate_degree,
-            )
+            reduction_info = self._grad_reduction_info(fqn, spec, i - 1, deferred)
             with graph.inserting_before(output_node):
                 new_returned[i] = self._build_grad_reduction_nodes(
                     graph,
@@ -1271,18 +1200,33 @@ class FSDPPass(GraphPass):
                     reduction_info,
                     replicated=replicated,
                     pad_info=pad_info,
+                    source_group=self._source_gradient_groups.get(fqn),
                 )
                 tag_gradient_identity(new_returned[i], fqn, state_idx)
-                source_group = self._source_gradient_groups.get(fqn)
-                if source_group is not None:
-                    new_returned[i] = self._insert_source_gradient_reduction(
-                        graph, new_returned[i], source_group
-                    )
-                tag_gradient_identity(new_returned[i], state_fqns[state_idx], state_idx)
 
+        if deferred:
+            graph_module.meta["deferred_replica_gradients"] = deferred
         output_node.args = (type(returned)(new_returned),) + tuple(output_node.args[1:])
 
         return graph_module
+
+    def _grad_reduction_info(
+        self,
+        fqn: str,
+        spec: FsdpParamSpec,
+        grad_index: int,
+        deferred: Dict[int, Tuple[Optional[str], str]],
+    ) -> _GradReductionInfo:
+        """Select reduction groups and record gradients to write back on the last microbatch."""
+        reduction = self._gradient_reductions.get(fqn, _DEFAULT_GRADIENT_REDUCTION)
+        replicate_group = spec.replicate_group_name
+        if self._defer_replica_all_reduce and replicate_group and spec.replicate_degree > 1:
+            deferred[grad_index] = (replicate_group, reduction.reduce_op)
+            replicate_group = None
+        elif self._defer_fused_grad_writeback:
+            # Eager fusion holds every managed bucket in its communication dtype until the last microbatch.
+            deferred[grad_index] = (None, reduction.reduce_op)
+        return _GradReductionInfo(spec.group_name, spec.degree, reduction, replicate_group, spec.replicate_degree)
 
     @staticmethod
     def _insert_source_gradient_reduction(
@@ -1290,6 +1234,9 @@ class FSDPPass(GraphPass):
     ) -> fx.Node:
         """Sum replicated source-layout contributions after completed DP reduction."""
         contiguous = graph.call_function(torch.ops.aten.contiguous.default, args=(gradient,))
+        # Tag as reduction preparation so PpPass pins this bridge (and the
+        # primary reduction it consumes) to the owning parameter's stage.
+        contiguous.meta.update(autograd_backward=True, fsdp_grad_reduction_prepare=True)
         reduced = graph.call_function(
             _c10d_functional.all_reduce, args=(contiguous, "sum", group_name)
         )
@@ -1319,6 +1266,7 @@ class FSDPPass(GraphPass):
         info: _GradReductionInfo,
         replicated: bool = False,
         pad_info: Optional[_PaddedParam] = None,
+        source_group: Optional[str] = None,
     ) -> fx.Node:
         """Build and return the waited gradient-reduction node for ``grad_node``.
 
@@ -1342,16 +1290,65 @@ class FSDPPass(GraphPass):
         read a partially written shard. This mirrors eager ``fully_shard``,
         which orders the all_reduce stream after the reduce_scatter stream.
         """
-        group_name, degree = info.group_name, info.degree
         replicate_group = info.replicate_group_name
-        replicate_degree = info.replicate_degree
-        has_replicate = bool(replicate_group) and replicate_degree > 1
-        emitted = False
+        has_replicate = bool(replicate_group) and info.replicate_degree > 1
+        preparation: List[fx.Node] = []
+        reduced, emitted = self._prepare_and_reduce_primary(
+            graph, grad_node, info, replicated, pad_info, preparation
+        )
+        if emitted and (source_group or has_replicate):
+            reduced = self._insert_wait(graph, reduced)
+            emitted = False
+        if source_group is not None:
+            reduced = self._insert_source_gradient_reduction(graph, reduced, source_group)
+        if has_replicate:
+            reduced = self._apply_replica_grad_reduction(
+                graph, reduced, info, replicate_group
+            )
+            emitted = True
+
+        # Tag every pre-reduction preparation (scale/pad/contiguous) so PpPass
+        # can pin the whole chain to the owning parameter's stage even on the
+        # replicated/all_reduce path, where no reduce_scatter node owns the
+        # ``fsdp_reduce_scatter_prepare`` tag.
+        for node in preparation:
+            node.meta["fsdp_grad_reduction_prepare"] = True
+
+        return self._insert_wait(graph, reduced) if emitted else reduced
+
+    def _prepare_and_reduce_primary(
+        self,
+        graph: fx.Graph,
+        grad_node: fx.Node,
+        info: _GradReductionInfo,
+        replicated: bool,
+        pad_info: Optional[_PaddedParam],
+        preparation: List[fx.Node],
+    ) -> Tuple[fx.Node, bool]:
+        """Apply scale/pad prep then the primary-axis gradient collective."""
         reduced = grad_node
         if info.reduction.scale is not None:
-            reduced = graph.call_function(torch.ops.aten.mul.Tensor, args=(reduced, info.reduction.scale))
+            reduced = graph.call_function(
+                torch.ops.aten.mul.Tensor, args=(reduced, info.reduction.scale)
+            )
+            preparation.append(reduced)
         if pad_info is not None:
             reduced = self._pad_gradient(graph, reduced, grad_node, pad_info)
+            preparation.append(reduced)
+        return self._apply_primary_grad_reduction(
+            graph, reduced, info, replicated, preparation
+        )
+
+    def _apply_primary_grad_reduction(
+        self,
+        graph: fx.Graph,
+        reduced: fx.Node,
+        info: _GradReductionInfo,
+        replicated: bool,
+        preparation: List[fx.Node],
+    ) -> Tuple[fx.Node, bool]:
+        """Emit the primary-axis collective (replicated all_reduce or shard RS)."""
+        group_name, degree = info.group_name, info.degree
         if replicated and degree > 1:
             # Replicated parameter (a 0-dim scalar, a DDP parameter, or a
             # partial-plan leftover): average the full gradient over the primary
@@ -1362,56 +1359,55 @@ class FSDPPass(GraphPass):
                 args=(reduced, info.reduction.reduce_op, group_name),
             )
             if group_name == self._dp_replicate_group_name:
-                ar_node.meta["comm_type"] = "dp_all_reduce"
-                ar_node.meta["dp_replicate_degree"] = degree
-                ar_node.meta["autograd_backward"] = True
+                ar_node.meta.update(comm_type="dp_all_reduce", dp_replicate_degree=degree)
             else:
-                ar_node.meta["comm_type"] = "fsdp_all_reduce"
-                ar_node.meta["fsdp_degree"] = degree
-                ar_node.meta["autograd_backward"] = True
-            ar_node.meta["comm_group"] = group_name
-            reduced = ar_node
-            emitted = True
-            if has_replicate:
-                reduced = self._insert_wait(graph, reduced)
-        elif not replicated and degree > 1:
-            # Matmul backward can return a transposed view on NPU, including dense router weights.
-            reduced = graph.call_function(torch.ops.aten.contiguous.default, args=(reduced,))
-            rs_node = graph.call_function(
-                _c10d_functional.reduce_scatter_tensor,
-                args=(
-                    reduced,
-                    info.reduction.reduce_op,
-                    degree,
-                    group_name,
-                ),
-            )
-            # Native contiguous needs an owner so schedulers can move it with this RS.
-            reduced.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=rs_node.name)
-            rs_node.meta["comm_type"] = "fsdp_reduce_scatter"
-            rs_node.meta["comm_group"] = group_name
-            rs_node.meta["fsdp_degree"] = degree
-            rs_node.meta["autograd_backward"] = True
-            reduced = rs_node
-            emitted = True
-            # A following replicate-axis all_reduce runs on another stream, so
-            # wait first; otherwise only the final node is waited on below.
-            if has_replicate:
-                reduced = self._insert_wait(graph, reduced)
-
-        if has_replicate:
-            ar_node = graph.call_function(
-                _c10d_functional.all_reduce,
-                args=(reduced, info.reduction.reduce_op, replicate_group),
-            )
-            ar_node.meta["comm_type"] = "dp_all_reduce"
-            ar_node.meta["comm_group"] = replicate_group
-            ar_node.meta["dp_replicate_degree"] = replicate_degree
+                ar_node.meta.update(comm_type="fsdp_all_reduce", fsdp_degree=degree)
             ar_node.meta["autograd_backward"] = True
-            reduced = ar_node
-            emitted = True
+            ar_node.meta["comm_group"] = group_name
+            return ar_node, True
+        if degree <= 1:
+            return reduced, False
+        # Matmul backward can return a transposed view on NPU, including dense router weights.
+        reduced = graph.call_function(torch.ops.aten.contiguous.default, args=(reduced,))
+        preparation.append(reduced)
+        rs_node = graph.call_function(
+            _c10d_functional.reduce_scatter_tensor,
+            args=(
+                reduced,
+                info.reduction.reduce_op,
+                degree,
+                group_name,
+            ),
+        )
+        rs_node.meta.update(
+            comm_type="fsdp_reduce_scatter",
+            comm_group=group_name,
+            fsdp_degree=degree,
+            autograd_backward=True,
+        )
+        for node in preparation:
+            node.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=rs_node.name)
+        return rs_node, True
 
-        return self._insert_wait(graph, reduced) if emitted else reduced
+    @staticmethod
+    def _apply_replica_grad_reduction(
+        graph: fx.Graph,
+        reduced: fx.Node,
+        info: _GradReductionInfo,
+        replicate_group: str,
+    ) -> fx.Node:
+        """All-reduce the primary result over the replicate axis."""
+        ar_node = graph.call_function(
+            _c10d_functional.all_reduce,
+            args=(reduced, info.reduction.reduce_op, replicate_group),
+        )
+        ar_node.meta.update(
+            comm_type="dp_all_reduce",
+            comm_group=replicate_group,
+            dp_replicate_degree=info.replicate_degree,
+            autograd_backward=True,
+        )
+        return ar_node
 
     @staticmethod
     def _insert_wait(graph: fx.Graph, tensor_node: fx.Node) -> fx.Node:
@@ -1421,11 +1417,14 @@ class FSDPPass(GraphPass):
             args=(tensor_node,),
         )
         wait_node.meta["wait_for"] = tensor_node.name
+        # Dedicated marker so PpPass pins the reduction chain without keying on
+        # the generic ``wait_for`` (shared with AllGather waits).
+        wait_node.meta["fsdp_grad_reduction_wait"] = True
         wait_node.meta["autograd_backward"] = True
         return wait_node
 
+    @staticmethod
     def _build_trainable_state_indices(
-        self,
         state_fqns: List[str],
         num_state_inputs: int,
         state_is_param: Optional[List[bool]],
@@ -1608,6 +1607,7 @@ class FSDPPass(GraphPass):
             )
             wait_node.meta["wait_for"] = ag_node.name
             wait_node.meta["autograd_backward"] = True
+        self._set_gather_metadata(ag_node, wait_node)
         return wait_node
 
     def _clone_with_remap(
@@ -1808,3 +1808,162 @@ class FSDPPass(GraphPass):
             value = original.meta.get(key)
             if value is not None:
                 clone.meta[key] = value
+
+
+class SourceGradientReductionPass(GraphPass):
+    """Apply source-layout gradient scaling and replicate-axis all-reduce.
+
+    Used when dense DP sharding is disabled (``fsdp_enabled=False``) but a
+    TP/CP source layout still needs its gradients normalized and summed over
+    replicated source axes. ``FSDPPass`` owns the same work when dense DP is
+    enabled, so this pass is a no-op in that case.
+    """
+
+    name = "source_gradient_reduction"
+
+    def run(
+        self,
+        graph_module: fx.GraphModule,
+        pass_config: PassConfig,
+        **kwargs: Any,
+    ) -> fx.GraphModule:
+        """Rewrite the joint graph's gradient outputs for source-layout sync.
+
+        Args:
+            graph_module: Traced joint fwd+bwd FX graph.
+            pass_config: Parallel configuration; only used to skip when dense
+                DP is enabled and ``FSDPPass`` already handles source layouts.
+            **kwargs: ``model`` plus the compiler's ``gradient_reductions`` and
+                ``source_gradient_groups`` policies.
+
+        Returns:
+            The transformed graph module.
+        """
+        if pass_config.fsdp_enabled:
+            return graph_module
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            _LOG.info("Skipped: distributed not initialized or world_size=1")
+            return graph_module
+        reductions = dict(kwargs.get("gradient_reductions", {}))
+        source_groups = dict(kwargs.get("source_gradient_groups", {}))
+        if not reductions and not source_groups:
+            return graph_module
+        model = self._require_model(kwargs)
+        output_node = self._output_node(graph_module.graph)
+        if output_node is None:
+            return graph_module
+        changed = self._rewrite_outputs(
+            graph_module, output_node, reductions, source_groups, model
+        )
+        if changed:
+            graph_module.recompile()
+        return graph_module
+
+    @staticmethod
+    def _require_model(kwargs: Dict[str, Any]) -> nn.Module:
+        """Return the live model required to align gradients with trainable params."""
+        model = kwargs.get("model")
+        if model is None:
+            raise ValueError(
+                "SourceGradientReductionPass requires the live model via "
+                "kwargs (model=...) to align gradients with trainable params"
+            )
+        return model
+
+    @staticmethod
+    def _output_node(graph: fx.Graph) -> Optional[fx.Node]:
+        """Return the graph's output node, if present."""
+        return next((n for n in graph.nodes if n.op == "output"), None)
+
+    def _rewrite_outputs(
+        self,
+        graph_module: fx.GraphModule,
+        output_node: fx.Node,
+        reductions: Dict[str, GradientReduction],
+        source_groups: Dict[str, str],
+        model: nn.Module,
+    ) -> bool:
+        """Rewrite matching gradient outputs and return whether anything changed."""
+        returned = output_node.args[0]
+        if not isinstance(returned, (list, tuple)):
+            return False
+        graph = graph_module.graph
+        state_fqns = getattr(graph_module, "state_fqns", [])
+        num_state_inputs = getattr(graph_module, "num_state_inputs", 0)
+        state_is_param = getattr(graph_module, "state_is_param", None)
+        trainable = self._trainable_state_indices(
+            state_fqns, num_state_inputs, state_is_param, model
+        )
+        num_loss_outputs = len(getattr(graph_module, "loss_dict_keys", []))
+        num_grads = len(returned) - 1 - num_loss_outputs
+        if num_grads != len(trainable):
+            raise ValueError(
+                f"Gradient count ({num_grads}) does not match trainable "
+                f"parameter count ({len(trainable)}). The traced graph and "
+                "the live model disagree on which parameters are trainable; "
+                "refusing to insert source gradient reduction."
+            )
+        new_returned = list(returned)
+        changed = False
+        for i in range(1, len(new_returned) - num_loss_outputs):
+            grad_node = new_returned[i]
+            if not isinstance(grad_node, fx.Node):
+                continue
+            state_idx = trainable[i - 1]
+            fqn = state_fqns[state_idx]
+            reduction = reductions.get(fqn)
+            source_group = source_groups.get(fqn)
+            scale = reduction.scale if reduction is not None else None
+            if scale is None and source_group is None:
+                continue
+            with graph.inserting_before(output_node):
+                new_returned[i] = self._source_gradient_chain(
+                    graph, grad_node, fqn, state_idx, scale, source_group
+                )
+            changed = True
+        if changed:
+            output_node.args = (
+                type(returned)(new_returned),
+            ) + tuple(output_node.args[1:])
+        return changed
+
+    @staticmethod
+    def _trainable_state_indices(
+        state_fqns: List[str],
+        num_state_inputs: int,
+        state_is_param: Optional[List[bool]],
+        model: nn.Module,
+    ) -> List[int]:
+        """Return state indices of trainable parameters in ``state_fqns`` order."""
+        return FSDPPass._build_trainable_state_indices(  # pylint: disable=protected-access
+            state_fqns, num_state_inputs, state_is_param, model
+        )
+
+    @staticmethod
+    def _source_gradient_chain(
+        graph: fx.Graph,
+        gradient: fx.Node,
+        fqn: str,
+        state_idx: int,
+        scale: Optional[float],
+        source_group: Optional[str],
+    ) -> fx.Node:
+        """Apply scaling and optional replicate-axis all-reduce to one gradient."""
+        reduced = gradient
+        preparation = []
+        if scale is not None:
+            reduced = graph.call_function(
+                torch.ops.aten.mul.Tensor, args=(reduced, scale)
+            )
+            preparation.append(reduced)
+        if source_group is not None:
+            reduced = FSDPPass._insert_source_gradient_reduction(  # pylint: disable=protected-access
+                graph, reduced, source_group
+            )
+        for node in preparation:
+            node.meta.update(
+                autograd_backward=True,
+                fsdp_grad_reduction_prepare=True,
+            )
+        tag_gradient_identity(reduced, fqn, state_idx)
+        return reduced

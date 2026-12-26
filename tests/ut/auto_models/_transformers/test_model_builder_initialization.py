@@ -15,12 +15,18 @@
 """Tests for model initialization after meta-device materialization."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from torch import nn
 
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
 from hyper_parallel.core.activation_memory import CheckpointExcludeWrapper
-from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
+from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.models._transformers import model_builder
+from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
+from hyper_parallel.models.module_build import build_module_context
 
 
 class _DeferredResetModule(nn.Module):
@@ -50,6 +56,28 @@ class _ModelWithNativeInitialization(nn.Module):
 class ModelBuilderInitializationTest(unittest.TestCase):
     """Materialization reset hooks should run on the real module once."""
 
+    def test_partition_factory_follows_configuration(self) -> None:
+        """The enabled switch alone controls injection, regardless of replacement arguments."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                model = nn.Linear(4, 4)
+                setup = SimpleNamespace(
+                    module_replacement_requests=(SimpleNamespace(kwargs={"weight_format": "mxfp8"}),),
+                    module_replacements=(SimpleNamespace(static_arguments={"low_precision_dtype_scheme": "mx"}),),
+                )
+                model._hp_module_build_context = build_module_context(
+                    setup, low_precision_config=SimpleNamespace(enabled=enabled),
+                )
+                with patch.object(model, "modules", side_effect=AssertionError("Must use configuration")), patch(
+                    "hyper_parallel.models._transformers.model_builder._apply_fsdp2", return_value=model,
+                ) as apply_fsdp:
+                    model_builder._apply_fsdp2_with_external(model, object(), None, None)
+                kwargs = apply_fsdp.call_args.kwargs
+                if enabled:
+                    self.assertIs(kwargs["placement_factory"], build_quantized_shard_placement)
+                else:
+                    self.assertIsNone(kwargs["placement_factory"])
+
     def test_activation_wrapper_does_not_repeat_deferred_reset(self) -> None:
         """The deferred reset runs once even behind an activation wrapper."""
         child = _DeferredResetModule()
@@ -59,9 +87,41 @@ class ModelBuilderInitializationTest(unittest.TestCase):
             "hyper_parallel.models._transformers.model_builder.get_model_external_state",
             return_value=None,
         ):
-            _initialize_model_weights(model)
+            model_builder._initialize_model_weights(model)
 
         self.assertEqual(child.reset_count, 1)
+
+    def test_meta_shard_initialization_follows_graph_compiler_selection(self) -> None:
+        """Only an eligible graph build plans FSDP shards before materialization."""
+        cases = (
+            (CompileConfig(), 2, False, False),
+            (CompileConfig(enabled=True, use_joint_graph=False), 2, False, True),
+            (CompileConfig(enabled=True, use_joint_graph=True), 1, False, False),
+            (CompileConfig(enabled=True, use_joint_graph=True), 2, True, False),
+        )
+        for config, degree, should_shard, should_compile in cases:
+            with self.subTest(config=config, degree=degree):
+                model = nn.Linear(2, 2, device="meta")
+                mesh = MeshContext(dp_shard_size=degree)
+                setup = DistributedSetup(mesh_context=mesh, strategy_config=FSDP2Config(dp_shard_size=degree))
+
+                def check_meta(module, _manager, _source_layouts):  # pylint: disable=invalid-name
+                    self.assertTrue(module.weight.is_meta)
+
+                with (
+                    patch("hyper_parallel.compile.graph_shard_init.shard_meta_parameters",
+                          side_effect=check_meta) as shard,
+                    patch.object(model_builder, "apply_compile", return_value=model) as compile_layer,
+                ):
+                    result = model_builder.apply_model_infrastructure(
+                        model, mesh=mesh, distributed_setup=setup, compile_config=config,
+                        is_meta_device=True, device=torch.device("cpu"),
+                    )
+
+                self.assertIs(result, model)
+                self.assertFalse(model.weight.is_meta)
+                self.assertEqual(shard.call_count, int(should_shard))
+                self.assertEqual(compile_layer.call_count, int(should_compile))
 
 
 if __name__ == "__main__":

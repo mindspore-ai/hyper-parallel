@@ -16,9 +16,8 @@
 
 Each launcher uses :func:`tests.common.parallel_case.parallel_run` to spawn the
 worker cases in ``_test_llama3_accuracy.py`` on disjoint NPU subsets. The
-worker compares per-step training loss between a parallel scenario (TP+FSDP or
-TP+CP+FSDP) and an in-process single-card baseline computed from the same
-random seed and optimizer state.
+worker compares per-step training loss between TP+FSDP and an in-process
+single-card baseline computed from the same random seed and optimizer state.
 """
 from pathlib import Path
 
@@ -63,22 +62,3 @@ def test_llama3_tp_fully_shard_accuracy():
     parallel_run([
         TorchCase(_WORKER, "test_tp_fully_shard_matches_single_card", 12602, 4),
     ])
-
-
-@arg_mark(
-    plat_marks=["platform_ascend910b"],
-    level_mark="level0",
-    card_mark="allcards",
-    essential_mark="essential",
-)
-def test_llama3_tp_cp_fully_shard_accuracy():
-    """
-    Feature: ``TP + CP + fully_shard`` Llama3 accuracy vs single-card.
-    Description:
-        Launch :func:`test_tp_cp_fully_shard_matches_single_card` on an 8-rank
-        ``(dp=2, cp=2, tp=2)`` mesh with Colossal-style context parallel attached to every BSHD
-        SDPA core, and assert that each step's reconstructed global loss matches the in-process
-        single-card reference within ``rtol=1e-3``/``atol=1e-3``.
-    Expectation: Worker exits with status 0 on every rank.
-    """
-    torchrun_case(_WORKER, "test_tp_cp_fully_shard_matches_single_card", master_port=12603)

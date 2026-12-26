@@ -249,7 +249,7 @@ class TestCheckDenseGradPresence(unittest.TestCase):
 class TestPlannedPresence(unittest.TestCase):
     """Check the byte layout, replica scope and collective ordering of the steady-state path."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up a CPU process group stub without initializing a real backend."""
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -262,7 +262,8 @@ class TestPlannedPresence(unittest.TestCase):
 
     def _supply_rows(self, local, replica, other):
         """Return rows in global rank order, including an unrelated rank."""
-        def gather(output, mask, group, async_op):
+        def gather(output: torch.Tensor, mask: torch.Tensor, group: object, async_op: bool) -> None:
+            """Supply bitmap rows in WORLD rank order."""
             self.assertIsNone(group)
             self.assertTrue(async_op)
             self.assertEqual(mask.device.type, "cpu")

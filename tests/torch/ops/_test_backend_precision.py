@@ -39,24 +39,26 @@ _OPTIONAL_PACKAGES = {
     "omni": ("omni_training_custom_ops",),
     "megagate": ("hyper_multicore",),
     "triton_ascend": ("triton.backends.ascend", "fla"),
-    "ascendc": ("fla_npu",),
 }
 
 
 @pytest.fixture(autouse=True)
 def _strict_npu_precision(request):
-    """Disable reduced-mantissa FP32 convolution for strict native/oracle checks."""
+    """Disable HF32 convolution and matmul during NPU output and gradient checks."""
     if (request.node.callspec.params.get("device_type", "npu") != "npu"
             or importlib.util.find_spec("torch_npu") is None):
         yield
         return
     importlib.import_module("torch_npu")
-    previous = torch.npu.conv.allow_hf32
+    previous_conv = torch.npu.conv.allow_hf32
+    previous_matmul = torch.npu.matmul.allow_hf32
     torch.npu.conv.allow_hf32 = False
+    torch.npu.matmul.allow_hf32 = False
     try:
         yield
     finally:
-        torch.npu.conv.allow_hf32 = previous
+        torch.npu.conv.allow_hf32 = previous_conv
+        torch.npu.matmul.allow_hf32 = previous_matmul
 
 
 def _device(device_type: str) -> str:
@@ -77,6 +79,8 @@ def _require_implementation(family, variant, backend, device_type):
     spec = builtin_registry._families[family][variant]  # pylint: disable=protected-access
     implementation = builtin_registry._implementations[(spec, backend, device_type)]  # pylint: disable=protected-access
     try:
+        if backend == "ascendc" and family in ("gdn", "kda", "causal_conv1d"):
+            require_package("fla_npu")
         for package in _OPTIONAL_PACKAGES.get(backend, ()):
             require_package(package)
         implementation.load()

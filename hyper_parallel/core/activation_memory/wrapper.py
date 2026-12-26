@@ -526,6 +526,9 @@ class CheckpointWrapper(ActivationWrapper):
     ):
         super().__init__(mod)
         self.checkpoint_kwargs = checkpoint_kwargs
+        if isinstance(mod, nn.Module):
+            for parameter in mod.parameters():
+                parameter.fsdp_full_recompute = True
 
     def _do_checkpoint(self, wrapped_module: Any, *args: Any, **kwargs: Any) -> Any:
         """Run the wrapped module through the configured checkpoint function."""

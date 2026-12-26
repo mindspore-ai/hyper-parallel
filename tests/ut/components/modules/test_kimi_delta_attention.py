@@ -13,12 +13,14 @@
 # limitations under the License.
 # ============================================================================
 """Tests for the pure PyTorch Kimi Delta Attention references."""
+from importlib import import_module
+
 import pytest
 import torch
 
 from hyper_parallel.components.modules import KimiDeltaAttention
-from hyper_parallel.components.functional.kimi_delta_attention import chunk_kda
-from hyper_parallel.components.functional.kimi_delta_attention import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention import chunk_kda
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention import (
     torch_apply_kda_state_summary,
     torch_chunk_kda,
     torch_compose_kda_state_summaries,
@@ -412,3 +414,35 @@ def test_kda_state_summary_keeps_fp32_state_under_autocast():
     assert state_ext.dtype == torch.float32
     assert transition.dtype == torch.float32
     assert final_state.dtype == torch.float32
+
+
+def test_glm_kda_source_preserves_checkpoint_and_gradients():
+    """Feature: GLM combined convolution and nested gate source adoption.
+    Description: Compare public KDA against the original HF training equation.
+    Expectation: Parameter identities, outputs and all gradients are preserved.
+    """
+    # GLM is an optional recent Transformers architecture.
+    hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    config = hf.Glm5NextTextConfig(hidden_size=16, num_hidden_layers=1, layer_types=["linear_attention"],
+                                  linear_head_dim=4, linear_num_heads=2, linear_conv_kernel_dim=3,
+                                  linear_lower_bound=-5.0)
+    torch.manual_seed(19)
+    source = hf.Glm5NextTextLinearAttention(config, 0)
+    torch.nn.init.zeros_(source.forget_gate.A_log)
+    torch.nn.init.zeros_(source.forget_gate.dt_bias)
+    factory = import_module("hyper_parallel.models.glm5_next.components.linear_attention").GlmKimiDeltaAttention
+    target = factory(module=source)
+    cp_target = factory(module=source, context={"cp_size": 2})
+    assert cp_target.convolve_after_exchange
+    assert {n: id(p) for n, p in source.named_parameters()} == {n: id(p) for n, p in target.named_parameters()}
+    reference_input = torch.randn(2, 9, 16, requires_grad=True)
+    actual_input = reference_input.detach().clone().requires_grad_(True)
+    expected, actual = source(reference_input), target(actual_input)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    expected.square().sum().backward()
+    gradients = {n: p.grad.clone() for n, p in source.named_parameters()}
+    source.zero_grad(set_to_none=True)
+    actual.square().sum().backward()
+    torch.testing.assert_close(actual_input.grad, reference_input.grad, rtol=2e-4, atol=2e-6)
+    for name, parameter in target.named_parameters():
+        torch.testing.assert_close(parameter.grad, gradients[name], rtol=2e-4, atol=2e-6)

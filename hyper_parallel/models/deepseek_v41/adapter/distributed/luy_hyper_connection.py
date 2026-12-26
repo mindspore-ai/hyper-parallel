@@ -22,7 +22,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
+from hyper_parallel.components.modules.mhc.pipelined_mhc import ShiftedPipelinedMhcModule
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -37,7 +37,7 @@ def _restore(value: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
 
 
 @module_replacement
-class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
+class LuyHyperConnection(ShiftedPipelinedMhcModule):
     """Reuse the decoder weights with optional local mHC optimizations."""
 
     def __init__(
@@ -52,13 +52,12 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             fuse_inverse_rms: bool = False,
     ) -> None:
         """Adopt a V4.1 coefficient module and validate its optional paths."""
-        del context
-        if not isinstance(module, DeepseekV41PipelinedHyperConnection):
+        if not isinstance(module, ShiftedPipelinedMhcModule):
             raise TypeError(f"{module_fqn}: expected the V4.1 reference mHC coefficient module")
-        super().__init__(module)
+        super().__init__(module=module, module_fqn=module_fqn, context=context)
         if fuse_inverse_rms and not fold_rms:
             raise ValueError("Fused inverse RMS requires folded RMS")
-        if fold_rms and any(self.input_norm.parameters()):
+        if fold_rms and tuple(self.input_norm.parameters()):
             raise ValueError("Folded RMS requires an unweighted input norm")
         self.norm_eps = getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", None))
         if fold_rms and self.norm_eps is None:
@@ -96,7 +95,7 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             return _restore(stable_sinkhorn(local, self.hc_sinkhorn_iters, self.hc_eps), residual)
         return super()._normalize_residual(residual)
 
-    def collapse_input(self, streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    def _collapse_input(self, streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """Mix the four local streams before attention or FFN normalization."""
         local, local_weights = _local(streams), _local(weights)
         if (self.fuse_collapse and local.device.type == "npu" and local.dtype == torch.bfloat16
@@ -105,5 +104,5 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             # Triton is optional until the NPU path is selected.
             from .b77_collapse_streams import collapse_streams  # pylint: disable=import-outside-toplevel
 
-            return _restore(collapse_streams(local, local_weights), streams)
-        return (weights.unsqueeze(-1) * streams.float()).sum(dim=2).to(streams.dtype)
+            return _restore(collapse_streams(local, local_weights).float(), streams)
+        return super()._collapse_input(streams, weights)

@@ -60,7 +60,7 @@ bash hyper_parallel/compile/examples/dsv41_graph/run_deepseek_v41_graph.sh
 
 `CONFIG=/path/to/job.yaml` selects another AutoModel-style YAML; `OUTPUT_LOG` changes the default
 `output/dsv41_graph/train.log`. Append CLI overrides such as
-`--training.train_iters=10`. For eager mode, append
+`--training.max_steps=10`. For eager mode, append
 `--compile.enabled=false --compile.use_joint_graph=false`.
 
 The script requires the model, tokenizer, and WikiText environment variables and
@@ -104,7 +104,7 @@ keys and Indexer metadata.
    RELEASE_DIR=/path/to/DeepSeek-V4.1-Flash
    ASSETS=output/dsv41_graph/demo_assets
    mkdir -p "$ASSETS/model"
-   python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets \
+   python -m hyper_parallel.models.deepseek_v41.engram_assets \
      --model-dir "$RELEASE_DIR" --output "$ASSETS/engram_d8.json" \
      --bucket-base 64 --parameter-divisor 8 --table-pad-multiple 2
    python - "$RELEASE_DIR/config.json" "$ASSETS/model/config.json" <<'PY_CONFIG'
@@ -129,6 +129,49 @@ keys and Indexer metadata.
      hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml
    ```
 
+## Experimental MegaMoe Training
+
+Install and activate a HyperMulticore wheel that provides
+`MegaMoeExperts.forward_fx()`, such as the 0.5.0 wheel built from
+[`7aebef6`](https://github.com/mindspore-ai/hyper-multicore/commit/7aebef68b24d936100b2bd17e27538683aa96033).
+Use a wheel compatible with the active CANN, Torch and torch_npu builds. Copy the training-demo YAML and use two NPU ranks
+with dense FSDP2, EP2, EDP1, TP1, CP1 and PP1. Set the global batch size to 2,
+disable sequence parallelism, and use BF16 for the model and expert weights.
+Start with activation checkpointing and FSDP overlap disabled.
+
+In `plan_overrides`, replace the ordinary EP method rule and add the expert
+module rule below. Keep the other model, data and layout rules from the demo.
+
+```yaml
+- match: model.layers.*.mlp.forward
+  when: ep
+  replace:
+    kind: method
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
+- match: model.layers.*.mlp.experts
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+      dispatch_mode: push
+```
+
+Set `compile.enabled: true` and `compile.use_joint_graph: true` for
+GraphCompiler. The MegaMoe replacement selects HyperMulticore's
+`forward_fx()` automatically. Its forward saves activation and routing state
+for the official backward operator, which receives the expert weights
+re-gathered by FSDP. This path requires BF16 push with expert placement disabled
+and applies router weights before FC2. Eager training still applies router
+weights after FC2. Remove `use_fx` or `recompute_in_backward` from existing
+replacement configs and account for the router weighting when comparing
+eager and graph loss or resuming training.
+
+For an eight-rank smoke test, keep FSDP4, TP2, EP2, EDP4 and sequence
+parallelism with a global batch size of 8. Set `model.num_routed_experts: 16`
+and `dataset.data_config.max_seq_len: 512` in the demo YAML. Use the default FX
+backend and keep FSDP overlap disabled.
+
 ## Muon with Graph Training
 
 The default YAML uses Muon for eligible matrix parameters and AdamW for fallback
@@ -139,8 +182,14 @@ views share model storage; optional FP32 main weights own only the local shard.
 Muon and FP32 main weights require compiler layouts to restore optimizer state.
 For a fresh GraphCompiler run that loads only model weights, set
 `checkpoint.restore_optimizer: false`, `checkpoint.restore_train_state: false`,
-and `checkpoint.restore_dataloader_state: false`. Set
-`optimizer.swap.enabled: false` when using Muon or FP32 main weights in this mode.
+and `checkpoint.restore_dataloader_state: false`.
+
+Set `optimizer.swap.enabled: true` to offload optimizer state between updates.
+For Muon or FP32 main weights, the Trainer wraps the optimizer leaves once the
+graph has bound the final shards and any deferred optimizer restore has finished.
+Leave `optimizer.swap.state_keys` unset to swap Muon momentum and both AdamW
+moments. FP32 main weights stay on device. When enabling
+`optimizer.fp32_main_params`, set `fsdp_config.mix_precision.reduce_dtype: float32`.
 
 All participating ranks bind at the first optimizer step in the same order.
 Binding validates local parameters and shapes before Muon builds metadata using
@@ -177,3 +226,39 @@ of active compression ratios (2 here). Packed document boundaries flow through
 `cu_seq_lens` / `packed_seq_params` to isolate documents and build compressed-key
 metadata. Keep `attention_mode: compressed` and `DeepseekV41Runtime`; packing is
 not controlled by a single boolean flag.
+
+## Multimodal joint graph training
+
+Run the self-contained two-rank Ascend smoke test from the repository root
+after installing HyperParallel and the training and test dependencies.
+
+```bash
+python -m pytest -vs tests/torch/compile/test_deepseek_v41_graph_training.py::test_deepseek_v41_vlm_graph_training
+```
+
+The worker generates local images, a tokenizer and a small random model.
+It exercises VLMTrainer, Omni packing, the native ViT, the aligner, joint
+forward/backward, FSDP2 and EP2 with one expert replica. After two updates, it checks that the second
+batch reuses the graph, inserts distinct images at the current token positions
+and updates vision, projector and language weights.
+
+To adapt the text graph recipe, follow the worker's `_configure_images`.
+Enable vision, use the VLM dataset and Omni loader, declare the three
+image marker parameters as replicated over TP and supply all active DSA
+compression ratios to DeepseekV41Runtime. Set both `compile.enabled` and
+`compile.use_joint_graph` to true. Use complete decoder sequences with
+TP, CP and PP degrees of one and encoder parallelism disabled.
+
+Both eager and compiled VLM training use the same `ImageLayout` prepared by
+`DeepseekV41Runtime`. The layout keeps the ordered image grids and
+current destination positions. Both modes encode each image independently,
+append a newline to each projected row and insert the complete image blocks
+with one `index_copy`. Expanding newlines separately for each image preserves
+the original gradient reduction order. Eager sequence shards and routed
+features keep their local token-span handling.
+
+Each compiled graph expects a fixed number of images with the same ordered
+ViT and projected grid dimensions on each replay. Pixels and token offsets
+can change. Group samples by this layout before training. A different grid
+changes the input tree and requires a separate graph. The smoke test covers
+FP32 with two images per sample and does not require a pretrained checkpoint.

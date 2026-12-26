@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
+from hyper_parallel.components.quantization.config import MXFP4_VALUES_PER_BYTE, MX_SCALE_SLOTS, MX_SCALE_TILE
 from hyper_parallel.components.quantization.tensor.base import (
     QuantizedTensorStorage,
 )
@@ -105,6 +106,41 @@ class W4A8TensorStorage(QuantizedTensorStorage):
 
 class W4A8Tensor(W4A8TensorStorage, QuantizedTensor):
     """Expose native W4A8 storage with the source tensor's logical dtype."""
+
+
+    @staticmethod
+    def physical_shapes(shape: Iterable[int]) -> tuple[tuple[int, ...], ...]:
+        """Describe packed forward/backward payloads for a model [E,O,K] weight.
+
+        Args:
+            shape: Logical model weight shape.
+        """
+        experts, rows, cols = shape
+        return (
+            (experts, cols // MXFP4_VALUES_PER_BYTE, rows),
+            (experts, (cols + MX_SCALE_TILE - 1) // MX_SCALE_TILE, rows, MX_SCALE_SLOTS),
+            (experts, rows // MXFP4_VALUES_PER_BYTE, cols),
+            (experts, (rows + MX_SCALE_TILE - 1) // MX_SCALE_TILE, cols, MX_SCALE_SLOTS),
+        )
+
+    @staticmethod
+    def _payload_for_transport(name: str, value: torch.Tensor) -> torch.Tensor:
+        """Carry native scale tiles in the quantizer's physical order."""
+        return value.transpose(1, 2) if name in ("row_scale", "col_scale") else value
+
+    def _gathered_payloads(self, payloads: dict, out: Optional["W4A8Tensor"]) -> dict:
+        """Restore the device layout after gathering ordinary packed bytes."""
+        del out
+        for name in ("row_data", "col_data"):
+            if name in payloads:
+                payloads[name] = self.quantizer.npu_ops.weight_to_nz(payloads[name])
+        for name in ("row_scale", "col_scale"):
+            if name in payloads:
+                scale = payloads[name]
+                experts, tiles, channels, slots = scale.shape
+                # Restore the kernel's transposed scale strides on the unpack buffer itself.
+                payloads[name] = scale.view(experts, channels, tiles, slots).transpose(1, 2)
+        return payloads
 
     def __new__(
         cls,

@@ -27,7 +27,6 @@ import numpy as np
 
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.offline.data_config import GPTDatasetConfig
-from hyper_parallel.data.offline.helpers import build_blending_indices
 
 SimpleBlendMode = Literal["inter", "intra"]
 
@@ -122,6 +121,7 @@ class BlendedDataset:
 
     def _build_indices_in_memory(self) -> tuple[np.ndarray, np.ndarray]:
         """Build a deterministic weighted source schedule."""
+        from hyper_parallel.data.offline.helpers import build_blending_indices  # pylint: disable=C0415
         dataset_index = np.empty(self.size, dtype=np.int16)
         sample_index = np.empty(self.size, dtype=np.int64)
         build_blending_indices(

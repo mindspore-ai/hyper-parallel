@@ -30,12 +30,12 @@ from examples.torch.module_family.config import (
 )
 from hyper_parallel.components.modules import (
     MegaMhc, SpatialMergeProjector, RotaryEmbedding, RMSNorm, OffsetRMSNorm,
-    SwiGLUMLP, SharedExpert, Gate, Engram, get_family_build_info,
+    MLP, SharedExpert, Gate, Engram, get_family_build_info,
 )
 from hyper_parallel.components.modules.moe.router import GateModule
 from hyper_parallel.components.modules.mhc.mega_mhc import MegaMhcModule, FusedMegaMhcModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAligner
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41VisionAligner
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
@@ -192,19 +192,25 @@ class TestAdditionalFamilies(unittest.TestCase):
                 torch.testing.assert_close(member(x), expected)
                 member(x).sum().backward()
             self.assertTrue(torch.isfinite(x.grad).all())
-        for factory, config in ((SwiGLUMLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
+        for factory, config in ((MLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
                                 (SharedExpert, SharedExpertConfig(4, 6, swiglu_limit=0.2))):
             member = factory(config=config)
             x = torch.randn(3, 4, requires_grad=True)
-            packed = F.linear(x, member.linear_fc1.weight)
-            gate, up = packed.float().chunk(2, -1)
-            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), member.linear_fc2.weight)
+            if factory is MLP:
+                gate, up = F.linear(x, member.gate_proj.weight).float(), F.linear(x, member.up_proj.weight).float()
+                down_weight = member.down_proj.weight
+            else:
+                gate, up = F.linear(x, member.linear_fc1.weight).float().chunk(2, -1)
+                down_weight = member.linear_fc2.weight
+            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), down_weight)
             torch.testing.assert_close(member(x), expected)
             member(x).sum().backward()
-            self.assertTrue(torch.isfinite(member.linear_fc1.weight.grad).all())
-            if factory is SwiGLUMLP:
-                adopted = SwiGLUMLP(module=member)
-                self.assertIs(adopted.linear_fc1.weight, member.linear_fc1.weight)
+            self.assertTrue(all(torch.isfinite(parameter.grad).all() for parameter in member.parameters()))
+            if factory is MLP:
+                adopted = MLP(module=member)
+                self.assertIs(adopted.gate_proj.weight, member.gate_proj.weight)
+                self.assertIs(adopted.up_proj.weight, member.up_proj.weight)
+                self.assertIs(adopted.down_proj.weight, member.down_proj.weight)
                 self.assertEqual(adopted.make_transforms(), [])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -234,8 +240,9 @@ class TestAdditionalFamilies(unittest.TestCase):
         Expectation: Host table sparse step and restore.
         """
         initial = torch.randn(12, 3)
+        initial[11:].zero_()
         table = HostEngramTable(source_weight=nn.Parameter(torch.empty(12, 3, device="meta")), logical_rows=11)
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(table.weight, nn.Parameter(initial.clone()))
         reference = nn.Embedding.from_pretrained(initial.clone(), freeze=False, sparse=True)
         optimizer = torch.optim.SGD(table.parameters(), lr=0.1, momentum=0.9, foreach=False)
@@ -249,10 +256,12 @@ class TestAdditionalFamilies(unittest.TestCase):
         ref_optimizer.step()
         torch.testing.assert_close(table.weight, reference.weight)
         saved_model, saved_optimizer = deepcopy(table.state_dict()), deepcopy(optimizer.state_dict())
+        self.assertEqual(saved_model["weight"].shape, (11, 3))
         restored = HostEngramTable(source_weight=nn.Parameter(torch.empty(12, 3, device="meta")), logical_rows=11)
-        restored.bind_planned_shard(ep_rank=0, ep_size=1)
+        restored.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(restored.weight, nn.Parameter(torch.zeros_like(initial)))
         restored.load_state_dict(saved_model)
+        torch.testing.assert_close(restored.weight[11:], torch.zeros_like(initial[11:]), rtol=0, atol=0)
         resumed = torch.optim.SGD(restored.parameters(), lr=0.1, momentum=0.9, foreach=False)
         resumed.load_state_dict(saved_optimizer)
         for current, opt in ((table, optimizer), (restored, resumed)):
@@ -281,29 +290,24 @@ class TestAdditionalFamilies(unittest.TestCase):
         source = Engram(module=host, engram_storage_backend="host")
         self.assertIs(source.embed, host.embed)
         self.assertFalse(getattr(type(host), "_hp_module_replacement", False))
-        host.embed.bind_planned_shard(ep_rank=0, ep_size=1)
+        host.embed.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(host.embed.weight, nn.Parameter(torch.randn(16, 3)))
         hidden = torch.randn(1, 3, 1, 4)
         ids = torch.tensor([[1, 2, 3]])
         actual = host(hidden, ids)
-        parallel = host.parallel_forward(hidden, ids, ep_group=None, ep_rank=0, ep_size=1)
+        parallel = host.parallel_forward(hidden, ids, vp_group=None, vp_rank=0, vp_size=1)
         torch.testing.assert_close(parallel, actual)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_packed_mlp_source_and_clamp(self):
+    def test_packed_mlp_source_requires_conversion(self):
         """Feature: Additional families.
-        Description: Packed model weights retain identity and reversible checkpoint names.
-        Expectation: Packed mlp source and clamp.
+        Description: The separate MLP contract requires explicit conversion of packed model weights.
+        Expectation: Packed sources fail construction with the missing projection names.
         """
         source = nn.Module()
         source.w1, source.w2 = nn.Linear(4, 12), nn.Linear(6, 4)
+        source.config = SimpleNamespace(hidden_act="silu")
         source.swiglu_limit = 0.3
         source.eval()
-        member = SwiGLUMLP(module=source)
-        x = torch.randn(2, 4)
-        gate, up = source.w1(x).float().chunk(2, -1)
-        expected = source.w2(F.silu(gate.clamp(max=0.3)) * up.clamp(-0.3, 0.3))
-        torch.testing.assert_close(member(x), expected)
-        self.assertIs(member.linear_fc1.weight, source.w1.weight)
-        self.assertFalse(member.training)
-        self.assertEqual(len(member.make_transforms()), 4)
+        with self.assertRaisesRegex(TypeError, "source module is missing.*gate_proj.*up_proj.*down_proj"):
+            MLP(module=source)

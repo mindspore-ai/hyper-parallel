@@ -1,0 +1,152 @@
+# See docs/contributing/release.md for the environment rules and input format.
+name: Publish selected wheels to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full 40-character source commit or release tag (vVERSION)
+        type: string
+        required: true
+      version:
+        description: Exact package version in the wheels
+        type: string
+        required: true
+      build_url:
+        description: Commit-specific repo.mindspore.cn build URL ending in /unified/
+        type: string
+        required: true
+      wheels:
+        description: Exact .whl filenames separated by commas or spaces (no wildcards)
+        type: string
+        required: true
+      dry_run:
+        description: Preview only. Clear to request approval for this batch.
+        type: boolean
+        default: true
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: manual-pypi
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'mindspore-ai/hyper-parallel' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.stage.outputs.artifact-id }}
+      manifest: ${{ steps.prepare.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install twine==7.0.0 packaging==26.4 requests==2.34.2
+      - name: Check source, selected wheels and release metadata
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          VERSION: ${{ inputs.version }}
+          BUILD_URL: ${{ inputs.build_url }}
+          WHEELS: ${{ inputs.wheels }}
+          DRY_RUN: ${{ toJSON(inputs.dry_run) }}
+        run: python .github/scripts/pypi_wheels.py prepare
+      - name: Stage only the previewed wheels for approval
+        id: stage
+        if: ${{ !inputs.dry_run && steps.prepare.outputs.manifest != '' && github.run_attempt == '1' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selected-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  publish:
+    needs: preview
+    # A rerun must not reuse an old approval. Dispatch a new run instead.
+    if: >-
+      github.event_name == 'workflow_dispatch' && !inputs.dry_run &&
+      github.run_attempt == '1' && needs.preview.outputs.artifact != '' &&
+      needs.preview.outputs.manifest != ''
+    environment: pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Require explicit pypi approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            | jq -e 'any(.[]; .state == "approved" and any(.environments[]; .name == "pypi"))' || {
+              echo "::error::No pypi approval found. Check the environment reviewers and start a new run."
+              exit 1
+            }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.preview.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+          digest-mismatch: error
+      - name: Match every filename and SHA-256 against the preview
+        env:
+          MANIFEST: ${{ needs.preview.outputs.manifest }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          actual = {}
+          for path in Path("dist").iterdir():
+              with path.open("rb") as wheel:
+                  actual[path.name] = hashlib.file_digest(wheel, "sha256").hexdigest()
+          if not actual or actual != json.loads(os.environ["MANIFEST"]):
+              raise SystemExit("The approved wheel set changed")
+      - name: Recheck version availability after approval
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+            "https://pypi.org/pypi/hyper-parallel/$VERSION/json")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Cannot confirm this version is unused (HTTP $status)."
+            exit 1
+          fi
+      - name: Publish with Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
+
+  verify:
+    needs: [preview, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypi-attestations==0.0.32 packaging==26.4 requests==2.34.2
+      - name: Verify PyPI files, publisher, signatures and installation
+        env:
+          VERSION: ${{ inputs.version }}
+          MANIFEST: ${{ needs.preview.outputs.manifest }}
+        run: python .github/scripts/pypi_wheels.py verify

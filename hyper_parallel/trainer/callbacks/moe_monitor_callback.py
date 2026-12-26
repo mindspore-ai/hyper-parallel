@@ -17,10 +17,12 @@
 from typing import Any, Optional
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
-from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
+from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_biases
 
 
 class MoEMonitorCallback:
@@ -87,6 +89,41 @@ class MoEMonitorCallback:
         self.num_recomputations = num_recomputations
         self._hook_handle = None
 
+    @torch.no_grad()
+    def sync_aux_loss_metrics(self) -> None:
+        """Sum detached partial metrics across their token groups once per microbatch.
+
+        Call on all participating ranks after forward, before reading distributed
+        metrics. Repeated reads and calls without new metrics do not communicate.
+        """
+        buckets = {}
+        routers = []
+        for module in self.model.modules():
+            if isinstance(module, ActivationWrapper):
+                continue
+            pending = getattr(module, "pending_aux_metrics", None)
+            if not pending:
+                continue
+            routers.append(module)
+            for name, (value, groups) in pending.items():
+                key = (groups, value.device, value.dtype)
+                buckets.setdefault(key, []).append((module, name, value))
+
+        for (groups, _, _), entries in buckets.items():
+            values = torch.stack([value for _, _, value in entries])
+            for group in groups:
+                if _is_tracing_or_compiling():
+                    values = differentiable_all_reduce(values, "sum", group)
+                else:
+                    dist.all_reduce(values, group=group)
+            for (module, name, _), metric in zip(entries, values.unbind()):
+                module.last_aux_losses[name] = metric
+
+        for router in routers:
+            metrics = tuple(router.last_aux_losses.values())
+            router.last_aux_loss = metrics[0] if len(metrics) == 1 else torch.stack(metrics).sum()
+            router.pending_aux_metrics.clear()
+
     @property
     def last_mean_aux_loss(self) -> Optional[torch.Tensor]:
         """Return the mean router metric as an on-device scalar Tensor.
@@ -100,6 +137,12 @@ class MoEMonitorCallback:
         aux_losses = self.last_aux_losses()
         return torch.stack(aux_losses).mean() if aux_losses else None
 
+    @property
+    def last_mean_aux_losses_by_type(self) -> dict[str, torch.Tensor]:
+        """Return per-type mean auxiliary loss metrics across local MoE routers."""
+        grouped = self.last_aux_losses_by_type()
+        return {name: torch.stack(values).mean() for name, values in grouped.items()}
+
     def last_aux_losses(self) -> list[torch.Tensor]:
         """Return each local router metric once for aggregation across pipeline stages."""
         return [
@@ -108,27 +151,52 @@ class MoEMonitorCallback:
             if not isinstance(module, ActivationWrapper) and getattr(module, "last_aux_loss", None) is not None
         ]
 
-    def on_step_end(self) -> None:
-        """Update expert bias for all MoE layers in the model.
+    def last_aux_losses_by_type(self) -> dict[str, list[torch.Tensor]]:
+        """Return per-type detached auxiliary loss metrics from local MoE routers."""
+        grouped: dict[str, list[torch.Tensor]] = {}
+        for module in self.model.modules():
+            if isinstance(module, ActivationWrapper):
+                continue
+            per_type = getattr(module, "last_aux_losses", None)
+            if per_type:
+                for name, metric in per_type.items():
+                    grouped.setdefault(name, []).append(metric)
+        return grouped
 
-        Iterates over router modules with
-        ``enable_expert_bias=True`` and calls
-        :func:`sync_and_update_expert_bias` for each one.
+    def reset_global_aux_loss_trackers(self) -> None:
+        """Reset step-level global_aux_loss accumulators for all MoE routers."""
+        for module in self.model.modules():
+            if isinstance(module, ActivationWrapper):
+                continue
+            reset = getattr(module, "reset_global_aux_loss_tracker", None)
+            if reset is not None:
+                reset()
+
+    def on_step_end(self) -> None:
+        """Update expert bias and reset global aux-loss trackers for all MoE layers.
+
+        Coalesces ``tokens_per_expert`` all-reduces across compatible routers
+        with ``enable_expert_bias=True`` and unconditionally resets
+        ``global_aux_loss`` step accumulators on every optimizer step.
 
         Auxiliary loss is read separately through ``last_mean_aux_loss`` so
         bias updates do not synchronize device scalars for logging each step.
         """
-        for moe in self.model.modules():
-            if isinstance(moe, ActivationWrapper) or not getattr(moe, "enable_expert_bias", False):
-                continue
-            sync_and_update_expert_bias(
-                moe,
+        moes = [
+            module
+            for module in self.model.modules()
+            if not isinstance(module, ActivationWrapper) and getattr(module, "enable_expert_bias", False)
+        ]
+        if moes:
+            sync_and_update_expert_biases(
+                moes,
                 lr=self.lr,
                 tp_group=self.tp_group,
                 cp_group=self.cp_group,
                 dp_group=self.dp_group,
                 num_recomputations=self.num_recomputations,
             )
+        self.reset_global_aux_loss_trackers()
 
     def register(self, optimizer: Any) -> None:
         """Register an optimizer post-hook to auto-trigger :meth:`on_step_end`.

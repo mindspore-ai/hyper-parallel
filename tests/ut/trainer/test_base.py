@@ -25,14 +25,40 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.trainer.config.replacement import ReplacementTarget
+from tests.common.mark_utils import arg_mark
 
 base_module = importlib.import_module("hyper_parallel.trainer.base")
 
 
 class TestBaseTrainerCallbacks(unittest.TestCase):
     """Checkpoint callback identity is shared by dispatch and recovery integration."""
+
+    def test_fp32_graph_resume_defers_optimizer_binding(self) -> None:
+        """Feature: FP32 master weights can resume after graph compilation.
+
+        Description: Build an optimizer with FP32 masters and full checkpoint restore enabled.
+        Expectation: Defer allocation to the graph binding hook instead of rejecting restore.
+        """
+        trainer = MagicMock()
+        trainer.config.compile.selects_graph_compiler.return_value = True
+        trainer.config.training.low_precision.enabled = False
+        trainer.config.plan_overrides = ()
+        trainer.config.optimizer.fp32_main_params = True
+        trainer.config.optimizer.swap.enabled = False
+        trainer.config.checkpoint.restore_from = "checkpoint"
+        trainer.config.checkpoint.restore_optimizer = True
+        raw = trainer.config.optimizer.target.build.return_value.get_optimizer.return_value
+        with patch.object(base_module, "get_model_external_state", return_value=None), \
+                patch.object(base_module, "Float16OptimizerWithFloat16Params") as wrap:
+            base_module.BaseTrainer._build_optimizer(trainer)
+        raw.defer_parameter_binding.assert_called_once_with()
+        wrap.assert_called_once_with(raw, trainer.model)
+        self.assertTrue(trainer._optimizer_needs_layouts)
+        self.assertIs(trainer.optimizer, wrap.return_value)
 
     def test_checkpoint_member_tracks_save_restore_and_disabled_modes(self) -> None:
         """Feature: Direct checkpoint callback access.
@@ -53,7 +79,7 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 )
                 with ExitStack() as stack:
                     for name in (
-                        "MoEMonitorCallback", "EnvironMeterCallback", "TqdmCallback", "LoggingCallback",
+                        "MoEMonitorCallback", "EnvironMeterCallback", "LoggingCallback",
                         "EvaluateCallback", "GarbageCollectionCallback", "ProfilerCallback",
                     ):
                         stack.enter_context(patch.object(base_module, name))
@@ -66,6 +92,35 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 else:
                     checkpoint.assert_not_called()
                     self.assertFalse(hasattr(trainer, "checkpoint_callback"))
+
+
+class TestQuantizedOptimizerConfig(unittest.TestCase):
+    """Resolve persistent weights from configuration without building a model."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_quantization_selection(self) -> None:
+        """Feature: Configuration-owned quantization selection.
+
+        Description: Cover global, explicit replacement and conditional declarations.
+        Expectation: Only active quantization declarations enable persistent weights.
+        """
+        target_path = "hyper_parallel.components.modules.Linear"
+        ordinary = ReplacementTarget(Linear, target_path=target_path)
+        named = ReplacementTarget(Linear, target_path=target_path, low_precision_dtype_scheme="dense")
+        inline = ReplacementTarget(Linear, target_path=target_path, weight_format="hif8", act_format="hif8")
+        for enabled, target, condition, expected in (
+            (False, ordinary, None, False), (True, ordinary, None, True),
+            (False, named, None, True), (False, inline, None, True),
+            (False, named, "low_precision", False),
+        ):
+            with self.subTest(enabled=enabled, target=target, condition=condition):
+                config = SimpleNamespace(
+                    training=SimpleNamespace(low_precision=SimpleNamespace(enabled=enabled)),
+                    plan_overrides=[SimpleNamespace(
+                        when=condition, replace=SimpleNamespace(kind="module", implementation=target),
+                    )],
+                )
+                self.assertEqual(base_module._uses_quantized_weights(config), expected)
 
 
 class TestBaseTrainerCleanup(unittest.TestCase):
@@ -230,6 +285,7 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         """Build the minimal trainer surface for the external optimizer path."""
         trainer = MagicMock()
         trainer.config = SimpleNamespace(
+            training=SimpleNamespace(low_precision=SimpleNamespace(enabled=False)),
             optimizer=SimpleNamespace(
                 fp32_main_params=fp32_main_params,
                 swap=SimpleNamespace(enabled=swap_enabled),
@@ -335,7 +391,7 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         table = HostEngramTable(
             source_weight=torch.nn.Parameter(torch.empty((2, 1), device="meta")), logical_rows=2,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         table.weight = torch.nn.Parameter(torch.zeros((2, 1)))
         model = torch.nn.Module()
         model.register_parameter("dense", torch.nn.Parameter(torch.zeros(1)))
@@ -363,6 +419,141 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         scale = (2.5 / (5. + 1.e-6)) / 4
         torch.testing.assert_close(model.dense.grad, torch.tensor([12. * scale]))
         torch.testing.assert_close(table.pending.values(), torch.tensor([[16. * scale]]))
+
+
+class TestGraphPipelineRouting(unittest.TestCase):
+    """Route the pipeline step through the graph compiler's whole-step entry."""
+
+    def test_graph_pipeline_enabled_tracks_compiler_pp(self) -> None:
+        """The flag is true only while a graph compiler drives PP."""
+        trainer = SimpleNamespace(
+            graph_compiler=SimpleNamespace(pass_config=SimpleNamespace(pp_enabled=True))
+        )
+        self.assertTrue(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+        trainer.graph_compiler.pass_config.pp_enabled = False
+        self.assertFalse(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+        del trainer.graph_compiler
+        self.assertFalse(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+
+    def test_graph_pipeline_step_feeds_whole_step_entry_once(self) -> None:
+        """Every microbatch is prepared once; one graph call runs the whole step."""
+        loss = torch.tensor(12.0)
+        loss_dict = {"foundation_loss": torch.tensor(12.0)}
+        rows = [
+            {"foundation_loss": torch.tensor(5.0)},
+            {"foundation_loss": torch.tensor(7.0)},
+        ]
+        compiler = SimpleNamespace(
+            pass_config=SimpleNamespace(pp_enabled=True),
+            forward_backward_micro_batches=MagicMock(
+                return_value=(loss, loss_dict, rows)
+            ),
+        )
+        trainer = SimpleNamespace(
+            graph_compiler=compiler,
+            state=SimpleNamespace(),
+            step_token_counts={},
+            train_dataloader=SimpleNamespace(prefetch=MagicMock()),
+            on_micro_step_begin=MagicMock(),
+            on_micro_step_end=MagicMock(),
+            preforward=MagicMock(side_effect=lambda batch: batch),
+            _prepare_micro_batch=MagicMock(
+                side_effect=lambda micro_batch, loss_inputs, graph_inputs, preforwarded: (
+                    {"x": micro_batch["x"]},
+                    loss_inputs["labels"],
+                )
+            ),
+        )
+        batches = iter([
+            ({"x": torch.zeros(2)}, {"labels": torch.ones(2)}),
+            ({"x": torch.ones(2)}, {"labels": torch.zeros(2)}),
+        ])
+        with patch.object(
+            base_module,
+            "count_loss_token",
+            return_value={"foundation_tokens": torch.tensor(4)},
+        ):
+            loss_value, totals = base_module.BaseTrainer._graph_pipeline_forward_backward(
+                trainer, batches, 2
+            )
+
+        self.assertEqual(loss_value, 12.0)
+        self.assertEqual(totals, {"foundation_loss": 12.0})
+        prepared = compiler.forward_backward_micro_batches.call_args.args[0]
+        self.assertEqual(len(prepared), 2)
+        for prepare_call in trainer._prepare_micro_batch.call_args_list:
+            self.assertTrue(prepare_call.kwargs["graph_inputs"])
+            self.assertTrue(
+                prepare_call.kwargs["preforwarded"],
+                "the whole-step path preforwards once and must not move twice",
+            )
+        self.assertEqual(trainer.on_micro_step_begin.call_count, 2)
+        self.assertEqual(trainer.on_micro_step_end.call_count, 2)
+        trainer.train_dataloader.prefetch.assert_called_once_with()
+
+    def test_graph_pipeline_rejects_channel_loss_callback(self) -> None:
+        """A per-microbatch channel context cannot wrap one whole-step graph call."""
+        trainer = SimpleNamespace(
+            channel_loss_callback=SimpleNamespace(),
+            state=SimpleNamespace(),
+        )
+        with self.assertRaisesRegex(ValueError, "channel loss"):
+            base_module.BaseTrainer._graph_pipeline_forward_backward(
+                trainer, iter(()), 1
+            )
+
+    def test_graph_pp_registers_optimizer_prune_hook(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Build a graph compiler for a pipeline-parallel trainer.
+        Expectation: A post-compile hook aligns optimizer groups with the pruned model.
+        """
+        model = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(selects_graph_compiler=lambda: True)
+            ),
+            model=model,
+            _graph_train_fn=MagicMock(),
+            device=torch.device("cpu"),
+            mesh=MagicMock(),
+            optimizer=optimizer,
+        )
+        compiler = MagicMock()
+        compiler.pass_config.pp_enabled = True
+
+        with patch("hyper_parallel.compile.compiler.GraphCompiler", return_value=compiler):
+            base_module.BaseTrainer._build_graph_compiler(trainer)
+
+        compiler.add_post_compile_hook.assert_called_once()
+        compiler.add_post_compile_hook.call_args.args[0]()
+        compiler.prune_optimizer_parameters.assert_called_once_with([optimizer])
+
+    def test_graph_non_pp_does_not_register_optimizer_prune_hook(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Build a graph compiler without pipeline parallelism.
+        Expectation: No optimizer prune hook is registered when nothing is pruned.
+        """
+        model = torch.nn.Linear(2, 2)
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(selects_graph_compiler=lambda: True)
+            ),
+            model=model,
+            _graph_train_fn=MagicMock(),
+            device=torch.device("cpu"),
+            mesh=MagicMock(),
+            optimizer=torch.optim.AdamW(model.parameters(), lr=0.1),
+        )
+        compiler = MagicMock()
+        compiler.pass_config.pp_enabled = False
+
+        with patch("hyper_parallel.compile.compiler.GraphCompiler", return_value=compiler):
+            base_module.BaseTrainer._build_graph_compiler(trainer)
+
+        compiler.add_post_compile_hook.assert_not_called()
 
 
 if __name__ == "__main__":

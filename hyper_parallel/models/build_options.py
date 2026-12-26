@@ -44,7 +44,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal, Optional
 
 import torch
 
@@ -61,7 +61,9 @@ logger = logging.getLogger(__name__)
 
 def _cuda_is_available() -> bool:
     """Ignore NPU shims that redirect CUDA availability without a CUDA build."""
-    return torch.backends.cuda.is_built() and torch.cuda.is_available()
+    cuda = getattr(torch.backends, "cuda", None)
+    is_built = getattr(cuda, "is_built", None)
+    return callable(is_built) and is_built() and torch.cuda.is_available()
 
 
 IS_CUDA_AVAILABLE = _cuda_is_available()
@@ -114,22 +116,19 @@ def get_device_id() -> int:
 from hyper_parallel.components.quantization.config import (  # pylint: disable=C0413
     LowPrecisionConfig,
 )
+from hyper_parallel.core.fully_shard.utils import validate_reduce_comm_interval  # pylint: disable=C0413
 
 
 @dataclass
 class CompileConfig:
     """Decoder-layer and joint-graph compile options exposed by the Trainer.
 
-    In joint-graph mode, ``dynamic`` symbolizes user tensor dimensions.
-    ``dynamic_arg_dims`` optionally selects dimensions by dotted input path;
-    a mapping enables dynamic tracing and takes precedence over ``dynamic``.
+    In joint-graph mode, ``dynamic`` enables symbolic tracing. Only dimensions
+    marked with ``torch._dynamo.mark_dynamic`` can vary between batches.
     ``fsdp_allgather_prefetch`` and ``fsdp_overlap_grad_reduce`` independently
     schedule FSDP parameter gathers and gradient reductions, including wait sinking.
     ``max_in_flight_gb`` follows PyTorch's overlap scheduler naming and binary
     units; here it bounds early all-gather replicas until first use, per phase.
-    ``offload_budget_gb`` and ``offload_prefetch_n_layers`` tune the graph-mode
-    attention activation offload selected by the top-level ``activation_swap``
-    field (they have no eager counterpart).
     ``dvm`` selects torch_npu's DVM Inductor backend for joint-graph mode. It
     requires torch >= 2.10 and ``TORCHINDUCTOR_NPU_BACKEND=dvm`` to be set
     before torch_npu is imported; the graph-mode projection enables the
@@ -151,13 +150,9 @@ class CompileConfig:
     backend: Optional[str] = None
     options: Optional[dict[str, Any]] = None
     dynamo_cache_size_limit: int = 256
-    # Joint-graph input paths, e.g. model_inputs.input_ids: [0, 1].
-    dynamic_arg_dims: Optional[dict[str, Union[int, list[int]]]] = None
     fsdp_allgather_prefetch: bool = True
     fsdp_overlap_grad_reduce: bool = True
     max_in_flight_gb: float = 0.25
-    offload_budget_gb: float = 64.0
-    offload_prefetch_n_layers: int = 1
     dvm: bool = False
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
@@ -176,7 +171,6 @@ class CompileConfig:
                 "compile.enabled and compile.use_joint_graph"
             )
         self._validate_max_in_flight_gb()
-        self._validate_offload()
         self._validate_aclgraph()
         self._validate_mode_and_backend()
         self._validate_options()
@@ -194,9 +188,7 @@ class CompileConfig:
                 raise TypeError(f"compile.{name} must be a bool")
 
     def _validate_mode_and_backend(self) -> None:
-        """Validate the dynamic input dims, compile mode and backend strings."""
-        if self.dynamic_arg_dims is not None and not isinstance(self.dynamic_arg_dims, dict):
-            raise ValueError("compile.dynamic_arg_dims must be a mapping or None")
+        """Validate the compile mode and backend strings."""
         if not isinstance(self.mode, str) or not self.mode.strip():
             raise ValueError("compile.mode must be a non-empty string")
         if self.backend is not None and (
@@ -246,24 +238,6 @@ class CompileConfig:
         ):
             raise ValueError("compile.max_in_flight_gb must be a finite non-negative number")
 
-    def _validate_offload(self) -> None:
-        """Validate the graph-mode attention-offload tuning values."""
-        budget = self.offload_budget_gb
-        if (
-            isinstance(budget, bool)
-            or not isinstance(budget, (int, float))
-            or not math.isfinite(budget)
-            or budget < 0
-        ):
-            raise ValueError(
-                "compile.offload_budget_gb must be a finite non-negative number"
-            )
-        prefetch = self.offload_prefetch_n_layers
-        if isinstance(prefetch, bool) or not isinstance(prefetch, int) or prefetch < 0:
-            raise ValueError(
-                "compile.offload_prefetch_n_layers must be a non-negative integer"
-            )
-
 
 @dataclass
 class FSDP2MixedPrecisionConfig:
@@ -312,6 +286,23 @@ class FSDP2MixedPrecisionConfig:
                     )
 
 
+def _normalize_comm_fusion_modules(selectors: list[str]) -> list[str]:
+    """Return unique selectors in user-specified order."""
+    error = 'comm_fusion_modules must be a list such as ["root", "SelfAttention", "fqn:layers.0"]'
+    if not isinstance(selectors, list):
+        raise ValueError(error)
+    normalized = {}
+    for selector in selectors:
+        if not isinstance(selector, str):
+            raise ValueError(f"{error}, got {selector!r}")
+        selector = selector.strip()
+        prefix, _, target = selector.partition(":")
+        if not selector.isidentifier() and not (prefix == "fqn" and all(target.split("."))):
+            raise ValueError(f"{error}, got {selector!r}")
+        normalized[selector] = None
+    return list(normalized)
+
+
 @dataclass
 class FSDP2Config:
     """FSDP2 strategy configuration (06 §4.1).
@@ -322,6 +313,12 @@ class FSDP2Config:
     forward execution order. Root parameter FQNs assign selected dense
     parameters to the root. Root backward prefetch targets are eager FSDP
     child-unit FQNs listed in the order in which to start their prefetches.
+
+    ``comm_fusion_modules`` enables fusion for existing units selected by
+    ``root``, a bare class name or ``fqn:<path>``. Global fusion still enables
+    every unit. ``reduce_comm_interval`` sets the number of subsequent
+    units that can overlap reduce-scatter in eager backward. None keeps the
+    root's default, and zero waits immediately after submission.
 
     ``reshard_after_forward`` also controls the remaining root parameters.
     """
@@ -347,9 +344,15 @@ class FSDP2Config:
     gradient_scaling_after_reduce: bool = False
     root_comm_fusion: Optional[bool] = None
     root_backward_prefetch_fqns: list[str] = field(default_factory=list)
+    vdp_shard_size: int = 1
+    comm_fusion_modules: list[str] = field(default_factory=list)
+    reduce_comm_interval: Optional[int] = None
 
     def __post_init__(self) -> None:
-        """Validate topology sizes and prefetch depths."""
+        """Validate topology sizes, communication selectors and wait depths."""
+        self.comm_fusion_modules = _normalize_comm_fusion_modules(self.comm_fusion_modules)
+        if self.reduce_comm_interval is not None:
+            validate_reduce_comm_interval(self.reduce_comm_interval)
         if not isinstance(self.wrapper_class, list) or any(
             not isinstance(name, str) or not name.isidentifier() for name in self.wrapper_class
         ):
@@ -370,6 +373,10 @@ class FSDP2Config:
             raise TypeError("root_comm_fusion must be a bool or None")
         if self.root_param_fqns and not self.wrapper_fqns:
             raise ValueError("root_param_fqns requires wrapper_fqns")
+        # Mesh construction requires a plain int, excluding bool and enum members.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(self.vdp_shard_size) is not int or self.vdp_shard_size < 1:
+            raise ValueError(f"vdp_shard_size must be a positive integer, got {self.vdp_shard_size!r}")
         if self.dp_shard_size < 1:
             raise ValueError("dp_shard_size must be greater than or equal to 1")
         if self.edp_shard_size < 1:

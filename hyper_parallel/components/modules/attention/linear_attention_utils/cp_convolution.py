@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
-from hyper_parallel.core.utils import communication
+from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from hyper_parallel.components.functional.linear_attention_convolution import run_causal_short_conv
 
@@ -32,7 +32,6 @@ def causal_convolutions_with_halo(
     cp_rank: int,
     cp_size: int,
     sequence_info: Optional[PackedSequenceInfo] = None,
-    backend: str = "eager",
 ) -> tuple[torch.Tensor, ...]:
     """Run causal depthwise convolutions with one packed halo exchange.
 
@@ -43,7 +42,6 @@ def causal_convolutions_with_halo(
         cp_rank: Rank index within the CP mesh.
         cp_size: Number of ranks in the CP mesh.
         sequence_info: Immutable document metadata for this local token interval.
-        backend: Explicit local operator implementation to dispatch.
     """
     halo_widths = {
         (conv.kernel_size[0] - 1) * conv.dilation[0] for conv in convolutions
@@ -53,31 +51,47 @@ def causal_convolutions_with_halo(
     halo_width = halo_widths.pop()
     if halo_width == 0 or cp_size == 1:
         return tuple(
-            run_causal_short_conv(tensor, convolution, sequence_info=sequence_info, backend=backend)
+            run_causal_short_conv(tensor, convolution, sequence_info=sequence_info)
             for tensor, convolution in zip(projected, convolutions)
         )
+    packed_halo = exchange_convolution_halo(projected, halo_width, cp_mesh, cp_rank, cp_size)
+    halos = torch.split(packed_halo, [tensor.shape[-1] for tensor in projected], dim=-1)
+    if cp_rank == 0 and sequence_info is None:
+        # Like a packed document start, rank zero has no preceding tokens. Extra zeros
+        # change the convolution weight reduction. Keep the exchange in backward.
+        return tuple(
+            run_causal_short_conv(torch.cat((halo[:, :0], tensor), dim=1), convolution)
+            for tensor, halo, convolution in zip(projected, halos, convolutions)
+        )
+    return tuple(
+        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info)
+        for tensor, halo, convolution in zip(projected, halos, convolutions)
+    )
+
+
+def exchange_convolution_halo(
+    projected: tuple[torch.Tensor, ...], halo_width: int, cp_mesh: DeviceMesh, cp_rank: int, cp_size: int,
+) -> torch.Tensor:
+    """Exchange preceding tokens once for all local projections.
+
+    Args:
+        projected: Local projections in batch, sequence, channel order.
+        halo_width: Positive number of preceding tokens required by the convolution.
+        cp_mesh: Mesh ordered along the sequence.
+        cp_rank: Local sequence rank.
+        cp_size: Number of sequence ranks.
+    """
     if projected[0].shape[1] < halo_width:
         raise ValueError(
             "Linear attention CP ShortConv requires local_seq_len >= halo width, got "
             f"{projected[0].shape[1]} < {halo_width}."
         )
 
-    channel_sizes = [tensor.shape[-1] for tensor in projected]
     packed_tail = torch.cat(
         [tensor[:, -halo_width:, :] for tensor in projected],
         dim=-1,
     ).contiguous()
-    packed_halo = _exchange_previous_rank_halo(
-        packed_tail,
-        cp_mesh,
-        cp_rank,
-        cp_size,
-    )
-    halos = torch.split(packed_halo, channel_sizes, dim=-1)
-    return tuple(
-        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info, backend=backend)
-        for tensor, halo, convolution in zip(projected, halos, convolutions)
-    )
+    return _exchange_previous_rank_halo(packed_tail, cp_mesh, cp_rank, cp_size)
 
 
 def _exchange_previous_rank_halo(
@@ -114,7 +128,7 @@ def _exchange_previous_rank_halo(
     if cp_rank > 0:
         output_splits[rank_to_group_index[rank_list[cp_rank - 1]]] = halo_width
 
-    exchange_output = communication.differentiable_all_to_all_single(
+    exchange_output = differentiable_all_to_all_single(
         exchange_input,
         input_splits,
         output_splits,

@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from hyper_parallel.components.functional.grouped_matmul import grouped_matmul
+from hyper_parallel.components.ops import grouped_matmul
 from hyper_parallel.core.activation_memory import checkpoint, checkpoint_exclude_wrapper, checkpoint_wrapper
 
 _RECIPES = importlib.import_module("hyper_parallel.core.activation_memory.checkpoint_exclude")

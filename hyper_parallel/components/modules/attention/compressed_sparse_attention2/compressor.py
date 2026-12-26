@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from .document_layout import GraphDocumentBlockPlan
 
 
 class CSA2Compressor(nn.Module):
@@ -49,7 +50,15 @@ class CSA2Compressor(nn.Module):
             projected.shape[0], rows.numel() // plan.ratio, plan.ratio, projected.shape[-1],
         )
         values, scores = blocks.chunk(2, dim=-1)
-        return (values * scores.float().softmax(dim=2).to(values.dtype)).sum(dim=2)
+        pooled = (values * scores.float().softmax(dim=2).to(values.dtype)).sum(dim=2)
+        if isinstance(plan, GraphDocumentBlockPlan) and plan.ratio > 2 and plan.starts.numel() >= 2:
+            # For reductions wider than two, padding can change the NPU softmax
+            # reduction order and hence the gate gradient. Match eager's one-block
+            # shape without branching on device data. Padded keys stay masked.
+            weights = scores[:, :1].float().softmax(dim=2).to(values.dtype)
+            single = (values[:, :1] * weights).sum(dim=2)
+            pooled = torch.where(plan.starts[1] == 0, single, pooled)
+        return pooled
 
     def exchange_blocks(self, projected: torch.Tensor, block_plan: Any) -> torch.Tensor:
         """Keep complete local blocks in place; parallel members complete boundary blocks."""

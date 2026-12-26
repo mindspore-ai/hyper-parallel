@@ -82,9 +82,13 @@ def _trailing_interleaved(x, cos, sin, *, unsqueeze_dim=1):
 
 
 def _mhc(x, residual, h_post, h_res, num_stream):
-    streams = residual.unflatten(-1, (num_stream, x.shape[-1]))
+    """Mix residual streams with shared promoted inputs for independent VJP checks."""
+    # Share promoted leaves across stream formulas so their VJPs accumulate before
+    # restoring the input dtype, rather than rounding each stream gradient separately.
+    values = x.to(torch.promote_types(x.dtype, h_post.dtype))
+    streams = residual.to(torch.promote_types(residual.dtype, h_res.dtype)).unflatten(-1, (num_stream, x.shape[-1]))
     outputs = [
-        h_post[..., target, None] * x
+        h_post[..., target, None] * values
         + sum(h_res[..., source, target, None] * streams[..., source, :] for source in range(num_stream))
         for target in range(num_stream)
     ]
@@ -181,4 +185,84 @@ def pointwise_cases(dtype: torch.dtype, hardware: bool = False) -> list[Precisio
                                 inputs.tensor(2, 5, 4, 4, dtype=torch.float32), 4), precision_dtype=dtype))
     cases.append(PrecisionCase("sinkhorn", "standard", "twenty_iterations", operators.sinkhorn, _sinkhorn,
                                (inputs.tensor(2, 5, 4, 4, dtype=torch.float32),), precision_dtype=torch.float32))
+    return cases
+
+
+def _situ(gate, up, beta=1.0, linear_beta=None):
+    gate32, up32 = gate.float(), up.float()
+    if linear_beta is not None and linear_beta > 0:
+        up32 = torch.tanh(up32 / linear_beta) * linear_beta
+    return (torch.tanh(gate32 / beta) * beta * gate32.sigmoid() * up32).to(gate.dtype)
+
+
+def _packed_situ(packed, beta=1.0, linear_beta=None):
+    width = packed.shape[-1] // 2
+    return _situ(packed[..., :width], packed[..., width:], beta, linear_beta)
+
+
+def _block_residuals(prefix, history, projection, norm_weight, *, norm_eps):
+    values = torch.cat((history, prefix[:, None]), dim=1)
+    states = values.float()
+    denominator = (states.square().sum(-1, keepdim=True) / states.shape[-1] + norm_eps).sqrt()
+    scores = ((states / denominator) * norm_weight.float() * projection.float().reshape(-1)).sum(-1)
+    return (scores.softmax(-1)[..., None] * states).sum(1).to(values.dtype)
+
+
+def _gated_residual(x, w_down, w_up, w_gate=None, *, channels=4, gamma=None, eps=1e-6):
+    """Compute the FP32 reference for residual mixing and optional injection weights."""
+    width = x.shape[-1] // channels
+    branches = x.float().reshape(*x.shape[:-1], channels, width)
+    rms = (branches.square().sum(-1, keepdim=True) / width + eps).sqrt()
+    flat = (branches / rms).flatten(-2)
+    if gamma is not None:
+        flat = flat * (gamma.float() + 1)
+    down = (flat @ w_down.float().T) / channels
+    gates = ((down * down.sigmoid()) @ w_up.float().T).sigmoid()
+    mixed = (gates * flat).reshape_as(branches).sum(-2) / channels
+    injection = None if w_gate is None else (2 * ((flat @ w_gate.float().T) / channels).sigmoid()).to(x.dtype)
+    return mixed.to(x.dtype), injection
+
+
+def situ_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Cover both gate layouts, noncontiguous inputs, saturation and small derivatives."""
+    inputs = Inputs(dtype)
+    width = 256 if hardware else 16
+    cases = []
+    for name, scale, settings in (("saturation", 3.0, {"beta": 4.0, "linear_beta": 25.0}),
+                                  ("small", 1e-4, {})):
+        packed = inputs.tensor(2, 5, 2 * width, scale=scale).transpose(0, 1)
+        cases.append(PrecisionCase("situ", "standard", name, operators.situ, _situ,
+                                   packed.chunk(2, dim=-1), settings, dtype))
+        cases.append(PrecisionCase("situ", "packed", name, operators.situ_packed, _packed_situ,
+                                   (packed,), settings, dtype))
+    return cases
+
+
+def block_residual_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Check both projection layouts, mixed precision and empty histories."""
+    inputs = Inputs(dtype)
+    tokens, width = (64, 2048) if hardware else (8, 16)
+    cases = []
+    for name, count, shape, parameter_dtype in (("vector", 3, (width,), dtype),
+                                                ("row_fp32", 2, (1, width), torch.float32),
+                                                ("no_history", 0, (width,), dtype)):
+        args = (inputs.tensor(tokens, width), inputs.tensor(tokens, count, width),
+                inputs.tensor(*shape, dtype=parameter_dtype), inputs.tensor(width, dtype=parameter_dtype))
+        cases.append(PrecisionCase("block_attention_residuals", "standard", name, operators.block_attention_residuals,
+                                   _block_residuals, args, {"norm_eps": 1e-6}, dtype))
+    return cases
+
+
+def gated_residual_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Check optional normalization and injection parameters with identical quantized inputs."""
+    inputs = Inputs(dtype)
+    width, rank = (2048, 128) if hardware else (64, 8)
+    cases = []
+    for inject in (False, True):
+        gate = inputs.tensor(4, width, scale=width ** -0.5) if inject else None
+        gamma = inputs.tensor(width, dtype=torch.float32, scale=0.01) if inject else None
+        args = (inputs.tensor(2, 4, width), inputs.tensor(rank, width, scale=width ** -0.5),
+                inputs.tensor(width, rank, scale=rank ** -0.5), gate)
+        cases.append(PrecisionCase("gated_residual", "standard", f"inject_{inject}", operators.gated_residual,
+                                   _gated_residual, args, {"gamma": gamma}, dtype))
     return cases

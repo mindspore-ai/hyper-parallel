@@ -29,10 +29,192 @@ from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     LATEST_CHECKPOINT_FILE,
     STEP_PREFIX,
     DistributedCheckpointer,
+    _ModelStrictLoadPlanner,
+    initialize_optimizer_state,
 )
 from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
+from hyper_parallel.core.distributed_checkpoint import load as dcp_load, save as dcp_save
+from hyper_parallel.core.distributed_checkpoint.metadata import Metadata
+from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
 _CHECKPOINTER_MODULE = "hyper_parallel.components.checkpoint.dcp_checkpointer"
+
+
+class TestOptimizerStateInitialization(unittest.TestCase):
+    """Inactive optimizer leaves do not prevent active moments from being restored."""
+
+    def test_inactive_leaf_does_not_block_trainable_muon(self) -> None:
+        """Empty and frozen leaves need no allocation, while Muon still gets momentum."""
+        for inactive in ("empty", "frozen"):
+            with self.subTest(inactive=inactive):
+                model = torch.nn.Linear(4, 4)
+                muon = Muon([model.weight], lr=0.01)
+                adamw = AdamW([model.bias] if inactive == "frozen" else [{"params": []}], lr=0.01)
+                if inactive == "frozen":
+                    model.bias.requires_grad_(False)
+                optimizer = ChainedOptimizer(model, {"muon": muon, "adamw": adamw})
+                optimizer.defer_parameter_binding()
+                optimizer.bind_parameter_layouts(None)
+                with patch.object(muon, "step") as muon_step, patch.object(adamw, "step") as adamw_step:
+                    self.assertTrue(initialize_optimizer_state(optimizer))
+                muon_step.assert_not_called()
+                adamw_step.assert_not_called()
+                self.assertFalse(adamw.state)
+                torch.testing.assert_close(muon.state[model.weight]["momentum_buffer"],
+                                           torch.zeros_like(model.weight), rtol=0, atol=0)
+
+    def test_fully_inactive_optimizer_needs_no_state(self) -> None:
+        """An optimizer with no trainable parameters is ready without a dummy step."""
+        for params in ([], [torch.nn.Parameter(torch.ones(2), requires_grad=False)]):
+            with self.subTest(empty=not params):
+                optimizer = AdamW([{"params": params}], lr=0.01)
+                with patch.object(optimizer, "step") as step:
+                    self.assertTrue(initialize_optimizer_state(optimizer))
+                step.assert_not_called()
+                self.assertFalse(optimizer.state)
+
+    def test_inactive_leaf_does_not_hide_active_initialization_failure(self) -> None:
+        """Existing gradients still block priming when an inactive leaf is also present."""
+        model = torch.nn.Linear(4, 4)
+        muon = Muon([model.weight], lr=0.01)
+        empty = AdamW([{"params": []}], lr=0.01)
+        optimizer = ChainedOptimizer(model, {"muon": muon, "empty": empty})
+        model.weight.grad = torch.ones_like(model.weight)
+        self.assertFalse(initialize_optimizer_state(optimizer))
+        self.assertFalse(muon.state)
+        torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight), rtol=0, atol=0)
+
+
+class TestStrictOptimizerRestore(unittest.TestCase):
+    """Optimizer restore rejects missing requested slots before any tensor is written."""
+
+    def setUp(self) -> None:
+        """Exercise checkpoint files without creating a distributed process group."""
+        for target, kwargs in (
+            ("torch.distributed.get_rank", {"return_value": 0}),
+            ("torch.distributed.get_world_size", {"return_value": 1}),
+            ("torch.distributed.barrier", {}),
+        ):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_missing_optimizer_entries_fail_before_writes(self) -> None:
+        """Reject absent or partial state; ignore checkpoint keys not requested for restore."""
+        for variant in ("absent", "partial", "extra", "complete"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
+                saved = {"model": {"weight": torch.ones(2)}}
+                if variant != "absent":
+                    saved["optimizer"] = {"momentum": torch.full((2,), 3.0)}
+                if variant == "extra":
+                    saved["optimizer"]["unrequested"] = torch.full((2,), 7.0)
+                if variant == "complete":
+                    saved["optimizer"]["missing"] = torch.full((2,), 4.0)
+                dcp_save(saved, checkpoint_id=directory, no_dist=True)
+                payload = {"model": {"weight": torch.zeros(2)},
+                           "optimizer": {"momentum": torch.zeros(2), "missing": torch.zeros(2)}}
+                if variant != "complete":
+                    with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete.*optimizer"):
+                        dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                    torch.testing.assert_close(payload["model"]["weight"], torch.zeros(2))
+                    torch.testing.assert_close(payload["optimizer"]["momentum"], torch.zeros(2))
+                else:
+                    dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                    torch.testing.assert_close(payload["optimizer"]["momentum"], torch.full((2,), 3.0))
+                    torch.testing.assert_close(payload["optimizer"]["missing"], torch.full((2,), 4.0))
+
+    def test_weights_only_restore_does_not_require_optimizer(self) -> None:
+        """An optimizer-free restore remains valid for a weights-only checkpoint."""
+        with tempfile.TemporaryDirectory() as directory:
+            dcp_save({"model": {"weight": torch.ones(2)}}, checkpoint_id=directory, no_dist=True)
+            payload = {"model": {"weight": torch.zeros(2)}}
+            dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+            torch.testing.assert_close(payload["model"]["weight"], torch.ones(2))
+
+    def test_extra_state_leaf_templates_do_not_request_saved_subtree_parents(self) -> None:
+        """Restore shared progress without requesting scalar placeholders for saved subtrees."""
+        for placeholder in (None, {}):
+            with self.subTest(placeholder=placeholder), tempfile.TemporaryDirectory() as directory:
+                dcp_save({"model": {"weight": torch.ones(2)}, "extra_state": {
+                    "global_step": 7,
+                    "lr_scheduler": [{"last_epoch": 6}, {"last_epoch": 7}],
+                    "loader": {"cursor": 3, "dataset_state": {"part": 4}},
+                }}, checkpoint_id=directory, no_dist=True)
+                payload = {"model": {"weight": torch.zeros(2)}, "extra_state": {
+                    "global_step": 0,
+                    "lr_scheduler": [{"last_epoch": 0}, {"last_epoch": 0}],
+                    "loader": {"cursor": 0, "dataset_state": placeholder},
+                    "new_branch": {"unused": 0},
+                }}
+                dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                self.assertEqual(payload["extra_state"], {
+                    "global_step": 7, "loader": {"cursor": 3},
+                    "lr_scheduler": [{"last_epoch": 6}, {"last_epoch": 7}],
+                })
+                torch.testing.assert_close(payload["model"]["weight"], torch.ones(2), rtol=0, atol=0)
+
+    def test_partial_load_modes_control_only_selected_namespaces(self) -> None:
+        """Permitted missing leaves retain their target values; required leaves fail before writes."""
+        for mode in ("none", "model", "optimizer", "all"):
+            for namespace in ("model", "optimizer", "other"):
+                with self.subTest(mode=mode, namespace=namespace), tempfile.TemporaryDirectory() as directory:
+                    dcp_save({"model": {"weight": torch.ones(2)},
+                              "optimizer": {"momentum": torch.full((2,), 3.0)}},
+                             checkpoint_id=directory, no_dist=True)
+                    payload = {"model": {"weight": torch.zeros(2)},
+                               "optimizer": {"momentum": torch.zeros(2)}}
+                    if namespace == "other":
+                        payload[namespace] = {}
+                    payload[namespace]["missing"] = torch.full((2,), -7.0)
+                    planner = _ModelStrictLoadPlanner(partial_load_mode=mode)
+                    if mode in (namespace, "all"):
+                        with self.assertLogs(_CHECKPOINTER_MODULE, level="WARNING") as warning:
+                            dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=planner)
+                        self.assertIn(f"{namespace}.missing", warning.output[0])
+                        torch.testing.assert_close(payload["model"]["weight"], torch.ones(2))
+                        torch.testing.assert_close(payload["optimizer"]["momentum"], torch.full((2,), 3.0))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, f"missing.*{namespace}.missing"):
+                            dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=planner)
+                        torch.testing.assert_close(payload["model"]["weight"], torch.zeros(2))
+                        torch.testing.assert_close(payload["optimizer"]["momentum"], torch.zeros(2))
+                    torch.testing.assert_close(payload[namespace]["missing"], torch.full((2,), -7.0))
+
+    def test_missing_optimizer_leaf_rules_apply_to_every_optimizer_kind(self) -> None:
+        """Dense, sparse, main-parameter and list payloads follow the same strict policy."""
+        cases = (
+            ({"state": {"weight": {"exp_avg": torch.zeros(2)}}}, "optimizer.state.weight.exp_avg"),
+            ({"host_sparse": {"state": {"embed": {"step": torch.tensor(0)}}}},
+             "optimizer.host_sparse.state.embed.step"),
+            ({"_mixed_precision_optimizer": {"fp32_from_fp16_params": {"weight": torch.zeros(2)}}},
+             "optimizer._mixed_precision_optimizer.fp32_from_fp16_params.weight"),
+            ([{"state": {"weight": {"exp_avg_sq": torch.zeros(2)}}}],
+             "optimizer.0.state.weight.exp_avg_sq"),
+        )
+        for optimizer, missing in cases:
+            with self.subTest(missing=missing):
+                planner = _ModelStrictLoadPlanner(partial_load_mode="model")
+                planner.configure_planner({"optimizer": optimizer}, Metadata({}))
+                with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete") as error:
+                    planner.build_local_plan()
+                self.assertIn(missing, str(error.exception))
+
+    def test_model_and_optimizer_missing_keys_share_one_error(self) -> None:
+        """Report both namespaces together while honoring optional model restores."""
+        for mode in ("model", "none"):
+            with self.subTest(mode=mode):
+                planner = _ModelStrictLoadPlanner(partial_load_mode=mode)
+                planner.configure_planner(
+                    {"model": {"weight": torch.zeros(2)}, "optimizer": {"momentum": torch.zeros(2)}},
+                    Metadata({}),
+                )
+                with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete") as error:
+                    planner.build_local_plan()
+                message = str(error.exception)
+                self.assertIn("optimizer.momentum", message)
+                self.assertEqual("model.weight" in message, mode == "none")
 
 
 def _pointer_value(checkpoint_dir: str) -> Optional[int]:
@@ -46,6 +228,24 @@ def _pointer_value(checkpoint_dir: str) -> Optional[int]:
 
 class TestCheckpointRestorePath(unittest.TestCase):
     """Resolve trainer restore paths before dense and external state loading."""
+
+    def test_invalid_partial_load_mode_fails_before_io(self) -> None:
+        """Reject invalid direct-call policies as well as invalid YAML choices."""
+        for value in (True, None, "invalid"):
+            for factory in (DistributedCheckpointer, _ModelStrictLoadPlanner):
+                with self.subTest(value=value, factory=factory), \
+                        self.assertRaisesRegex(ValueError, "partial_load_mode"):
+                    factory(partial_load_mode=value)
+
+    def test_load_passes_consistency_switch_to_api(self) -> None:
+        """The configured consistency switch controls metadata checks during restore."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), \
+                    patch(f"{_CHECKPOINTER_MODULE}.dcp_load") as restore, \
+                    patch(f"{_CHECKPOINTER_MODULE}._barrier"):
+                checkpointer = DistributedCheckpointer(enable_consistency_check=enabled)
+                checkpointer.load("unused", {"model": {}})
+                self.assertEqual(restore.call_args.kwargs["enable_consistency_check"], enabled)
 
     def test_explicit_root_resolves_pointer_and_scan_fallback(self) -> None:
         """Feature: Root restore.

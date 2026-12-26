@@ -33,6 +33,12 @@ training:
   seed: 42
   enable_full_determinism: true
 
+ops:
+  attention: torch_npu
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+
 plan_overrides:
   - match:
       - "*.input_layernorm"
@@ -141,9 +147,6 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
 
-debug:
-  check_nan_inf: false
-  check_dataset: null
 
 profiler:
   enable: false

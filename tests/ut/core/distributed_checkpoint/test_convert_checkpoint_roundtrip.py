@@ -27,6 +27,7 @@ import shutil
 import torch
 
 from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemWriter
+from hyper_parallel.core.distributed_checkpoint.metadata import ChunkStorageMetadata
 from hyper_parallel.core.distributed_checkpoint.offline_transform import (
     dcp_to_full_state_dict,
     full_state_dict_to_dcp_format,
@@ -147,6 +148,7 @@ def test_merge_planner_entries_without_planner_data_stay_flat() -> None:
         state_dict_metadata={
             "flat_weight": TensorStorageMetadata(
                 properties=TensorProperties(dtype="torch.float32"), size=(2, 3),
+                chunks=[ChunkStorageMetadata((0, 0), (2, 3))],
             ),
         },
         planner_data=None,

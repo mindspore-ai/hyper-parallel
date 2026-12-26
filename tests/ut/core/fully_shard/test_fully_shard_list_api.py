@@ -559,6 +559,7 @@ class TestModuleControlScope(unittest.TestCase):
             scheduler.cell = module
             scheduler.scheduler_ctx = HSDPSchedulerContext()
             scheduler.scheduler_state = None
+            scheduler.reshard_after_forward = True
             scheduler.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=False)
             scheduler.hsdp_state = MagicMock(param_group=None)
             scheduler.mp_policy = _default_mp_policy()
@@ -572,6 +573,10 @@ class TestModuleControlScope(unittest.TestCase):
         root.set_reduce_comm_interval()
         self.assertEqual(root.hsdp_scheduler.scheduler_ctx.reduce_interval, 1)
         root.set_reduce_comm_interval(2)
+        root.child.set_reduce_comm_interval(0)
+        with self.assertRaisesRegex(ValueError, "child FSDP wait depth must match"):
+            root.hsdp_scheduler._hsdp_forward_pre_hook(root, (), {})
+        root.child.set_reduce_comm_interval(2)
         root.hsdp_scheduler._hsdp_forward_pre_hook(root, (), {})
 
         self.assertIs(root.child.hsdp_scheduler.scheduler_ctx, root.hsdp_scheduler.scheduler_ctx)
@@ -581,8 +586,12 @@ class TestModuleControlScope(unittest.TestCase):
         root.reset_iter_state()
         self.assertEqual(root.hsdp_scheduler.scheduler_ctx.reduce_interval, 2)
 
-    def test_reduce_interval_validation_and_fusion_fallback(self):
-        """Reject invalid intervals and preserve the fused single-work lifecycle."""
+    def test_reduce_interval_validation_and_fused_configuration(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Set several wait depths on an initialized fused root.
+        Expectation: Every non-negative integer is accepted and invalid intervals raise ValueError.
+        """
         module = HSDPModule()
         with self.assertRaisesRegex(ValueError, "fully_shard"):
             module.set_reduce_comm_interval(2)
@@ -590,12 +599,12 @@ class TestModuleControlScope(unittest.TestCase):
             scheduler_ctx=HSDPSchedulerContext(),
             comm_fusion_policy=SimpleNamespace(enable_comm_fusion=True),
         )
-        for interval in (True, False, 0, -1, 1.0, "2", None):
-            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "positive int"):
+        for interval in (True, False, -1, 1.0, "2", None):
+            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "non-negative integer"):
                 module.set_reduce_comm_interval(interval)
-        with self.assertWarnsRegex(UserWarning, "comm_fusion=True"):
-            module.set_reduce_comm_interval(2)
-        self.assertEqual(module.hsdp_scheduler.scheduler_ctx.reduce_interval, 1)
+        for interval in (0, 1, 2, 8):
+            module.set_reduce_comm_interval(interval)
+            self.assertEqual(module.hsdp_scheduler.scheduler_ctx.reduce_interval, interval)
 
     def test_controls_allow_outer_override_and_respect_recurse(self):
         """Feature: FSDP module control scope.

@@ -37,6 +37,7 @@ lookup.
 
 import importlib
 import logging
+import re
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -121,11 +122,23 @@ _FAMILY_DIR_ALIASES = {
     # identity while HyperParallel owns it under ``models/deepseek_v41/``.
     "deepseekv4": "deepseek_v41",
     "qwen35text": "qwen3_5",
+    "qwen4exptext": "qwen4_exp",
+    # Wan 2.1: checkpoints keep the upstream ``wan`` model_type while the
+    # family lives under ``models/wan2_1/``. The architecture spelling does
+    # not strip to the model_type, so it needs its own discovery alias.
+    "wan": "wan2_1",
+    "wantransformer3dmodel": "wan2_1",
     # Kimi-K2.6: the K2.6 checkpoint keeps the native Transformers
     # ``model_type``/architecture spelling (kimi_k25) while the family is
     # registered from ``models/kimi_k26/``.
     "kimik25": "kimi_k26",
     "qwen35moetext": "qwen3_5_moe",
+    "qwen4moe": "qwen4_moe_exp",
+    "qwen4moetext": "qwen4_moe_exp",
+    # Qwen3-Omni: the HF checkpoint's ``model_type`` (qwen3_omni_moe) carries
+    # the MoE suffix the family directory ``models/qwen3_omni/`` does not —
+    # the family also covers Qwen2.5-Omni's thinker forward.
+    "qwen3omnimoe": "qwen3_omni",
 }
 
 # A provider directory normally does not rename the copied upstream modeling
@@ -134,6 +147,33 @@ _FAMILY_DIR_ALIASES = {
 _ARTIFACT_MODEL_TYPE_ALIASES = {
     "kimik25": "kimi_k26",
 }
+
+
+def validate_model_type(model_type: str) -> str:
+    """Validate a model identity before using it as a directory component.
+
+    Args:
+        model_type: Untrusted model identity, without any implicit string conversion.
+
+    Returns:
+        The unchanged ASCII model identity.
+
+    Raises:
+        ValueError: If the identity is empty, not a string, or contains path syntax.
+    """
+    if (
+        not isinstance(model_type, str)
+        or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", model_type) is None
+        or ".." in model_type
+        or model_type.endswith(".")
+    ):
+        raise ValueError(
+            "model_type must be a single directory name containing only ASCII "
+            "letters, digits, underscores, hyphens or isolated dots, starting with "
+            "a letter, digit or underscore, without '..' or a trailing dot; "
+            f"got {model_type!r}"
+        )
+    return model_type
 
 
 def family_dir_for_model_type(model_type: str) -> str:
@@ -145,15 +185,36 @@ def family_dir_for_model_type(model_type: str) -> str:
     assets to the family directory — the codegen bundle layout in
     particular — must normalize through this mapping so the CLI and the
     trainer agree on one location.
+
+    Args:
+        model_type: Model identity or a supported family alias.
+
+    Returns:
+        A validated family directory name, preserving safe unknown identities.
+
+    Raises:
+        ValueError: If the identity or its mapped directory is not a safe model type.
     """
-    key = str(model_type).replace("_", "").replace("-", "").lower()
-    return _FAMILY_DIR_ALIASES.get(key, model_type)
+    model_type = validate_model_type(model_type)
+    key = model_type.replace("_", "").replace("-", "").lower()
+    return validate_model_type(_FAMILY_DIR_ALIASES.get(key, model_type))
 
 
 def artifact_model_type(model_type: str) -> str:
-    """Return the public model identity used in generated artifact filenames."""
-    key = str(model_type).replace("_", "").replace("-", "").lower()
-    return _ARTIFACT_MODEL_TYPE_ALIASES.get(key, model_type)
+    """Return the public model identity used in generated artifact filenames.
+
+    Args:
+        model_type: Model identity or a supported artifact alias.
+
+    Returns:
+        A validated public model identity.
+
+    Raises:
+        ValueError: If the identity or its mapped value is not a safe model type.
+    """
+    model_type = validate_model_type(model_type)
+    key = model_type.replace("_", "").replace("-", "").lower()
+    return validate_model_type(_ARTIFACT_MODEL_TYPE_ALIASES.get(key, model_type))
 
 # normalized family directory name → registration module path; built lazily.
 _DISCOVERED_PROVIDERS: Optional[Dict[str, str]] = None
@@ -223,6 +284,8 @@ def register_model_adapter(spec: ModelAdapterSpec) -> None:
             f"{existing!r} vs {spec!r}"
         )
     MODEL_ADAPTER_REGISTRY[spec.model_type] = spec
+    # Task suffix removal can collapse a text and a multimodal architecture.
+    _FAMILY_ALIASES.setdefault(spec.architecture, spec.model_type)
     for alias in (
             _normalize_family_key(spec.model_type),
             _normalize_family_key(spec.architecture),
@@ -242,7 +305,7 @@ def get_model_adapter(model_type: str) -> Optional[ModelAdapterSpec]:
     """
     spec = MODEL_ADAPTER_REGISTRY.get(model_type)
     if spec is None:
-        canonical = _FAMILY_ALIASES.get(_normalize_family_key(model_type))
+        canonical = _FAMILY_ALIASES.get(model_type) or _FAMILY_ALIASES.get(_normalize_family_key(model_type))
         if canonical is not None:
             spec = MODEL_ADAPTER_REGISTRY.get(canonical)
     if spec is None:
@@ -264,7 +327,7 @@ def get_model_adapter(model_type: str) -> Optional[ModelAdapterSpec]:
                 register_model_adapter(declared)
             spec = MODEL_ADAPTER_REGISTRY.get(model_type)
         if spec is None:
-            canonical = _FAMILY_ALIASES.get(key)
+            canonical = _FAMILY_ALIASES.get(model_type) or _FAMILY_ALIASES.get(key)
             if canonical is not None:
                 spec = MODEL_ADAPTER_REGISTRY.get(canonical)
     return spec

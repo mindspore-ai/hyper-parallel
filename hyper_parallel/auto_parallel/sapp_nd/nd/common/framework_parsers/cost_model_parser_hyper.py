@@ -901,6 +901,13 @@ class CostModelParserHyperV2(_CostModelParser):
         # recompute names under its ranking where the two differ.
         overridden = full_rec_override is not None or sel_rec_override is not None
         self.ccfg.stated_ac_mode = None if overridden else ac_mode
+        if ac_mode == "selective" and not overridden:
+            # The trainer's selective mode now states the module targets it
+            # recomputes; these formulas still price the op-level policy it
+            # ran before, so the figures below are for that older policy.
+            logger.warning("%s states selective, which the trainer runs as the module targets "
+                           "activation_checkpoint.selective.recompute names: ND prices the op-level policy that "
+                           "mode ran before (rec_op), so this estimate is for that policy, not for the run", where)
         return {
             "full_recompute": full_rec_override if full_rec_override is not None else ac_mode == "full",
             "selective_recompute": sel_rec_override if sel_rec_override is not None else ac_mode == "selective",

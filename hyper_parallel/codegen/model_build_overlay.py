@@ -206,7 +206,10 @@ def _observe_plan(
     """Derive a native plan without applying distributed runtime operations."""
     model_sharding_requested = (
         mesh is not None
-        and any(size > 1 for size in (mesh.tp_size, mesh.cp_size, mesh.ep_size))
+        and any(size > 1 for size in (
+            mesh.tp_size, mesh.cp_size, mesh.ep_size,
+            getattr(mesh, "vp_size", 1), getattr(mesh, "vdp_shard_size", 1),
+        ))
     )
     if sharding_planner is None:
         session.mark_not_required("planner_unavailable")
@@ -230,6 +233,7 @@ def _observe_plan(
         tp_size=mesh.tp_size,
         cp_size=mesh.cp_size,
         ep_size=mesh.ep_size,
+        vp_size=getattr(mesh, "vp_size", 1),
         sequence_parallel=mesh.sequence_parallel,
         loss_parallel=mesh.loss_parallel,
     )
@@ -291,11 +295,10 @@ def _codegen_build_model(
         del (
             fsdp2_manager,
             validate_placement,
-            compile_config,
             activation_checkpoint,
         )
         factory, context = auto_model._resolve_module_construction(  # pylint: disable=protected-access
-            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype,
+            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype, compile_config,
         )
         init_kwargs = auto_model._model_init_kwargs(  # pylint: disable=protected-access
             dict(kwargs),

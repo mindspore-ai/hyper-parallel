@@ -23,7 +23,8 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 import torch  # pylint: disable=wrong-import-position
 from torch.nn import functional  # pylint: disable=wrong-import-position
 
-from hyper_parallel.components.losses import (  # pylint: disable=wrong-import-position
+from hyper_parallel.components.losses.chunked_cross_entropy import (  # pylint: disable=wrong-import-position
+    _use_transposed_accumulator,
     chunked_cross_entropy,
 )
 
@@ -68,6 +69,60 @@ class TestChunkedCrossEntropy(unittest.TestCase):
         torch.testing.assert_close(loss, ref_loss, rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(hidden_grad, ref_hidden.grad, rtol=1e-6, atol=2e-7)
         torch.testing.assert_close(weight_grad, ref_weight.grad, rtol=1e-6, atol=2e-7)
+
+    def test_sliced_weight_matches_original_chunk_order(self) -> None:
+        """
+        Feature: Ordered chunked weight gradient accumulation.
+        Description: Use padded rows, ignored targets and an uneven last chunk.
+        Expectation: Loss and scaled gradients preserve the original bytes and strides.
+        """
+        torch.manual_seed(19)
+        hidden = torch.randn(2, 7, 5, requires_grad=True)
+        weight = torch.randn(13, 8)[:, :5].requires_grad_()
+        targets = torch.randint(0, 13, (2, 7))
+        targets[0, 2] = -100
+        targets[:, -1] = -100
+        scale = 0.375
+
+        # Keep the original zero-initialized, ordered accumulation as the bitwise reference.
+        expected_weight = torch.zeros_like(weight)
+        expected_loss = torch.zeros(())
+        expected_hidden = []
+        for inputs, labels in zip(hidden.split(3, dim=1), targets.split(3, dim=1), strict=True):
+            chunk_loss = _eager_loss(inputs.reshape(-1, 5), weight, labels)
+            dx, dw = torch.autograd.grad(chunk_loss, (inputs, weight))
+            expected_hidden.append(dx)
+            expected_weight.add_(dw)
+            expected_loss.add_(chunk_loss.detach())
+
+        loss = chunked_cross_entropy(hidden, targets, weight, chunk_size=3)
+        grad_hidden, grad_weight = torch.autograd.grad(loss * scale, (hidden, weight))
+        for actual, expected in (
+            (loss, expected_loss),
+            (grad_hidden, torch.cat(expected_hidden, dim=1) * scale),
+            (grad_weight, expected_weight * scale),
+        ):
+            self.assertEqual(actual.stride(), expected.stride())
+            self.assertEqual(actual.dtype, expected.dtype)
+            torch.testing.assert_close(
+                actual.detach().reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8),
+                rtol=0, atol=0,
+            )
+
+    def test_transposed_accumulator_requires_plain_matching_tensors(self) -> None:
+        """
+        Feature: Transposed gradient accumulation guards.
+        Description: Check gradient layouts, dtype mismatches and tensor subclasses.
+        Expectation: Only a plain column-major gradient with a matching row-major buffer qualifies.
+        """
+        buffer = torch.zeros(13, 5)
+        grad = torch.randn(5, 13).t()
+        self.assertTrue(_use_transposed_accumulator(buffer, grad))
+        self.assertFalse(_use_transposed_accumulator(buffer, grad.contiguous()))
+        self.assertFalse(_use_transposed_accumulator(torch.zeros_like(grad), grad))
+        self.assertFalse(_use_transposed_accumulator(buffer, grad.double()))
+        self.assertFalse(_use_transposed_accumulator(buffer, torch.nn.Parameter(grad)))
+        self.assertFalse(_use_transposed_accumulator(torch.nn.Parameter(buffer), grad))
 
     def test_all_ignored_targets_produce_zero_loss_and_gradients(self) -> None:
         """Keep an all-padding local shard finite and exactly zero."""

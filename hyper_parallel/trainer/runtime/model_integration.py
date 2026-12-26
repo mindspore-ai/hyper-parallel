@@ -412,12 +412,12 @@ class TrainerModelIntegrationSession:
         """
         if not self.runtime_enabled:
             return
+        data_spec = self.validation_spec.data if self.validation_spec is not None else None
         if not self._observed_forward_fields:
             findings = validate_observed_forward_fields(
                 self.validation_spec,
                 model_inputs,
             )
-            data_spec = self.validation_spec.data if self.validation_spec is not None else None
             if data_spec is not None:
                 self._modality_fields_observed = bool(
                     set(data_spec.modality_fields).intersection(model_inputs)
@@ -443,6 +443,8 @@ class TrainerModelIntegrationSession:
             self._observed_forward_fields = True
             if findings:
                 ModelIntegrationReport(findings=findings).raise_for_errors()
+        if data_spec is not None and data_spec.input_identity_projection is not None:
+            model_inputs, loss_inputs = data_spec.input_identity_projection(model_inputs, loss_inputs)
         self.input_identity.record(model_inputs, loss_inputs)
 
     def after_backward_before_clip(self) -> None:

@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Low-precision recovery contracts and CPU state-repair continuation."""
+"""Low-precision recovery admission and persistent-weight rejection contracts."""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -29,16 +29,13 @@ from hyper_parallel.components.modules.linear import LowPrecisionLinear
 from hyper_parallel.components.quantization.quantizers.hifloat8 import HiFloat8Quantizer
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.components.quantization.tensor.mxfp8_tensor import MXFP8Tensor
-from hyper_parallel.core.optimizer.adamw import AdamW
-from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.high_availability.model_recovery import ModelRecoveryAdapter
-from hyper_parallel.high_availability.recovery_state import ModelOptimizerState
 from tests.ut.components.quantization.test_memory_contracts import IdentityQuantizer
 from tests.ut.components.quantization.test_mxfp8_memory import IdentityMXOps
 
 
 class TestLowPrecisionRecovery(unittest.TestCase):
-    """Use native state codecs; replace only hardware quantization and matmul."""
+    """Validate the recovery boundary without admitting persistent quantized storage."""
 
     def setUp(self) -> None:
         """Keep deterministic probes from changing other tests' RNG state."""
@@ -46,7 +43,7 @@ class TestLowPrecisionRecovery(unittest.TestCase):
         torch.manual_seed(42)
 
     def test_builtin_strategies_and_family_quantizer_preserve_parameter_identity(self) -> None:
-        """Feature: Admit dynamic low precision independently of config selectors.
+        """Feature: Inspect strategy declarations before persistent weight preparation.
 
         Description: Bind each built-in strategy and a directly held family quantizer.
         Expectation: Adapter creation preserves persistent parameter objects and values.
@@ -120,73 +117,23 @@ class TestLowPrecisionRecovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "persistent quantized buffers"):
             ModelRecoveryAdapter(model)
 
-    @staticmethod
-    def _model(format_name: str, optimizer_type: type) -> tuple:
-        """Construct ordinary persistent weights with a native dynamic strategy."""
-        strategy = (MXFP8LinearStrategy(MXFP8Quantizer(npu_ops=IdentityMXOps()))
-                    if format_name == "mxfp8" else HiFloat8LinearStrategy())
-        model = LowPrecisionLinear.from_linear(
-            torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16),
-            strategy=strategy,
-        )
-        optimizer = (AdamW(model.parameters(), lr=0.001) if optimizer_type is AdamW
-                     else Muon(model.parameters(), lr=0.001, ns_steps=2))
-        adapter = ModelRecoveryAdapter(model)
-        return model, optimizer, ModelOptimizerState(model, optimizer), adapter
+    def test_prepared_weights_require_a_recovery_adapter(self) -> None:
+        """Feature: Reject persistent low-precision recovery even with an FP32 main weight.
 
-    @staticmethod
-    def _step(model: torch.nn.Module, optimizer: torch.optim.Optimizer, value: torch.Tensor) -> None:
-        """Run native low-precision autograd and a real optimizer update on CPU."""
-        optimizer.zero_grad(set_to_none=True)
-        model(value).float().square().mean().backward()
-        optimizer.step()
-
-    def test_repair_and_repeated_continuation_match_donor(self) -> None:
-        """Feature: Repair dynamic computation using only high-precision persistent state.
-
-        Description: Interrupt a cold receiver's forward, then corrupt a later update and repair again.
-        Expectation: Subsequent parameters and AdamW/Muon slots exactly match the donor;
-            no quantization buffers or extra state are mirrored.
+        Description: Prepare MXFP8 and HiFloat8 model weights before attaching recovery.
+        Expectation: Admission fails before any repair or state transfer can begin.
         """
-        quantizer = IdentityQuantizer()
-        with patch.object(HiFloat8Quantizer, "quantize", side_effect=quantizer.quantize):
-            for format_name, optimizer_type in (
-                ("mxfp8", AdamW),
-                ("mxfp8", Muon),
-                ("hifloat8", AdamW),
-                ("hifloat8", Muon),
-            ):
-                with self.subTest(format=format_name, optimizer=optimizer_type.__name__):
-                    donor, donor_optimizer, donor_state, _ = self._model(format_name, optimizer_type)
-                    target, target_optimizer, target_state, adapter = self._model(format_name, optimizer_type)
-                    value = torch.randn(5, 32, dtype=torch.bfloat16)
-                    self._step(donor, donor_optimizer, value)
-                    for attempt in range(2):
-                        rank_state = target_state.rank_state()
-                        with self.assertRaisesRegex(RuntimeError, "injected failure"):
-                            loss = target(value).float().square().mean()
-                            if attempt:
-                                loss.backward()
-                                with torch.no_grad():
-                                    target.weight.add_(1)
-                                    for slot in target_optimizer.state[target.weight].values():
-                                        if isinstance(slot, torch.Tensor):
-                                            slot.add_(1)
-                            raise RuntimeError("injected failure")
-                        del loss
-                        adapter.abort_iteration()
-                        adapter.reset_after_device_restart(Mock())
-                        target_state.prepare_receive(donor_state.metadata())
-                        destination = dict(target_state.tensor_items())
-                        with torch.no_grad():
-                            for name, tensor in donor_state.tensor_items():
-                                destination[name].copy_(tensor)
-                        target_state.restore_model_state(rank_state["buffers"], rank_state["extra"])
-                        self._step(donor, donor_optimizer, value)
-                        self._step(target, target_optimizer, value)
-                        destination = dict(target_state.tensor_items())
-                        for name, tensor in donor_state.tensor_items():
-                            torch.testing.assert_close(destination[name], tensor, rtol=0, atol=0)
-                        self.assertEqual(target_state.metadata(), donor_state.metadata())
-                        self.assertEqual(target_state.buffers, {})
-                        self.assertEqual(target_state.extra_modules, {})
+        for format_name in ("mxfp8", "hifloat8"):
+            with self.subTest(format=format_name):
+                strategy = (MXFP8LinearStrategy(MXFP8Quantizer(npu_ops=IdentityMXOps()))
+                            if format_name == "mxfp8" else HiFloat8LinearStrategy())
+                model = LowPrecisionLinear.from_linear(
+                    torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), strategy=strategy,
+                )
+                main_weight = torch.nn.Parameter(model.weight.detach().float().clone())
+                quantizer = strategy.quantizer if format_name == "mxfp8" else strategy.weight_quantizer
+                with patch.object(HiFloat8Quantizer, "quantize", side_effect=IdentityQuantizer().quantize):
+                    model.weight = torch.nn.Parameter(quantizer.quantize_parameter(main_weight.to(torch.bfloat16)))
+                model.weight.main_param = main_weight
+                with self.assertRaisesRegex(ValueError, "weight: recovery requires high-precision parameters"):
+                    ModelRecoveryAdapter(model)

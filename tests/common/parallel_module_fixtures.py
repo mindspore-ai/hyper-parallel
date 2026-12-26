@@ -30,6 +30,7 @@ from hyper_parallel.distributed.context_parallel.cp_types import SequencePartiti
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -164,17 +165,17 @@ def register_attention_family() -> None:
     ))
 
 
-def attention_fsdp_units(model: nn.Module) -> tuple[str, ...]:
+def attention_fsdp_units(model: nn.Module) -> tuple[FSDPUnitSpec, ...]:
     """Name a real child Module call as the FSDP execution boundary.
 
     Args:
         model: Final model tree.
     """
     del model
-    return ("attention",)
+    return (FSDPUnitSpec("attention", "attention"),)
 
 
-MODEL_SPEC = ModelAdapterSpec("TestAttentionModel", "test_attention_model", fsdp_wrap_modules=attention_fsdp_units)
+MODEL_SPEC = ModelAdapterSpec("TestAttentionModel", "test_attention_model", fsdp_plan=attention_fsdp_units)
 
 
 class AttentionModel(nn.Module):

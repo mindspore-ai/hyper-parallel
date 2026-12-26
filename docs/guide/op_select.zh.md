@@ -4,7 +4,7 @@
 
 OpSelect 让高性能模块通过统一的算子接口调用不同硬件上的实现。训练时可按设备自动选择融合算子，也可用同一份模型配置把单个算子族切换到基础 PyTorch 参考实现，用于精度定位。
 
-当前阶段提供选型框架、Ops 实现、YAML/CLI 配置及首步报告。现有 functional、module、并行 wrapper 和整网示例的调用迁移在后续 PR 中合入；配置作用于已经直接调用公共 Ops 接口的代码。
+选型已接入基础 functional、普通/Offset RMSNorm、SwiGLU MLP、mHC Post、pipelined mHC 的 Sinkhorn，以及 GQA/MLA 共用 RoPE。DeepSeek V4.1 视觉 RMSNorm 和 Qwen3-VL-MoE async Ulysses 的本地 RMSNorm/RoPE 也读取同一配置。专家计算、视觉与文本注意力、DeepSeek DSA 和线性注意力的本地计算也使用 OpSelect。
 
 ## 快速开始
 
@@ -24,7 +24,7 @@ ops:
 
 使用 `auto` 时，NPU 和 GPU 的训练配方可复用同一组 `ops` 配置。需要固定后端时，分别在各自的 YAML 中填写对应实现名。例如 NPU 配方可写 `attention: torch_npu`，CUDA 配方可写 `attention: sdpa`。
 
-也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。现有模型的模块替换及配方迁移随后续接入 PR 提供；本阶段可以通过下文的 Python 示例验证选型。
+也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。已经接入的模块和独立 PyTorch 调用均读取此配置。
 
 ## 选型如何生效
 
@@ -64,13 +64,20 @@ swiglu    standard     native
 | `swiglu` | `standard` | 拼接 Gate/Up 输入的 SwiGLU | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | 独立 Gate/Up 输入、FP32 裁剪 | `torch_npu` | `native` | `native` |
 | `clipped_swiglu` | `standard` | 拼接输入的 FP32 裁剪，返回输入精度 | `native`（可显式选择 `torch_npu`） | `native` | `native` |
+| `situ` | `standard` | SiTU，独立的 gate 和 up 投影 | `ascendc`, `native` | `native` | `native` |
+|  | `packed` | SiTU，gate 在前的拼接投影 | `ascendc`, `native` | `native` | `native` |
+| `block_attention_residuals` | `standard` | 块残差的深度注意力混合 | `ascendc`, `native` | `native` | `native` |
+| `gated_residual` | `standard` | 门控残差混合与可选注入权重 | `ascendc`, `native` | `native` | `native` |
 | `rope` | `half` | 半分布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | 相邻对布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | 单 Tensor 相邻对旋转，避免重复计算 | `torch_npu`, `native` | `native` | `native` |
 |  | `trailing_interleaved` | 旋转末尾相邻通道并保留布局 | `torch_npu`, `native`（可显式选择 `cann`） | `native` | `native` |
+| `pooled_indexer` | `standard` | 完整池化块评分／TopK 与原始 token 路由 | `native`；`cann` 显式选择 | `native` | `native` |
+| `block_sparse_attention` | `standard` | QSA 独立 Q/K/V 的块稀疏 attention | `native`；`cann` 显式选择 | `native` | `native` |
+| `block_sparse_mla` | `standard` | GLM 共享 latent KV 的块稀疏 MLA | `native`；`cann` 显式选择 | `native` | `native` |
+| `pooled_indexer_kl` | `standard` | 外部块级 teacher 的 student KL sum | `native`；`cann` 显式选择 | `native` | `native` |
 | `mhc_post` | `standard` | 变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
-| `aggregate_hidden` | `standard` | `[S,B,H]` 带输出掩码的因果深度卷积，无 bias/残差；Omni 限 BF16 | `omni`, `native` | `native` | `native` |
 | `grouped_matmul` | `standard` | 按专家排列的单次无 bias 分组矩阵乘 | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
 | `grouped_swiglu` | `standard` | 非量化专家的 Gate、Up 和 Down 计算 | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
 | `moe_router` | `deepseek_v41` | V4.1 TopK 路由 | `megagate`, `native` | `native` | `native` |
@@ -80,9 +87,9 @@ swiglu    standard     native
 |  | `gqa` | 分组查询注意力 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla` | 投影后状态的多头潜在注意力 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla_with_stats` | Packed 因果 MLA，可返回 teacher softmax 统计量 | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
-| `gdn` | `zero_state` | Gated DeltaNet 局部零状态计算 | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `kda` | `zero_state` | Kimi Delta Attention 局部零状态计算 | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `causal_conv1d` | `standard` | GDN/KDA 的局部因果短卷积与 SiLU | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `gdn` | `zero_state` | Gated DeltaNet 局部零状态计算 | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `kda` | `zero_state` | Kimi Delta Attention 局部零状态计算 | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `causal_conv1d` | `standard` | GDN/KDA 的局部因果短卷积与 SiLU | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
 | `dsa_indexer` | `compressed_causal_topk` | V4.1 压缩索引 | `cann`, `native` | `native` | `native` |
 |  | `packed_causal_topk` | V3.2 packed 文档内索引 | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
@@ -94,6 +101,25 @@ swiglu    standard     native
 
 `moe_token_permute` 和 `moe_token_unpermute` 是两个独立算子族，均使用 `standard` variant，可分别配置后端。原 `ops.moe_token_reorder` 配置需拆为这两个键；原公共接口 `moe_token_reorder` / `moe_token_restore` 分别改为 `moe_token_permute` / `moe_token_unpermute`。两者共享槽位映射契约，可以混用 native 与 torch_npu 后端。
 
+## 算子配置迁移
+
+GQA、MLA、V3.2 dense warm-up 以及 V4.1 视觉注意力共用 `ops.attention`。视觉 packed 输入按图调用，避免跨图访问，每张图会单独发起一次计算。文本 packed 输入传累积文档终点。显式传入的自定义 attention 回调仍由调用方管理。
+
+V3.2 和 V4.1 共用下列三个选项。删除 CSA2 模块的 `use_fused_ops`。原值为 `true` 时可使用下例，原值为 `false` 时将三项都设为 `native`。省略配置会启用 `auto`。V4.1 的候选池仍在模块内计算。TP、候选池及硬件不支持的压缩率请使用 `native`。
+
+```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+```
+
+从 `hyper_parallel.components.ops` 导入 `situ`、`situ_packed`、`block_attention_residuals` 和 `gated_residual`。删除调用处的 `backend` 参数。两种 SiTU 布局共用 `ops.situ`。将模型的 `attention_residual_backend`（`attn_res_backend`）和 `gated_residual_backend`（`gated_res_backend`）分别迁移到 `ops.block_attention_residuals` 和 `ops.gated_residual`。旧值 `eager` 或 `torch` 对应 `native`，`ascendc` 或 `cann` 对应 `ascendc`。省略配置时 NPU 优先尝试 AscendC。
+
+SiTU 依赖 ops-nn，两个残差算子依赖 ops-transformer，训练需同时安装前反向算子。块注意力残差的 AscendC 反向算子要求 `T >= 64`、`H >= 2048`。门控残差的融合计算需要 FP16 或 BF16。残差流为 FP32 时，仅混合分支按 autocast 或下投影权重的精度计算，输出恢复为 FP32。全 FP32 计算请显式选择 `native`。详见[依赖与接口说明](../../hyper_parallel/components/functional/README.md#cann-dependencies-and-errors)。
+
+把 GDN/KDA 模块的 `backend`、`conv_backend` 移到顶层的 `ops.gdn` / `ops.kda` 和 `ops.causal_conv1d`。原 `eager` 对应 `native`，原 `triton` 对应 `triton_ascend`，`ascendc` 保持原名。跨 rank 递推需要在模块上另设 `state_backend: triton` 或 `state_backend: ascendc`。纯 Ulysses 和单卡无需此项。CP 负责交换卷积历史、按文档边界裁剪前缀并传回梯度。Qwen4 Exp 直接构建 GDN 模块。
+
 Attention 公共入口与模块目录使用一致的完整名称：`grouped_query_attention`、`multi_latent_attention`（含 `multi_latent_attention_with_stats`）和 `deepseek_sparse_attention_*`。稀疏注意力配置键为 `deepseek_sparse_attention`，实现位于 [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py)，原 `dsa_sparse_attention` 配置和入口、`gqa_attention` 和 `mla_attention*` 入口需迁移到对应的新名称。
 
 ### 后端依赖与使用限制
@@ -104,16 +130,16 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
 - NPU 上的 `torch_npu`、`cann` 和 `omni` 需要对应的可选扩展和算子符号。`cann` 按变体使用 `cann_ops_transformer`、`torch_npu` 或两者。mHC post 的 CANN/Omni 路径使用 FP16 或 BF16 的子层输出与残差，以及 FP32 的混合系数；FP32 状态需显式配置 `mhc_post: native`，`auto` 不按 dtype 跳过融合实现。`megagate` 需要独立的 HyperMulticore 原生组件，并要求非空的批量输入和 `sqrtsoftplus` 路由打分。[安装指南](../installation.zh.md) · [mHC post 实现](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE 路由实现](../../hyper_parallel/components/ops/impl/moe_router.py)
-- Omni 需要同时安装 `omni_training_custom_ops` Python 扩展和匹配的训练算子库，并在启动 Python 前加载训练算子 vendor 的环境。仅能 import Python 包不代表 ACLNN 动态库正确。Omni aggregate_hidden 限非空 BF16 输入，隐藏宽度至少为 384；mHC post 的每个 stream 隐藏宽度范围为 `[384, 24576]`。[Omni 构建与安装](../../hyper_parallel/components/modules/README.md#install-custom-operators)
-- `triton_ascend` 需要 Triton-Ascend；短卷积还需 FLA 的 `causal_conv1d`，KDA 需 FLA 的公共及 staged KDA 接口，GDN 使用仓库内的 Triton 实现。`ascendc` 则需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
+- Omni 需要同时安装 `omni_training_custom_ops` Python 扩展和匹配的训练算子库，并在启动 Python 前加载训练算子 vendor 的环境。仅能 import Python 包不代表 ACLNN 动态库正确。mHC post 的每个 stream 隐藏宽度范围为 `[384, 24576]`。[Omni 构建与安装](../../hyper_parallel/components/modules/README.md#install-custom-operators)
+- `triton_ascend` 需要 FLA 0.6.0 和 Triton-Ascend 3.6.0 或更高版本。短卷积使用 FLA 的 `causal_conv1d`。GDN 和 KDA 在本地执行和跨卡状态更新中都会调用 FLA 内核。这三个族的 `ascendc` 需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - 融合 GDN 要求 chunk size 64、Q/K/V head dim 128、BF16 Q/K/V/beta 和 FP32 gate。融合 KDA 要求 chunk size 64、head dim 128、BF16 Q/K/V 和 `-5 <= lower_bound < 0`；Triton 路径还要求 BF16 gate/beta，AscendC 路径要求 Q/K/V head 数相同。融合短卷积要求非空输入和 dilation 1；AscendC 还要求 kernel width 2/3/4、通道数为 16 的倍数及匹配的 FP16/BF16 输入、权重和可选 bias。[GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [短卷积](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
-- GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理，其接入迁移在后续 PR 中提供。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
+- GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
 - DeepSeek 稀疏算子的融合限制需按 variant 判断。`compressed_banks/cann` 要求 BF16、D512 和 window 128，TopK 需满足后端的形状约束；A2/A3 在带 compressed TopK 时要求压缩比 4，不支持压缩比 2。`absorbed_with_stats/cann` 优先使用 torch-npu 的 `npu_sparse_flash_attention_grad`，旧版本才依赖扩展的反向接口。两个 packed teacher KL 的 CANN 路径保留融合反向，并用分块 FP32 log-softmax 计算标量损失，避免概率截断；这部分重算有额外计算成本。[稀疏注意力](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL 实现](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
 - `moe_token_unpermute` 保留调用者传入的路由权重精度；native 按输入 dtype 的类型提升规则完成加权和累加，最终输出 dtype 与 expert states 一致，NPU 后端直接传入原始权重。需要权重舍入时，在调用前显式使用 `weights.to(states.dtype)`；算子内部不再预先舍入权重。
 
 ## 在高性能模块中接入
 
-从 `hyper_parallel.components.ops` 导入对应函数，在 `forward` 里直接调用。模块继续管理权重、投影和 checkpoint 转换。以下片段展示后续模块迁移采用的调用约定：
+从 `hyper_parallel.components.ops` 导入对应函数，在 `forward` 里直接调用。模块继续管理权重、投影和 checkpoint 转换。以下片段展示已经接入的 SwiGLU 调用约定：
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -123,6 +149,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+兼容的 `functional.sinkhorn_knopps` 和单 Tensor RoPE 入口也读取 `ops` 配置。`use_fused_rotary_pos_emb` 只作为历史参数接收；单 Tensor interleaved RoPE 保留相邻对输出，GQA/MLA 的 BSND 适配返回半带布局。普通 RMSNorm 保持完整归一化/仿射后恢复输入 dtype；Offset 和视觉 RMSNorm 使用 `fp32_affine`，保留原参数及 checkpoint 表示。`functional.mhc_post(..., backend=...)` 调用需迁移为 `ops.set_backends({"mhc_post": ...})`。
 
 ## 设置和查询后端
 
@@ -171,7 +199,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-第三方 step-end callback 可以读取 `ops.used_backends()`。现有高性能模块替换、具体模型和 recipe 接入随第二阶段 PR 提供，届时再补完整 Trainer 训练示例和兼容性验证。
+第三方 step-end callback 可以读取 `ops.used_backends()`。请在首步前反向完成后检查实际命中，并单独验证整网训练。
 
 ## 注册新算子族或后端
 
@@ -234,3 +262,29 @@ Protocol 用于表达后端类型契约，当前没有强制的静态类型检�
 公共函数调用 `factory._select_for_call(spec, device=execution_device)`，执行设备由算子语义明确指定，例如 `x.device` 或 `query.device`；第一个公共参数可以是 module 或 Python 标量。缓存 key 为 `(family, variant, selection, device)`，不保存 Tensor、dtype、shape 或排除候选。每次读取配置，配置替换时清空缓存。输入验证在每次实际执行中生效，不因缓存命中而跳过。`registry.py` 持有共享实例，`catalog.py` 组装并封存，factory 不导入 catalog，避免循环依赖。
 
 IDE 补全、参数提示、跳转和文档直接来自公共函数源码及 `ops/__init__.py` 中的显式导入。新增或删除接口时，同步修改族文件、包导入和 `__all__`，并运行公共 API 和相关算子测试。保留并打包 `py.typed`，不再生成或维护 `.pyi`，构建和 CI 无需执行接口生成步骤。
+
+## Qwen 门控残差与池化稀疏训练
+
+GR 复用公共 `GatedResidual` 模块，使用 `ops.gated_residual` 配置。`pooled_indexer`、
+`block_sparse_attention` / `block_sparse_mla`、`pooled_indexer_kl` 分别负责池化选路、主 attention 和 student KL。
+GLM 的共享 D512 KV 使用 `block_sparse_mla`；QSA 的独立 K/V 使用 `block_sparse_attention`。两者均保留 `native` 参考。
+上述四个池化稀疏算子族的 `auto` 默认选择 `native`，安装配套官方算子后可显式选择 `cann`。
+
+混合模型配置显式选择 GR、KDA/GDN 与 mHC 的融合后端；单独配置 sparse attention 不会自动切换这些模块。
+融合路径的浮点结果不要求逐 bit 一致，正式使用前仍需按目标模型、形状和并行组合验收。
+QSA/KPool 的模型接入与输入范围分别见
+[QSA](../../hyper_parallel/components/modules/attention/qwen_sparse_attention/README.md) 和
+[KPool](../../hyper_parallel/components/modules/attention/kpool_sparse_attention/README.md)。
+
+### MoE 调用点迁移
+
+`GroupedExperts` 的本地、EP 和 MoonEP 阶段通过公共 ops 执行分组乘法与 token 重排/还原。
+SharedExpert 的 SwiGLU 和 MegaGate 的 `deepseek_v41` 路由也读取进程级配置，参数所有权和 checkpoint 键保持原样。
+原 `functional.grouped_matmul`、`functional.npu_grouped_swiglu` 和两个 token 排列包装已删除；
+改用 `components.ops`。`moe_token_permute` 返回 `(states, order, slot_positions)`，两个映射均为 int64，
+`moe_token_unpermute` 必须提供 `[tokens, top_k]` 概率。不同后端可混用同一 slot 映射。
+标准 grouped matmul 仅接受无 bias 的专家分组及累计结束位置；bias、`main_grad`、
+非标准 grouping 的 NPU 专用桥仍属于 ops 实现内部，不属于公共选型契约。
+旧 EP 执行器的 `use_grouped_gemm` 保留逐专家与整组计算的算法选择；token 排列的 fused 开关已删除。
+使用 `MegaGateModule` 时，非 `sqrtsoftplus`、空输入等不满足 MegaGate 内核契约的场景应显式配置
+`moe_router: native`，执行错误不会回退。量化专家与 MegaMoE 仍使用各自的实现。

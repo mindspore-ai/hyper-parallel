@@ -21,7 +21,7 @@ from typing import Protocol
 import torch
 
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
-from hyper_parallel.components.functional.gated_delta_net import (
+from hyper_parallel.components.ops._linear_attention.gated_delta_net import (
     chunk_gated_delta_rule,
     is_triton_gdn_available,
 )
@@ -92,9 +92,10 @@ def gdn(
         Evaluate local gated delta-rule linear attention from a zero recurrent state.
 
         Gate values are effective log decays and beta values are effective update
-        strengths, not logits. Optionally L2-normalize Q/K, then run the chunked
-        delta recurrence with state resets at packed document boundaries. This
-        interface neither consumes nor returns cross-rank recurrent state.
+        strengths. When enabled, Q/K normalization uses FP32 accumulation for
+        BF16 inputs and rounds back to BF16 before the chunked delta recurrence.
+        Packed documents reset the state at each boundary. This interface
+        neither consumes nor returns cross-rank recurrent state.
     """
     operation = _select_for_call(GDN, device=x.device)
     return operation(x, key, value, gate, beta, chunk_size=chunk_size, normalize_qk=normalize_qk, info=info)
@@ -118,6 +119,12 @@ def _implementation(backend: str) -> GdnFn:
         info: PackedSequenceInfo | None = None,
     ) -> torch.Tensor:
         """Run zero-state GDN with per-call document boundaries."""
+        if backend == "eager" and x.shape[2] != value.shape[2]:
+            if x.shape[2] != key.shape[2] or value.shape[2] % x.shape[2]:
+                raise ValueError("GDN requires equal Q/K heads and an integral number of value groups")
+            groups = value.shape[2] // x.shape[2]
+            x = x.repeat_interleave(groups, dim=2)
+            key = key.repeat_interleave(groups, dim=2)
         if backend != "eager":
             _validate_fused_inputs(x, key, value, gate, beta, chunk_size=chunk_size)
         offsets = None
@@ -141,7 +148,7 @@ def _implementation(backend: str) -> GdnFn:
 
 def _load_triton() -> GdnFn:
     if not is_triton_gdn_available():
-        raise ImplementationUnavailable("requires triton-ascend >= 3.2.1")
+        raise ImplementationUnavailable("requires FLA v0.6.0 and triton-ascend >= 3.6.0")
     return _implementation("triton")
 
 

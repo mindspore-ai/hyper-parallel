@@ -107,7 +107,7 @@ def _requires_eager_callable(node, overload):
 
 
 def is_host_node(node: fx.Node) -> bool:
-    """Keep host work and dynamic routed-expert layouts outside device recording.
+    """Keep host work and dynamically routed layouts outside device recording.
 
     Args:
         node: FX operation being considered for device recording.
@@ -120,6 +120,7 @@ def is_host_node(node: fx.Node) -> bool:
     return (
         node.op in ("call_module", "call_method")
         or _is_routed_expert_node(node)
+        or node.meta.get("custom", {}).get("vocab_parallel", False)
         or _requires_eager_callable(node, overload)
         or overload == torch.ops.aten._local_scalar_dense.default  # pylint: disable=protected-access
         or any(

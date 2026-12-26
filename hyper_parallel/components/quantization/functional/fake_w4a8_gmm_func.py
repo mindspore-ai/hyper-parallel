@@ -92,7 +92,13 @@ class FakeW4A8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> MXFP8Tensor:
-        """Quantize grouped master weights through fake MXFP4."""
+        """Select optimizer-maintained fake-W4A8 weight buffers.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
         return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,

@@ -152,6 +152,7 @@ class SwiGLUMLPConfig:
     bias: bool = False
     swiglu_limit: float = 0.0
     activation_dtype: str | None = None
+    hidden_act: str = "silu"
 
     def __post_init__(self) -> None:
         for name in ("hidden_size", "intermediate_size"):

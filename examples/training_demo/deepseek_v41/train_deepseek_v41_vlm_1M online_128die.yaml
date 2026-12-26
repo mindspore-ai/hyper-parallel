@@ -57,6 +57,7 @@ accelerator:
   tp_size: 1  # The fused CSA2 attention path requires TP1.
   cp_size: 128
   ep_size: 128
+  vp_size: 128
   pp_size: 1
   sequence_parallel: true
   loss_parallel: false
@@ -69,6 +70,7 @@ fsdp_config:
   # Shard dense parameters across the full 128-rank DP+CP domain.
   dp_shard_size: 128
   edp_shard_size: 1
+  vdp_shard_size: 1
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16
@@ -101,7 +103,6 @@ plan_overrides:
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         # Fused CSA2 requires candidate pools to remain disabled and TP=1.
-        use_fused_ops: true
   # Image boundary embeddings stay replicated over TP; FSDP owns their sharding.
   - match: "model"
     params:
@@ -223,9 +224,6 @@ checkpoint:
   restore_train_state: true
   restore_dataloader_state: true
 
-debug:
-  check_nan_inf: false
-  check_dataset: null
 
 loss_fn: null
 
@@ -245,3 +243,8 @@ memory:
   save_path: ./output/training_demo/deepseek_v41/memory_snapshot
   dump_ranks: [0]
   stacks: all
+
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann

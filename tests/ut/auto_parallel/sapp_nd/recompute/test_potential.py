@@ -224,8 +224,9 @@ class TestRecomputePlotData(unittest.TestCase):
         Description: One strategy with a plan per layer, a plan of one mode
             for the whole model, and a plan the optimizer could not make.
         Expectation: The per-layer record states the mode and the layers
-            that run another, the whole-model record its mode alone, and
-            the missing plan has neither.
+            that run it, as the trainer's own full.recompute_layer names
+            them; the whole-model record states its mode alone, every layer
+            running it, and the missing plan has neither.
         """
         dims = Dim.Dimensions([(Dim.DP, 4)], all_dims=[Dim.DP])
         dims.rank = 1
@@ -235,10 +236,10 @@ class TestRecomputePlotData(unittest.TestCase):
                                   dimensions=_DEGREES, score_parts=(3.0, 0.0))
         records = recompute_plot_data([(dims, [_plan("f f o o o", score=1.0), whole, missing])])[0][1]
         self.assertEqual(records[0]["mode"], "full")
-        self.assertEqual(records[0]["layers"], {"2-4": "off"})
+        self.assertEqual(records[0]["layers"], (0, 1))
         self.assertEqual(records[0]["full_layers"], 2)
         self.assertEqual((records[1]["mode"], records[1]["layers"], records[1]["full_layers"]),
-                         ("full", {}, None))
+                         ("full", (), None))
         self.assertEqual((records[2]["mode"], records[2]["layers"], records[2]["full_layers"]),
                          (None, None, None))
         self.assertEqual([record["score"] for record in records], [1.0, 2.0, 3.0])
@@ -275,7 +276,7 @@ class TestWriteRecomputeCsv(unittest.TestCase):
         self.assertEqual([row["score"] for row in rows], ["5.0", "4.0", "3.0"])
         self.assertEqual([row["plan_scope"] for row in rows], ["per_layer"] * 3)
         self.assertEqual([row["recompute_mode"] for row in rows], ["off", "full", "full"])
-        self.assertEqual(json.loads(rows[2]["recompute_layers"]), {"2": "off"})
+        self.assertEqual(json.loads(rows[2]["recompute_layers"]), [0, 1])
 
     def test_a_whole_model_plan_and_an_offloading_plan_state_their_scope(self):
         """

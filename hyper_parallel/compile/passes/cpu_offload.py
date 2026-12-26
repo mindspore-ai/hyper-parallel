@@ -15,53 +15,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Static-graph CPU offload - host-side activation swap.
+"""Static-graph activation swap helper.
 
-Graph-mode counterpart of the dynamic ``activation_swap="attention"`` setting
-(``hyper_parallel.distributed.attention_swap``). It reuses the same public
-configuration surface - the Trainer's top-level ``activation_swap`` field -
-and is driven by ``PassConfig.activation_swap``. The implementation follows
-torchtitan graph_trainer's ``cpu_offload.py``:
+Consumes the ``ac_swap`` tags emitted by ``ActivationCheckpointPass`` and
+implements the graph counterpart of the eager
+``activation_checkpoint.*.swap`` wrappers. Selection is entirely user-driven:
+only forward activations inside the configured full/selective swap regions are
+candidates, and in-place-write safety / storage-alias grouping still guard the
+rewrite.
 
-1. Select forward activations produced inside ``self_attn`` modules that the
-   backward half consumes (directly or through a chain of aliases), are large
-   enough to amortize a transfer, are contiguous and independently owned, are
-   never written in place, and fit the host-memory budget (largest-first).
-   Aliases are grouped by real storage identity, so replay ops without schema
-   ``alias_info`` (for example ``aten::_unsafe_view``) share the owner's single
-   offload and lifetime. In-place writes are detected from the schema (including
-   ops like ``aten::_foreach_add_`` that return no tensor), so a storage that
-   changes after an earlier offload is never moved to host.
-2. Insert the asynchronous transfer after each producer:
+1. ``cpu = ao.offload(gpu)`` launches right after the producer; the group's
+   ``ao.wait_tensor`` lands at the swap group's forward boundary (the last
+   forward read across the group) so the D2H copy overlaps remaining forward
+   compute and the device storage is released only after every forward reader.
+2. ``gpu = ao.reload(cpu, device)`` plus ``wait_tensor`` are inserted before
+   the group's first backward consumer; reloads are prefetched one swap group
+   earlier to mirror eager's layer-chain H2D prefetch, and every backward
+   consumer (including recompute duplicates and replayed aliases) is redirected
+   to the reloaded tensor.
+3. The final swap group is skipped, matching eager ``SwapManager.is_last_group``.
 
-   ``cpu = ao.offload(gpu)`` is launched right after the producer, and
-   ``cpu = ao.wait_tensor(cpu, keepalive=gpu, last_use_of_storage=...)`` is
-   placed after the last forward read of the whole storage group. The D2H copy
-   therefore overlaps the remaining forward compute, and the GPU storage is
-   released as soon as the wait runs.
-3. Insert ``gpu = ao.reload(cpu, device)`` plus a ``wait_tensor`` before the
-   first backward consumer, redirecting every backward consumer (including
-   consumers reached through replayed aliases) to the reloaded tensor. Reloads
-   may be prefetched a few attention regions
-   earlier to overlap H2D with preceding backward compute.
+Older torch builds (e.g. 2.12) ship narrower ``ao::reload`` / ``ao::wait_tensor``
+schemas (no ``original_size``/``original_stride`` and no ``last_use_of_storage``);
+the pass probes each live schema and drops the unsupported arguments, so such
+builds still offload contiguous activations, at the cost of the newer stride
+restore and eager storage-free behavior.
 
-The pass runs before ``FSDPPass``: it only rewrites saved forward values, so
-FSDP sees the resulting backward consumers when it inserts parameter
-re-gathers. Attention swap is incompatible with activation checkpointing (the
-dynamic rule is enforced in ``PassConfig``), so no recompute interacts with it.
-
-Only ``activation_swap="attention"`` is enabled because that is the only mode
-the dynamic attention-swap path exposes. Models without ``self_attn`` modules
-raise the same error as the eager path. Symbolic (dynamic-shape) activations are
-supported: selection heuristics (the 1 MiB threshold and the host budget) read
-the trace-time size hints without specializing the graph, and the transfer ops
-carry only the device so runtime shapes/strides come from the offloaded tensor.
-Unbacked (data-dependent) sizes have no hint and are skipped.
+The helper runs inside ``ActivationCheckpointPass`` before ``FSDPPass``, so
+reload nodes are ordinary backward consumers when FSDP inserts parameter
+re-gathers. ``group_swap`` / ``cpu_pool`` are eager-only tuning options: graph
+mode downgrades them to per-tensor transfers with a warning (copy fusion and a
+bounded pinned pool are not implemented yet) instead of failing. Symbolic
+(dynamic-shape) activations are supported: selection reads trace-time hints
+without specializing, and contiguous transfer ops carry only the device so
+runtime shapes/strides come from the offloaded tensor. Non-contiguous static
+owners (e.g. ``channels_last`` clones) replay their concrete original stride so
+the layout is restored; symbolic non-contiguous layouts stay on device.
 """
+
+# The swap helper imports a couple of graph helpers from the checkpoint pass,
+# which imports this module lazily from ``ActivationCheckpointPass.run``.
+# pylint: disable=cyclic-import
 
 from __future__ import annotations
 
-__all__ = ["CpuOffloadPass"]
+__all__ = ["apply_swap_offload"]
 
 import contextlib
 import logging
@@ -71,12 +69,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch import fx
 
-from .base import GraphPass
+from hyper_parallel.core.activation_memory.wrapper import base_check_fn
+
+from .activation_checkpoint import (
+    _CheckpointScope,
+    _first_container,
+    _node_stack_fqns,
+)
 from .overlap.utils import is_view
 from ..pass_config import PassConfig
 
-try:  # Register the upstream ``ao::`` custom ops on import.
-    import torch._functorch._activation_offloading.offload_ops  # noqa: F401
+try:  # Register the upstream ``ao::`` custom ops on import. Optional torch
+    # import kept guarded, so it sits apart from the grouped torch imports.
+    import torch._functorch._activation_offloading.offload_ops  # noqa: F401  # pylint: disable=ungrouped-imports
 
     _AO_OFFLOAD = torch.ops.ao.offload.default
     _AO_RELOAD = torch.ops.ao.reload.default
@@ -90,66 +95,27 @@ except (ImportError, AttributeError):
 
 _LOG = logging.getLogger(__name__)
 
-# Match the dynamic attention-swap policy: only independently-owned tensors of
-# at least 1 MiB amortize the transfer; smaller views/activations stay on device.
-_MIN_OFFLOAD_BYTES = 1024 * 1024
-
 _COLLECTIVE_NAMESPACES = frozenset(("_c10d_functional", "_c10d_functional_autograd"))
+
+
+def _accepts_arg(op: Any, name: str) -> bool:
+    """Whether ``op``'s schema declares ``name`` (assume yes if unknown).
+
+    The upstream ``ao::`` ops gained ``reload(original_size, original_stride)``
+    and ``wait_tensor(last_use_of_storage)`` in torch 2.13. Older builds (torch
+    2.12) only accept the leading arguments, so the pass probes the live schema
+    instead of hard-coding the newer call. A patched Python stand-in (used by
+    unit tests) has no ``_schema``; treat it as the modern signature.
+    """
+    schema = getattr(op, "_schema", None)
+    if schema is None:
+        return True
+    return any(argument.name == name for argument in schema.arguments)
 
 
 def _is_backward(node: fx.Node) -> bool:
     """Whether ``node`` belongs to the joint graph's backward half."""
     return bool(node.meta.get("autograd_backward", False))
-
-
-def _stack_fqns(node: fx.Node) -> List[str]:
-    """Module FQNs on ``node``'s ``nn_module_stack``, innermost first."""
-    stack = node.meta.get("nn_module_stack") or {}
-    return [fqn for fqn, _ in reversed(list(stack.values()))]
-
-
-def _attention_roots(
-    graph_module: fx.GraphModule, model: Optional[torch.nn.Module]
-) -> frozenset:
-    """Discover the ``self_attn`` module FQNs that define the offload scope.
-
-    The eager attention-swap discovery only accepts modules literally named
-    ``self_attn``; graph mode mirrors that contract and additionally accepts
-    roots recorded in the traced module stack when no live model is supplied.
-    """
-    roots = set()
-    if model is not None:
-        roots.update(
-            name
-            for name, _ in model.named_modules()
-            if name.rsplit(".", 1)[-1] == "self_attn"
-        )
-    for node in graph_module.graph.nodes:
-        for fqn in _stack_fqns(node):
-            if fqn.rsplit(".", 1)[-1] == "self_attn":
-                roots.add(fqn)
-    return frozenset(roots)
-
-
-def _in_attention_scope(node: fx.Node, roots: frozenset) -> bool:
-    """Whether a node was produced inside one of the attention roots."""
-    if not roots:
-        return False
-    for fqn in _stack_fqns(node):
-        if fqn.rsplit(".", 1)[-1] == "self_attn":
-            return True
-        if any(fqn == root or fqn.startswith(f"{root}.") for root in roots):
-            return True
-    return False
-
-
-def _attention_root_of(node: fx.Node, roots: frozenset) -> Optional[str]:
-    """Return the innermost attention root containing ``node`` (or ``None``)."""
-    for fqn in _stack_fqns(node):
-        for root in roots:
-            if fqn == root or fqn.startswith(f"{root}."):
-                return root
-    return None
 
 
 def _is_collective_or_wait(node: fx.Node) -> bool:
@@ -198,6 +164,15 @@ def _is_contiguous(value: torch.Tensor) -> bool:
         return bool(value.is_contiguous())
     except Exception:  # pylint: disable=broad-exception-caught
         return False
+
+
+def _has_symbolic_layout(value: torch.Tensor) -> bool:
+    """Whether any size/stride is symbolic (so it cannot be baked as a reload arg)."""
+    try:
+        dims = (*value.shape, *value.stride())
+    except Exception:  # pylint: disable=broad-exception-caught
+        return True
+    return any(isinstance(dim, torch.SymInt) for dim in dims)
 
 
 def _storage_key(value: torch.Tensor) -> Optional[int]:
@@ -429,12 +404,16 @@ def _can_offload(node: fx.Node, storage: _StorageIndex) -> bool:
     value = node.meta.get("val")
     if not isinstance(value, torch.Tensor) or _is_dtensor(value):
         return False
-    if value.dim() < 2:
+    if not base_check_fn(value):
         return False
-    if not _is_contiguous(value):
+    # Contiguous activations reload from the host tensor's own (contiguous)
+    # stride. Non-contiguous owners (e.g. ``channels_last`` clones) are allowed
+    # only with a concrete layout: the reload replays the original stride as a
+    # constant, which would otherwise bake a symbolic guard.
+    if not _is_contiguous(value) and _has_symbolic_layout(value):
         return False
     nbytes = _tensor_bytes(value)
-    if nbytes is None or nbytes < _MIN_OFFLOAD_BYTES:
+    if nbytes is None:
         return False
     # Offload one storage at a time. Only the group owner (the node that
     # allocated the storage) is eligible; aliases are handled by the owner's
@@ -574,43 +553,35 @@ def _collect_offload_info(
     )
 
 
-def _collect_candidates(
+def _collect_swap_candidates(
     graph_module: fx.GraphModule,
-    roots: frozenset,
+    scope: _CheckpointScope,
     order: Dict[fx.Node, int],
-) -> List[Tuple[fx.Node, int, _OffloadInfo]]:
-    """Collect in-scope forward activations that can be offloaded."""
+) -> Dict[str, List[_OffloadInfo]]:
+    """Collect offload candidates grouped by configured swap group.
+
+    Only forward nodes tagged by ``ActivationCheckpointPass`` (``ac_swap``) are
+    eligible, so selection follows the user's ``activation_checkpoint.*.swap``
+    regions rather than a graph-side heuristic. The eager ``base_check_fn``
+    eligibility rules are enforced by ``_can_offload``.
+    """
     storage = _StorageIndex.build(graph_module.graph, order)
-    candidates: List[Tuple[fx.Node, int, _OffloadInfo]] = []
+    groups: Dict[str, List[_OffloadInfo]] = {
+        group: [] for group in scope.swap_group_order
+    }
     for node in list(graph_module.graph.nodes):
         if _is_backward(node):
             continue
-        if not _in_attention_scope(node, roots) or not _can_offload(node, storage):
+        swap = node.meta.get("ac_swap")
+        if not swap:
+            continue
+        if not _can_offload(node, storage):
             continue
         info = _collect_offload_info(node, order)
         if info is None:
             continue
-        nbytes = _tensor_bytes(node.meta["val"])
-        if nbytes is None:
-            continue
-        candidates.append((node, nbytes, info))
-    return candidates
-
-
-def _select_within_budget(
-    candidates: List[Tuple[fx.Node, int, _OffloadInfo]],
-    budget_bytes: float,
-) -> Tuple[List[_OffloadInfo], int]:
-    """Pick largest-first until the host budget is exhausted (0 means all)."""
-    candidates.sort(key=lambda item: item[1], reverse=True)
-    selected: List[_OffloadInfo] = []
-    total_bytes = 0
-    for _, nbytes, info in candidates:
-        if 0 < budget_bytes < total_bytes + nbytes:
-            continue
-        selected.append(info)
-        total_bytes += nbytes
-    return selected, total_bytes
+        groups.setdefault(swap["group"], []).append(info)
+    return groups
 
 
 def _copy_meta(source: fx.Node) -> Dict[str, Any]:
@@ -625,8 +596,14 @@ def _copy_meta(source: fx.Node) -> Dict[str, Any]:
 def _insert_forward_offload(
     graph_module: fx.GraphModule,
     info: _OffloadInfo,
+    wait_anchor: Optional[fx.Node] = None,
 ) -> fx.Node:
     """Insert ``ao.offload`` and the deferred forward ``ao.wait_tensor``.
+
+    The D2H copy launches right after the producer so it overlaps the rest of
+    the forward compute. The wait (which releases the producer's device storage)
+    is deferred to the swap group's forward boundary, mirroring eager's
+    post-forward group offload.
 
     Returns:
         The wait node whose (CPU) result is the reload source.
@@ -639,18 +616,30 @@ def _insert_forward_offload(
     with graph.inserting_after(node):
         offload = graph.call_function(_AO_OFFLOAD, args=(node,))
     offload.meta.update(src_meta)
-    offload.meta["val"] = value.to(torch.device("cpu"))
+    cpu_value = value.to(torch.device("cpu"))
+    if _accepts_arg(_AO_RELOAD, "original_stride") and not _is_contiguous(value):
+        # Modern ``ao.offload`` copies the logical elements into a contiguous
+        # pinned buffer, so the host meta value must not keep the device stride.
+        # Older builds offload with ``empty_like`` and preserve the layout.
+        cpu_value = cpu_value.contiguous()
+    offload.meta["val"] = cpu_value
 
     if info.last_forward_use is node:
         anchor = offload
-    else:
+    elif wait_anchor is None or wait_anchor is node:
         anchor = info.last_forward_use
+    else:
+        anchor = wait_anchor
 
+    # ``last_use_of_storage`` was added in torch 2.13; older builds only accept
+    # the offloaded tensor and its keepalive.
+    wait_args = (
+        (offload, node, info.last_use_arg)
+        if _accepts_arg(_AO_WAIT, "last_use_of_storage")
+        else (offload, node)
+    )
     with graph.inserting_after(anchor):
-        wait = graph.call_function(
-            _AO_WAIT,
-            args=(offload, node, info.last_use_arg),
-        )
+        wait = graph.call_function(_AO_WAIT, args=wait_args)
     wait.meta.update(src_meta)
     wait.meta["val"] = offload.meta["val"]
     wait.meta["autograd_backward"] = False
@@ -662,29 +651,43 @@ def _insert_backward_reload(
     info: _OffloadInfo,
     wait_offload: fx.Node,
     order: Dict[fx.Node, int],
+    reload_anchor: Optional[fx.Node] = None,
+    wait_anchor: Optional[fx.Node] = None,
 ) -> fx.Node:
-    """Insert ``ao.reload`` + ``ao.wait_tensor`` and redirect backward readers."""
+    """Insert ``ao.reload`` + ``ao.wait_tensor`` and redirect backward readers.
+
+    ``reload_anchor`` may be earlier than ``wait_anchor`` to prefetch the H2D
+    copy at the next swap group's backward boundary, matching the eager layer
+    chain.
+    """
     graph = graph_module.graph
     node = info.node
     value = node.meta["val"]
     src_meta = _copy_meta(node)
     first_bwd = info.first_bwd_consumer
+    reload_before = reload_anchor or first_bwd
+    wait_before = wait_anchor or first_bwd
+    if order.get(reload_before, 0) >= order.get(wait_before, 0):
+        reload_before = wait_before
 
-    with graph.inserting_before(first_bwd):
-        # Candidates are contiguous, so the offloaded host tensor already carries
-        # the runtime shape and contiguous stride. Omitting the explicit
-        # size/stride keeps symbolic values out of the graph arguments: baking a
-        # ``SymInt`` here would render an undefined symbol in the generated
-        # forward (dynamic shapes).
-        reload = graph.call_function(
-            _AO_RELOAD,
-            args=(wait_offload, value.device, None, None),
-        )
+    with graph.inserting_before(reload_before):
+        # The host tensor carries the runtime shape; contiguous candidates reload
+        # from its own (contiguous) stride. A non-contiguous candidate replays
+        # its concrete original stride so the layout is restored; such candidates
+        # are restricted to static shapes in ``_can_offload``, and omitting the
+        # size keeps symbolic values out of the graph arguments (dynamic shapes).
+        # Older torch builds (e.g. 2.12) only accept ``(tensor, device)``.
+        if _accepts_arg(_AO_RELOAD, "original_stride"):
+            stride_arg = None if _is_contiguous(value) else list(value.stride())
+            reload_args = (wait_offload, value.device, None, stride_arg)
+        else:
+            reload_args = (wait_offload, value.device)
+        reload = graph.call_function(_AO_RELOAD, args=reload_args)
     reload.meta.update(src_meta)
     reload.meta["val"] = value
     reload.meta["autograd_backward"] = True
 
-    with graph.inserting_before(first_bwd):
+    with graph.inserting_before(wait_before):
         wait = graph.call_function(_AO_WAIT, args=(reload, wait_offload))
     wait.meta.update(src_meta)
     wait.meta["val"] = value
@@ -708,7 +711,7 @@ def _insert_backward_reload(
                     replay_map.get(arg, arg) if isinstance(arg, fx.Node) else arg
                 ),
             )
-            with graph.inserting_before(first_bwd):
+            with graph.inserting_before(wait_before):
                 replayed = graph.call_function(
                     view_node.target, args=new_args, kwargs=new_kwargs
                 )
@@ -724,102 +727,69 @@ def _insert_backward_reload(
     return reload
 
 
-def _region_anchors(graph_module: fx.GraphModule, roots: frozenset) -> List[fx.Node]:
-    """Return the first backward node of each contiguous attention region."""
-    anchors: List[fx.Node] = []
-    previous_root: Optional[str] = None
-    for node in graph_module.graph.nodes:
-        if (
-            node.op != "call_function"
-            or not _is_backward(node)
-            or node.target in _AO_OPS
-        ):
+def _group_backward_anchors(
+    groups: Dict[str, List[_OffloadInfo]],
+    order: Dict[fx.Node, int],
+) -> Dict[str, fx.Node]:
+    """Return each swap group's first backward consumer, in graph order."""
+    anchors: Dict[str, fx.Node] = {}
+    for group, infos in groups.items():
+        if not infos:
             continue
-        root = _attention_root_of(node, roots)
-        if root is not None and root != previous_root:
-            anchors.append(node)
-        previous_root = root
+        anchors[group] = min(
+            (info.first_bwd_consumer for info in infos),
+            key=lambda node: order[node],
+        )
     return anchors
 
 
-def _anchor_positions(anchors: List[fx.Node], roots: frozenset) -> Dict[str, List[int]]:
-    """Map each attention root to its ordered region-anchor indices."""
-    positions: Dict[str, List[int]] = {}
-    for index, anchor in enumerate(anchors):
-        root = _attention_root_of(anchor, roots)
-        if root is not None:
-            positions.setdefault(root, []).append(index)
-    return positions
-
-
-def _reload_nodes(graph: fx.Graph) -> List[fx.Node]:
-    """Return every backward ``ao.reload`` node in graph order."""
-    return [
-        node
-        for node in graph.nodes
-        if node.op == "call_function"
-        and node.target is _AO_RELOAD
-        and _is_backward(node)
-    ]
-
-
-def _move_reload(
-    reload_node: fx.Node,
-    roots: frozenset,
-    anchors: List[fx.Node],
-    anchor_positions: Dict[str, List[int]],
-    order: Dict[fx.Node, int],
-    n_regions: int,
-) -> bool:
-    """Move one reload earlier by ``n_regions`` regions when possible."""
-    root = _attention_root_of(reload_node, roots)
-    positions = anchor_positions.get(root) if root is not None else None
-    if not positions:
-        return False
-    reload_index = order[reload_node]
-    # Latest occurrence of this root at or before the reload is its own
-    # region when a module is reused across blocks; otherwise fall back to
-    # the first occurrence (reload inserted before the region's first node).
-    earlier = [pos for pos in positions if order[anchors[pos]] <= reload_index]
-    region_index = earlier[-1] if earlier else positions[0]
-    anchor = anchors[max(0, region_index - n_regions)]
-    if order[anchor] >= reload_index:
-        return False
-    anchor.prepend(reload_node)
-    return True
-
-
-def _prefetch_reloads(
+def _group_backward_boundaries(
     graph_module: fx.GraphModule,
-    n_regions: int,
-    roots: frozenset,
-) -> int:
-    """Move backward reloads ``n_regions`` attention regions earlier.
+    scope: _CheckpointScope,
+    order: Dict[fx.Node, int],
+) -> Dict[str, fx.Node]:
+    """Return each swap group's earliest backward node, in graph order.
 
-    Regions are located by graph position rather than by root name so a
-    ``self_attn`` module that appears in several blocks (same FQN, or tied
-    weights) still maps each reload to the region it actually belongs to.
+    ``_group_backward_anchors`` only covers groups that produced an offload
+    candidate. Eager prefetches a group's reload at the *next forward group's*
+    backward boundary even when that group has nothing to offload (most notably
+    the skipped final group). Backward nodes carry ``nn_module_stack``, so map
+    each one back to its swap target and record the earliest per group.
+
+    Eager registers a full-domain group on the whole layer wrapper but a
+    selective-domain group on the swap module itself, so full targets map by
+    ``layer_fqn`` and selective targets by ``module_fqn`` (a nested selective
+    target inside a full-swap layer contributes to both groups).
     """
-    if n_regions <= 0 or not roots:
-        return 0
+    full_groups: Dict[str, str] = {}
+    selective_groups: Dict[str, str] = {}
+    for target in scope.swap_targets:
+        if target.domain == "full":
+            full_groups[target.layer_fqn] = target.group
+        else:
+            selective_groups[target.module_fqn] = target.group
+    full_roots = frozenset(full_groups)
+    selective_roots = frozenset(selective_groups)
 
-    order = {node: index for index, node in enumerate(graph_module.graph.nodes)}
-
-    # First backward node of each contiguous attention region. Tracking the
-    # previous node's root (including ``None`` gaps) re-opens a region when the
-    # same root resumes after out-of-scope backward work.
-    anchors = _region_anchors(graph_module, roots)
-    if not anchors:
-        return 0
-
-    anchor_positions = _anchor_positions(anchors, roots)
-    moved = 0
-    for reload_node in _reload_nodes(graph_module.graph):
-        if _move_reload(
-            reload_node, roots, anchors, anchor_positions, order, n_regions
-        ):
-            moved += 1
-    return moved
+    boundaries: Dict[str, fx.Node] = {}
+    for node in graph_module.graph.nodes:
+        if node.op != "call_function" or not _is_backward(node):
+            continue
+        fqns = _node_stack_fqns(node)
+        groups: List[str] = []
+        if full_roots:
+            region = _first_container(fqns, full_roots)
+            if region is not None:
+                groups.append(full_groups[region])
+        if selective_roots:
+            region = _first_container(fqns, selective_roots)
+            if region is not None:
+                groups.append(selective_groups[region])
+        for group in groups:
+            current = boundaries.get(group)
+            if current is None or order[node] < order[current]:
+                boundaries[group] = node
+    return boundaries
 
 
 def _graph_shape_env(graph_module: fx.GraphModule):
@@ -832,101 +802,187 @@ def _graph_shape_env(graph_module: fx.GraphModule):
     return None
 
 
-class CpuOffloadPass(GraphPass):
-    """Offload saved attention activations to host memory.
+def apply_swap_offload(
+    graph_module: fx.GraphModule,
+    pass_config: PassConfig,
+    scope: _CheckpointScope,
+) -> int:
+    """Offload the user-configured activation-checkpoint swap regions.
 
-    Configure through ``PassConfig.activation_swap`` (reusing the dynamic
-    Trainer field) and the graph-only ``offload_budget_gb`` /
-    ``offload_prefetch_n_layers`` knobs. The pass is a no-op unless
-    ``activation_swap == "attention"``.
+    Consumes the ``ac_swap`` tags written by ``ActivationCheckpointPass`` and
+    inserts the same async D2H / H2D chain the eager swap wrappers emit:
+    per swap group (transformer layer for full mode, swap module for selective
+    mode) the forward copy starts at the producer and the group wait lands at
+    the group's forward boundary; backward reloads are prefetched one group
+    earlier and waited at the consuming group. The final swap group is skipped,
+    matching eager ``SwapManager.is_last_group``.
+
+    Args:
+        graph_module: The joint forward+backward FX graph.
+        pass_config: Parallel configuration (swap options live on ``scope``).
+        scope: Resolved ``ActivationCheckpointPass`` scope carrying the
+            configured swap targets and per-domain options.
+
+    Returns:
+        Number of offloaded activation nodes.
+
+    Raises:
+        RuntimeError: When torch lacks the upstream ``ao::`` offload ops.
+
+    ``group_swap`` / ``cpu_pool`` are eager-only tuning options. Graph mode
+    downgrades both to per-tensor transfers and logs a warning instead of
+    failing, so a default eager config (which sets ``group_swap=True``) still
+    works.
     """
+    del pass_config  # Swap selection/options are fully resolved on ``scope``.
+    swap_targets = getattr(scope, "swap_targets", ())
+    if not swap_targets:
+        return 0
+    if not _AO_AVAILABLE:
+        raise RuntimeError(
+            "graph-mode activation swap requires torch's "
+            "torch._functorch._activation_offloading.offload_ops (ao:: "
+            "offload/reload/wait ops), which is unavailable in this torch build"
+        )
+    _warn_downgraded_swap_options(scope)
 
-    name = "cpu_offload"
+    graph = graph_module.graph
+    shape_env = _graph_shape_env(graph_module)
+    suppress_guards = getattr(shape_env, "suppress_guards", None)
+    context = (
+        suppress_guards() if suppress_guards is not None else contextlib.nullcontext()
+    )
+    # Selection and rewrite only read trace-time size hints. Suppress guard
+    # recording so inspecting symbolic sizes/strides (contiguity, byte counts,
+    # the CPU meta value) can never specialize the dynamic graph.
+    with context:
+        order = {node: index for index, node in enumerate(graph.nodes)}
+        groups = _collect_swap_candidates(graph_module, scope, order)
+        group_order = list(scope.swap_group_order)
+        if len(group_order) <= 1:
+            _LOG.info(
+                "activation swap: only one swap group; eager skips the final "
+                "group, so nothing is offloaded"
+            )
+            return 0
+        active_groups = [group for group in group_order[:-1] if groups.get(group)]
+        if not active_groups:
+            _LOG.info("activation swap: no eligible activation in swap regions")
+            return 0
 
-    def run(
-        self,
-        graph_module: fx.GraphModule,
-        pass_config: PassConfig,
-        **kwargs: Any,
-    ) -> fx.GraphModule:
-        """Insert async host offload/reload around saved attention activations.
+        forward_waits = _insert_forward_offloads(
+            graph_module, active_groups, groups, order
+        )
+        anchors = _group_backward_anchors(groups, order)
+        prefetch_anchors = _merged_prefetch_anchors(graph_module, scope, groups, order)
+        next_anchor = _next_prefetch_anchors(prefetch_anchors, group_order)
+        _insert_backward_reloads(
+            graph_module, forward_waits, anchors, next_anchor, order
+        )
 
-        Args:
-            graph_module: The joint forward+backward FX graph.
-            pass_config: Parallel configuration. ``activation_swap`` enables
-                the pass and ``offload_budget_gb`` /
-                ``offload_prefetch_n_layers`` tune it.
-            **kwargs: ``model`` is used to discover the ``self_attn`` modules
-                (the graph's module stack is the fallback).
+    _LOG.info(
+        "activation swap: offloaded %d activation(s) across %d group(s)",
+        len(forward_waits),
+        len(active_groups),
+    )
+    return len(forward_waits)
 
-        Returns:
-            The transformed graph module.
 
-        Raises:
-            ValueError: When ``activation_swap="attention"`` but the model has
-                no ``self_attn`` module, matching the eager attention-swap
-                contract.
-        """
-        if pass_config.activation_swap == "none":
-            return graph_module
-        if not _AO_AVAILABLE:
-            raise RuntimeError(
-                "activation_swap='attention' requires torch's "
-                "torch._functorch._activation_offloading.offload_ops (ao:: "
-                "offload/reload/wait ops), which is unavailable in this torch "
-                "build; graph-mode CPU offload cannot run"
+def _warn_downgraded_swap_options(scope: _CheckpointScope) -> None:
+    """Warn once per domain that eager-only swap tuning is downgraded."""
+    for domain, options in scope.swap_domain_options.items():
+        if getattr(options, "group_swap", False):
+            _LOG.warning(
+                "graph-mode activation swap ignores group_swap (domain=%r): "
+                "copy fusion is not implemented, transferring each activation "
+                "separately",
+                domain,
+            )
+        if getattr(options, "cpu_pool_mb", None) is not None:
+            _LOG.warning(
+                "graph-mode activation swap ignores cpu_pool=%s MiB "
+                "(domain=%r): the ao:: transfers allocate pinned host buffers "
+                "per activation instead of using a bounded pool",
+                getattr(options, "cpu_pool_mb"),
+                domain,
             )
 
-        shape_env = _graph_shape_env(graph_module)
-        suppress_guards = getattr(shape_env, "suppress_guards", None)
-        context = (
-            suppress_guards()
-            if suppress_guards is not None
-            else contextlib.nullcontext()
+
+def _insert_forward_offloads(
+    graph_module: fx.GraphModule,
+    active_groups: List[str],
+    groups: Dict[str, List[_OffloadInfo]],
+    order: Dict[fx.Node, int],
+) -> List[Tuple[_OffloadInfo, fx.Node]]:
+    """Insert the forward offload chain for every active swap group."""
+    forward_waits: List[Tuple[_OffloadInfo, fx.Node]] = []
+    for group in active_groups:
+        infos = groups[group]
+        wait_anchor = max(
+            (info.last_forward_use for info in infos),
+            key=lambda node: order[node],
         )
-        # Selection and rewrite only read trace-time size hints. Suppress guard
-        # recording so inspecting symbolic sizes/strides (contiguity, byte
-        # counts, the CPU meta value) can never specialize the dynamic graph.
-        with context:
-            roots = _attention_roots(graph_module, kwargs.get("model"))
-            if not roots:
-                raise ValueError(
-                    "activation_swap='attention' found no self_attn modules; "
-                    "expected attention modules registered as self_attn"
-                )
-
-            graph = graph_module.graph
-            order = {node: index for index, node in enumerate(graph.nodes)}
-
-            candidates = _collect_candidates(graph_module, roots, order)
-            budget_bytes = pass_config.offload_budget_gb * (1024**3)
-            selected, total_bytes = _select_within_budget(candidates, budget_bytes)
-
-            if not selected:
-                _LOG.info("CPU offload: no attention activations selected")
-                return graph_module
-
-            wait_offloads: List[Tuple[_OffloadInfo, fx.Node]] = []
-            for info in selected:
-                wait_offload = _insert_forward_offload(graph_module, info)
-                wait_offloads.append((info, wait_offload))
-
-            for info, wait_offload in wait_offloads:
-                _insert_backward_reload(graph_module, info, wait_offload, order)
-
-            moved = _prefetch_reloads(
-                graph_module,
-                pass_config.offload_prefetch_n_layers,
-                roots,
-            )
-
-        graph.lint()
-        graph_module.recompile()
-        _LOG.info(
-            "CPU offload: offloaded %d attention activation(s) "
-            "(%.2f MiB), prefetched %d reload(s)",
-            len(selected),
-            total_bytes / (1024 * 1024),
-            moved,
+        forward_waits.extend(
+            (info, _insert_forward_offload(graph_module, info, wait_anchor))
+            for info in infos
         )
-        return graph_module
+    return forward_waits
+
+
+def _merged_prefetch_anchors(
+    graph_module: fx.GraphModule,
+    scope: _CheckpointScope,
+    groups: Dict[str, List[_OffloadInfo]],
+    order: Dict[fx.Node, int],
+) -> Dict[str, fx.Node]:
+    """Merge candidate anchors with module-stack backward boundaries.
+
+    Prefetch needs the next forward group's backward boundary even when that
+    group has no offload candidate (notably the skipped final group), so the
+    reload still overlaps the preceding group's backward compute.
+    """
+    prefetch_anchors = dict(_group_backward_anchors(groups, order))
+    for group, boundary in _group_backward_boundaries(
+        graph_module, scope, order
+    ).items():
+        current = prefetch_anchors.get(group)
+        if current is None or order[boundary] < order[current]:
+            prefetch_anchors[group] = boundary
+    return prefetch_anchors
+
+
+def _next_prefetch_anchors(
+    prefetch_anchors: Dict[str, fx.Node],
+    group_order: List[str],
+) -> Dict[str, Optional[fx.Node]]:
+    """Map each group to the prefetch boundary of the next swap group."""
+    ordered_groups = [group for group in group_order if group in prefetch_anchors]
+    next_anchor: Dict[str, Optional[fx.Node]] = {}
+    for index, group in enumerate(ordered_groups):
+        next_group = (
+            ordered_groups[index + 1] if index + 1 < len(ordered_groups) else None
+        )
+        next_anchor[group] = prefetch_anchors.get(next_group) if next_group else None
+    return next_anchor
+
+
+def _insert_backward_reloads(
+    graph_module: fx.GraphModule,
+    forward_waits: List[Tuple[_OffloadInfo, fx.Node]],
+    anchors: Dict[str, fx.Node],
+    next_anchor: Dict[str, Optional[fx.Node]],
+    order: Dict[fx.Node, int],
+) -> None:
+    """Insert each group's backward reload with its prefetch and wait anchors."""
+    for info, wait_offload in forward_waits:
+        group = info.node.meta["ac_swap"]["group"]
+        wait_anchor = anchors.get(group) or info.first_bwd_consumer
+        reload_anchor = next_anchor.get(group) or wait_anchor
+        _insert_backward_reload(
+            graph_module,
+            info,
+            wait_offload,
+            order,
+            reload_anchor,
+            wait_anchor,
+        )

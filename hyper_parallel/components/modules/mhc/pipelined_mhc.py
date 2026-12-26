@@ -20,8 +20,7 @@ from math import isfinite
 import torch
 from torch import nn
 from torch.nn import functional as F
-from hyper_parallel.components.functional.mhc_post import mhc_post
-from hyper_parallel.components.functional.sinkhorn import sinkhorn_knopps
+from hyper_parallel.components.ops import mhc_post, sinkhorn
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from ._utils import _validate_settings
 
@@ -113,16 +112,16 @@ class PipelinedMhcModule(nn.Module):
                               self.hc_sinkhorn_iters, self.hc_eps)
         self.train(module.training)
 
-
+    @torch.no_grad()
     def reset_parameters(self) -> None:
         """Initialize direct-build coefficient parameters after materialization."""
+        # Adopted parameter-free norms may not expose an initialization hook.
         reset_norm = getattr(self.input_norm, "reset_parameters", None)
         if callable(reset_norm):
             reset_norm()
         nn.init.normal_(self.fn, std=self.init_method_std)
         nn.init.zeros_(self.base)
-        with torch.no_grad():
-            self.scale.fill_(self.init_scale)
+        self.scale.fill_(self.init_scale)
 
     def make_transforms(self) -> list:
         """Declare that this member keeps parameter names and layouts unchanged.
@@ -137,11 +136,15 @@ class PipelinedMhcModule(nn.Module):
         self,
         hidden_streams: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Produce the coefficients consumed by the following sublayer."""
-        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
-        mix = F.linear(  # pylint: disable=not-callable
-            flattened, self.fn.float()
-        )
+        """Produce the coefficients consumed by the following sublayer.
+
+        Args:
+            hidden_streams: Residual streams with trailing stream and hidden dimensions.
+
+        Returns:
+            Pre-mixing, post-mixing, and residual-mixing coefficients.
+        """
+        mix = self._project_coefficients(hidden_streams)
         num_stream = self.hc_mult
         pre, post, residual = mix.split(
             [num_stream, num_stream, num_stream * num_stream], dim=-1
@@ -154,8 +157,14 @@ class PipelinedMhcModule(nn.Module):
         post = 2 * torch.sigmoid(post * post_scale + post_bias)
         residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
         residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
-        residual = sinkhorn_knopps(residual, self.hc_sinkhorn_iters, self.hc_eps)
-        return pre, post, residual
+        return pre, post, self._normalize_residual(residual)
+
+    def _project_coefficients(self, hidden_streams: torch.Tensor) -> torch.Tensor:
+        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
+        return F.linear(flattened, self.fn.float())  # pylint: disable=not-callable
+
+    def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
+        return sinkhorn(residual, self.hc_sinkhorn_iters, self.hc_eps)
 
 
 def pipelined_mhc_post(
@@ -235,21 +244,41 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
     def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
                 previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
                 previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Advance token-local rows outside Module.__call__ and retain their ownership."""
+        inputs = (previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix)
+        reference = next((value for value in inputs if isinstance(value, DTensor)), None)
+        if reference is not None and any(
+                isinstance(value, DTensor)
+                and (value.device_mesh != reference.device_mesh or value.placements != reference.placements)
+                for value in inputs):
+            raise ValueError("Shifted mHC requires matching token placements")
+        local = tuple(value.to_local() if isinstance(value, DTensor) else value for value in (*inputs, norm_weight))
+        outputs = self._advance_local(*local)
+        if reference is None:
+            return outputs
+        return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in outputs)
+
+    def _collapse_input(self, streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        return (weights.unsqueeze(-1) * streams.float()).sum(dim=2)
+
+    def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
+                       previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
+                       previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Evaluate the source shifted boundary with ordinary differentiable Torch operations."""
         updated = pipelined_mhc_post(previous_output, residual, previous_post_mix, previous_residual_mix)
         pre, post, mixing = self(updated)
-        collapsed = (previous_pre_mix.unsqueeze(-1) * updated.float()).sum(dim=2)
+        collapsed = self._collapse_input(updated, previous_pre_mix)
         reciprocal_std = torch.rsqrt(collapsed.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         block_input = (collapsed * reciprocal_std).to(residual.dtype) * norm_weight
         return updated, pre, post, mixing, block_input
 
 
-class NativeShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
-    """Use the native multicore kernel with the same coefficient and external-normalization ownership."""
+class MegaShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
+    """Use the Mega multicore kernel with the same coefficient and external-normalization ownership."""
 
-    def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
-                previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
-                previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
+                       previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
+                       previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Execute the selected NPU kernel on local token rows.
 
         Args:
@@ -264,19 +293,12 @@ class NativeShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
             Updated residual, next mixing coefficients and normalized block input.
         """
         if residual.device.type != "npu":
-            raise ValueError("Native shifted pipelined mHC requires NPU tensors")
+            raise ValueError("Mega shifted pipelined mHC requires NPU tensors")
         # The multicore dependency is optional until its execution member is called.
         from hyper_multicore.modules.mega_mhc.function import hyper_mega_mhc  # pylint: disable=import-outside-toplevel
 
-        inputs = (previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix)
-        reference = next((value for value in inputs if isinstance(value, DTensor)), None)
-        # advance bypasses Module.__call__; keep the native autograd function on
-        # local CP rows while retaining differentiable parameter views.
-        local = tuple(value.to_local() if isinstance(value, DTensor) else value
-                      for value in (*inputs, self.fn, self.scale, self.base, norm_weight))
-        output = hyper_mega_mhc(*local[:5], *(value.float() for value in local[5:8]), local[8],
-                               hc_eps=self.hc_eps, norm_eps=self.norm_eps,
-                               num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)
-        if reference is None:
-            return output
-        return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in output)
+        fn, base, scale = (value.to_local() if isinstance(value, DTensor) else value
+                           for value in (self.fn, self.base, self.scale))
+        return hyper_mega_mhc(previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix,
+                              fn.float(), scale.float(), base.float(), norm_weight, hc_eps=self.hc_eps,
+                              norm_eps=self.norm_eps, num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)

@@ -42,7 +42,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mes
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState, ParamModuleInfo
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext
-from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, StridedShard
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Shard, Replicate, StridedShard
 from hyper_parallel.core.fully_shard.utils import (
     MixedPrecisionPolicy,
     HSDPMeshInfo,
@@ -70,7 +70,7 @@ Tensor = torch.Tensor
 class TestHSDPParamV2(unittest.TestCase):
     """Test core functions of HSDPParamV2 (init, unshard, to_sharded, grad ops)."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up the test environment with common test objects.
 
         Creates mock objects, parameters, module info, mesh info, sharding policy,
@@ -187,6 +187,38 @@ class TestHSDPParamV2(unittest.TestCase):
             (self.param.shape[0] // self.mesh_info.shard_mesh_size, self.param.shape[1]),
         )
         self.assertEqual(param_v2.sharded_param._hsdp_param_initialized, True)
+
+    @patch.object(DTensor, "from_local")
+    def test_block_shards_preserve_valid_rows_and_pad_capacity(self, mock_dtensor_from_local):
+        """Apply whole-block partitions, retaining shorter and empty local views."""
+        self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
+        for rows, expected_sizes in ((1600, (832, 768)), (64, (64, 0))):
+            full = torch.arange(rows * 16, dtype=torch.float32).reshape(rows, 16)
+            for rank, valid_rows in enumerate(expected_sizes):
+                with self.subTest(rows=rows, rank=rank):
+                    self.mesh_info.shard_mesh_rank = rank
+                    param = self._create_param_v2(
+                        param=torch.nn.Parameter(full.clone()),
+                        shard_placement_fn=lambda unused, rows=rows: RaggedShard((rows, 16), 2, block_size=64),
+                    )
+                    self.assertEqual(param.sharded_size, (valid_rows, 16))
+                    self.assertEqual(param.padded_sharded_param_size, (expected_sizes[0], 16))
+                    self.assertEqual(param.hsdp_placement, RaggedShard((rows, 16), 2, block_size=64))
+                    start = min(rank * expected_sizes[0], rows)
+                    torch.testing.assert_close(
+                        param._sharded_param_data.view(param.padded_sharded_param_size)[:valid_rows],
+                        full[start:start + valid_rows],
+                    )
+
+    @patch.object(DTensor, "from_local")
+    def test_block_shards_reject_mismatched_geometry(self, mock_dtensor_from_local):
+        """Reject a placement whose full geometry differs from the model parameter."""
+        self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
+        with self.assertRaisesRegex(ValueError, "matching parameter shape"):
+            self._create_param_v2(
+                param=torch.nn.Parameter(torch.zeros(25, 16)),
+                shard_placement_fn=lambda unused: RaggedShard((24, 16), 2),
+            )
 
     @patch.object(DTensor, "from_local")
     def test_init_sharded_param_below_threshold(self, mock_dtensor_from_local):
@@ -342,6 +374,59 @@ class TestHSDPParamV2(unittest.TestCase):
                 self.param.numel() // self.mesh_info.shard_mesh_size,
             )
             self.assertIs(param_v2.reduce_scatter_comm_ctx.reduce_scatter_handle, mock_handle)
+
+    @patch.object(DTensor, "from_local")
+    def test_reduce_scatter_allocates_from_local_gradient(self, mock_from_local: MagicMock) -> None:
+        """Allocate an independent flat output from the converted gradient on its own device."""
+        self._create_mock_dtensor(mock_from_local, self.sharded_param_data)
+        param = self._create_param_v2()
+        self._simulate_unsharded_state(param)
+        param.reduce_dtype = torch.float32
+        grad = torch.ones(self.param.shape, dtype=torch.bfloat16)
+        param._unsharded_param.grad = grad
+        numel = grad.numel() // param.shard_world_size
+
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor") as scatter, \
+                patch.object(torch, "empty", wraps=torch.empty) as empty:
+            param.reduce_scatter_grad(async_op=True)
+
+        empty.assert_not_called()
+        output, packed = scatter.call_args.args
+        self.assertIs(param.reduce_scatter_comm_ctx.reduce_scatter_output, output)
+        self.assertEqual(output.shape, (numel,))
+        self.assertEqual(output.dtype, torch.float32)
+        self.assertEqual(output.device, grad.device)
+        self.assertTrue(output.is_contiguous())
+        self.assertNotEqual(output.data_ptr(), packed.data_ptr())
+        self.assertIs(param.reduce_scatter_output(), output)
+        scatter.return_value.wait.assert_called_once_with()
+
+    @patch.object(DTensor, "from_local")
+    def test_reduce_scatter_keeps_subclass_fallback_and_output_buffer(self, mock_from_local: MagicMock) -> None:
+        """Keep a plain output for subclasses and reuse the caller's buffer when supplied."""
+        class Gradient(torch.Tensor):
+            """A tensor whose new_empty result would also be a subclass."""
+
+        self._create_mock_dtensor(mock_from_local, self.sharded_param_data)
+        param = self._create_param_v2()
+        self._simulate_unsharded_state(param)
+        param.reduce_dtype = None
+        grad = torch.ones(self.param.shape)
+        param._unsharded_param.grad = grad.as_subclass(Gradient)
+
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor") as scatter:
+            scatter.return_value = None
+            param.reduce_scatter_grad(async_op=False)
+            output = scatter.call_args.args[0]
+            self.assertIs(type(output), torch.Tensor)
+            self.assertEqual(output.dtype, grad.dtype)
+            self.assertEqual(output.device, grad.device)
+            param.clear_reduce_scatter_output()
+
+            param._unsharded_param.grad = grad
+            param.reduce_scatter_grad(async_op=False, output_buffer=output)
+            self.assertIs(scatter.call_args.args[0], output)
+            self.assertIs(param.reduce_scatter_output(), output)
 
     @patch.object(DTensor, "from_local")
     def test_all_reduce_grad(self, mock_dtensor_from_local):
@@ -608,6 +693,28 @@ class TestHSDPParamV2(unittest.TestCase):
         self.assertIs(source_shard_info.mesh, source_mesh)
         self.assertEqual(source_shard_info.placements, source_placements)
         mock_get_rank.assert_called()
+
+    def test_storage_source_layout_can_be_completely_owned_by_fsdp(self):
+        """A CP-only native parameter must neither duplicate its FSDP mesh nor reduce CP twice."""
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.is_initialized", return_value=True), patch(
+                "hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0):
+            source_mesh = DeviceMesh("cpu", [0, 1, 2, 3], mesh_dim_names=("cp",), _init_backend=False)
+            fsdp_mesh = DeviceMesh("cpu", [[0, 1], [2, 3]],
+                                   mesh_dim_names=("fsdp_replicate", "fsdp_shard"), _init_backend=False)
+            param_v2 = object.__new__(HSDPParamV2)
+            param_v2.source_shard_info = SourceShardMetaInfo(source_mesh, (Replicate(),), origin_is_dtensor=True)
+            param_v2.mesh_info = SimpleNamespace(mesh=fsdp_mesh)
+            param_v2._storage_source_layout = param_v2._build_storage_source_layout()
+        self.assertEqual(param_v2._storage_source_layout, (None, ()))
+        with patch.object(DeviceMesh, "concatenate") as concatenate:
+            self.assertEqual(param_v2._get_base_spmd_placements(), (Replicate(), Replicate()))
+        concatenate.assert_not_called()
+        self.assertIs(param_v2._spmd_mesh, fsdp_mesh)
+        self.assertIs(param_v2.source_shard_info.mesh, source_mesh)
+        self.assertEqual(param_v2.source_shard_info.placements, (Replicate(),))
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.all_reduce") as all_reduce:
+            param_v2.all_reduce_source_replicate_grad_inplace(torch.ones(2), torch.distributed.ReduceOp.SUM)
+        all_reduce.assert_not_called()
 
     def test_storage_source_layout_keeps_full_layout_without_rank_topology(self):
         """Topology-only meshes cannot prove redundancy, so no axis is filtered."""
@@ -1328,7 +1435,8 @@ class TestFullyShardMeshUtils(unittest.TestCase):
         keep_param = nn.Parameter(torch.randn(4, 4))
         module.register_parameter("weight", keep_param)
 
-        def shard_placement_fn(param):
+        def shard_placement_fn(param: nn.Parameter) -> Shard:
+            """Select column storage sharding for the forwarding-contract test."""
             del param
             return Shard(1)
 

@@ -14,19 +14,53 @@
 # ============================================================================
 """Internal packed-document tensor operations shared by attention backends."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
 
 import torch
+from packaging.version import Version
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 
 ReduceSum = Callable[[torch.Tensor], torch.Tensor]
 
 
+_SPECIALIZES_SYMBOLIC_MATMUL = Version(torch.__version__).release[:2] in ((2, 10), (2, 11), (2, 12))
+
+
+def needs_symbolic_matmul_workaround(length: int | torch.SymInt) -> bool:
+    """Only work around size specialization during symbolic make_fx capture."""
+    return _SPECIALIZES_SYMBOLIC_MATMUL and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
+
+
+def query_chunks(length: int, chunk_size: int) -> Iterator[tuple[int, int]]:
+    """Keep the final chunk symbolic. range(0, length, ...) fixes the exact query length during tracing."""
+    if chunk_size <= 0:
+        raise ValueError(f"query_chunk_size must be positive, got {chunk_size}")
+    start = 0
+    while start < length:
+        yield start, min(length, start + chunk_size)
+        start += chunk_size
+
+
+def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Multiply [B, H, M, K] by [B, 1, K, N] without specializing symbolic sizes.
+
+    Broadcast matmul on PyTorch 2.10-2.12 can read concrete sizes during tracing.
+    Expand the shared bank explicitly before combining the batch dimensions.
+    """
+    right = right.expand(-1, left.shape[1], -1, -1)
+    result = torch.bmm(left.flatten(0, 1), right.flatten(0, 1))
+    return result.unflatten(0, left.shape[:2])
+
+
 def packed_segments(
-    query_ends: torch.Tensor, key_ends: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
 ) -> tuple[tuple[int, int, int, int], ...]:
     """Return query/key ranges for packed documents from cumulative ends."""
-    q_ends, k_ends = query_ends.tolist(), key_ends.tolist()
+    q_ends = query_ends.tolist() if isinstance(query_ends, torch.Tensor) else query_ends
+    k_ends = key_ends.tolist() if isinstance(key_ends, torch.Tensor) else key_ends
     if len(q_ends) != len(k_ends):
         raise ValueError("Packed DSA query and key lengths must describe the same documents")
     return tuple(zip([0, *q_ends[:-1]], q_ends, [0, *k_ends[:-1]], k_ends))

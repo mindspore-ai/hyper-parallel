@@ -27,8 +27,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from hyper_parallel.components.ops.impl import attention as attention_ops
 from torch import nn
 
+from hyper_parallel.components import modules as component_modules
 from hyper_parallel.distributed.expert_parallel import recipes as ep_compute
 from hyper_parallel.distributed.recipe_spec import (
     LOCAL_COMPUTE,
@@ -396,6 +398,76 @@ class TestGQAFamilyContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported parameter layout"):
             validate_parallel_module(module, protocol, local_spec, local_context)
 
+    def test_ulysses_minimal_kv_replication_preserves_attention_gradients(self):
+        """Feature: Replicate only the KV heads needed by equal Ulysses head shards.
+        Description: Mock transport after sequence collection, including MQA and non-power-of-two heads.
+        Expectation: GQA/gated sync/overlap retain head mapping, minimal payloads and summed dK/dV.
+        """
+        # Inspect private transport stages to verify the payload before the collective.
+        # pylint: disable=protected-access
+        def attention(tensors):
+            query, key, value = (tensor.transpose(1, 2) for tensor in tensors)
+            repeats = query.shape[1] // key.shape[1]
+            key, value = (tensor.repeat_interleave(repeats, dim=1) for tensor in (key, value))
+            scores = (query @ key.transpose(-1, -2)) * query.shape[-1] ** -0.5
+            future = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool).triu(1)
+            return (scores.masked_fill(future, float("-inf")).softmax(-1) @ value).transpose(1, 2)
+
+        degree = 4
+        for factory in (component_modules.GroupedQueryAttention, component_modules.GatedGroupedQueryAttention):
+            for overlap in (False, True):
+                for query_heads, kv_heads, sent_kv_heads in ((16, 4, 4), (16, 2, 4), (16, 1, 4), (24, 6, 12)):
+                    with self.subTest(factory=factory.__name__, overlap=overlap, kv_heads=kv_heads):
+                        config = SimpleNamespace(hidden_size=16, num_attention_heads=query_heads,
+                                                 num_key_value_heads=kv_heads, head_dim=4)
+                        module = factory(config=config, context={"cp_size": degree},
+                                         ulysses_cp_size=degree, cp_comm_overlap=overlap)
+                        generator = torch.Generator().manual_seed(951)
+                        inputs = [torch.randn(2, 5, heads, 4, dtype=torch.float64, generator=generator,
+                                              requires_grad=True) for heads in (query_heads, kv_heads, kv_heads)]
+                        reference_inputs = [tensor.detach().clone().requires_grad_() for tensor in inputs]
+                        expected = attention(reference_inputs)
+                        outputs = []
+                        for rank in range(degree):
+                            sent_heads = []
+
+                            def transfer(tensor, destination=rank, record=sent_heads.append):
+                                # Mock the head partition of A2A using an already assembled sequence.
+                                record(tensor.shape[2])
+                                return tensor.chunk(degree, dim=2)[destination]
+
+                            def launch(tensor, transfer_fn=transfer):
+                                output = transfer_fn(tensor)
+                                return SimpleNamespace(wait=lambda: output)
+
+                            transport = SimpleNamespace(sequence_to_head=transfer, launch_sequence_to_head=launch)
+                            mesh = unittest.mock.MagicMock()
+                            mesh.size.return_value = degree
+                            mesh._unflatten.return_value = mesh
+                            with unittest.mock.patch(
+                                "hyper_parallel.components.modules.attention.grouped_query_attention."
+                                "cp_grouped_query_attention.CPContext", return_value=transport,
+                            ):
+                                cp_context = SimpleNamespace(size=degree, mesh=mesh)
+                                module.bind_parallel(SimpleNamespace(cp_context=cp_context))
+                            operands = []
+                            for index, tensor in enumerate(inputs):
+                                output, pending = module._transfer_input(tensor, is_query=index == 0)
+                                operands.append(output if pending is None else pending.wait())
+                            self.assertEqual(sent_heads, [query_heads, sent_kv_heads, sent_kv_heads])
+                            if sent_kv_heads == kv_heads:
+                                self.assertEqual(module.kv_head_repeats, 1)
+                            outputs.append(attention(operands))
+                        actual = torch.cat(outputs, dim=2)
+                        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+                        target = torch.randn(expected.shape, dtype=expected.dtype, generator=generator)
+                        actual_grads = torch.autograd.grad((actual * target).sum(), inputs)
+                        expected_grads = torch.autograd.grad((expected * target).sum(), reference_inputs)
+                        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                            torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "TP-local Q heads"):
+            component_modules.GroupedQueryAttention(module=self._source(), context={"cp_size": 8}, ulysses_cp_size=8)
+
     def test_hybrid_gathers_start_before_waiting_for_other_branches(self):
         """Feature: Preserve the existing hybrid CP overlap window.
         Description: Record prepare/exchange events for fused and independent projections.
@@ -446,6 +518,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     project_value=lambda _hidden: project("v"),
                     split_projection=split_projection, q_norm=None, k_norm=None,
                     normalize_position=lambda tensor, _norm, _positions: project(tensor),
+                    _repeat_kv_heads=lambda tensor: tensor,
                 )
                 member._transfer_input = partial(CPGroupedQueryAttentionModule._transfer_input, member)
                 member._finish_input_transfers = partial(CPGroupedQueryAttentionModule._finish_input_transfers, member)
@@ -555,7 +628,10 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
     def _run(self, query, key, value, attention_mask, module=None, **options):
         """Run the attention helper with a recording ``torch_npu`` stub."""
         stub = _AttentionNpuStub()
-        with unittest.mock.patch.dict(sys.modules, {"torch_npu": stub}):
+        with (
+            unittest.mock.patch.dict(sys.modules, {"torch_npu": stub}),
+            unittest.mock.patch.object(attention_ops, "_select_for_call", return_value=attention_ops._npu_dense),
+        ):
             output, weights = run_qwen3_moe_flash_attention(
                 module if module is not None else nn.Module(),
                 query,
@@ -598,7 +674,7 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
             model = model_type(config)
             query = torch.zeros(1, 8, 4, 8)
             with unittest.mock.patch(
-                "hyper_parallel.models._transformers.packed_attention.npu_fusion_attention_forward",
+                "hyper_parallel.models._transformers.packed_attention.grouped_query_attention",
                 return_value=(query, None),
             ) as attention:
                 model(torch.arange(8)[None], use_cache=False,
@@ -643,7 +719,7 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
         key = torch.randn(1, 2, 4, 8)
         mask = torch.ones(1, 1, 2, 4, dtype=torch.bool)
         stub, _, _ = self._run(query, key, key, mask)
-        self.assertEqual(stub.calls[0]["next_tockens"], 0)
+        self.assertEqual(stub.calls[0]["next_tockens"], 2147483647)
         non_causal = nn.Module()
         non_causal.is_causal = False
         self_mask = torch.ones(1, 1, 4, 4, dtype=torch.bool)

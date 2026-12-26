@@ -141,7 +141,7 @@ init_process_group(backend="hccl")
 | 原因 | 解决 |
 |------|------|
 | 模型太大 | 使用 FSDP（fully_shard）切分参数/优化器状态 |
-| 序列太长 | 使用 CP（ContextParallel）切分序列维度 |
+| 序列太长 | 使用所选模型支持的上下文并行实现切分序列维度 |
 | micro_batch_num 太多 | 减少 micro_batch_num 或使用 Activation Swap |
 | PP stage 不平衡 | 使用 SAPP-PPB 自动平衡 |
 

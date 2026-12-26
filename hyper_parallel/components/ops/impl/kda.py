@@ -287,10 +287,11 @@ def _native(
     output_dtype = value.dtype
     # Normalize in FP32 and round the result once, as the fused L2 kernel does.
     # Rounding the reciprocal norm first introduces an additional BF16 error.
-    normalized = [
-        (tensor.float() * (tensor.float().square().sum(-1, keepdim=True) + 1e-6).rsqrt()).to(tensor.dtype)
-        for tensor in (x, key)
-    ]
+    # Cast before branching so the direct and norm VJPs merge in FP32.
+    normalized = []
+    for tensor in (x, key):
+        values = tensor.float()
+        normalized.append((values * (values.square().sum(-1, keepdim=True) + 1e-6).rsqrt()).to(tensor.dtype))
     x, key = (tensor.float().repeat_interleave(value_heads // key_heads, dim=2) for tensor in normalized)
     shifted = gate.float() + dt_bias.float().reshape(1, 1, value_heads, key_dim)
     coefficient = a_log.float().exp().reshape(1, 1, value_heads, 1)
@@ -310,7 +311,7 @@ def _native(
 def _implementation(backend: str) -> KdaFn:
     # Existing fused adapters remain optional and are loaded only for a selected backend.
     """Bind the fused KDA backend and translate per-document sequence offsets."""
-    chunk_kda = import_module("hyper_parallel.components.functional.kimi_delta_attention").chunk_kda
+    chunk_kda = import_module("hyper_parallel.components.ops._linear_attention.kimi_delta_attention").chunk_kda
 
     def run(
         x: torch.Tensor,
@@ -357,7 +358,7 @@ def _implementation(backend: str) -> KdaFn:
 
 def _load_triton() -> KdaFn:
     require_package("triton")
-    adapter = require_package("hyper_parallel.components.functional.kimi_delta_attention_triton")
+    adapter = require_package("hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton")
     if not adapter.is_fla_triton_kda_available():
         raise ImplementationUnavailable("requires the FLA Triton-Ascend KDA kernel")
     return _implementation("triton")

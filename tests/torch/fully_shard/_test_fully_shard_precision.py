@@ -188,7 +188,7 @@ def get_fully_shard_result(
         model_factory (Callable): Builds the model used by this precision case.
 
     Returns:
-        tuple: Loss tensor, local gradients, and parameter names using RaggedShard gradients.
+        tuple: Loss tensor, local gradients, and parameter names using _RaggedShard gradients.
     """
     dist_model = model_factory().npu()
     dist_x = standalone_x.npu()

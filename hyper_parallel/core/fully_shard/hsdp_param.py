@@ -17,7 +17,7 @@
 # ============================================================================
 """HSDP parameter"""
 # pylint: disable=W0212
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, cast
 
 import torch
@@ -28,11 +28,14 @@ from torch._prims_common import make_contiguous_strides_for
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Replicate, Shard, StridedShard
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     ParamModuleInfo,
     ShardedState,
     apply_gradient_scaling_factor,
+)
+from hyper_parallel.core.fully_shard.extension import (
+    FSDPGatherContext, fsdp_pre_all_gather, fsdp_post_all_gather, validate_fsdp_local_tensor_extension,
 )
 from hyper_parallel.core.fully_shard.utils import (
     CPUOffloadPolicy,
@@ -100,6 +103,7 @@ class ParameterHookMigrator:
     """Preserve parameter backward hooks across HSDP parameter replacement."""
 
     def __init__(self) -> None:
+        """Initialize hook storage shared by sharded and unsharded parameter views."""
         self._orig_param_hooks: List[Callable] = []
         self._saved_hook_ids: set[int] = set()
 
@@ -223,6 +227,10 @@ class HSDPParamV2:
         self._param_fqn: Optional[str] = None
         self.unsharded_param_buffers: List[torch.Tensor] = []
         self.allgather_comm_ctx = AllGatherCommCtx()
+        self.uses_fsdp_extension = validate_fsdp_local_tensor_extension(self.sharded_param._local_tensor)
+        self._extension_gather_context = None
+        self._extension_gather_metadata = None
+        self._extension_gather_input_ref = None
         self._post_load_hook_handle = (
             module_info.module.register_load_state_dict_post_hook(
                 lambda *args, **kwargs: self.reset_sharded_param()
@@ -243,7 +251,8 @@ class HSDPParamV2:
             # Preserve the source distributed layout and prefix the explicit
             # DP/FSDP mesh dimensions on the unified mesh.
             source_mesh, source_placements = self._storage_source_layout
-            self._spmd_mesh = DeviceMesh.concatenate([self.mesh_info.mesh, source_mesh])
+            self._spmd_mesh = (DeviceMesh.concatenate([self.mesh_info.mesh, source_mesh])
+                               if source_mesh is not None else self.mesh_info.mesh)
             dp_prefix_placements = tuple(Replicate() for _ in range(self.mesh_info.mesh.ndim))
             return dp_prefix_placements + source_placements
 
@@ -268,7 +277,7 @@ class HSDPParamV2:
 
         Returns:
             Source mesh and placements to append to the FSDP mesh, or an empty
-            layout when this parameter has no source-layout metadata.
+            layout when no source axis remains outside FSDP ownership.
         """
         if self.source_shard_info is None:
             return None, ()
@@ -293,7 +302,9 @@ class HSDPParamV2:
             ):
                 storage_dim_names.append(dim_name)
         storage_dim_names = tuple(storage_dim_names)
-        if not storage_dim_names or storage_dim_names == source_mesh_dim_names:
+        if not storage_dim_names:
+            return None, ()
+        if storage_dim_names == source_mesh_dim_names:
             return source_mesh, source_placements
 
         placement_by_dim = dict(zip(source_mesh_dim_names, source_placements))
@@ -354,11 +365,16 @@ class HSDPParamV2:
                     continue
                 if placement.is_shard(shard_placement.dim):
                     split_factor *= self._spmd_mesh.mesh_shape[mesh_idx]
-            placements[self._spmd_shard_mesh_dim] = (
-                StridedShard(shard_placement.dim, split_factor=split_factor)
-                if split_factor > 1
-                else shard_placement
-            )
+            if isinstance(shard_placement, RaggedShard):
+                placements[self._spmd_shard_mesh_dim] = replace(
+                    shard_placement, split_factor=split_factor,
+                )
+            else:
+                placements[self._spmd_shard_mesh_dim] = (
+                    StridedShard(shard_placement.dim, split_factor=split_factor)
+                    if split_factor > 1
+                    else shard_placement
+                )
         return tuple(placements)
 
     def _build_sharding_spec(
@@ -415,6 +431,7 @@ class HSDPParamV2:
 
     @reduce_partial_output.setter
     def reduce_partial_output(self, value: Optional[torch.Tensor]) -> None:
+        """Replace the pending accumulated reduce-scatter result."""
         self._reduce_partial_output = value
 
     def reduce_comm_dtype(self, grad: Optional[torch.Tensor] = None) -> torch.dtype:
@@ -581,7 +598,8 @@ class HSDPParamV2:
                 self.hsdp_placement,
             )
         )
-        if param_data.size(shard_dim) % self.shard_world_size != 0:
+        if (param_data.size(shard_dim) % self.shard_world_size != 0
+                and not isinstance(self.hsdp_placement, RaggedShard)):
             if self._spmd_shard_mesh_dim is None:
                 raise AssertionError("Uneven FSDP sharding requires a shard mesh dimension")
             fsdp_placement = spmd_placements[self._spmd_shard_mesh_dim]
@@ -595,6 +613,16 @@ class HSDPParamV2:
                 fsdp_placement = Shard(fsdp_placement.dim, uneven_shard=True)
             spmd_placements[self._spmd_shard_mesh_dim] = fsdp_placement
         self._spmd_placements = tuple(spmd_placements)
+
+    def _get_ragged_local_shard(self, param_data: torch.Tensor) -> torch.Tensor:
+        """Validate explicit shard geometry and select this rank's valid rows."""
+        placement = self.hsdp_placement
+        if (placement.dim != 0 or placement.global_shape != tuple(param_data.shape)
+                or placement.shard_size != self.shard_world_size):
+            raise ValueError("RaggedShard requires dim=0 and matching parameter shape and shard count")
+        start, end = placement.local_range(self.shard_rank)
+        self.padded_sharded_param_size = torch.Size(placement.local_shape(0))
+        return param_data.narrow(placement.dim, start, end - start)
 
     @torch.no_grad()
     def _init_sharded_param(
@@ -639,17 +667,20 @@ class HSDPParamV2:
             base_placements,
         )
 
-        chunks = torch.chunk(param_data, self.shard_world_size, dim=shard_dim)
-        if self.shard_rank < len(chunks):
-            local_shard = chunks[self.shard_rank]
+        if isinstance(hsdp_placement, RaggedShard):
+            local_shard = self._get_ragged_local_shard(param_data)
         else:
-            empty_slice = [slice(None)] * param_data.ndim
-            empty_slice[shard_dim] = slice(param_data.size(shard_dim), None)
-            local_shard = param_data[tuple(empty_slice)]
+            chunks = torch.chunk(param_data, self.shard_world_size, dim=shard_dim)
+            if self.shard_rank < len(chunks):
+                local_shard = chunks[self.shard_rank]
+            else:
+                empty_slice = [slice(None)] * param_data.ndim
+                empty_slice[shard_dim] = slice(param_data.size(shard_dim), None)
+                local_shard = param_data[tuple(empty_slice)]
+            self.padded_sharded_param_size = chunks[0].size()
         sharded_param = local_shard.clone().contiguous()
         self.sharded_size = sharded_param.size()
         self.contiguous_sharded_stride = make_contiguous_strides_for(self.sharded_size)
-        self.padded_sharded_param_size = chunks[0].size()
         if self.offload_to_cpu and not sharded_param.is_meta:
             sharded_param = sharded_param.cpu()
             if self.pin_memory:
@@ -700,7 +731,7 @@ class HSDPParamV2:
         world_size: int,
         device: torch.device,
         force_recreate: bool = False,
-    ):
+    ) -> None:
         """
         Allocate buffers that hold unsharded parameter data.
 
@@ -711,6 +742,11 @@ class HSDPParamV2:
             device: Device on which to allocate the output buffers.
             force_recreate: If True, always recreate buffers even if already initialized.
         """
+        if self.uses_fsdp_extension and self.unsharded_param_buffers:
+            buffer = self.unsharded_param_buffers[0]
+            if buffer.numel() != all_gather_input_numels[0] * world_size or buffer.dtype != all_gather_input_dtypes[0]:
+                buffer.untyped_storage().resize_(0)
+                self.unsharded_param_buffers = []
         if not force_recreate and len(self.unsharded_param_buffers) > 0:
             return  # already initialized
         if force_recreate and hasattr(self, "_unsharded_param"):
@@ -725,6 +761,22 @@ class HSDPParamV2:
 
     def init_unsharded_param(self) -> None:
         """Initialize the stable unsharded parameter from its final output storage."""
+        if self.uses_fsdp_extension:
+            existing = getattr(self, "_unsharded_param", None)
+            out = existing.to_local() if isinstance(existing, DTensor) else existing
+            rebuilt = fsdp_post_all_gather(
+                self.sharded_param._local_tensor, self.unsharded_param_buffers[0],
+                self._extension_gather_metadata, out=out,
+            )
+            if tuple(rebuilt.shape) != tuple(self._orig_size):
+                raise ValueError("Post-all-gather parameter shape differs from the original shape")
+            if existing is None:
+                if self.source_shard_info is not None and self.source_shard_info.origin_is_dtensor:
+                    rebuilt = DTensor.from_local(
+                        rebuilt, self.source_shard_info.mesh, self.source_shard_info.placements,
+                    )
+                self._unsharded_param = nn.Parameter(rebuilt, requires_grad=self.sharded_param.requires_grad)
+            return
         if len(self.unsharded_param_buffers) != 1:
             raise AssertionError(
                 f"Expected 1 unsharded_param_buffer, got {len(self.unsharded_param_buffers)}"
@@ -864,14 +916,40 @@ class HSDPParamV2:
 
     def free_unsharded_param(self) -> None:
         """Release storage of the unsharded parameter buffers."""
+        if self.uses_fsdp_extension:
+            full = getattr(self, "_unsharded_param", None)
+            local = full.to_local() if isinstance(full, DTensor) else full
+            release = getattr(local, "fsdp_free_unsharded", None)
+            if release is not None:
+                release()
         for tensor in self.unsharded_param_buffers:
             storage = tensor.untyped_storage()
             if storage.size() != 0:
                 storage.resize_(0)
 
+    def set_all_gather_phase(self, phase: str, reshard_after_forward: bool) -> None:
+        """Prepare the generic extension context before unshard or prefetch.
+
+        Args:
+            phase: Forward or backward computation served by this gather.
+            reshard_after_forward: Whether forward releases complete parameter storage.
+        """
+        self._extension_gather_context = FSDPGatherContext(
+            shape=tuple(self._orig_size),
+            padded_shard_shape=tuple(self.padded_sharded_param_size),
+            phase=phase,
+            reshard_after_forward=reshard_after_forward,
+            world_size=self.shard_world_size,
+        )
+
     @property
     def all_gather_inputs(self) -> list[torch.Tensor]:
         """Return the local sharded tensor to use as input for all-gather, applying dtype cast if needed."""
+        if self.uses_fsdp_extension:
+            self._extension_gather_input_ref, self._extension_gather_metadata = fsdp_pre_all_gather(
+                self.sharded_param._local_tensor, self._extension_gather_context,
+            )
+            return [self._extension_gather_input_ref]
         self._assert_in_states(ShardedState.SHARDED)
         if self._shadow_gathers_left == 0:
             raise RuntimeError("Expert shadow retired before an unexpected extra all-gather")
@@ -1014,7 +1092,7 @@ class HSDPParamV2:
             )
 
     def reset_sharded_param(self) -> None:
-        """Reset sharded param after load_state_dict.
+        """Reset sharded param after loading, conversion or local tensor replacement.
 
         This method may replace the DTensor local storage.  It intentionally
         detaches the rebuilt persistent storage from autograd because it is
@@ -1022,6 +1100,18 @@ class HSDPParamV2:
         """
         new_param = self._resolve_reset_param()
         local_tensor = new_param._local_tensor if isinstance(new_param, DTensor) else new_param
+        if self.uses_fsdp_extension and local_tensor is not self.sharded_param._local_tensor:
+            raise ValueError("Loading must preserve the parameter bound to all-gather hooks")
+        if validate_fsdp_local_tensor_extension(local_tensor):
+            if local_tensor is not self._sharded_param_data:
+                self._assert_in_states(ShardedState.SHARDED)
+                if hasattr(self, "_unsharded_param"):
+                    raise ValueError("Replace local parameter storage before the first FSDP forward")
+                self._validate_reset_local_tensor(local_tensor)
+            self.uses_fsdp_extension = True
+            self._sharded_param_data = local_tensor
+            self._setattr_on_modules(self.sharded_param)
+            return
         if local_tensor.is_meta:
             return
         # local_tensor can be padded twice
@@ -1080,7 +1170,8 @@ class HSDPParamV2:
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
-            if len(self.unsharded_param_buffers) == 0:
+            # Extension payloads can change size between forward and backward.
+            if self.uses_fsdp_extension or len(self.unsharded_param_buffers) == 0:
                 self.unsharded_param_buffers = [all_gather_input]
             elif self.unsharded_param_buffers[0] is not all_gather_input:
                 # if param_dtype cast or tensor.to caused by cpu_offload
@@ -1099,8 +1190,8 @@ class HSDPParamV2:
         self.alloc_unsharded_param_buffers()
 
         self.allgather_comm_ctx.allgather_output = self.unsharded_param_buffers[0]
-        if self.hsdp_placement.dim != 0:
-            # Non-dim-0 sharding uses an extra all-gather buffer before
+        if not self.uses_fsdp_extension and self.hsdp_placement.dim != 0:
+            # Only ordinary non-dim-0 shards need an extra all-gather buffer before
             # restoring the original dimension with chunk + cat.
             self.allgather_comm_ctx.allgather_output = torch.empty_like(
                 self.unsharded_param_buffers[0]
@@ -1141,6 +1232,8 @@ class HSDPParamV2:
             self.allgather_comm_ctx.allgather_handle = None
 
         self.init_unsharded_param()
+        self._extension_gather_input_ref = None
+        self._extension_gather_metadata = None
         self.to_unsharded()
         # Both fused and individual gathers have completed their wait here.
         # Count completed gathers, never metadata queries or prefetch requests.
@@ -1182,9 +1275,15 @@ class HSDPParamV2:
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None
-        else:
+        elif self.unsharded_param.grad is not None:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
+        else:
+            param = self.unsharded_param
+            local_param = param.to_local() if isinstance(param, DTensor) else param
+            self._grad = torch.zeros(
+                local_param.shape, dtype=local_param.dtype, device=local_param.device
+            )
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
         if self.shard_world_size <= 1:
@@ -1227,6 +1326,11 @@ class HSDPParamV2:
                     f"output_buffer dtype mismatch: expected {self._grad.dtype}, got {output_buffer.dtype}"
                 )
             self.reduce_scatter_comm_ctx.reduce_scatter_output = output_buffer
+        elif type(self._grad) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+            # Inherit the local device without a host query. Subclasses may override new_empty.
+            self.reduce_scatter_comm_ctx.reduce_scatter_output = self._grad.new_empty(
+                (output_numel,), dtype=self._grad.dtype
+            )
         else:
             self.reduce_scatter_comm_ctx.reduce_scatter_output = torch.empty(
                 output_numel,

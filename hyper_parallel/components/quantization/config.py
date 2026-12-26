@@ -14,9 +14,11 @@
 # ============================================================================
 """Typed low-precision policies and their FQN-independent dtype-scheme catalog."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Literal, Optional, TypeAlias, Union, cast
+
+from hyper_parallel.components.modules.module_family import get_family_selector_specs
 
 
 MXBlockSizeValue: TypeAlias = Literal[32]
@@ -134,6 +136,7 @@ class LowPrecisionDtypeScheme:
     weight_format: Literal["mxfp4", "mxfp8", "hif4", "hif8"] = "mxfp8"
     act_format: Literal["mxfp4", "mxfp8", "hif4", "hif8"] = "mxfp8"
     block_size: int = MX_BLOCK_SIZE_32
+    enable_2d_quantization: bool = False
 
     def __post_init__(self) -> None:
         """Validate that the scheme names a consistent native/QAT policy.
@@ -143,6 +146,15 @@ class LowPrecisionDtypeScheme:
         only MX formats restrict it to the currently supported block32 value.
         """
 
+        if not isinstance(self.enable_2d_quantization, bool):
+            raise ValueError(
+                "enable_2d_quantization must be a bool, "
+                f"got {self.enable_2d_quantization!r}"
+            )
+        if self.enable_2d_quantization and (
+            self.weight_format != "mxfp8" or self.act_format != "mxfp8" or self.is_fake_quantize
+        ):
+            raise ValueError("2D weight scaling requires native MXFP8 weights and activations")
         if not isinstance(self.is_fake_quantize, bool):
             raise ValueError(
                 "LowPrecisionDtypeScheme.is_fake_quantize must be a bool, "
@@ -221,6 +233,17 @@ _CSA2_FORMAT_TYPES = {
 CSA2DtypeScheme: TypeAlias = Union[
     LowPrecisionDtypeScheme, CSA2IndexerQKFormat, CSA2MainKVFormat, CSA2SWAKVFormat,
 ]
+
+
+def _uses_low_precision(target: Callable, arguments: Mapping) -> bool:
+    """Count explicit quantization factories and non-default family selectors only."""
+    if getattr(target, "uses_quantization", False) is True:
+        return True
+    return any(
+        name in ("precision", "use_mxfp8", "weight_format", "act_format", "linear_format")
+        and arguments.get(name, spec.default) != spec.default
+        for name, spec in get_family_selector_specs(target).items()
+    )
 
 
 @dataclass

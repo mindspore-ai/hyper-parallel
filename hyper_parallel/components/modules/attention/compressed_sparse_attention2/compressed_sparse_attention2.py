@@ -24,8 +24,8 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
-from hyper_parallel.components.functional.sparse_flash_mla import (
-    supports_fused_attention_inputs, sparse_flash_mla,
+from hyper_parallel.components.ops import (
+    DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.components.ops import rope_trailing_interleaved
@@ -35,7 +35,6 @@ from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer
-from .indexer_kl_loss import shared_compressed_indexer_kl_loss
 
 
 def _apply_v41_rope(
@@ -74,6 +73,8 @@ class SharedCompressedAttentionState:
     topk_indices_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     candidate_blocks_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     compressed_kv_offsets: dict[int, int] = field(default_factory=dict)
+    index_key_plans: dict[int, Any] = field(default_factory=dict)
+    owner_index_keys: dict[int, torch.Tensor] = field(default_factory=dict)
 
     @staticmethod
     def _require(
@@ -107,11 +108,20 @@ class SharedCompressedAttentionState:
             consumer_layer,
         )
 
-    def publish_index_key(self, source_layer: int, value: torch.Tensor) -> bool:
+    def publish_index_key(self, source_layer: int, value: torch.Tensor, plan: Any = None,
+                          owner_key: torch.Tensor | None = None) -> bool:
         """Publish the Full Indexer's shared key tensor."""
         if is_recomputing():
             return False
         self.index_key_by_source[source_layer] = value
+        if plan is None:
+            self.index_key_plans.pop(source_layer, None)
+        else:
+            self.index_key_plans[source_layer] = plan
+        if owner_key is None:
+            self.owner_index_keys.pop(source_layer, None)
+        else:
+            self.owner_index_keys[source_layer] = owner_key
         return True
 
     def require_index_key(self, source_layer: int | None, consumer_layer: int) -> torch.Tensor:
@@ -171,8 +181,8 @@ class CSA2DocumentInputs:
     minimum_key_indices: torch.Tensor | None
     query_segments: tuple | None
     causal_upper: torch.Tensor | None
-    raw_document_starts: tuple
     global_key_length: int
+    batch_plan: Any = None
 
 
 @dataclass
@@ -183,75 +193,6 @@ class CSA2AttentionInputs:
     key_value: torch.Tensor
     indexer_output: Any = None
     raw_key_offset: int = 0
-
-
-def build_sliding_window_indices(
-        batch_size: int,
-        sequence_length: int,
-        window_size: int,
-        device: torch.device,
-        *,
-        query_offset: int = 0,
-        key_length: int | None = None,
-) -> torch.Tensor:
-    """Build fixed-width causal sliding-window indices."""
-    if key_length is None:
-        key_length = sequence_length
-    width = min(key_length, window_size)
-    query = torch.arange(
-        query_offset,
-        query_offset + sequence_length,
-        device=device,
-    ).unsqueeze(-1)
-    offsets = torch.arange(width - 1, -1, -1, device=device)
-    indices = query - offsets
-    indices = indices.masked_fill(indices < 0, -1)
-    return indices.unsqueeze(0).expand(batch_size, -1, -1)
-
-
-def reference_sparse_attention(
-        query: torch.Tensor,
-        key_value: torch.Tensor,
-        sparse_indices: torch.Tensor,
-        sinks: torch.Tensor,
-        scale: float,
-) -> torch.Tensor:
-    """Compute sink attention with eager Torch operations on any device.
-
-    Args:
-        query: Main queries [batch, heads, local queries, head dimension].
-        key_value: Shared K=V bank [batch, 1, keys, head dimension].
-        sparse_indices: Visible bank IDs [batch, local queries, selections];
-            negative entries are padding and repeated IDs count only once.
-        sinks: Learnable scalar sink logits [heads], with zero-valued output.
-        scale: Main attention logit scale.
-
-    Returns:
-        Attention values [batch, local queries, heads, head dimension].
-        Softmax uses FP32; matrix multiplications retain the input precision.
-
-    Note:
-        This reference materializes a dense query/key mask and scores. It is
-        intended for explicit unfused comparisons, not long-sequence efficiency.
-    """
-    batch_size, num_heads, sequence_length, _ = query.shape
-    key_length = key_value.shape[2]
-    valid = sparse_indices >= 0
-    safe_indices = sparse_indices.clamp_min(0).long()
-    allowed_counts = torch.zeros(
-        batch_size,
-        sequence_length,
-        key_length,
-        dtype=torch.int32,
-        device=query.device,
-    )
-    allowed_counts.scatter_add_(2, safe_indices, valid.to(torch.int32))
-    allowed = allowed_counts > 0
-    logits = torch.matmul(query, key_value.transpose(-1, -2)) * scale
-    logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
-    sink_logits = sinks.view(1, num_heads, 1, 1).expand(batch_size, -1, sequence_length, -1)
-    probabilities = torch.cat((logits, sink_logits), dim=-1).softmax(dim=-1, dtype=torch.float32)
-    return torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
@@ -289,6 +230,18 @@ def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
     return module
 
 
+def _validate_source(module: nn.Module) -> None:
+    """Reject obsolete or incomplete V4.1 trees before adopting their children."""
+    if hasattr(module, "q_b_norm"):
+        raise ValueError("CSA2 V4.1 source must not contain the obsolete q_b_norm module")
+    required = ("config", "layer_idx", "num_heads", "num_key_value_groups", "compress_ratio",
+                "is_kv_source", "is_index_source", "kv_source_layer_idx", "index_source_layer_idx",
+                "candidate_source_layer_idx", "head_dim", "sliding_window", "scaling")
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise ValueError(f"CSA2 source is missing V4.1 attributes: {missing}")
+
+
 class CompressedSparseAttention2Module(nn.Module):
     """Complete CSA2 algorithm with local preparation and identity exchange stages."""
 
@@ -299,16 +252,14 @@ class CompressedSparseAttention2Module(nn.Module):
             config: Any = None,
             layer_idx: int = 0,
             replace_indexer: bool = True,
-            use_fused_ops: bool = False,
-            native_indexer_kl_top1024: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
-        if not isinstance(use_fused_ops, bool):
-            raise ValueError("use_fused_ops must be a bool")
         if module is None:
             module = _build_parameters(config, layer_idx)
+        else:
+            _validate_source(module)
         super().__init__()
         for name, child in module._modules.items():  # pylint: disable=protected-access
             self.add_module(name, child)
@@ -324,6 +275,14 @@ class CompressedSparseAttention2Module(nn.Module):
         ):
             self.indexer = CSA2Indexer(indexer, apply_rope=_apply_v41_rope)
         self.config = module.config
+        self.pad_fused_attention_heads = getattr(self.config, "csa2_pad_fused_attention_heads", False)
+        self.native_96_heads = getattr(self.config, "csa2_native_96_heads", False)
+        self.native_indexer_kl_top1024 = getattr(self.config, "native_indexer_kl_top1024", False)
+        if not all(isinstance(flag, bool) for flag in (
+                self.pad_fused_attention_heads, self.native_96_heads, self.native_indexer_kl_top1024)):
+            raise TypeError("CSA2 fused head and KL options must be boolean")
+        if self.native_96_heads and self.pad_fused_attention_heads:
+            raise ValueError("csa2_native_96_heads and csa2_pad_fused_attention_heads are mutually exclusive")
         self.layer_idx = module.layer_idx
         self.num_heads = module.num_heads
         self.num_key_value_groups = module.num_key_value_groups
@@ -338,18 +297,6 @@ class CompressedSparseAttention2Module(nn.Module):
         self.rope_head_dim = module.config.qk_rope_head_dim
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
-        self.use_fused_ops = use_fused_ops
-        self.pad_fused_attention_heads = getattr(self.config, "csa2_pad_fused_attention_heads", False)
-        if not isinstance(self.pad_fused_attention_heads, bool):
-            raise TypeError("csa2_pad_fused_attention_heads must be a bool")
-        self.native_96_heads = getattr(self.config, "csa2_native_96_heads", False)
-        if not isinstance(self.native_96_heads, bool):
-            raise TypeError("csa2_native_96_heads must be a bool")
-        if self.native_96_heads and self.pad_fused_attention_heads:
-            raise ValueError("csa2_native_96_heads and csa2_pad_fused_attention_heads are mutually exclusive")
-        self.native_indexer_kl_top1024 = native_indexer_kl_top1024
-        if self.is_index_source:
-            self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 
@@ -482,17 +429,12 @@ class CompressedSparseAttention2Module(nn.Module):
         offset, global_length = self.query_partition(length, position_ids)
         if packed is not None:
             packed = packed.prepare(hidden_states.device, (self.compress_ratio,))
-            if self.use_fused_ops and packed._restored_from_packing_tensors:  # pylint: disable=protected-access
-                raise NotImplementedError(
-                    "fused DSA operators require Python document segments, not graph packing inputs"
-                )
         starts, minima, segments, upper = self._resolve_packed_segments(
             packed, batch, length, offset, global_length, hidden_states.device,
         )
         keys = (packed.compressed_key_length(self.compress_ratio) if packed is not None
                 else global_length // max(1, self.compress_ratio))
-        return CSA2DocumentInputs(packed, offset, global_length, starts, minima, segments, upper,
-                                  () if packed is None else packed.raw_document_starts(), keys)
+        return CSA2DocumentInputs(packed, offset, global_length, starts, minima, segments, upper, keys)
 
     def prepare_compression(self, document: CSA2DocumentInputs, embeddings: dict,
                             device: torch.device) -> tuple:
@@ -554,6 +496,18 @@ class CompressedSparseAttention2Module(nn.Module):
         del shared_state
         return prepared
 
+    def attach_batch_plan(self, document: CSA2DocumentInputs, plan: Any) -> CSA2DocumentInputs:
+        """Reject CP metadata on local members instead of silently ignoring it."""
+        if plan is not None:
+            raise ValueError("cp_batch_plan requires an active CP member")
+        return document
+
+    def indexer_runtime_options(self, document: CSA2DocumentInputs,
+                                shared_state: SharedCompressedAttentionState) -> dict:
+        """Local selection needs no communication plan or owner-bank override."""
+        del document, shared_state
+        return {}
+
     def _run_indexer(
             self,
             hidden_states: torch.Tensor,
@@ -598,12 +552,14 @@ class CompressedSparseAttention2Module(nn.Module):
             key_position_embeddings=key_position_embeddings,
             document_lengths=document_lengths,
             causal_upper=document.causal_upper,
+            **self.indexer_runtime_options(document, shared_state),
         )
         if self.indexer.owns_key:
             shared_state.publish_index_key(
                 self.layer_idx,
                 indexer_output.index_key_cache if indexer_output.index_key_cache is not None
                 else indexer_output.index_key,
+                plan=indexer_output.key_plan, owner_key=indexer_output.owner_index_key,
             )
         shared_state.publish_topk_indices(self.layer_idx, indexer_output.topk_indices)
         if indexer_output.candidate_blocks is not None:
@@ -612,34 +568,6 @@ class CompressedSparseAttention2Module(nn.Module):
                 indexer_output.candidate_blocks,
             )
         return indexer_output
-
-    def _build_sparse_indices(
-            self,
-            key_value: torch.Tensor,
-            compressed_kv: torch.Tensor | None,
-            topk_indices: torch.Tensor | None,
-            sequence_length: int,
-            query_offset: int,
-            global_sequence_length: int,
-            segment_starts: torch.Tensor | None,
-            raw_key_offset: int = 0,
-            main_key_offset: int = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Assemble dense-reference banks only after reference dispatch is selected."""
-        window = build_sliding_window_indices(
-            key_value.shape[0], sequence_length, self.sliding_window, key_value.device,
-            query_offset=query_offset, key_length=global_sequence_length,
-        )
-        if segment_starts is not None:
-            window.masked_fill_(window < segment_starts.unsqueeze(-1), -1)
-        window = torch.where(window >= 0, window - raw_key_offset, -1)
-        if compressed_kv is None:
-            return key_value, window
-        combined_key_value = torch.cat((key_value, compressed_kv.unsqueeze(1)), dim=2)
-        compressed_indices = torch.where(
-            topk_indices >= 0, topk_indices.long() - main_key_offset + key_value.shape[2], -1,
-        )
-        return combined_key_value, torch.cat((window, compressed_indices), dim=-1)
 
     def _apply_indexer_loss(
             self,
@@ -659,20 +587,25 @@ class CompressedSparseAttention2Module(nn.Module):
             # KL uses the original owner's queries. A view aligns its student K
             # with the compact teacher bank while preserving global Index K gradients.
             index_key = indexer_output.index_key
-            if main_key_offset or compressed_kv.shape[1] != index_key.shape[1]:
+            if indexer_output.owner_index_key is not None:
+                index_key = indexer_output.owner_index_key
+                owner_start = indexer_output.owner_key_offset
+                offset = owner_start - main_key_offset
+                if offset < 0 or offset + index_key.shape[1] > compressed_kv.shape[1]:
+                    raise ValueError("Main KV bank does not cover the original owner's KL prefix")
+                compressed_kv = compressed_kv.narrow(1, offset, index_key.shape[1])
+                main_key_offset = owner_start
+            elif main_key_offset or compressed_kv.shape[1] != index_key.shape[1]:
                 index_key = index_key[:, main_key_offset:main_key_offset+compressed_kv.shape[1]]
             selected = indexer_output.topk_indices
             if main_key_offset:
                 selected = torch.where(selected >= 0, selected - main_key_offset, -1)
-                query_segments = tuple((s, e, ks-main_key_offset, ke-main_key_offset, residual)
-                                       for s, e, ks, ke, residual in query_segments)
-            top1024 = (
-                self.native_indexer_kl_top1024 and self.indexer.index_topk == 1024
-                and self.compress_ratio in (1, 4) and len(query_segments) == 1
-                and not self.indexer.uses_candidates
-            )
-            native_topk = 1024 if top1024 else 512
-            indexer_loss = shared_compressed_indexer_kl_loss(
+                if query_segments is not None:
+                    query_segments = tuple(
+                        (start, end, first - main_key_offset, last - main_key_offset, residual)
+                        for start, end, first, last, residual in query_segments
+                    )
+            indexer_loss = dsa_indexer_kl(
                 indexer_output.index_query,
                 index_key,
                 indexer_output.merge_weight,
@@ -684,10 +617,13 @@ class CompressedSparseAttention2Module(nn.Module):
                 loss_coeff=self.indexer.loss_coeff,
                 query_chunk_size=self.indexer.query_chunk_size,
                 reduce_sum=self.head_reducer(),
-                compress_ratio=self.compress_ratio,
-                query_segments=query_segments,
-                use_fused=self.use_fused_ops and self.indexer.index_topk == native_topk,
-                native_topk=native_topk,
+                layout=DsaQueryLayout(
+                    compress_ratio=self.compress_ratio, segments=query_segments,
+                    native_kl_topk=(
+                        1024 if self.native_indexer_kl_top1024 and len(query_segments) == 1 else 512
+                    ),
+                    candidate_pool=self.candidate_source_layer_idx is not None,
+                ) if query_segments is not None else None,
             )
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
@@ -696,48 +632,25 @@ class CompressedSparseAttention2Module(nn.Module):
             self, query: torch.Tensor, key_value: torch.Tensor, compressed_kv: torch.Tensor | None,
             topk_indices: torch.Tensor | None, query_offset: int, global_sequence_length: int,
             segment_starts: torch.Tensor | None, query_segments: tuple, raw_key_offset: int = 0,
-            main_key_offset: int = 0, raw_document_starts: tuple = (), global_key_length: int | None = None,
+            main_key_offset: int = 0, global_key_length: int | None = None,
     ) -> torch.Tensor:
-        """Run the chosen implementation; unsupported explicit fusion always raises."""
-        if self.use_fused_ops:
-            key_length = (global_key_length if global_key_length is not None
-                          else global_sequence_length // max(1, self.compress_ratio))
-            configured_topk = getattr(self.config, "index_topk", 512)
-            expected_topk = min(configured_topk, key_length) if topk_indices is not None else 0
-            if not (self.candidate_source_layer_idx is None
-                    and (topk_indices is None or topk_indices.shape[-1] == expected_topk)
-                    and supports_fused_attention_inputs(
-                        query, self.compress_ratio, self.sliding_window,
-                        0 if topk_indices is None else topk_indices.shape[-1])):
-                raise RuntimeError(
-                    "V4.1 fused attention is required but this call is unsupported: "
-                    f"layer={self.layer_idx}, device={query.device}, dtype={query.dtype}, Q={tuple(query.shape)}, "
-                    f"ratio={self.compress_ratio}, window={self.sliding_window}. "
-                    "Check the SMLA training extension and native input contract; no reference fallback was run."
-                )
-        # CP transfers packed storage; decode only after its communication wait.
-        # Both attention implementations retain their floating-bank kernel contracts.
-        key_value = CSA2CacheQuantizer.dequantize(key_value) if isinstance(key_value, CSA2CacheTensor) else key_value
-        compressed_kv = (CSA2CacheQuantizer.dequantize(compressed_kv) if isinstance(compressed_kv, CSA2CacheTensor)
-                         else compressed_kv)
-        if self.use_fused_ops:
-            head_options = {"pad_96_heads": True} if self.pad_fused_attention_heads else {}
-            if self.native_96_heads:
-                head_options["native_96_heads"] = True
-            output = sparse_flash_mla(
-                query, key_value, compressed_kv, topk_indices, self.sinks, self.scaling,
-                self.compress_ratio, self.sliding_window, query_offset, query_segments, raw_key_offset, main_key_offset,
-                raw_document_starts, **head_options,
-            )
-            if compressed_kv is not None and all(end == start for _, _, start, end, _ in query_segments):
-                # Empty-prefix ranks must still participate in the shared bank's collective backward.
-                output = output + compressed_kv[:, :0].sum().to(output.dtype)
-            return output
-        combined_key_value, sparse_indices = self._build_sparse_indices(
-            key_value, compressed_kv, topk_indices, query.shape[2], query_offset,
-            global_sequence_length, segment_starts, raw_key_offset, main_key_offset,
+        """Decode the raw bank after CP communication and attend in document coordinates."""
+        if isinstance(key_value, CSA2CacheTensor):
+            key_value = CSA2CacheQuantizer.dequantize(key_value)
+        if isinstance(compressed_kv, CSA2CacheTensor):
+            compressed_kv = CSA2CacheQuantizer.dequantize(compressed_kv)
+        layout = DsaQueryLayout(
+            compress_ratio=self.compress_ratio, query_offset=query_offset, segments=query_segments,
+            segment_starts=segment_starts, head_sharded=self.head_reducer() is not None,
+            attention_topk=getattr(self.config, "index_topk", 512),
+            pad_96_heads=self.pad_fused_attention_heads, native_96_heads=self.native_96_heads,
+            candidate_pool=self.candidate_source_layer_idx is not None,
         )
-        return reference_sparse_attention(query, combined_key_value, sparse_indices, self.sinks, self.scaling)
+        return deepseek_sparse_attention_compressed_banks(
+            query, key_value, compressed_kv, topk_indices, self.sinks, scale=self.scaling,
+            window=self.sliding_window, layout=layout, global_sequence_length=global_sequence_length,
+            raw_key_offset=raw_key_offset, main_key_offset=main_key_offset, global_key_length=global_key_length,
+        )
 
     def _project_output(
             self,
@@ -772,6 +685,7 @@ class CompressedSparseAttention2Module(nn.Module):
             hidden_states, attention_mask, past_key_values, kwargs,
         )
         document = self.prepare_document_inputs(hidden_states, position_ids, packed)
+        document = self.attach_batch_plan(document, kwargs.get("cp_batch_plan"))
         prepared = self.prepare_attention_inputs(hidden_states, position_embeddings, shared, document)
         inputs = self.exchange_attention(prepared, shared)
         del prepared
@@ -780,7 +694,7 @@ class CompressedSparseAttention2Module(nn.Module):
             compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
             selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
             main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
-        if self.use_fused_ops and isinstance(compressed, CSA2CacheTensor):
+        if isinstance(compressed, CSA2CacheTensor):
             # Share this layer's decode; the KL teacher detaches its view.
             compressed = CSA2CacheQuantizer.dequantize(compressed)
         query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
@@ -788,7 +702,7 @@ class CompressedSparseAttention2Module(nn.Module):
         output = self._run_sparse_attention(
             query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,
-            document.raw_document_starts, document.global_key_length,
+            document.global_key_length,
         )
         del inputs
         cos, sin = position_embeddings["compress" if self.compress_ratio else "main"]

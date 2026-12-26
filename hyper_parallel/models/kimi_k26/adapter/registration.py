@@ -21,6 +21,7 @@ checkpoint reports ``kimi_k25`` / ``KimiK25ForConditionalGeneration``, and
 """
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_model_adapter
 
 
@@ -59,13 +60,15 @@ def _load_loss():
 
 
 def _load_codegen():
-    """Return shared Kimi source-export compatibility lazily."""
-    from hyper_parallel.models.kimi_k3.adapter import codegen  # pylint: disable=C0415
+    """Return the K2.6 source-import compatibility provider lazily."""
+    # Registry discovery does not need Transformers source-import compatibility.
+    from hyper_parallel.models.kimi_k26 import codegen  # pylint: disable=C0415
 
     return codegen
 
 
 KIMI_K26_ADAPTER_SPEC = ModelAdapterSpec(
+    fsdp_plan=transformer_fsdp_plan,
     architecture="KimiK25ForConditionalGeneration",
     model_type="kimi_k26",
     sharding_rules=_load_sharding_rules,

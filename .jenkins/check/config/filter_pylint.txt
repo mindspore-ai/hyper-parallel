@@ -190,23 +190,6 @@
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "unused-argument"
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "protected-access"
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "possibly-used-before-assignment"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "line-too-long"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "invalid-name"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "unused-import"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-module-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-class-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-function-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "useless-import-alias"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "reimported"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "consider-using-from-import"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "import-outside-toplevel"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "wrong-import-position"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "wrong-import-order"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "ungrouped-imports"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "function-redefined"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "unused-argument"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "protected-access"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "possibly-used-before-assignment"
 
 # Family config adapters need Target's raw arguments: to_dict serializes live
 # objects and callables, and Target has no public raw-argument accessors.
@@ -223,6 +206,12 @@
 
 # PyTorch has no public shutdown for a retained persistent DataLoader iterator.
 "hyper-parallel/hyper_parallel/data/distributed/metadata.py"             "protected-access"
+
+# The dry-run patches wrap existing module helpers, including private walk helpers.
+"hyper-parallel/hyper_parallel/tools/dryrun/runtime_patches.py"         "protected-access"
+
+# scripts/train_lm.py forwards the resolved recipe path to the codegen sidecar.
+"hyper-parallel/scripts/train_lm.py"                                     "protected-access"
 
 # Dry-run package __init__ uses PEP 562 __getattr__ lazy exports so importing
 # hyper_parallel.tools.dryrun does not eagerly load runner/torch submodules.
@@ -253,3 +242,16 @@
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_param.py"           "missing-public-docstring"
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_state.py"           "missing-public-type-hints"
 "hyper-parallel/hyper_parallel/core/fully_shard/param_group.py"          "missing-public-docstring"
+
+# fake_backend verifies the bound fake backend through c10d's default group and
+# the process group's backend accessor; torch exposes no public getters for them.
+"hyper-parallel/hyper_parallel/distributed/fake_backend.py"              "protected-access"
+
+# 29. Qwen3-Omni family gate filters
+# clip_grad: torch exposes no public accessor for a process group's default
+# device; the private c10d helper is the stable seam FSDP itself relies on.
+"hyper-parallel/hyper_parallel/core/utils/clip_grad.py"                 "protected-access"
+# qwen3_omni sharding: the bind callback keeps the EncoderParallelAdapterSpec
+# contract signature; the underscore-prefixed formal marks it intentionally
+# unused, while the gate naming rule rejects underscore-prefixed arguments.
+"hyper-parallel/hyper_parallel/models/qwen3_omni/sharding.py"           "invalid-name"

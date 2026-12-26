@@ -32,7 +32,7 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.components.modules.mlp.swiglu_mlp import (
-    SwiGLUMLPModule, _validate_mlp_config, local_swiglu, _activation_settings,
+    _validate_mlp_config, local_swiglu, _activation_settings,
 )
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.ops import clipped_swiglu
@@ -101,7 +101,8 @@ class SharedExpertModule(nn.Module):
         if any(not isinstance(layer, nn.Linear) for layer in source_linears):
             raise TypeError("SharedExpertModule source projections must be nn.Linear instances")
         gate_proj, up_proj, down_proj = source_linears
-        SwiGLUMLPModule._validate_projection_contract(gate_proj, up_proj, down_proj)  # pylint: disable=protected-access
+        if len({(layer.weight.device, layer.weight.dtype) for layer in source_linears}) != 1:
+            raise ValueError("SharedExpertModule projections must share device and dtype")
         if gate_proj.in_features != up_proj.in_features:
             raise ValueError("SharedExpertModule gate and up projections must have the same input size")
         if gate_proj.out_features != up_proj.out_features:
@@ -185,7 +186,7 @@ class SharedExpertModule(nn.Module):
             if hidden_act is None:
                 hidden_act = "silu"
             activation_func = ACT2FN[hidden_act]
-        if hidden_act == "silu" and bool(getattr(config, "use_fused_swiglu", True)):
+        if hidden_act in ("silu", "swiglu") or isinstance(activation_func, (nn.SiLU, type(ACT2FN["silu"]))):
             self.activation_func = local_swiglu
             return
 
@@ -375,8 +376,6 @@ class SharedExpertModule(nn.Module):
             Activated intermediate [..., intermediate_size], retaining source dtype policy.
         """
         if self._preserve_source_layout:
-            if self.swiglu_limit <= 0 and self.activation_dtype == "input" and hasattr(self, "act_fn"):
-                return self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
             intermediate = torch.cat((self.gate_proj(hidden_states), self.up_proj(hidden_states)), dim=-1)
             if self.swiglu_limit > 0 and self.activation_dtype == "float32":
                 return clipped_swiglu(intermediate, self.swiglu_limit).to(hidden_states.dtype)

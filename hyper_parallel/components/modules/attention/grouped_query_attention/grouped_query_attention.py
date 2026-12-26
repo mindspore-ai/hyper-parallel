@@ -25,7 +25,8 @@ from torch import nn
 
 from hyper_parallel.components.checkpoint import InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.functional import apply_rotary_pos_emb_single, npu_fusion_attention_forward
+from hyper_parallel.components.ops import grouped_query_attention
+from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_bsnd
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 
 
@@ -49,29 +50,31 @@ def _projections_can_fuse(projections: tuple[nn.Linear, ...]) -> bool:
 
 def apply_gqa_position(tensor: torch.Tensor, positions: Any, interleaved: bool) -> torch.Tensor:
     """Rotate one BSND branch, retaining the source half-band/interleaved convention."""
-    if positions is None:
-        return tensor
-    cos, sin = positions
-    if cos.ndim == 2:
-        cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
-    rotary_dim = cos.shape[-1]
-    if rotary_dim > tensor.shape[-1] or rotary_dim % 2:
-        raise ValueError("GQA rotary dimension must be even and fit the head dimension")
-    # Keep partial-width half-layout rotation on its established eager path.
-    if not interleaved and rotary_dim < tensor.shape[-1]:
-        rotary, tail = tensor.split((rotary_dim, tensor.shape[-1] - rotary_dim), dim=-1)
-        return torch.cat((rotary * cos.unsqueeze(2) + rotate_half(rotary) * sin.unsqueeze(2), tail), dim=-1)
-    if interleaved:
-        cos, sin = (part[..., :rotary_dim // 2].repeat_interleave(2, dim=-1) for part in (cos, sin))
-    cos, sin = (part.expand(tensor.shape[0], -1, -1).transpose(0, 1) for part in (cos, sin))
-    result = apply_rotary_pos_emb_single(tensor.transpose(0, 1), cos, sin,
-                                       rotary_interleaved=interleaved, use_fused_rotary_pos_emb=True)
-    result = result.transpose(0, 1)
-    if interleaved:
-        rotary, tail = result.split((rotary_dim, result.shape[-1] - rotary_dim), dim=-1)
-        rotary = rotary.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-        result = torch.cat((rotary, tail), dim=-1) if tail.shape[-1] else rotary
-    return result
+    return apply_rotary_pos_emb_bsnd(tensor, positions, interleaved=interleaved)
+
+
+def _prepare_attention_mask(mask: torch.Tensor | None, query_length: int, key_length: int,
+                            kind: str = "auto", *, batch_size: int | None = None) -> torch.Tensor | None:
+    """Keep local batch/broadcast padding priority; CP retains its legacy Q/K priority."""
+    if kind not in ("auto", "padding", "qk"):
+        raise ValueError("attention_mask_kind must be 'auto', 'padding' or 'qk'")
+    if mask is None:
+        return None
+    if kind == "padding":
+        if mask.ndim != 2:
+            raise ValueError("A padding attention mask must have shape [batch, key_sequence]")
+        return mask
+    if mask.ndim == 2:
+        if kind == "qk" and mask.shape != (query_length, key_length):
+            raise ValueError("A two-dimensional Q/K mask must match the query and key sequence lengths")
+        if mask.shape != (query_length, key_length):
+            return mask
+        if kind == "auto" and batch_size is not None and query_length in (1, batch_size):
+            return mask
+        return mask[None, None]
+    if kind == "qk" and mask.ndim not in (3, 4):
+        raise ValueError("A Q/K attention mask must have two, three or four dimensions")
+    return mask
 
 
 @dataclass(frozen=True)
@@ -233,7 +236,8 @@ class GroupedQueryAttentionModule(nn.Module):
         """Build fixed QKV parameters from configuration or a supported source.
 
         Args:
-            config: Native dimensions and math options; exclusive with module.
+            config: Native dimensions and math options, or the family-resolved
+                attention config when converting a source module.
             module: Source attention providing weights and checkpoint conversion metadata.
             fuse_qkv: Use grouped linear_qkv rows or independent Q/K/V children.
         """
@@ -241,11 +245,11 @@ class GroupedQueryAttentionModule(nn.Module):
         if not isinstance(fuse_qkv, bool):
             raise TypeError("GQA fuse_qkv must be boolean")
         self.fuse_qkv = fuse_qkv
-        if (config is None) == (module is None):
-            raise ValueError("GroupedQueryAttention requires exactly one of config or module")
+        if config is None and module is None:
+            raise ValueError("GroupedQueryAttention requires config or module")
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
-        self.attention_interface = npu_fusion_attention_forward
-        self.config = config if module is None else module.config
+        self.attention_interface = grouped_query_attention
+        self.config = config if config is not None else module.config
         source = config if module is None else module
         self.layer_idx = getattr(source, "layer_idx", getattr(source, "layer_number", None))
         self._initialize_dimensions(module)
@@ -455,6 +459,9 @@ class GroupedQueryAttentionModule(nn.Module):
         query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         if past_key_values is not None:
             key, value = past_key_values.update(key, value, self.layer_idx)
+        attention_mask = _prepare_attention_mask(
+            attention_mask, query.shape[2], key.shape[2], kwargs.pop("attention_mask_kind", "auto"),
+            batch_size=query.shape[0])
         if attention_mask is not None and attention_mask.ndim == 4:
             # HF cache masks may reserve more KV slots than the cache currently exposes.
             attention_mask = attention_mask[..., :key.shape[2]]
@@ -505,7 +512,10 @@ class GroupedQueryAttentionModule(nn.Module):
         Args:
             hidden_states: Local input tokens in BSH layout.
             position_embeddings: Optional precomputed cosine/sine tables.
-            attention_mask: Optional padding or explicit visibility mask.
+            attention_mask: Padding [B,K] or Q/K visibility mask. In auto mode a
+                two-dimensional [Q,K] matrix takes precedence, including B == Q.
+                Pass attention_mask_kind="padding" to disambiguate square padding
+                masks, or "qk" to explicitly select visibility semantics.
             past_key_values: Optional local inference cache.
             actual_seq_len: Optional cumulative document endpoints.
             **kwargs: Additional attention options.

@@ -18,20 +18,27 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from hyper_parallel.components.modules.family import (
+from hyper_parallel.components.modules.module_family import (
+    FamilyRequest,
     SelectorSpec,
+    build_family,
     get_family_selector_specs,
     get_module_family,
     normalize_family_selectors,
     resolve_module_family_target,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionDtypeScheme
-from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
 from hyper_parallel.trainer.config.target import Target, _build_nested_targets
 
 
 class ReplacementTarget(Target):
     """Resolve the implementation without discarding the requested baseline."""
+
+    @property
+    def uses_quantization(self) -> bool:
+        """Return whether this declaration explicitly selects a quantization recipe."""
+        return bool(self.low_precision_dtype_scheme or self.selectors.get("weight_format")
+                    or self.selectors.get("use_mxfp8"))
 
     def __init__(self, _target_: Callable, *, target_path: str,
                  low_precision_dtype_scheme: str | None = None, **kwargs: Any) -> None:

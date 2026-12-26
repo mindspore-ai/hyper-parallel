@@ -32,16 +32,14 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5DecoderLayer
-    - Embedding
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
   replicate_params: []
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -53,8 +51,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: triton
         ulysses_degree: null
   - match: "*.self_attn.forward"
     when: cp
@@ -146,9 +142,6 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
 
-debug:
-  check_nan_inf: false
-  check_dataset: null
 
 profiler:
   enable: false
@@ -158,3 +151,7 @@ profiler:
   memory: false
   with_stack: false
   rank_ids: [0]
+
+ops:
+  gdn: triton_ascend
+  causal_conv1d: triton_ascend

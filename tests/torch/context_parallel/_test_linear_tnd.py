@@ -24,6 +24,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from hyper_parallel.components.ops import ops
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.components.modules import GatedDeltaNet
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
@@ -78,7 +79,7 @@ def _bind_family(factory, mesh, **options):
 
 
 def _wrapper(model, kind, mesh, npu, degree=1, method="p2p"):
-    options = {"backend": "triton" if npu else "eager", "chunk_size": 64 if npu else 4}
+    options = {"state_backend": "triton" if npu else None, "chunk_size": 64 if npu else 4}
     if kind == "kda":
         return _bind_family(KimiDeltaAttention, mesh,
             module=model, ulysses_degree=degree, state_cp_method=method,
@@ -130,7 +131,6 @@ def _assert_same(actual, expected, *, exact=True):
     for name, value in actual.items():
         torch.testing.assert_close(value, expected[name], rtol=0 if exact else 2e-4,
                                    atol=0 if exact else 2e-6, msg=lambda message, field=name: f"{field}: {message}")
-
 
 
 def _assert_protocol_compatible(actual, expected):
@@ -253,7 +253,12 @@ def test_linear_tnd_gloo():
 
 def test_linear_tnd_npu():
     """Check true resets, existing protocols, nonzero checkpoint and live-call ownership."""
-    _run(True)
+    previous = ops.get_backends()
+    try:
+        ops.set_backends({"kda": "triton_ascend", "gdn": "triton_ascend", "causal_conv1d": "native"})
+        _run(True)
+    finally:
+        ops.set_backends(previous)
 
 
 def _tp_family_model(kind, cp, tp, flat):
@@ -330,10 +335,13 @@ def test_linear_attention_tp_sp_npu():
     torch.npu.config.allow_internal_format = False
     torch.set_num_threads(1)
     dist.init_process_group("hccl", timeout=timedelta(seconds=180))
+    previous = ops.get_backends()
     try:
+        ops.set_backends({"kda": "native", "gdn": "native", "causal_conv1d": "native"})
         mesh = hp.init_device_mesh("npu", (2, 2), mesh_dim_names=("cp", "tp"))
         for kind in ("kda", "gdn"):
             for sp in (False, True):
                 _tp_family_case(mesh, kind, sp)
     finally:
+        ops.set_backends(previous)
         dist.destroy_process_group()

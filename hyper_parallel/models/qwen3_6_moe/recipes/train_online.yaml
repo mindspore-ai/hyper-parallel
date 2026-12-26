@@ -32,14 +32,14 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5MoeDecoderLayer
-    - Embedding
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
+  # Preserve the FP32 loss returned by the model before token-weighted reduction.
   mix_precision:
     param_dtype: bfloat16
     reduce_dtype: float32
-    output_dtype: bfloat16
   # The eight-rank expert domain becomes EDP=4 x EP=2. Shard each EP
   # partition across all four EDP ranks, leaving no replicated EDP axis.
   edp_shard_size: 4
@@ -47,8 +47,6 @@ fsdp_config:
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -59,8 +57,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: triton
         ulysses_degree: null
   - match: "*.mlp.experts"
     replace:
@@ -163,10 +159,9 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
 
-debug:
-  log_first_rendered_template: true
-  check_nan_inf: false
-  check_dataset: null
+monitor:
+  datasets:
+    log_first_rendered_template: true
 
 profiler:
   enable: false
@@ -176,3 +171,7 @@ profiler:
   memory: false
   with_stack: false
   rank_ids: [0]
+
+ops:
+  gdn: triton_ascend
+  causal_conv1d: triton_ascend

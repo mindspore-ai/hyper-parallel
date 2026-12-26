@@ -15,7 +15,6 @@
 """UT for :mod:`hyper_parallel.core.distributed_checkpoint.standard_planner`."""
 # pylint: disable=wrong-import-position
 import importlib
-import os
 import pickle
 import unittest
 from unittest.mock import patch
@@ -54,7 +53,7 @@ from hyper_parallel.core.distributed_checkpoint.standard_planner import (
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import RaggedShard
+from hyper_parallel.core.dtensor.placement_types import _RaggedShard
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -66,9 +65,24 @@ class TestStandardPlanner(unittest.TestCase):
         importlib.reload(planner_mod)
         StandardSavePlanner.cached_save_result.clear()
 
+    def test_chunk_info_shape_must_match_tensor_when_building_items(self) -> None:
+        """Reject invalid external shard metadata even when optional checks are disabled."""
+        value = torch.ones(2, 3)
+        setattr(value, CHUNK_INFO, ChunkInfo(ChunkStorageMetadata((0, 0), (3, 3)), (3, 3)))
+        planner = planner_mod.StandardSavePlanner()
+        planner.configure_planner({"weight": value}, rank=1)
+        with self.assertRaisesRegex(ValueError, "Local tensor shape differs from chunk") as raised:
+            planner.build_local_plan()
+        for detail in ("fqn=weight", "offsets=(0, 0)", "actual_shape=(2, 3)", "expected_sizes=(3, 3)"):
+            self.assertIn(detail, str(raised.exception))
+        report = planner.build_consistency_report()
+        self.assertEqual(report.rank, 1)
+        self.assertIn("fqn=weight", report.error)
+        self.assertIn("Local tensor shape differs from chunk", report.error)
+
     @staticmethod
     def _ragged_tensor(local, local_units=(1, 3)):
-        """Build a rank-zero RaggedShard DTensor without initializing a backend."""
+        """Build a rank-zero _RaggedShard DTensor without initializing a backend."""
         _DEVICE_MESH_MAP.clear()
         EXISTING_COMM_GROUPS.clear()
         with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank",
@@ -78,7 +92,7 @@ class TestStandardPlanner(unittest.TestCase):
             return DTensor.from_local(
                 local,
                 mesh,
-                (RaggedShard(dims=(0, 1), local_units=local_units),),
+                (_RaggedShard(dims=(0, 1), local_units=local_units),),
                 shape=(6, 4, 8),
             )
 
@@ -86,7 +100,7 @@ class TestStandardPlanner(unittest.TestCase):
         """
         Feature: StandardSavePlanner.build_local_plan.
         Description: Configure planner with one torch tensor and one pickle-able object.
-        Expectation: Plan contains one TENSOR WriteItem and one BYTE_IO WriteItem.
+        Expectation: Plan contains one TENSOR WriteItem and one BYTES WriteItem.
         """
         weight = torch.nn.Parameter(torch.randn(4, 8))
         state = {"weight": weight, "step": 42}
@@ -94,7 +108,7 @@ class TestStandardPlanner(unittest.TestCase):
         planner.configure_planner(state, rank=0, use_collectives=False)
         plan = planner.build_local_plan()
         types = {item.type for item in plan.items}
-        self.assertEqual(types, {WriteItemType.TENSOR, WriteItemType.BYTE_IO})
+        self.assertEqual(types, {WriteItemType.TENSOR, WriteItemType.BYTES})
         tensor_items = [i for i in plan.items if i.type == WriteItemType.TENSOR]
         self.assertEqual(tensor_items[0].index.fqn, "weight")
 
@@ -147,10 +161,10 @@ class TestStandardPlanner(unittest.TestCase):
         tensor_item = next(i for i in plan.items if i.type == WriteItemType.TENSOR)
         data = planner.get_data(tensor_item)
         self.assertFalse(data.requires_grad)
-        torch.testing.assert_close(data, weight.detach().cpu())
+        torch.testing.assert_close(data, torch.full((2, 2), 5.0))
 
     def test_ragged_save_plan_emits_one_item_per_nd_box(self):
-        """A flat RaggedShard interval is saved as ordered standard N-D chunks."""
+        """A flat _RaggedShard interval is saved as ordered standard N-D chunks."""
         tensor = self._ragged_tensor(torch.arange(48))
         planner = StandardSavePlanner(enable_plan_caching=True)
         planner.configure_planner({"weight": tensor}, rank=0)
@@ -168,7 +182,7 @@ class TestStandardPlanner(unittest.TestCase):
         )
 
     def test_ragged_save_plan_cache_reuses_geometry_and_reads_current_data(self):
-        """Reuse a RaggedShard plan while resolving data from the current state dict."""
+        """Reuse a _RaggedShard plan while resolving data from the current state dict."""
         first = StandardSavePlanner(enable_plan_caching=True)
         first.configure_planner({"weight": self._ragged_tensor(torch.arange(48))}, rank=0)
         first_plan = first.build_local_plan()
@@ -218,11 +232,65 @@ class TestStandardPlanner(unittest.TestCase):
         self.assertEqual(len(read_items), 1)
         self.assertEqual(read_items[0].lengths, (2, 4))
 
+    def test_load_planner_rejects_dtype_mismatch_for_model_and_optimizer(self):
+        """Reject incompatible checkpoint dtypes before reading or changing targets."""
+        for fqn in ("model.embed.weight", "optimizer.host_sparse.state.embed.exp_avg",
+                    "optimizer.host_sparse.state.embed.exp_avg_sq", "optimizer.host_sparse.state.embed.step"):
+            with self.subTest(fqn=fqn):
+                target = torch.full((2, 3), 7.0, dtype=torch.float32)
+                metadata = Metadata(state_dict_metadata={fqn: TensorStorageMetadata(
+                    properties=TensorProperties(dtype="torch.float16"), size=(2, 3),
+                    chunks=[ChunkStorageMetadata((0, 0), (2, 3))],
+                )})
+                planner = StandardLoadPlanner()
+                planner.configure_planner({fqn: target}, metadata)
+                with self.assertRaisesRegex(ValueError, "Checkpoint dtype mismatch") as error:
+                    planner.build_local_plan()
+                self.assertIn(fqn, str(error.exception))
+                self.assertIn("saved_dtype=torch.float16", str(error.exception))
+                self.assertIn("target_dtype=torch.float32", str(error.exception))
+                torch.testing.assert_close(target, torch.full_like(target, 7.0))
+
+    def test_load_planner_accepts_matching_dtype_for_resharded_tensor(self):
+        """Accept matching dtypes with a different local shard size."""
+        for dtype in (torch.float32, torch.int64):
+            with self.subTest(dtype=dtype):
+                target = torch.zeros(2, 3, dtype=dtype)
+                setattr(target, CHUNK_INFO, ChunkInfo(
+                    chunk=ChunkStorageMetadata((2, 0), (2, 3)), global_shape=(4, 3),
+                ))
+                metadata = Metadata(state_dict_metadata={"weight": TensorStorageMetadata(
+                    properties=TensorProperties(dtype=str(dtype)), size=(4, 3),
+                    chunks=[ChunkStorageMetadata((0, 0), (4, 3))],
+                )})
+                planner = StandardLoadPlanner()
+                planner.configure_planner({"weight": target}, metadata)
+                items = planner.build_local_plan().items
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0].storage_offsets, (2, 0))
+                self.assertEqual(items[0].lengths, (2, 3))
+
+    def test_default_missing_key_policy_preserves_partial_and_optional_fields(self):
+        """Keep the core planner's partial-load option and optional optimizer fields."""
+        state = {"optimizer.step": torch.tensor(0), "optimizer.matched_adamw_rms": torch.tensor(0.0)}
+        planner = StandardLoadPlanner()
+        planner.configure_planner(state, Metadata({}))
+        self.assertEqual(planner.build_local_plan().items, [])
+        for allow_partial in (False, True):
+            with self.subTest(allow_partial=allow_partial):
+                planner = StandardLoadPlanner(allow_partial_load=allow_partial)
+                planner.configure_planner({**state, "weight": torch.zeros(2)}, Metadata({}))
+                if allow_partial:
+                    self.assertEqual(planner.build_local_plan().items, [])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Missing key.*weight"):
+                        planner.build_local_plan()
+
     def test_load_planner_build_local_plan_and_apply_bytes(self):
         """
         Feature: StandardLoadPlanner byte IO path.
-        Description: Load planner configured with BYTE_IO metadata entry.
-        Expectation: Local plan has BYTE_IO ReadItem; apply_bytes restores Python object.
+        Description: Load planner configured with BYTES metadata entry.
+        Expectation: Local plan has BYTES ReadItem; apply_bytes restores Python object.
         """
 
         payload = {"lr": 0.01}
@@ -526,7 +594,7 @@ class TestStandardPlanner(unittest.TestCase):
         self.assertTrue(all(not item.broadcastable for item in on_host.items))
         self.assertTrue(all(item.source is None for plan in plans for item in plan.items))
 
-    def test_byte_io_items_are_never_handed_to_another_rank(self):
+    def test_bytes_items_are_never_handed_to_another_rank(self):
         """
         Feature: StandardLoadPlanner.build_global_plan item filtering.
         Description: Every rank loads the same pickled entry, whose read items are identical

@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.functional import sparse_flash_mla as attention
+from hyper_parallel.components.ops.impl.dsa import _sparse_flash_mla as attention
 
 
 class TestSparseFlashMlaHeadDispatch(unittest.TestCase):

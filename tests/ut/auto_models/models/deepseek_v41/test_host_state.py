@@ -20,20 +20,20 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
+from hyper_parallel.components.modules.engram import Engram
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     DeepseekV41HostState,
     build_deepseek_v41_external_state,
 )
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Engram
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import _engram_config
 from hyper_parallel.models.external_state import ExternalBuildContext
 
 
-def _model() -> torch.nn.Module:
-    """Construct the actual legacy Engram architecture with tiny hash assets."""
-    config = SimpleNamespace(engram_storage_backend="device", hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
+def _model(backend: str = "device") -> torch.nn.Module:
+    """Construct a direct Engram family member with tiny hash assets."""
+    config = SimpleNamespace(engram_storage_backend=backend, hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
     assets = {
         "layer_ids": [0], "max_ngram_size": 2, "num_heads": 2,
         "token_map": list(range(6)), "pad_token_id": 0,
@@ -43,61 +43,61 @@ def _model() -> torch.nn.Module:
     with torch.device("meta"):
         model = torch.nn.Module()
         model.config = config
-        model.engram = DeepseekV41Engram(config, 0, assets)
+        model.engram = Engram(config=_engram_config(config, 0, assets), engram_storage_backend=backend)
     return model
 
 
 class TestHostState(unittest.TestCase):
-    """Exercise mixed old/new module detection through the registered provider."""
+    """Exercise mixed backend detection through the registered provider."""
 
     def setUp(self) -> None:
         """Use the production meta build policy without process groups."""
         self.context = ExternalBuildContext(None, {}, torch.device("meta"), torch.float32, False)
 
-    def test_legacy_device_module_rejected_in_host_model(self) -> None:
-        """An unreplaced native device table cannot escape Host mode validation."""
+    def test_device_module_rejected_in_host_model(self) -> None:
+        """A device table cannot escape Host mode validation."""
         model = _model()
         model.config.engram_storage_backend = "host"
-        model.host = HostEngramModule(module=model.engram)
-        with self.assertRaisesRegex(ValueError, "still contains a device replacement"):
+        model.host = _model("host").engram
+        with self.assertRaisesRegex(ValueError, "contains a device table"):
             MODEL_SPEC.external_state(model, self.context)
 
     def test_host_module_uses_shared_state_and_preserves_alias(self) -> None:
-        """A fully replaced model builds the same state class used by recovery code."""
-        model = _model()
-        model.config.engram_storage_backend = "host"
-        model.engram = HostEngramModule(module=model.engram)
+        """A host model builds the same state class used by recovery code."""
+        model = _model("host")
         state = MODEL_SPEC.external_state(model, self.context)
         self.assertIs(DeepseekV41HostState, HostEngramState)
         self.assertIsInstance(state, DeepseekV41HostState)
         self.assertIs(state.tables["engram.embed"], model.engram.embed)
 
     @patch("hyper_parallel.components.modules.engram.host_state.stage_check", side_effect=lambda bad, mesh: bad)
-    @patch("hyper_parallel.components.modules.engram.host_state.sparse_sum_same_ep")
+    @patch("hyper_parallel.components.modules.engram.host_state.sparse_sum_same_vp")
     @patch("hyper_parallel.components.modules.engram.host_state.dist")
-    def test_global_owners_route_once_and_scale_sparse_rows(self, dist, same_ep, _check) -> None:
+    def test_global_owners_route_once_and_scale_sparse_rows(self, dist, same_vp, _check) -> None:
         """Cover padding, owner identity, duplicate gradients and single-owner norm accounting."""
         model = _model()
         model.config.engram_storage_backend = "host"
         model.config.engram_global_sharding = True
-        model.engram = HostEngramModule(module=model.engram)
+        model.engram = _model("host").engram
         weight = model.engram.embed.weight
-        mesh = SimpleNamespace(ep_size=1, dp_size=5, cp_size=1, pp_size=1, tp_size=1, loss_parallel=False)
+        mesh = SimpleNamespace(vp_size=1, dp_size=5, cp_size=1, pp_size=1, tp_size=1, loss_parallel=False)
         context = ExternalBuildContext(mesh, {}, torch.device("meta"), torch.bfloat16, False)
         dist.get_rank.return_value = 3
         dist.get_world_size.return_value = 5
+        dist.group.WORLD.size.return_value = 5
+        dist.group.WORLD.rank.return_value = 3
         state = MODEL_SPEC.external_state(model, context)
         table = state.tables["engram.embed"]
         self.assertIs(weight, table.weight)
         self.assertEqual((table.physical_rows, table.rows_per_owner, table.global_row_start), (15, 3, 9))
-        self.assertEqual(table.ep_size, 5)
-        self.assertIs(table.ep_group, dist.group.WORLD)
+        self.assertEqual(table.vp_size, 5)
+        self.assertIs(table.vp_group, dist.group.WORLD)
         self.assertTrue(state.is_sparse_norm_representative())
         self.assertEqual(state.recovery_replica_ranks(3), {3})
         local = torch.sparse_coo_tensor([[1, 1]], torch.ones(2, table.width), (3, table.width))
         with patch.object(table, "coalesce_pending", return_value=local):
             state._prepare_sparse_rows(gradient_divisor=2.0)
-        same_ep.assert_not_called()
+        same_vp.assert_not_called()
         torch.testing.assert_close(table.pending.values(), torch.full((1, table.width), 0.2))
 
     @patch("hyper_parallel.components.modules.engram.host_state.dist")
@@ -111,10 +111,10 @@ class TestHostState(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires engram_storage_backend"):
             MODEL_SPEC.external_state(model, self.context)
         model.config.engram_storage_backend = "host"
-        model.engram = HostEngramModule(module=model.engram)
+        model.engram = _model("host").engram
         dist.get_world_size.return_value = 4
         for pp, tp, dp in ((2, 1, 2), (1, 2, 2), (1, 1, 3)):
-            mesh = SimpleNamespace(ep_size=1, pp_size=pp, tp_size=tp, dp_size=dp, cp_size=1)
+            mesh = SimpleNamespace(vp_size=1, pp_size=pp, tp_size=tp, dp_size=dp, cp_size=1)
             context = ExternalBuildContext(mesh, {}, torch.device("meta"), torch.float32, False)
             with self.assertRaisesRegex(ValueError, "PP1"):
                 MODEL_SPEC.external_state(model, context)

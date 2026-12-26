@@ -97,7 +97,6 @@ class _BlockAttnResModel(nn.Module):
             hidden_size=HIDDEN,
             rms_norm_eps=1e-6,
             initializer_range=0.02,
-            attention_residual_backend="eager",
         )
         self.layers = nn.ModuleList([_BlockAttnResLayer(config) for _ in range(NUM_LAYERS)])
         self.output_res = _CountingAttentionResidual(config)

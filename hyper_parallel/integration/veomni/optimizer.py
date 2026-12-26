@@ -76,6 +76,7 @@ def build_optimizer_state_binding(native_class: type) -> tuple:
         """Distinguish DCP-loaded Muon settings from missing template entries."""
 
         def state_dict(self) -> dict:
+            """Build a load template for HyperParallel optimizers or return the native state."""
             state = super().state_dict()
             if self._load and isinstance(self.optimizer, HyperOptimizerAdapter):
                 return self.optimizer.dcp_load_template(state)

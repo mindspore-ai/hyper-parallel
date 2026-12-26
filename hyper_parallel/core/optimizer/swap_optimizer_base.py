@@ -639,16 +639,7 @@ class PipelineSwapRuntime:
                 self.release_device_storage(restored_slot)
             raise
 
-        copy_stream = self._get_copy_stream()
-        compute_event = self._record_current_stream_event() if copy_stream is not None else None
-        with self.stream_context(copy_stream):
-            self.wait_event(compute_event, copy_stream)
-            for slot in slots:
-                self.copy_to_device(slot)
-                slot.state = "h2d"
-            copy_event = self.record_event(copy_stream) if copy_stream is not None else None
-        for slot in slots:
-            slot.event = copy_event
+        self._submit_transfer(restored_slots, self.copy_to_device, "h2d", "host", release_storage=True)
 
     def wait_prefetch(self, batch: Sequence[UpdateUnit]) -> None:
         """Wait for batch prefetch copies."""
@@ -688,16 +679,51 @@ class PipelineSwapRuntime:
 
     def _enqueue_offload_slots(self, slots: Sequence[SwapSlot]) -> None:
         """Enqueue D2H copies for device-resident slots."""
-        copy_stream = self._get_copy_stream()
-        compute_event = self._record_current_stream_event() if copy_stream is not None else None
-        with self.stream_context(copy_stream):
-            self.wait_event(compute_event, copy_stream)
+        self._submit_transfer(slots, self.copy_to_cpu, "d2h", "device", release_storage=False)
+
+    def _submit_transfer(
+            self,
+            slots: Sequence[SwapSlot],
+            copy_slot: Callable[[SwapSlot], None],
+            transfer_state: str,
+            failure_state: str,
+            release_storage: bool,
+    ) -> None:
+        """Submit one per-slot transfer batch with failure-safe cleanup."""
+        copy_stream = None
+        try:
+            copy_stream = self._get_copy_stream()
+            compute_event = self._record_current_stream_event() if copy_stream is not None else None
+            with self.stream_context(copy_stream):
+                self.wait_event(compute_event, copy_stream)
+                for slot in slots:
+                    copy_slot(slot)
+                    slot.state = transfer_state
+                copy_event = self.record_event(copy_stream) if copy_stream is not None else None
             for slot in slots:
-                self.copy_to_cpu(slot)
-                slot.state = "d2h"
-            copy_event = self.record_event(copy_stream) if copy_stream is not None else None
+                slot.event = copy_event
+        except BaseException:
+            self._settle_failed_transfer(slots, copy_stream, failure_state, release_storage)
+            raise
+
+    def _settle_failed_transfer(
+            self,
+            slots: Sequence[SwapSlot],
+            copy_stream: Any,
+            final_state: str,
+            release_storage: bool,
+    ) -> None:
+        """Synchronize partial copy submission before restoring slot ownership."""
         for slot in slots:
-            slot.event = copy_event
+            slot.state = "transfer_failed"
+        if copy_stream is not None:
+            copy_stream.synchronize()
+        ordered_slots = reversed(slots) if release_storage else iter(slots)
+        for slot in ordered_slots:
+            if release_storage:
+                self.release_device_storage(slot)
+            slot.state = final_state
+            slot.event = None
 
     def wait_offload(self, batch: Sequence[UpdateUnit]) -> None:
         """Wait for batch offload copies."""

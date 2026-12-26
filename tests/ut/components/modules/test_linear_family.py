@@ -15,24 +15,34 @@
 """Dense Family selection through configuration and the actual replacement engine."""
 
 import copy
+from itertools import product
 import unittest
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.common.mtp import MTPLayer
 from hyper_parallel.components.modules.linear import (
     Linear,
     LowPrecisionLinear,
     replace_hif8_linear,
     replace_mxfp8_linear,
 )
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components.quantization import LowPrecisionLinear as QuantizationLinear
 from hyper_parallel.components.quantization.config import LowPrecisionDtypeScheme
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.modules import LowPrecisionLinear as QuantizationModuleLinear
 from hyper_parallel.components.quantization.modules.replacement import replace_linear
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.apply import apply_sharding_plan
+from hyper_parallel.distributed.plan import ModuleShardingSpec
+from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
 from hyper_parallel.trainer.config.resolver import replace_override_path, resolve_config
 from tests.common.linear_family import linear_config
@@ -78,8 +88,14 @@ class TestLinearFamily(unittest.TestCase):
         self.assertIs(model[0].bias, source.bias)
         self.assertFalse(model[0].training)
         probe.assert_called_once()
-        with self.assertRaisesRegex(TypeError, "must be exact nn.Linear"):
-            replace_mxfp8_linear(module=type("SubLinear", (nn.Linear,), {})(128, 256), module_fqn="0", context={})
+        for base in (nn.Linear, Linear):
+            subclass = type("SubLinear", (base,), {})
+            arguments = {"in_features": 128, "out_features": 256} if base is nn.Linear else {
+                "module": nn.Linear(128, 256),
+            }
+            source = subclass(**arguments)
+            with self.subTest(base=base), self.assertRaisesRegex(TypeError, "must be exact nn.Linear"):
+                replace_mxfp8_linear(module=source, module_fqn="0", context={})
         with self.assertRaisesRegex(ValueError, "multiples of 32"):
             replace_mxfp8_linear(module=nn.Linear(30, 64), module_fqn="0", context={})
         with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
@@ -118,16 +134,22 @@ class TestLinearFamily(unittest.TestCase):
         """
         cases = (("mxfp8", 64, 32, MXFP8LinearStrategy), ("hif8", 17, 13, HiFloat8LinearStrategy))
         for format_name, in_features, out_features, strategy_type in cases:
-            for bias in (False, True):
+            for bias, use_public in product((False, True), repeat=2):
                 for training in (False, True):
-                    with self.subTest(format_name=format_name, bias=bias, training=training):
+                    with self.subTest(format_name=format_name, bias=bias, training=training, public=use_public):
                         source = nn.Linear(in_features, out_features, bias=bias).train(training)
+                        if use_public:
+                            source = Linear(module=source)
                         source.weight.requires_grad_(False)
                         scheme = LowPrecisionDtypeScheme(weight_format=format_name, act_format=format_name)
                         raw = linear_config(quantized=True).to_dict()
                         raw["training"]["low_precision"]["dtype_schemes"]["dense"] = {
                             "weight_format": format_name, "act_format": format_name,
                         }
+                        if use_public:
+                            raw["plan_overrides"][0]["replace"]["source_type"] = (
+                                "hyper_parallel.components.modules.linear.Linear"
+                            )
                         rng_state = torch.random.get_rng_state()
                         family = install_family(nn.Sequential(source), resolve_config(raw))[0]
                         policy = replace_linear(module=source, module_fqn="0", context={"low_precision": scheme})
@@ -143,8 +165,73 @@ class TestLinearFamily(unittest.TestCase):
                             self.assertEqual(tuple(converted.state_dict()), tuple(source.state_dict()))
                             self.assertFalse(converted.weight.requires_grad)
                         torch.testing.assert_close(torch.random.get_rng_state(), rng_state, rtol=0, atol=0)
-        self.assertEqual(mxfp8_probe.call_count, 8)
-        self.assertEqual(hif8_probe.call_count, 8)
+        self.assertEqual(mxfp8_probe.call_count, 16)
+        self.assertEqual(hif8_probe.call_count, 16)
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
+    def test_mtp_replacement_retains_layout_ownership(self, hif8_probe, mxfp8_probe) -> None:
+        """Prepare quantized MTP projections without losing parameters or CP/SP layout validation."""
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("cp", "tp"),
+                                rank_list=(0, 1, 2, 3), init_backend=False)
+        for format_name, strategy_type in (("mxfp8", MXFP8LinearStrategy), ("hif8", HiFloat8LinearStrategy)):
+            with self.subTest(format_name=format_name):
+                model = MTPLayer(32, nn.Identity()).eval()
+                source, weight = model.eh_proj, model.eh_proj.weight
+                checkpoint = copy.deepcopy(model.state_dict())
+                context = {"module_replacement_requests": (ModuleReplacementRequest(
+                    ("eh_proj",), Linear,
+                    kwargs={"weight_format": format_name, "act_format": format_name},
+                ),)}
+                prepared, _ = prepare_model_components(model, context)
+                converted = prepared.eh_proj
+                self.assertIs(type(converted), LowPrecisionLinear)
+                self.assertIs(type(converted.strategy), strategy_type)
+                self.assertIs(converted.weight, weight)
+                self.assertIsNone(converted.bias)
+                self.assertFalse(converted.training)
+                self.assertIs(get_family_build_info(converted), get_family_build_info(source))
+                self.assertEqual(get_family_build_info(converted).resolved.family.name, "mtp_projection")
+                self.assertEqual(tuple(prepared.state_dict()), tuple(checkpoint))
+                prepared.load_state_dict(checkpoint, strict=True)
+                again, _ = prepare_model_components(prepared, context)
+                self.assertIs(again.eh_proj, converted)
+                for sp in (False, True):
+                    plan = ShardingPlanner(derive=False).plan(prepared, mesh, tp_size=2, cp_size=2,
+                                                            sequence_parallel=sp)
+                    spec = plan.modules["eh_proj"]
+                    self.assertEqual(spec.params, {"weight": {"cp": Replicate(), "tp": Replicate()}})
+                    self.assertEqual(spec.in_dst["input"], {"cp": Shard(1),
+                                                          "tp": Shard(1) if sp else Replicate()})
+                    self.assertEqual(spec.in_src, spec.in_dst)
+                    self.assertEqual(spec.out_src, spec.out_dst)
+                    self.assertIn("eh_proj", plan.parallel_modules)
+                override = ModuleShardingSpec(params={"weight": {"cp": Replicate(), "tp": Shard(0)}})
+                with self.assertRaises(ValueError):
+                    ShardingPlanner({"eh_proj": override}, derive=False).plan(prepared, mesh, tp_size=2, cp_size=2)
+        hif8_probe.assert_called_once()
+        mxfp8_probe.assert_called_once()
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    def test_replacement_rejects_a_distributed_family(self, probe) -> None:
+        """Reject replacement before discarding an applied layout or bound communication state."""
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("tp",), rank_list=(0,), init_backend=False)
+        model = MTPLayer(32, nn.Identity())
+        plan = ShardingPlanner(derive=False).plan(model, mesh)
+        apply_sharding_plan(model, plan, mesh, validate_mode=True)
+        self.assertTrue(get_family_build_info(model.eh_proj).layout.applied)
+        bound = Linear(module=nn.Linear(64, 32))
+        bound._hp_parallel_binding = object()
+        sharded = Linear(module=nn.Linear(64, 32))
+        sharded.hsdp_scheduler = object()
+        for source in (model.eh_proj, bound, sharded):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "before sharding"):
+                replace_mxfp8_linear(module=source, module_fqn="eh_proj", context={})
+        probe.assert_not_called()
 
     def test_quantization_exports_use_the_canonical_linear(self) -> None:
         """

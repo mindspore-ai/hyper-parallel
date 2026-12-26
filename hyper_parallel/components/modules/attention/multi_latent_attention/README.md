@@ -87,7 +87,7 @@ expanded 先展开再发送，latent KV 先通信再展开所需头。
 - packed CP 当前要求 B1，非 packed 支持 B>1；CP 要求 dropout=0，不支持 KV cache 或隐式 sliding window。
 - 纯 Ulysses 支持全局布尔 Q/K 可见性 mask；AG/混合要求 causal 且无显式 mask。
   packed 使用全局累计文档边界，不能与显式 mask 同时提供。默认因果路径不创建全局 S×S mask。
-- RoPE 使用模型提供的本地 token 位置表，TND 文档边界不替代位置编码。MoME、parameter-sink 来源不受支持。
+- RoPE 使用模型提供的本地 token 位置表，TND 文档边界不替代位置编码。parameter-sink 来源不受支持。
 - all_to_all_v 仅用于存在 query 分区的 AG/混合路径，不能配置在纯 Ulysses 上。
 
 | overlap 路径 | 已支持的调度 |

@@ -24,12 +24,13 @@ import torch
 import yaml
 from torch import nn
 
-from hyper_parallel.components.modules import family as registry
+from hyper_parallel.components.modules import module_family as registry
 from hyper_parallel.auto_parallel._layer_census import replacement_specs
-from hyper_parallel.components.modules.family import ModuleFamily, SelectorSpec, VariantRule, register_module_family
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily, SelectorSpec, VariantRule, get_family_build_info, register_module_family,
+)
 from hyper_parallel.components.modules.mhc.mhc_family import MHCPost, PipelinedMhc
 from hyper_parallel.components.modules.mhc import MhcPostModule, PipelinedMhcModule
-from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements, module_replacement

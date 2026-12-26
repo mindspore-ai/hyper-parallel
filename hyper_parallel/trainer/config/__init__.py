@@ -35,8 +35,10 @@ __all__ = [
     "DataLoaderConfig",
     "DatasetConfig",
     "DebugConfig",
+    "DryRunConfig",
     "FSDP2Config",
     "MemoryConfig",
+    "MonitorConfig",
     "MixedPrecisionConfig",
     "ModelIntegrationConfig",
     "OptimizerConfig",
@@ -50,7 +52,6 @@ __all__ = [
     "Target",
     "TrainerConfig",
     "TrainingConfig",
-    "WandbConfig",
     "save_configs",
     "CheckpointingConfig",
 ]
@@ -58,6 +59,7 @@ __all__ = [
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.data import (
     DataLoaderConfig,
     DatasetConfig,
@@ -85,6 +87,7 @@ from hyper_parallel.trainer.config.parallelism import (
     entries_to_plan_overrides,
     normalize_distributed_setup_overrides,
 )
+from hyper_parallel.trainer.config.monitor import MonitorConfig
 from hyper_parallel.trainer.config.target import Target
 from hyper_parallel.trainer.config.stress_detect import (
     ModelStressDetectConfig,
@@ -99,5 +102,4 @@ from hyper_parallel.trainer.config.training import (
     ProfilingAnalysisConfig,
     ProfilingConfig,
     TrainingConfig,
-    WandbConfig,
 )

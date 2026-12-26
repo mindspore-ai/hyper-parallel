@@ -192,6 +192,25 @@ class TestPassConfigValidation(unittest.TestCase):
             self.assertEqual(cfg.pp_chunks, 2)
             self.assertEqual(cfg.pp_schedule, good)
 
+    def test_pp_split_points_validation(self):
+        """Test eager-style split points are ordered, positive, and sized."""
+        cfg = PassConfig(pp_degree=2, pp_split_points=[4])
+        self.assertEqual(cfg.pp_split_points, [4])
+        for bad in ([], [0], [-1], [4, 4], [5, 4]):
+            with self.assertRaises(ValueError) as ctx:
+                PassConfig(pp_degree=2, pp_split_points=bad)
+            self.assertIn("pp_split_points", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            PassConfig(pp_degree=2, pp_split_points=[4, 8])
+        self.assertIn("pp_split_points", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            PassConfig(
+                pp_degree=2,
+                pp_chunks=2,
+                pp_schedule="interleaved_1f1b",
+                pp_split_points=[4],
+            )
+
     def test_validate_after_mutation(self):
         """Test ``validate()`` re-runs checks after a caller mutates a field.
 

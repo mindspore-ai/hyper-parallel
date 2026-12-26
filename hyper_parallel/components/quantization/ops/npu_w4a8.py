@@ -208,6 +208,7 @@ class W4A8NpuOps:
         tensor: torch.Tensor,
         *,
         block_size: int = MX_BLOCK_SIZE_32,
+        to_nz: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize and prepare one ``[E, N, K]`` weight for A5 W4 GMM.
 
@@ -217,6 +218,11 @@ class W4A8NpuOps:
         ``[E, ceil(K / 64), N, 2]`` contract (the final pair represents the
         two 32-value MX blocks covered by one packed scale tile). This method
         deliberately does not materialize an intermediate MXFP8 weight.
+
+        Args:
+            tensor: Floating input to quantize.
+            block_size: Number of weights covered by each MX scale.
+            to_nz: Convert packed data to the kernel layout when True.
         """
 
         if tensor.ndim != GROUPED_NDIM:
@@ -242,12 +248,6 @@ class W4A8NpuOps:
             round_mode="rint",
             scale_alg=MX_SCALE_ALG_OCP,
         )
-        packed_nz = self._torch_npu.npu_format_cast(
-            packed,
-            NPU_FORMAT_FRACTAL_NZ,
-            customize_dtype=self.activation_dtype,
-            input_dtype=self.weight_dtype,
-        ).transpose(-2, -1)
         expected_scale_tiles = (tensor.shape[-1] + MX_SCALE_TILE - 1) // MX_SCALE_TILE
         if (
             scale.ndim != SCALE_NDIM
@@ -259,7 +259,21 @@ class W4A8NpuOps:
                 "Native MXFP4 scale must have [E, N, ceil(K/64), 2] layout, "
                 f"got shape {tuple(scale.shape)}."
             )
-        return packed_nz, scale.permute(0, 2, 1, 3)
+        data = packed.transpose(-2, -1)
+        if to_nz:
+            data = self.weight_to_nz(data)
+        return data, scale.permute(0, 2, 1, 3)
+
+    def weight_to_nz(self, packed: torch.Tensor) -> torch.Tensor:
+        """Convert gathered packed FP4 bytes to the GMM layout without quantization.
+
+        Args:
+            packed: ND packed data with the native GMM's transpose orientation.
+        """
+        return self._torch_npu.npu_format_cast(
+            packed.transpose(-2, -1).contiguous(), NPU_FORMAT_FRACTAL_NZ,
+            customize_dtype=self.activation_dtype, input_dtype=self.weight_dtype,
+        ).transpose(-2, -1)
 
 
 @lru_cache(maxsize=1)

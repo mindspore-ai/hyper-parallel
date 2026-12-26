@@ -63,13 +63,19 @@ recompute: "full"
 `recompute` sets how the search treats activation checkpointing. `auto`
 chooses one of the trainer's modes for every layer of each candidate.
 `per_layer` chooses one for each layer, and `resolved.yaml` states that
-plan as `activation_checkpoint.mode` and `activation_checkpoint.layers`
-(`{mode: full, layers: {3-7: off}}`) where the installed trainer declares
-`activation_checkpoint.layers`. A trainer without that field refuses it, so
-there `resolved.yaml` runs every layer the plan's mode, and ND prints the
-plan as advice the trainer cannot run. Either way the search chooses among
-off and full, plus the trainer's selective policy where the train.yaml asks
-for a census; `recompute_modes: [off, full]` narrows that list. Any other
+plan as `activation_checkpoint.mode` and the layers
+`activation_checkpoint.full.recompute_layer` names
+(`{mode: full, full: {recompute_layer: [0, 1, 2, 8, 9]}}`), the trainer's
+own way of narrowing full recompute to some of its blocks. A model with MTP
+layers gets no selection, the choice counting those after the decoder's, so
+there `resolved.yaml` runs every layer the plan's mode. Either way the search
+chooses among off and full; `recompute_modes: [off]` narrows that list. It
+does not choose the trainer's selective mode, which states the module targets
+it recomputes: ND plans no targets and its formulas price the op-level policy
+that mode ran before, so a chosen selective would be costed one way and run
+another, and `resolved.yaml` would state a mode with no targets for the
+trainer to run. A train.yaml that states `selective` itself is still priced
+under that older policy, with a warning. Any other
 value prices every layer fully recomputed. The choice fills
 `memory_limit_gb`, which is compared with the memory ND estimates a run
 allocates. A run also holds what its allocator reserves beyond that, 7 to
@@ -438,9 +444,9 @@ Offload (`-ao`) prices each copy to the host with two figures per device,
 `HostLink` in `nd/common/hardware.py`: the copy bandwidth to pinned host
 memory, in GiB/s, and the sustained dense throughput, in TFLOP/s, which turns
 a copy's seconds into the estimate's units. The figures there are
-placeholders, not measurements: 16 GiB/s is hyper_offload's own default
+placeholders, not measurements: 16 GiB/s is auto_offload's own default
 before it profiles the link, and the throughputs are about half of each
-device's dense peak. Measure the link on the target with hyper_offload's
+device's dense peak. Measure the link on the target with auto_offload's
 `profile_transfer_bandwidth`, and the throughput from a profiled training
 step, or take the vendor's figures; then state them in `hardware.py` or pass
 `--host_link_gibps` and `--sustained_tflops`.

@@ -66,7 +66,10 @@ _SCENARIOS = (
         "--fsdp_config.dp_shard_size=4",
     )),
     ("fsdp_cpu_offload", (
-        "--model.num_hidden_layers=16",
+        "--model.config.num_hidden_layers=16",
+        "--model.config.v41_compress_ratios=[0,0,2,2,2,2,2,2,2,2,2,2,2,2,2,2]",
+        "--model.config.v41_kv_source_layer_ids=[2,8,14]",
+        "--model.config.v41_index_source_layer_ids=[2,8,14]",
         "--fsdp_config.enable_offload=true",
     )),
     ("attention_swap", (
@@ -85,12 +88,12 @@ def _assets() -> dict:
     return resolved
 
 
-def _write_recipe(directory: Path, assets: dict) -> Path:
-    """Materialize the reconciliation recipe with env-supplied asset paths."""
+def _write_recipe(directory: Path, assets: dict) -> tuple[Path, Path]:
+    """Materialize the dry-run recipe and its dry_run-free real-training copy."""
     engram_path = directory / "engram_depth_preserving_d4.json"
     asset_tool = (
         Path(__file__).resolve().parents[3]
-        / "hyper_parallel/models/deepseek_v41/tools/prepare_deepseek_v41_assets.py"
+        / "hyper_parallel/models/deepseek_v41/engram_assets.py"
     )
     subprocess.run(
         [
@@ -119,7 +122,14 @@ def _write_recipe(directory: Path, assets: dict) -> Path:
     )
     path = directory / "recipe.yaml"
     path.write_text(recipe, encoding="utf-8")
-    return path
+    # The unified entry dispatches any recipe carrying a dry_run block into the
+    # simulator; the real 8-process baseline must use a recipe without one.
+    dry_run_block = "dry_run:\n  level: 0\n  rank_id: 0\n\n"
+    if dry_run_block not in recipe:
+        raise AssertionError("dryrun_sync_recipe.yaml lost its dry_run block")
+    real_path = directory / "real_recipe.yaml"
+    real_path.write_text(recipe.replace(dry_run_block, ""), encoding="utf-8")
+    return path, real_path
 
 
 def _run(command: list, **kwargs) -> subprocess.CompletedProcess:
@@ -144,7 +154,7 @@ def test_dryrun_memory_reconciles_with_real_training():
     assets = _assets()
     with tempfile.TemporaryDirectory() as raw_directory:
         directory = Path(raw_directory)
-        recipe = _write_recipe(directory, assets)
+        recipe, real_recipe = _write_recipe(directory, assets)
         selected = os.environ.get("HP_DRYRUN_ST_SCENARIOS")
         scenarios = _SCENARIOS
         if selected:
@@ -156,16 +166,14 @@ def test_dryrun_memory_reconciles_with_real_training():
             dry_dir = directory / f"dry_{name}"
             real_dir = directory / f"real_{name}"
             _run([
-                sys.executable, "-m", "torch.distributed.run",
-                "--standalone", "--nproc_per_node=8",
-                "--module", "hyper_parallel.tools.dryrun", str(recipe),
+                sys.executable, "-m", "hyper_parallel.tools.dryrun", str(recipe),
                 *overrides,
-                f"--dry_run.snapshot.path={dry_dir}",
+                f"--memory.save_path={dry_dir}",
             ])
             real_result = _run([
                 sys.executable, "-m", "torch.distributed.run",
                 "--standalone", "--nproc_per_node=8",
-                "--module", "examples.training_demo.train_text", str(recipe),
+                "--module", "examples.training_demo.train_text", str(real_recipe),
                 *overrides,
                 f"--memory.save_path={real_dir}",
             ])

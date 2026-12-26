@@ -22,7 +22,7 @@ configuration stub.
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import yaml  # type: ignore[import-untyped]
 
@@ -154,42 +154,58 @@ def _check_batch_derivation(data: Dict[str, Any], resolved: Dict[str, Any]) -> N
 
 
 def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
-                                  layers: Optional[Dict[str, str]] = None) -> None:
-    """Set the activation checkpoint mode the search chose for every layer.
+                                  layers: Optional[Sequence[int]] = None) -> None:
+    """Set the activation checkpoint the search chose.
 
-    The AutoModels schema states it as ``activation_checkpoint.mode``
-    (``off``, ``full`` or ``selective``), the older one as
-    ``train.gradient_checkpointing.activation_checkpoint``, where ``off``
-    is spelled ``none``. The layers *layers* names run another mode, which
-    the AutoModels schema states as ``activation_checkpoint.layers`` where
-    the installed trainer declares that field; a plan the train yaml states
-    gives way to the search's, which it was not priced with. A trainer that
-    declares no such field refuses it, so there the yaml runs every layer
-    *mode*, the mode the plan runs most layers of those that recompute, and
-    the plan is logged as advice.
+    The AutoModels schema states the mode as ``activation_checkpoint.mode``
+    and, where only some layers recompute, names those layers under
+    ``activation_checkpoint.full.recompute_layer``: the trainer's full mode
+    recomputes every block the selection names, and every block it
+    discovers where no selection narrows it. The older schema states the
+    mode as ``train.gradient_checkpointing.activation_checkpoint``, where
+    ``off`` is spelled ``none``, and states no selection.
+
+    A ``full`` section the train yaml states gives way to the search's
+    selection, which the plan was priced with: the search priced no
+    ``exclude_region``, and a save region outside the new selection is one
+    the trainer refuses.
+
+    Args:
+        data: The train yaml to write the choice into, in place.
+        mode: ``off``, or ``full`` for the layers *layers* names, every
+            layer where it names none.
+        layers: The layers that recompute, where only some of them do;
+            None or empty where every layer runs *mode*.
 
     Raises:
-        ValueError: For *layers* in the older schema, which has no field
-            for them.
+        ValueError: For *layers* in the older schema, which states no
+            selection, or beside a mode that is not ``full``.
     """
     if is_auto_models_schema(data):
         section = data.get("activation_checkpoint")
         if not isinstance(section, dict):
             section = data["activation_checkpoint"] = {}
+        if layers and mode != "full":
+            raise ValueError(
+                f"the search chose mode {mode!r} for layers {list(layers)}, and "
+                "activation_checkpoint.full.recompute_layer names the layers of full recompute alone"
+            )
         before = section.get("mode", "off")
         section["mode"] = mode
-        stated = section.pop("layers", None)
-        written = _runnable_plan(mode, layers)
-        if written:
-            section["layers"] = dict(written)
-        if stated and stated != written:
-            logger.info("activation_checkpoint.layers %s in the train yaml, %s in the resolved yaml",
-                        stated, written or "none")
+        # The replaced schema stated a mode per layer under a ``layers`` key
+        # the trainer never declared: it is no selection the trainer reads.
+        section.pop("layers", None)
+        stated = section.pop("full", None)
+        if layers:
+            section["full"] = {"recompute_layer": [int(layer) for layer in layers]}
+        if stated is not None and stated != section.get("full"):
+            logger.info("activation_checkpoint.full %s in the train yaml, %s in the resolved yaml: "
+                        "writing the layers the search priced", stated, section.get("full", "none"))
     else:
         if layers:
             raise ValueError(
-                "the search chose a mode per layer, which only the AutoModels schema's activation_checkpoint.layers "
-                "states; the train yaml uses train.gradient_checkpointing"
+                "the search chose the layers that recompute, which only the AutoModels schema's "
+                "activation_checkpoint.full.recompute_layer names; the train yaml uses train.gradient_checkpointing"
             )
         checkpointing = data["train"].get("gradient_checkpointing")
         if not isinstance(checkpointing, dict):
@@ -201,32 +217,6 @@ def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
             "activation checkpoint mode %s in the train yaml, %s in the search: writing the searched mode",
             before, mode,
         )
-
-
-def _trainer_runs_layer_plans() -> bool:
-    """Whether the installed trainer runs a recompute mode per layer (:func:`trainer_runs_layer_plans`).
-
-    ND's recompute module loads the memory model, as long to import as the
-    rest of this package, so it loads only where a plan per layer is written.
-    """
-    # pylint: disable=import-outside-toplevel
-    from hyper_parallel.auto_parallel.sapp_nd.recompute.candidate import trainer_runs_layer_plans
-    return trainer_runs_layer_plans()
-
-
-def _runnable_plan(mode: str, layers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
-    """*layers*, the search's plan per layer, where the installed trainer runs one; else None, with a warning.
-
-    A trainer whose ``activation_checkpoint`` declares no ``layers`` refuses
-    a yaml stating them, so it runs every layer *mode*, and the plan is
-    advice it cannot run.
-    """
-    if not layers or _trainer_runs_layer_plans():
-        return layers or None
-    logger.warning("the search chose activation_checkpoint mode %s with layers %s, and the installed trainer's "
-                   "activation_checkpoint has no layers field: the resolved yaml runs every layer %s, and the "
-                   "plan per layer is advice the trainer cannot run", mode, layers, mode)
-    return None
 
 
 def _drop_cost_model_context(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -539,9 +529,9 @@ def write_resolved_yaml(
     Supported keys: ``dp_shard``, ``dp_replicate``, ``tp_degree``,
     ``pipeline_parallel_degree``, ``context_parallel_degree``,
     ``expert_parallel_degree``, ``global_batch_size``,
-    ``activation_checkpoint``, the mode every layer runs but those
-    ``activation_checkpoint_layers`` gives another, where the installed
-    trainer declares ``activation_checkpoint.layers``. An AutoModels
+    ``activation_checkpoint``, the mode every layer runs where
+    ``activation_checkpoint_layers`` names none and the mode its layers
+    run where it names some. An AutoModels
     train.yaml stating ``context.expert_shard: group`` also gets the
     ``fsdp_config.edp_shard_size`` its experts were priced with.
 

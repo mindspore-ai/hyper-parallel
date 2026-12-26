@@ -31,10 +31,8 @@ from hyper_parallel.components.checkpoint import weight_verifier as verifier
 from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter, WeightRenaming
-from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
-    build_deepseek_v41_checkpoint_mapping,
-)
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.checkpoint_mapping import build_deepseek_v41_checkpoint_mapping
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import CheckpointTensorShard
 
@@ -266,7 +264,7 @@ class TestWeightVerifier(unittest.TestCase):
         model.embed = HostEngramTable(
             source_weight=nn.Parameter(torch.empty((8, 2), device="meta")), logical_rows=5,
         )
-        model.embed.bind_planned_shard(ep_rank=0, ep_size=1)
+        model.embed.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(model.embed.weight, nn.Parameter(torch.cat([source, torch.zeros((3, 2))])))
         model._hp_external_state = DeepseekV41HostState(model, {"embed": model.embed}, None)
         with tempfile.TemporaryDirectory() as directory:

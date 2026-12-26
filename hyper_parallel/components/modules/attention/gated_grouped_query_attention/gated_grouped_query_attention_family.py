@@ -27,16 +27,28 @@ from hyper_parallel.models.replacement import module_replacement
 
 
 from ..grouped_query_attention.grouped_query_attention_family import (
-    _store_gqa_cp_options, gqa_local_parallel_spec, gqa_sharding, validate_gqa_family,
+    _gqa_member_config, gqa_local_parallel_spec, gqa_sharding, validate_gqa_family,
 )
 from .gated_grouped_query_attention import GatedGroupedQueryAttentionModule
 
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
+    ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
+    kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
+    ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
+    ring_cp_load_balance: bool | str | None = None,
+    cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
 ) -> nn.Module:
     """Build gated math; shared layout binding handles TP/SP."""
     del module_fqn, context
+    config = _gqa_member_config(
+        config, module, ulysses_cp_size=ulysses_cp_size, ulysses_cp_strategy=ulysses_cp_strategy,
+        kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
+        ring_cp_size=ring_cp_size, ring_cp_strategy=ring_cp_strategy,
+        ring_cp_load_balance=ring_cp_load_balance, cp_comm_overlap=cp_comm_overlap,
+        prune_documents=prune_documents,
+    )
     return GatedGroupedQueryAttentionModule(config=config, module=module)
 
 
@@ -71,7 +83,7 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
     Returns:
         The local or CP member with fixed parameter names and family provenance.
     """
-    _store_gqa_cp_options(config, module, {
+    options = {
         "ulysses_cp_size": ulysses_cp_size,
         "ulysses_cp_strategy": ulysses_cp_strategy,
         "kv_cp_size": kv_cp_size,
@@ -81,9 +93,9 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         "ring_cp_load_balance": ring_cp_load_balance,
         "cp_comm_overlap": cp_comm_overlap,
         "prune_documents": prune_documents,
-    })
+    }
     return build_family(GatedGroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh)
+                        context=context, mesh=mesh, **options)
 
 
 register_module_family(ModuleFamily(

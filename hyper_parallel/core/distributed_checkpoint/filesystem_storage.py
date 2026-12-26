@@ -149,7 +149,7 @@ class FileSystemWriter(StorageWriter):
 
 
     def _serialize_bytes_item(self, item: WriteItem, planner: SavePlanner) -> bytes:
-        """Serialize a BYTE_IO item payload while preserving current behavior."""
+        """Serialize a BYTES item payload while preserving current behavior."""
         data = planner.get_data(item)
         if isinstance(data, bytes):
             return data
@@ -159,16 +159,16 @@ class FileSystemWriter(StorageWriter):
     @dcp_timer_decorator
     def _write_bytes_items(self, plan: SavePlan, planner: SavePlanner) -> list[WriteResult]:
         """
-        Write all BYTE_IO items into one per-rank bytes file.
+        Write all BYTES items into one per-rank bytes file.
 
         Args:
             plan (SavePlan): Save plan containing WriteItems.
             planner (SavePlanner): Save planner used to resolve runtime data.
 
         Returns:
-            list[WriteResult]: Write results for BYTE_IO items.
+            list[WriteResult]: Write results for BYTES items.
         """
-        byte_items = [item for item in plan.items if item.type.value == "byte_io"]
+        byte_items = [item for item in plan.items if item.type.value == "bytes"]
         if not byte_items:
             return []
 
@@ -307,7 +307,7 @@ class FileSystemWriter(StorageWriter):
         """
         results: list[WriteResult] = []
 
-        # Write all BYTE_IO items into one file per rank
+        # Write all BYTES items into one file per rank
         results.extend(self._write_bytes_items(plan, planner))
 
         # Collect and write tensors
@@ -498,7 +498,7 @@ def _apply_fetched(
         planner (LoadPlanner): Load planner for resolving and committing.
     """
     for req, payload in fetched:
-        if req.type is LoadItemType.BYTE_IO:
+        if req.type is LoadItemType.BYTES:
             planner.apply_bytes(req, payload)
         else:
             _validate_and_copy_tensor(req, payload, planner)
@@ -754,7 +754,7 @@ class FileSystemReader(StorageReader):
         fetched: list[tuple[ReadItem, Any]] = []
         for path, reqs in self._group_items_by_file(items).items():
             if path.endswith(".bytes"):
-                # BYTE_IO: one bytes file per rank with per-item offsets.
+                # BYTES: one bytes file per rank with per-item offsets.
                 fetched.extend(_fetch_bytes_file(path, reqs, self.storage_data))
             else:
                 # TENSOR: one safetensors file per rank

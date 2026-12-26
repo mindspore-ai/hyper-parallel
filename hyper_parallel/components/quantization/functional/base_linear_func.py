@@ -58,7 +58,13 @@ class LinearStrategy(ABC):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
-        """Create the format-specific weight representation."""
+        """Select the persistent format-specific weight representation.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
 
     @abstractmethod
     def quantize_grad_output(
@@ -100,7 +106,7 @@ class LinearStrategy(ABC):
         weight_quant = self.quantize_weight(
             weight,
             rowwise=True,
-            colwise=needs_grad_input,
+            colwise=needs_grad_input and not isinstance(weight, QuantizedTensor),
         )
         output = self.matmul(
             input_quant,
@@ -113,10 +119,11 @@ class LinearStrategy(ABC):
         ctx.weight_dtype = weight.dtype
         ctx.strategy = self
         input_quant.update_usage(rowwise=False, colwise=needs_grad_weight)
-        weight_quant.update_usage(rowwise=False, colwise=needs_grad_input)
+        if not isinstance(weight, QuantizedTensor):
+            weight_quant.update_usage(rowwise=False, colwise=needs_grad_input)
         operands = (
             input_quant if needs_grad_weight else None,
-            weight_quant if needs_grad_input else None,
+            weight if isinstance(weight, QuantizedTensor) else weight_quant if needs_grad_input else None,
         )
         # Keep physical payloads under PyTorch's saved-tensor lifecycle when
         # the production quantizer returned a wrapper Tensor.  CPU contract
@@ -151,6 +158,8 @@ class LinearStrategy(ABC):
         else:
             input_quant = ctx.input_quant
             weight_quant = ctx.weight_quant
+        if needs_grad_input and isinstance(weight_quant, QuantizedTensor):
+            weight_quant = self.quantize_weight(weight_quant, rowwise=False, colwise=True)
         grad_quant = self.quantize_grad_output(
             grad_matrix,
             rowwise=needs_grad_input,

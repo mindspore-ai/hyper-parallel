@@ -1193,7 +1193,7 @@ def correlation_with_classified_comms(configs_estimated: list) -> tuple:
                 )
                 square_distances_sum += distance * distance
                 distances[wait].append(abs(distance))
-        distances[RealParts.TOTAL].append(sqrt(square_distances_sum))
+        distances.setdefault(RealParts.TOTAL, []).append(sqrt(square_distances_sum))
 
     correls = {}
     for wait in RealParts:

@@ -21,7 +21,7 @@ import torch
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import (
     _StridedRaggedShard,
-    RaggedShard,
+    _RaggedShard,
     Replicate,
     Shard,
     StridedShard,
@@ -503,7 +503,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
     def test_int_on_sharded_dim(self, mock_platform):
         """
-        Feature: Integer index on Shard(0) produces an owner-only RaggedShard.
+        Feature: Integer index on Shard(0) produces an owner-only _RaggedShard.
         Description: x[6] with global shape (8, 10) on a two-rank mesh.
         Expectation: Rank one owns the output with local index two.
         """
@@ -520,7 +520,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
 
         self.assertEqual(
             tuple(out_layout.placements),
-            (RaggedShard(dims=(0,), local_units=(0, 1)),),
+            (_RaggedShard(dims=(0,), local_units=(0, 1)),),
         )
         self.assertEqual(owner_rank, 1)
         self.assertEqual(local_index, 2)
@@ -540,7 +540,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
         self.assertEqual(local_index, 3)
         self.assertEqual(
             tuple(result[0][0].placements),
-            (RaggedShard(dims=(0,), local_units=(0, 1)),),
+            (_RaggedShard(dims=(0,), local_units=(0, 1)),),
         )
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
@@ -562,7 +562,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
                     tuple(infer_result[0][0].placements),
                     (
                         Replicate(),
-                        RaggedShard(
+                        _RaggedShard(
                             dims=(0,),
                             local_units=tuple(
                                 int(rank == owner_rank) for rank in range(2)
@@ -620,7 +620,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
     def test_sharded_int_owner_view_mutates_parent(self, mock_platform):
-        """Wrap the owner row as RaggedShard and preserve storage aliasing through zero_."""
+        """Wrap the owner row as _RaggedShard and preserve storage aliasing through zero_."""
         mesh = self._make_1d_mesh(mock_platform)
         self_layout = _build_layout(mesh, (Shard(0),), 2)
         key_desc, kind = _key_cache_descriptor(6)
@@ -640,7 +640,7 @@ class TestGetItemDistributedOp(unittest.TestCase):
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
     def test_sharded_int_non_owner_returns_empty_view(self, mock_platform):
-        """Return a valid zero-unit RaggedShard view without changing the non-owner parent."""
+        """Return a valid zero-unit _RaggedShard view without changing the non-owner parent."""
         mesh = self._make_1d_mesh(mock_platform)
         self_layout = _build_layout(mesh, (Shard(0),), 2)
         key_desc, kind = _key_cache_descriptor(6)

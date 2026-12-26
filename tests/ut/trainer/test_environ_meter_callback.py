@@ -22,7 +22,7 @@ import torch
 
 import hyper_parallel.trainer.callbacks.environ_meter_callback as environ_meter_module
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
-from hyper_parallel.trainer.runtime.flops import estimate_step_flops
+from hyper_parallel.trainer.runtime.monitor.flops import transformer_blocks
 from hyper_parallel.trainer.state import TrainerState
 
 
@@ -50,9 +50,38 @@ class TestEnvironMeterCallback(unittest.TestCase):
         """Build the callback's minimal Trainer dependency surface."""
         return SimpleNamespace(
             mesh=mesh,
+            model=torch.nn.Linear(1, 1),
             lr_scheduler=None,
             optimizer=SimpleNamespace(param_groups=[{"lr": 0.001}]),
         )
+
+    @patch.object(environ_meter_module, "get_device_type", return_value="cpu")
+    @patch.object(environ_meter_module, "get_world_size_safe", return_value=1)
+    def test_monitor_switches_control_flops_for_dense_and_moe(self, mock_world: Mock, mock_device: Mock) -> None:
+        """Feature: FLOPs controls. Description: Dense/MoE switch combinations. Expectation: Both switches required."""
+        del mock_world, mock_device
+        for experts in (0, 4):
+            for enabled, log_tflops in ((False, True), (True, False), (True, True)):
+                with self.subTest(experts=experts, monitor=enabled, log_tflops=log_tflops), \
+                        patch.object(environ_meter_module.time, "perf_counter", side_effect=(10.0, 12.0)):
+                    trainer = self._build_trainer()
+                    trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
+                    trainer.config.monitor.enabled = enabled
+                    trainer.config.monitor.log_tflops = log_tflops
+                    trainer.model_config = self._build_tflops_model_config()
+                    trainer.model_config.num_experts = experts
+                    trainer.monitor = Mock(enabled=enabled)
+                    trainer.monitor.end_step.return_value = {}
+                    callback = EnvironMeterCallback(trainer)
+                    state = TrainerState(global_step=1)
+                    callback.on_step_begin(state)
+                    callback.on_micro_step_begin(state, {"input_ids": torch.ones(1, 4)})
+                    callback.on_step_end(state, loss=1.0, loss_dict=None, grad_norm=0.5)
+                    active = enabled and log_tflops
+                    self.assertEqual("performance/tflops_per_device" in trainer.step_env_metrics, active)
+                    self.assertEqual(trainer.monitor.record_flops.call_count, int(active))
+                    if active:
+                        self.assertGreater(trainer.step_env_metrics["performance/tflops_per_device"], 0)
 
     @patch.object(environ_meter_module, "get_device_type", return_value="cpu")
     @patch.object(environ_meter_module, "get_world_size_safe", return_value=1)
@@ -288,7 +317,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         mock_all_reduce.side_effect = lambda value, op, group: float(value) * 4 if op == "sum" else float(value)
         model_config = self._build_tflops_model_config()
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = model_config
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -302,7 +331,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
 
         # ``input_ids`` covers 2*4 tokens whose two sequences are four long, so
         # each of the four ranks contributes (8, 32) before the DP+CP reduction.
-        expected_flops = estimate_step_flops(model_config, 4 * 8.0, 4 * 32.0)
+        expected_flops = sum(transformer_blocks(model_config).estimate(4 * 8.0, 4 * 32.0).values())
         expected = expected_flops / (2.0 * 4) / 1e12
         metrics = trainer.step_env_metrics
         self.assertIn(
@@ -340,7 +369,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         del mock_time, mock_all_reduce, mock_world_size, mock_device_type
         model_config = self._build_tflops_model_config()
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = model_config
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -352,7 +381,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         )
         callback.on_step_end(state, loss=1.0, loss_dict=None, grad_norm=0.5)
 
-        expected = estimate_step_flops(model_config, 8.0, 64.0) / 2.0 / 1e12
+        expected = sum(transformer_blocks(model_config).estimate(8.0, 64.0).values()) / 2.0 / 1e12
         metrics = trainer.step_env_metrics
         self.assertAlmostEqual(
             metrics["performance/tflops_per_device"],
@@ -395,7 +424,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         del mock_time, mock_all_reduce, mock_world_size, mock_device_type
         model_config = self._build_tflops_model_config()
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = model_config
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -417,8 +446,8 @@ class TestEnvironMeterCallback(unittest.TestCase):
         )
         callback.on_step_end(state, loss=1.0, loss_dict=None, grad_norm=0.5)
 
-        expected = estimate_step_flops(model_config, 6.0, 20.0) / 2.0 / 1e12
-        mean_length_only = estimate_step_flops(model_config, 6.0, 6.0 * 3.0) / 2.0 / 1e12
+        expected = sum(transformer_blocks(model_config).estimate(6.0, 20.0).values()) / 2.0 / 1e12
+        mean_length_only = sum(transformer_blocks(model_config).estimate(6.0, 6.0 * 3.0).values()) / 2.0 / 1e12
         metrics = trainer.step_env_metrics
         self.assertAlmostEqual(
             metrics["performance/tflops_per_device"],
@@ -454,7 +483,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         del mock_time, mock_world_size, mock_device_type
         model_config = self._build_tflops_model_config()
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = model_config
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -469,7 +498,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         )
         callback.on_step_end(state, loss=1.0, loss_dict=None, grad_norm=0.5)
 
-        expected = estimate_step_flops(model_config, 6.0, 20.0) / 2.0 / 1e12
+        expected = sum(transformer_blocks(model_config).estimate(6.0, 20.0).values()) / 2.0 / 1e12
         metrics = trainer.step_env_metrics
         self.assertAlmostEqual(
             metrics["performance/tflops_per_device"],
@@ -485,25 +514,25 @@ class TestEnvironMeterCallback(unittest.TestCase):
     @patch.object(environ_meter_module, "get_world_size_safe", return_value=2)
     @patch.object(environ_meter_module, "all_reduce")
     @patch.object(environ_meter_module.time, "perf_counter", side_effect=(10.0, 12.0))
-    def test_tflops_metric_restores_context_parallel_sequence_length(
+    def test_tflops_metric_preserves_packed_boundaries_under_context_parallelism(
             self,
             mock_time: Mock,
             mock_all_reduce: Mock,
             mock_world_size: Mock,
             mock_device_type: Mock,
     ) -> None:
-        """Restore ``S ** 2`` after summing sequence squares over DP+CP shards.
+        """Preserve global packed sequence squares after DP+CP reduction.
 
         Feature: Optional per-device TFLOP/s metrics.
-        Description: Hold one half of a CP-split length-12 sequence on each rank.
-        Expectation: cp_size=2 turns the per-rank 6**2 into the real 12**2.
+        Description: CP=2 splits a packed row containing length-4 and length-8 sequences.
+        Expectation: Global squared lengths remain 4**2 + 8**2 = 80, rather than 12**2.
         """
         del mock_time, mock_world_size, mock_device_type
         mock_all_reduce.side_effect = lambda value, op, group: float(value) * 2 if op == "sum" else float(value)
         model_config = self._build_tflops_model_config()
         mesh = SimpleNamespace(dp_cp_mesh=None, cp_size=2)
         trainer = self._build_trainer(mesh=mesh)
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = model_config
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -513,14 +542,13 @@ class TestEnvironMeterCallback(unittest.TestCase):
             state,
             {
                 "input_ids": torch.ones(1, 6),
-                # Global boundaries that still span both CP shards: the helper
-                # must ignore them and keep the local sequence geometry.
+                # CP shards retain global packing boundaries.
                 "cu_seq_lens": torch.tensor([0, 4, 12], dtype=torch.int32),
             },
         )
         callback.on_step_end(state, loss=1.0, loss_dict=None, grad_norm=0.5)
 
-        expected = estimate_step_flops(model_config, 12.0, 144.0) / 2.0 / 2 / 1e12
+        expected = sum(transformer_blocks(model_config).estimate(12.0, 80.0).values()) / 2.0 / 2 / 1e12
         metrics = trainer.step_env_metrics
         self.assertAlmostEqual(
             metrics["performance/tflops_per_device"],
@@ -544,12 +572,12 @@ class TestEnvironMeterCallback(unittest.TestCase):
         """Skip models the estimator does not support instead of guessing.
 
         Feature: Optional per-device TFLOP/s metrics.
-        Description: Enable ``log_tflops`` for a configuration declaring ``model_type='llama'``.
+        Description: Enable ``log_tflops`` with missing structural model dimensions.
         Expectation: The step publishes no FLOPs metric.
         """
         del mock_time, mock_world_size, mock_device_type
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = SimpleNamespace(model_type="llama")
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -585,7 +613,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         """
         del mock_time, mock_world_size, mock_device_type
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = self._build_tflops_model_config()
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)
@@ -622,7 +650,7 @@ class TestEnvironMeterCallback(unittest.TestCase):
         """
         del mock_time, mock_world_size, mock_device_type
         trainer = self._build_trainer()
-        trainer.config = SimpleNamespace(training=SimpleNamespace(log_tflops=True))
+        trainer.config = SimpleNamespace(monitor=SimpleNamespace(enabled=True, log_tflops=True))
         trainer.model_config = self._build_tflops_model_config()
         callback = EnvironMeterCallback(trainer)
         state = TrainerState(global_step=1, epoch=0)

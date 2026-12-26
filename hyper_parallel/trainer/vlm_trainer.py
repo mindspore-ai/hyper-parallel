@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.omni import OmniDataTransform
@@ -59,6 +60,7 @@ class VLMTrainer:
         self.base.config = config
 
         self.base._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -69,6 +71,7 @@ class VLMTrainer:
         self.base._build_loss()
 
         # datasets
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self.base._build_dataset()
@@ -81,11 +84,13 @@ class VLMTrainer:
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
         self.base._compute_train_iters()
+        timers("data_build").stop()
 
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
         self.base._build_lr_scheduler()
         self.base._build_training_context()
+        self.base._build_graph_compiler()
         self.base._init_callbacks()
 
     def _build_model_assets(self) -> None:
@@ -189,7 +194,9 @@ class VLMTrainer:
                 raise ValueError("encoder parallel requires OmniParallelBatch")
 
             get_batch.batch_transport = EncoderParallelBatchTransport(runtime=encoder_runtime)
-
+        monitor = getattr(self.base, "monitor", None)
+        if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
+            get_batch.statistics_callback = monitor.record_component
         self.base.get_batch = get_batch
 
     @property
@@ -276,7 +283,9 @@ class VLMTrainer:
         """
         model_inputs, loss_inputs = self.base.get_batch(data_iterator)
         self.base.current_token_counts = count_loss_token(loss_inputs)
-        self.on_micro_step_begin(model_inputs)
+        metric_inputs = {**model_inputs, **loss_inputs}
+        self.on_micro_step_begin(metric_inputs)
+        del metric_inputs
         loss, loss_dict = self.base.forward_backward_step(model_inputs, loss_inputs)
         self.on_micro_step_end(loss_dict)
 
@@ -303,7 +312,10 @@ class VLMTrainer:
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
-        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None:
+        if (
+            getattr(self.base.model, "_hp_pipeline_partition", None) is not None
+            or self.base.graph_pipeline_enabled
+        ):
             if self.base.config.pipeline.schedule == "mpipe":
                 # Full MPipe transpose distributes microbatches round-robin within the PP group.
                 def _read_microbatch(index: int) -> tuple[dict, dict]:
@@ -432,9 +444,11 @@ class VLMTrainer:
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
             raise
 
-        if balanced_loader:
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
             try:
                 train_dataloader.wait_for_prefetch()
             finally:

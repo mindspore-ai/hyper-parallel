@@ -188,6 +188,93 @@ def _shard_seq_lens_for_cp(seq_lens, seq_lens_padded, *, cp_rank: int, chunk: in
 # ── DataLoader batch distribution (merged from components/datasets/parallel/batch_parallel.py, 05 §11.2) ──
 
 
+def _validate_packed_boundaries(input_ids: torch.Tensor, cu_seq_lens: torch.Tensor) -> list[int]:
+    """Validate document offsets before flattening destroys the original row shape."""
+    if input_ids.ndim != 2:
+        raise ValueError("Packed input_ids must have shape [batch, sequence]")
+    batch_size, sequence_length = input_ids.shape
+    if (not isinstance(cu_seq_lens, torch.Tensor) or cu_seq_lens.ndim != 1
+            or cu_seq_lens.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("cu_seq_lens must be a 1D integer tensor before flattening")
+    boundaries = cu_seq_lens.tolist()
+    if (not boundaries or boundaries[0] != 0 or boundaries[-1] != input_ids.numel()
+            or any(end <= start for start, end in zip(boundaries, boundaries[1:]))):
+        raise ValueError("cu_seq_lens must strictly increase and cover the complete packed batch")
+    boundary_set = set(boundaries)
+    if any(row * sequence_length not in boundary_set for row in range(1, batch_size)):
+        raise ValueError("cu_seq_lens must include every packed row boundary before flattening")
+
+    return boundaries
+
+
+def flatten_packed_batch(
+        batch: Mapping[str, Any],
+        cu_seq_lens: torch.Tensor,
+        *,
+        reset_position_ids: bool,
+        labels_are_shifted: bool,
+        token_fields: frozenset[str] | None = None,
+        generate_position_ids: bool = True,
+) -> dict[str, Any]:
+    """Flatten packed token rows before CP without changing sampling or documents.
+
+    Args:
+        batch: Global batch with token fields shaped ``[B, S]``. Media coordinates
+            must already use the flattened token coordinate system.
+        cu_seq_lens: Global document offsets, including every original row end.
+        reset_position_ids: Restart generated positions at document boundaries.
+        labels_are_shifted: Whether labels already match their predicting token.
+        token_fields: Additional aligned token fields, including modality tags.
+        generate_position_ids: Generate missing positions unless owned by the runtime adapter.
+
+    Returns:
+        A new mapping with token fields shaped ``[1, B * S]``. Existing positions,
+        ignored targets and padding validity retain their original token order.
+        Unshifted labels additionally produce row-local ``shift_labels`` so loss
+        shifting cannot join two rows or lose a target at a new CP boundary.
+        Host metadata ``logical_batch_size`` retains the original row count for
+        Trainer accounting after the physical batch dimension becomes one.
+    """
+    input_ids = batch["input_ids"]
+    boundaries = _validate_packed_boundaries(input_ids, cu_seq_lens)
+    batch_size, sequence_length = input_ids.shape
+
+    prepared = dict(batch)
+    prepared["logical_batch_size"] = batch.get("logical_batch_size", batch_size)
+    if generate_position_ids and "position_ids" not in prepared:
+        if reset_position_ids:
+            positions = torch.arange(input_ids.numel(), device=input_ids.device, dtype=torch.long)
+            for start, end in zip(boundaries, boundaries[1:]):
+                positions[start:end] -= start
+            prepared["position_ids"] = positions.reshape(input_ids.shape)
+        else:
+            prepared["position_ids"] = torch.arange(
+                sequence_length, device=input_ids.device, dtype=torch.long,
+            ).expand(batch_size, -1)
+    if not labels_are_shifted and "shift_labels" not in prepared:
+        labels = prepared["labels"]
+        shifted = torch.full_like(labels, -100)
+        shifted[:, :-1] = labels[:, 1:]
+        prepared["shift_labels"] = shifted
+        for field in ("loss_mask", "stream_loss_mask"):
+            if field in prepared:
+                mask = torch.zeros_like(prepared[field])
+                mask[:, :-1] = prepared[field][:, 1:]
+                prepared[field] = mask
+
+    fields = {"input_ids", "labels", "position_ids", "shift_labels", "token_valid_mask",
+              "loss_mask", "stream_loss_mask"}
+    fields.update(token_fields or ())
+    for field in fields:
+        value = prepared.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, torch.Tensor) or value.shape != input_ids.shape:
+            raise ValueError(f"Packed token field {field!r} must match input_ids shape")
+        prepared[field] = value.reshape(1, -1)
+    return prepared
+
+
 class CPBatchSharder:
     """Select contiguous CP token intervals with optional multimodal field rules."""
 
@@ -210,13 +297,13 @@ class CPBatchSharder:
             self,
             canonical_batch: Mapping[str, Any] | None,
     ) -> dict[str, Any] | None:
-        """Shard input IDs and labels along the sequence dim.
+        """Shard text tokens, positions, targets and optional masks along the sequence dim.
 
         Args:
             canonical_batch: Normalized complete batch on TP rank zero, or ``None`` elsewhere.
 
         Returns:
-            CP-local input IDs and labels on TP rank zero.
+            CP-local token fields on TP rank zero; global document offsets stay unsharded.
         """
         if canonical_batch is None:
             cp_batch = None
@@ -233,19 +320,28 @@ class CPBatchSharder:
             "labels": canonical_batch["labels"],
         }
 
+        for field in ("position_ids", "shift_labels", "loss_mask", "token_valid_mask"):
+            if field in canonical_batch:
+                value = canonical_batch[field]
+                if not isinstance(value, torch.Tensor) or value.shape != input_ids.shape:
+                    raise ValueError(f"CP token field {field!r} must match input_ids shape")
+                if field == "token_valid_mask" and value.dtype != torch.bool:
+                    raise ValueError("token_valid_mask must be a bool tensor matching input_ids")
+                cp_batch[field] = value
+
         cp_size = self.parallel_context.cp_world_size
-        if cp_size <= 1:
-            return cp_batch
+        if cp_size > 1:
+            seq_len = input_ids.shape[1]
+            if seq_len % cp_size != 0:
+                raise ValueError(f"seq_len ({seq_len}) must be divisible by cp_size ({cp_size})")
 
-        seq_len = input_ids.shape[1]
-        if seq_len % cp_size != 0:
-            raise ValueError(f"seq_len ({seq_len}) must be divisible by cp_size ({cp_size})")
+            cp_rank = self.parallel_context.cp_rank
+            for field, value in cp_batch.items():
+                local_value = torch.chunk(value, cp_size, dim=1)[cp_rank]
+                cp_batch[field] = local_value.contiguous()
 
-        cp_rank = self.parallel_context.cp_rank
-        for field, value in cp_batch.items():
-            local_value = torch.chunk(value, cp_size, dim=1)[cp_rank]
-            cp_batch[field] = local_value.contiguous()
-
+        if "logical_batch_size" in canonical_batch:
+            cp_batch["logical_batch_size"] = canonical_batch["logical_batch_size"]
         return cp_batch
 
     @staticmethod
@@ -362,10 +458,13 @@ class TPBatchBroadcaster:
         tp_rank = self.parallel_context.tp_rank
         source_rank = self.parallel_context.tp_source_rank
         if source_rank is None or tp_rank == source_rank:
+            field_dtypes = {"token_valid_mask": torch.bool, "loss_mask": torch.float32}
             parallel_batch = {
-                field: value.to(self.device, dtype=torch.int64, non_blocking=True)
-                for field, value in cp_local_batch.items()
+                field: value.to(self.device, dtype=field_dtypes.get(field, torch.int64), non_blocking=True)
+                for field, value in cp_local_batch.items() if field != "logical_batch_size"
             }
+            if "logical_batch_size" in cp_local_batch:
+                parallel_batch["logical_batch_size"] = cp_local_batch["logical_batch_size"]
             local_cu_seq_lens = None
             if cu_seq_lens is not None:
                 local_cu_seq_lens = cu_seq_lens.to(self.device, dtype=torch.int32, non_blocking=True)
@@ -378,32 +477,8 @@ class TPBatchBroadcaster:
             parallel_batch["cu_seq_lens"] = local_cu_seq_lens
             return parallel_batch
 
-        # Dynamic Online batches do not have a fixed local sequence length.
-        # Broadcast compact shape metadata before receivers allocate tensors.
-        if tp_rank == source_rank:
-            batch_size, seq_len = parallel_batch["input_ids"].shape
-            num_boundaries = 0 if local_cu_seq_lens is None else local_cu_seq_lens.numel()
-            batch_meta = torch.tensor(
-                [batch_size, seq_len, num_boundaries],
-                dtype=torch.int64,
-                device=self.device,
-            )
-        else:
-            batch_meta = torch.empty((3,), dtype=torch.int64, device=self.device)
-
+        parallel_batch, local_cu_seq_lens = self._broadcast_text_shapes(parallel_batch, local_cu_seq_lens)
         tp_group = self.parallel_context.tp_group
-        dist.broadcast(batch_meta, group=tp_group, group_src=source_rank)
-
-        # Non-source TP ranks allocate the same device shapes and dtypes.
-        if tp_rank != source_rank:
-            batch_size, seq_len, num_boundaries = [int(value) for value in batch_meta.tolist()]
-            shape = (batch_size, seq_len)
-            parallel_batch = {
-                "input_ids": torch.empty(shape, dtype=torch.int64, device=self.device),
-                "labels": torch.empty(shape, dtype=torch.int64, device=self.device),
-            }
-            if num_boundaries > 0:
-                local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
 
         # Broadcast only model fields that cannot be regenerated locally.
         for field in ("input_ids", "labels"):
@@ -413,6 +488,10 @@ class TPBatchBroadcaster:
 
             dist.broadcast(tensor, group=tp_group, group_src=source_rank)
 
+        for field in ("token_valid_mask", "position_ids", "shift_labels", "loss_mask"):
+            if field in parallel_batch:
+                dist.broadcast(parallel_batch[field], group=tp_group, group_src=source_rank)
+
         # Packed boundaries remain global across CP ranks and variable in size.
         if local_cu_seq_lens is not None:
             dist.broadcast(local_cu_seq_lens, group=tp_group, group_src=source_rank)
@@ -420,6 +499,48 @@ class TPBatchBroadcaster:
         parallel_batch["cu_seq_lens"] = local_cu_seq_lens
 
         return parallel_batch
+
+    def _broadcast_text_shapes(self, parallel_batch, local_cu_seq_lens):
+        """Agree on optional token fields and dynamic shapes before allocating receivers."""
+        tp_rank = self.parallel_context.tp_rank
+        source_rank = self.parallel_context.tp_source_rank
+        # Dynamic Online batches do not have a fixed local sequence length.
+        # Broadcast compact shape metadata before receivers allocate tensors.
+        optional_fields = {"token_valid_mask": torch.bool, "position_ids": torch.int64,
+                           "shift_labels": torch.int64, "loss_mask": torch.float32}
+        if tp_rank == source_rank:
+            batch_size, seq_len = parallel_batch["input_ids"].shape
+            num_boundaries = 0 if local_cu_seq_lens is None else local_cu_seq_lens.numel()
+            batch_meta = torch.tensor(
+                [batch_size, seq_len, num_boundaries,
+                 sum(1 << i for i, field in enumerate(optional_fields) if field in parallel_batch),
+                 parallel_batch.get("logical_batch_size", batch_size)],
+                dtype=torch.int64,
+                device=self.device,
+            )
+        else:
+            batch_meta = torch.empty((5,), dtype=torch.int64, device=self.device)
+
+        tp_group = self.parallel_context.tp_group
+        dist.broadcast(batch_meta, group=tp_group, group_src=source_rank)
+
+        # Non-source TP ranks allocate the same device shapes and dtypes.
+        if tp_rank != source_rank:
+            batch_size, seq_len, num_boundaries, optional_mask, logical_batch_size = batch_meta.tolist()
+            shape = (batch_size, seq_len)
+            parallel_batch = {
+                "input_ids": torch.empty(shape, dtype=torch.int64, device=self.device),
+                "labels": torch.empty(shape, dtype=torch.int64, device=self.device),
+            }
+            if logical_batch_size != batch_size:
+                parallel_batch["logical_batch_size"] = logical_batch_size
+            for i, (field, dtype) in enumerate(optional_fields.items()):
+                if optional_mask & (1 << i):
+                    parallel_batch[field] = torch.empty(shape, dtype=dtype, device=self.device)
+            if num_boundaries > 0:
+                local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
+
+        return parallel_batch, local_cu_seq_lens
 
     def _broadcast_mapping(self, cp_local_batch: Mapping[str, Any] | None) -> dict[str, Any]:
         """Broadcast variable-shaped Omni tensors and scalar metadata."""

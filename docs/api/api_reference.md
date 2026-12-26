@@ -53,6 +53,30 @@ class HSDPModule
 
 HSDPModule encapsulates core HSDP parameter sharding logic, including parameter unshard/reshard and gradient synchronization.
 
+#### Model wrapping and prefetching
+
+`ModelAdapterSpec.fsdp_plan` defines the child units, their execution order, and cross-layer prefetch targets. See [FSDP wrapping and prefetching by model](fsdp_plan.md).
+
+#### Selective communication fusion
+
+In an eager Trainer recipe, `comm_fusion_modules` enables fusion for existing FSDP wrapping units.
+Use `root` for the root unit, a bare class name such as `SelfAttention` for an exact class name match, or `fqn:<path>` for an exact module path.
+Each selector must match a wrapping unit. With global `comm_fusion: true`, all units use fusion.
+Built-in multimodal plans also enable fusion for individually wrapped ViT units. Recipe selectors add to these selections.
+
+```yaml
+fsdp_config:
+  comm_fusion: false
+  comm_fusion_modules: [root, SelfAttention]
+  reduce_comm_interval: 2
+```
+
+This example assumes `SelfAttention` modules are independently wrapped.
+`reduce_comm_interval` controls how many subsequent FSDP units can overlap a gradient reduce-scatter.
+Omitting it keeps the root's default of one. A value of zero waits immediately after submitting the reduce-scatter.
+When calling `fully_shard` directly, set the same depth with `root.set_reduce_comm_interval(2)` before the first forward.
+Fused and per-parameter units share one queue. This interval counts FSDP units and does not control all-gather prefetch or replica all-reduce waits.
+
 ---
 
 ### `hsdp_sync_stream`
@@ -527,43 +551,6 @@ class HookRole(enum.Enum):
 
 ---
 
-## CP Context Parallelism
-
-### `ContextParallel`
-
-Basic context parallelism.
-
-```python
-class ContextParallel(ParallelStyle)
-```
-
----
-
-### `AsyncContextParallel`
-
-Asynchronous context parallelism.
-
-```python
-class AsyncContextParallel(ParallelStyle)
-```
-
----
-
-### DSA Variants
-
-| Class | Description |
-|----|------|
-| `DSAIndexerContextParallel` | DSA indexer CP |
-| `AsyncDSAIndexerContextParallel` | Asynchronous DSA indexer CP |
-| `DSAIndexerLossContextParallel` | DSA indexer + loss CP |
-| `AsyncDSAIndexerLossContextParallel` | Asynchronous DSA indexer + loss CP |
-| `DSASparseAttentionContextParallel` | DSA Sparse Attention CP |
-| `AsyncDSASparseAttentionContextParallel` | Asynchronous DSA sparse attention CP |
-
-All DSA classes inherit `ParallelStyle` and support `apply(module, device_mesh)`.
-
----
-
 ## EP Expert Parallelism
 
 Select a routed-expert compute factory in the model recipe. Custom callers can import `EPContext` from `hyper_parallel.distributed.expert_parallel.ep_context` to dispatch already-selected slots on a one-dimensional expert mesh. Compute and weight the slots, then combine with the receipt from that dispatch. See the [EP guide](../guide/expert_parallel.md).
@@ -918,10 +905,6 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ScheduleMPipeTranspose",
            "init_process_group", "destroy_process_group", "get_process_group_ranks", "get_backend", "split_group",
            "get_group_local_rank", "mark_created_groups",
-           "ContextParallel", "AsyncContextParallel",
-           "AsyncDSAIndexerContextParallel", "AsyncDSAIndexerLossContextParallel",
-           "AsyncDSASparseAttentionContextParallel",
-           "DSAIndexerContextParallel", "DSAIndexerLossContextParallel", "DSASparseAttentionContextParallel",
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",

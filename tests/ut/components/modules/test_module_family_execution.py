@@ -20,7 +20,7 @@ import torch
 
 from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertConfig
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm, OffsetRMSNorm
-from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.components.modules.mlp import MLP
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
 from tests.common.mark_utils import arg_mark
 from tests.common.rms_norm_reference import rms_norm_reference
@@ -38,7 +38,7 @@ class TestModuleFamilyExecution(unittest.TestCase):
         modules = (
             RMSNorm(hidden_size=8, eps=1e-5),
             OffsetRMSNorm(hidden_size=8, eps=1e-5),
-            SwiGLUMLP(config=SwiGLUMLPConfig(8, 12)),
+            MLP(config=SwiGLUMLPConfig(8, 12)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3, activation_dtype="input")),
         )

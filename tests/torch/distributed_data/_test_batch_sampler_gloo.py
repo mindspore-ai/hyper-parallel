@@ -36,7 +36,9 @@ from torch.distributed.distributed_c10d import _world
 from torch.utils.data import default_collate
 
 from hyper_parallel.data.batching.build_collate_fn import OmniCollator, TextPackingCollator
-from hyper_parallel.data.batching.build_dataloader import build_dataloader as build_trainer_dataloader
+from hyper_parallel.data.batching.build_dataloader import (
+    RepeatingDataLoader, build_dataloader as build_trainer_dataloader,
+)
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter
 from hyper_parallel.data.parallel import build_dataset_batch_sampler, create_dataloader_parallel_context
@@ -558,9 +560,49 @@ def test_trainer_batch_layout_dp2_tp2_gloo() -> None:
         context = SimpleNamespace(device_mesh=mesh, dp_rank=dist.get_rank() // 2, dp_size=2, pp_size=1)
         for kind in ("gpt", "online", "omni"):
             _check_trainer_batch_layout(context, kind)
+        _check_repeat_checkpoint(context)
         dist.barrier()
     finally:
         dist.destroy_process_group()
+
+
+def _check_repeat_checkpoint(context: object) -> None:
+    """Resume after two optimizer steps when the first source pass ends at round 17."""
+    records = [{"input_ids": torch.full((4,), i), "labels": torch.full((4,), i)} for i in range(68)]
+
+    def build() -> RepeatingDataLoader:
+        loaders, _ = build_trainer_dataloader(
+            SimpleNamespace(load_balance={"balance_window_size": 3, "use_data_process": False}),
+            datasets=(records, None, None), collate_fn=TextPackingCollator(pad_to_length=4),
+            mesh_context=context, training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=64, seed=7),
+            data_config={"max_seq_len": 4}, cost_model=lambda item: WorkloadCost(llm=float(item.pack_tokens)),
+        )
+        return RepeatingDataLoader(loaders[0])
+
+    loader = build()
+    try:
+        iterator = iter(loader)
+        for _ in range(32):
+            next(iterator)
+        state = loader.state_dict()
+        assert (state["source_epoch"], state["batches_in_pass"], state["replay_batches"]) == (1, 15, 15)
+        expected = [_plain(next(iterator)) for _ in range(4)]
+    finally:
+        loader.close()
+
+    for legacy in (False, True):
+        restored = build()
+        try:
+            if legacy:
+                state.pop("replay_batches")
+                state.pop("global_micro_batch_size")
+                if dist.get_rank() % 2:
+                    state["dataloader"] = {"global_rank": dist.get_rank(), "epoch": 1, "step": 0, "stopped": False}
+            restored.load_state_dict(state)
+            assert restored.state_dict()["replay_batches"] == 15
+            assert [_plain(next(iter(restored))) for _ in range(4)] == expected
+        finally:
+            restored.close()
 
 
 def _check_trainer_batch_layout(context: object, kind: str) -> None:
@@ -568,6 +610,9 @@ def _check_trainer_batch_layout(context: object, kind: str) -> None:
     records = [{"input_ids": torch.full((4,), index), "labels": torch.full((4,), index + 1)} for index in range(8)]
     collator = default_collate if kind == "gpt" else TextPackingCollator()
     target = SimpleNamespace(load_balance={})
+    micro_batch_size = 2 if kind == "online" else 1
+    if kind == "online":
+        collator = TextPackingCollator(pad_to_length=4)
     if kind == "omni":
         collator = OmniCollator()
         for index, sample in enumerate(records):
@@ -581,14 +626,14 @@ def _check_trainer_batch_layout(context: object, kind: str) -> None:
         target.model_batch_spec = Target(lambda: spec, target_path="test.omni_model_batch_spec")
     loaders, _ = build_trainer_dataloader(
         target, datasets=(records, None, None), collate_fn=collator, mesh_context=context,
-        training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=4, seed=7),
+        training_config=SimpleNamespace(micro_batch_size=micro_batch_size, global_batch_size=4, seed=7),
         data_config={"max_seq_len": 4},
         cost_model=lambda item: WorkloadCost(llm=float(item.pack_tokens)),
     )
     with loaders[0] as loader:
         outputs = _gather([_plain(batch) for batch in loader])
     assert outputs[0] == outputs[1] and outputs[2] == outputs[3], f"Trainer model peers differ: {kind}"
-    ids = sorted(batch["input_ids"][0][0] for rank in (0, 2) for batch in outputs[rank])
+    ids = sorted(row[0] for rank in (0, 2) for batch in outputs[rank] for row in batch["input_ids"])
     assert ids == list(range(8)), f"Trainer lost native samples: {kind}: {ids}"
 
 

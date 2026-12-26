@@ -17,35 +17,48 @@
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import torch
 from torch import nn
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph, run_traced_graph
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer as attention
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.aux_loss import sequence_load_balancing_loss
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
+from hyper_parallel.components.ops.impl.dsa import sparse_attention
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
+    CPCompressedSparseAttention2,
+)
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
+    SharedCompressedPackedSequence,
+)
+from hyper_parallel.distributed.context_parallel import compressed_document
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.components.losses.aux_loss import sequence_load_balancing_loss
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
 def _inputs(
-        boundaries: list[int], *, graph: bool = True,
+        boundaries: list[int], *, graph: bool = True, dynamic_sequence: bool = False,
         compress_ratios: tuple[int, ...] = (),
+        cp_rank: int = 0, cp_size: int = 1,
 ) -> dict:
     """Build metadata using the standard adapter, optionally with compression."""
-    ids = torch.arange(boundaries[-1]).unsqueeze(0)
+    length = boundaries[-1] // cp_size
+    ids = torch.arange(cp_rank * length, (cp_rank + 1) * length).unsqueeze(0)
     runtime = DeepseekV41Runtime(
         include_position_ids=False, include_image_sequence_start=False,
         compress_ratios=compress_ratios,
     )
     result = runtime.build(
         batch={"input_ids": ids, "cu_seq_lens": torch.tensor(boundaries, dtype=torch.int32)},
-        parallel_context=SimpleNamespace(tp_rank=0, tp_world_size=1, cp_rank=0, cp_world_size=1),
+        parallel_context=SimpleNamespace(tp_rank=0, tp_world_size=1, cp_rank=cp_rank, cp_world_size=cp_size),
     )
+    if dynamic_sequence:
+        torch._dynamo.mark_dynamic(ids, 1)
     inputs = {"input_ids": ids, **result}
     return runtime.prepare_graph_inputs(inputs) if graph else inputs
 
@@ -71,6 +84,24 @@ class _PackingModel(nn.Module):
         return (values * self.weight).square().mean()
 
 
+class _RouterPackingModel(nn.Module):
+    """Expose the router's row count alongside its real auxiliary gradient."""
+
+    def __init__(self, include_capacity: bool = True) -> None:
+        super().__init__()
+        self.include_capacity = include_capacity
+        self.scores = nn.Parameter(torch.arange(1, 33, dtype=torch.float32).view(8, 4))
+
+    def forward(self, input_ids: torch.Tensor, packed_seq_params: object, use_cache: bool = False) -> torch.Tensor:
+        """Consume the same local token IDs and global count as the V4.1 gate."""
+        del use_cache
+        packed = packed_seq_params.prepare(input_ids.device, (1, 2))
+        ids, count = packed.router_metadata(input_ids.device)
+        experts = self.scores.topk(2, dim=-1).indices
+        loss = sequence_load_balancing_loss(self.scores, experts, ids.flatten(), count)
+        return loss + count if self.include_capacity else loss
+
+
 class _CompressionPackingModel(nn.Module):
     """Consume compressed-key metadata exactly as attention layers do."""
 
@@ -90,6 +121,29 @@ class _CompressionPackingModel(nn.Module):
         upper = packed.causal_key_upper_bounds(input_ids.device, self.compress_ratio)
         values = (minima + upper + input_ids.long()).float()
         return (values * self.weight).square().mean()
+
+
+class _SplitBankModel(nn.Module):
+    """Simulate two CP owners on CPU, keeping the boundary row in autograd."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(1, 10, 4))
+
+    def forward(self, rows: torch.Tensor) -> torch.Tensor:
+        """Use global slices as the transport oracle for a 5+5 split."""
+        projected = rows * self.weight
+        banks = []
+        for rank in range(2):
+            plan = compressed_document.document_compression_plan((0, 10), 2, 5, 2, rank)
+            complete = projected[:, plan.route.global_start:(rank + 1) * 5]
+            banks.append(CSA2Compressor.pool(complete, plan))
+
+        def gather(padded: torch.Tensor, dim: int) -> SimpleNamespace:
+            return SimpleNamespace(wait=lambda: torch.cat((padded, banks[1]), dim))
+
+        bank = compressed_document.launch_compressed_bank(banks[0], (2, 3), gather).wait()
+        return bank.square().sum()
 
 
 def _train_fn(model: nn.Module, model_inputs: dict) -> tuple:
@@ -161,13 +215,15 @@ class TestPackingOnlyGraph(unittest.TestCase):
         leaves, spec = tree_flatten(prepared["packed_seq_params"])
         graph = tree_unflatten(leaves, spec)
         self.assertEqual(graph.cu_seq_lens.numel(), 0)
+        self.assertFalse(hasattr(prepared["packed_seq_params"].cu_seq_lens, "_dynamo_dynamic_indices"))
+        self.assertFalse(hasattr(source["packed_seq_params"].cu_seq_lens, "_dynamo_dynamic_indices"))
         with self.assertRaisesRegex(ValueError, "no compressed-key metadata for ratio 2"):
             graph.prepare(torch.device("cpu"), (2,))
 
     def test_symbolic_joint_graph_replays_lengths_boundaries_and_gradients(self) -> None:
         """Reuse one guarded graph across odd/even lengths and different document counts."""
         model = _PackingModel()
-        initial = _inputs([0, 4, 8])
+        initial = _inputs([0, 4, 8], dynamic_sequence=True)
         graph = trace_model_graph(model, _train_fn, {"model_inputs": initial}, dynamic=True)
         for boundaries in ([0, 3, 8], [0, 1, 3, 8], [0, 3, 10], [0, 3, 7], [0, 7]):
             with self.subTest(boundaries=boundaries):
@@ -190,7 +246,7 @@ class TestPackingOnlyGraph(unittest.TestCase):
         self.assertTrue(all(isinstance(value, torch.Tensor) for value in first + second))
 
     def test_router_capacity_preserves_original_document_loss_and_gradients(self) -> None:
-        """Empty sequence capacity does not dilute the original per-document mean."""
+        """Unused CP1 rows do not affect the per-document mean or gradients."""
         packed = _inputs([0, 3, 8])["packed_seq_params"]
         leaves, spec = tree_flatten(packed)
         restored = tree_unflatten(leaves, spec)
@@ -211,6 +267,39 @@ class TestPackingOnlyGraph(unittest.TestCase):
         torch.testing.assert_close(torch.autograd.grad(actual, scores, retain_graph=True)[0],
                                    torch.autograd.grad(expected, scores)[0])
 
+    def test_cp1_static_graph_replays_different_document_counts(self) -> None:
+        """CP1 must keep the variable-length boundaries out of the static input schema."""
+        model = _RouterPackingModel(include_capacity=False)
+        first = _inputs([0, 8], compress_ratios=(1, 2))
+        graph = trace_model_graph(model, _train_fn, {"model_inputs": first}, dynamic=False)
+        self.assertIsNone(graph.input_guards.shape_env)
+        for boundaries in ([0, 8], [0, 2, 6, 8], [0, 4, 8]):
+            inputs = _inputs(boundaries, compress_ratios=(1, 2))
+            loss, gradients, _ = run_traced_graph(graph, model, {"model_inputs": inputs})
+            expected = model(**_inputs(boundaries, graph=False, compress_ratios=(1, 2)))
+            gradient = torch.autograd.grad(expected, model.scores)[0]
+            torch.testing.assert_close(loss, expected.detach(), rtol=0, atol=0)
+            torch.testing.assert_close(gradients[0], gradient, rtol=0, atol=0)
+
+    def test_router_joint_graph_reuses_single_and_multi_document_batches(self) -> None:
+        """Both trace orders must handle changing global counts with static local tokens."""
+        options = {"cp_size": 4, "cp_rank": 2, "compress_ratios": (1, 2)}
+        batches = ([0, 32], [0, 6, 22, 32], [0, 16, 32], list(range(0, 33, 2)))
+        for first in batches[:2]:
+            model = _RouterPackingModel()
+            graph = trace_model_graph(
+                model, _train_fn, {"model_inputs": _inputs(first, **options)}, dynamic=True,
+            )
+            for boundaries in batches:
+                with self.subTest(first=first, boundaries=boundaries):
+                    eager = model(**_inputs(boundaries, graph=False, **options))
+                    expected = torch.autograd.grad(eager, model.scores)[0]
+                    loss, gradients, _ = run_traced_graph(
+                        graph, model, {"model_inputs": _inputs(boundaries, **options)},
+                    )
+                    torch.testing.assert_close(loss, eager.detach(), rtol=0, atol=0)
+                    torch.testing.assert_close(gradients[0], expected, rtol=0, atol=0)
+
     def test_invalid_boundaries_are_rejected_before_capture(self) -> None:
         """The ordinary runtime still owns validation for every real batch."""
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
@@ -229,6 +318,178 @@ class TestPackingOnlyGraph(unittest.TestCase):
 
 class TestCompressionGraphInputs(unittest.TestCase):
     """Graph packing metadata carries compressed-key geometry for DSA layers."""
+
+    def test_preparation_shares_document_lookup(self) -> None:
+        """One owned snapshot shares document IDs across all compression ratios."""
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 4, 12, 16]), 8, 8, 16)
+        device = torch.device("cpu")
+        with patch.object(torch, "bucketize", wraps=torch.bucketize) as lookup:
+            prepared = packed.prepare(device, (1, 2, 4))
+            prepared.prepare_graph_packing_geometry(device)
+            prepared.prepare(device, (1, 2, 4))
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(prepared.local_segment_starts(device).tolist(), [[4] * 4 + [12] * 4])
+        self.assertEqual(prepared.router_metadata(device)[0].tolist(), [[1] * 4 + [2] * 4])
+
+    def test_unprepared_geometry_observes_boundary_mutation(self) -> None:
+        """Only owned snapshots may reuse host boundaries across calls."""
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 4, 8]), 4, 4, 8)
+        device = torch.device("cpu")
+        self.assertEqual(packed.local_segment_starts(device).tolist(), [[4, 4, 4, 4]])
+        packed.cu_seq_lens[1] = 6
+        self.assertEqual(packed.local_segment_starts(device).tolist(), [[0, 0, 6, 6]])
+
+    def test_graph_geometry_rejects_invalid_cp_intervals(self) -> None:
+        """Invalid CP ranks cannot become static pytree context, even with cached masks."""
+        for start, length, total in ((-4, 4, 8), (8, 4, 8), (0, 0, 8), (0, 4, 0), (2, 4, 8)):
+            with self.subTest(start=start, length=length, total=total):
+                packed = SharedCompressedPackedSequence(torch.tensor([0, 8]), start, length, total)
+                with self.assertRaisesRegex(ValueError, "equal contiguous CP query shards"):
+                    packed.prepare_graph_packing_geometry(torch.device("cpu"))
+
+    def test_all_cp_ranks_match_independent_document_oracle(self) -> None:
+        """CP2/4/8 preserve global IDs, starts and compressed bounds on every rank."""
+        device = torch.device("cpu")
+        for cp_size in (2, 4, 8):
+            for rank in range(cp_size):
+                for boundaries in ([0, 32], [0, 6, 22, 32], list(range(0, 33, 2))):
+                    with self.subTest(cp_size=cp_size, rank=rank, boundaries=boundaries):
+                        inputs = _inputs(boundaries, cp_size=cp_size, cp_rank=rank, compress_ratios=(1, 2))
+                        leaves, spec = tree_flatten(inputs["packed_seq_params"])
+                        packed = tree_unflatten(leaves, spec)
+                        positions = list(range(rank * (32 // cp_size), (rank + 1) * (32 // cp_size)))
+                        ids = [sum(boundary <= position for boundary in boundaries[1:]) for position in positions]
+                        starts = [boundaries[index] for index in ids]
+                        self.assertEqual(packed.local_positions(device).tolist(), [positions])
+                        self.assertEqual(packed.compressed_key_length(2), 16)
+                        self.assertEqual(packed.router_metadata(device)[0].tolist(), [ids])
+                        self.assertEqual(packed.router_metadata(device)[1], len(boundaries) - 1)
+                        self.assertEqual(packed.local_segment_starts(device).tolist(), [starts])
+                        self.assertEqual(packed.segment_start_mask(device).tolist(),
+                                         [[position == start for position, start in zip(positions, starts)]])
+                        for ratio in (1, 2):
+                            minima = [sum((end - start) // ratio for start, end in
+                                          zip(boundaries[:index], boundaries[1:index + 1])) for index in ids]
+                            upper = [base + (position - start + 1) // ratio
+                                     for base, position, start in zip(minima, positions, starts)]
+                            self.assertEqual(packed.minimum_key_indices(device, ratio).tolist(), [minima])
+                            self.assertEqual(packed.causal_key_upper_bounds(device, ratio).tolist(), [upper])
+
+    def test_cp_joint_graph_replays_document_changes(self) -> None:
+        """Replay changed boundaries and lengths without mutating the captured batch."""
+        for rank in range(2):
+            options = {"compress_ratios": (1, 2), "cp_rank": rank, "cp_size": 2}
+            model = _CompressionPackingModel(2)
+            captured = _inputs([0, 6, 8], dynamic_sequence=True, **options)
+            leaves, _ = tree_flatten(captured["packed_seq_params"])
+            saved = [value.clone() for value in leaves]
+            graph = trace_model_graph(model, _train_fn, {"model_inputs": captured}, dynamic=True)
+            for boundaries in ([0, 8], [0, 2, 4, 6, 8], [0, 6, 12]):
+                with self.subTest(rank=rank, boundaries=boundaries):
+                    eager = model(**_inputs(boundaries, graph=False, **options))
+                    gradient = torch.autograd.grad(eager, model.weight)[0]
+                    loss, gradients, _ = run_traced_graph(
+                        graph, model, {"model_inputs": _inputs(boundaries, **options)},
+                    )
+                    torch.testing.assert_close(loss, eager.detach(), rtol=0, atol=0)
+                    torch.testing.assert_close(gradients[0], gradient, rtol=0, atol=0)
+            torch.testing.assert_close(leaves, saved, rtol=0, atol=0)
+
+    def test_cp_halo_matches_compact_eager_attention(self) -> None:
+        """Fixed graph transport must preserve the eager KV rows, indices and gradients."""
+        torch.manual_seed(0)
+        query = torch.randn(1, 2, 32, 64, dtype=torch.bfloat16, requires_grad=True)
+        bank = torch.randn(1, 1, 64, 64, dtype=torch.bfloat16, requires_grad=True)
+        sinks = torch.randn(2, requires_grad=True)
+        module = Mock(cp_context=SimpleNamespace(size=2, rank=1), main_kv_comm="all_gather",
+                      indexer_load_balance="none", index_k_comm="all_gather", sliding_window=8,
+                      compress_ratio=0, is_index_source=False)
+        module._attention_routes = MethodType(  # pylint: disable=protected-access
+            CPCompressedSparseAttention2._attention_routes, module,  # pylint: disable=protected-access
+        )
+        module.prepare_compression.return_value = (None, None)
+        module.compress_key_value.return_value = (None, None)
+        module._project_query.return_value = (None, query)  # pylint: disable=protected-access
+        for boundaries, prefix in (([0, 16, 32, 48, 64], 0), ([0, 31, 64], 1), ([0, 28, 64], 4), ([0, 64], 7)):
+            with self.subTest(boundaries=boundaries):
+                results = []
+                for graph in (False, True):
+                    inputs = _inputs(boundaries, cp_rank=1, cp_size=2, graph=graph)
+                    packed = inputs["packed_seq_params"]
+                    if graph:
+                        packed = tree_unflatten(*tree_flatten(packed))
+                    pending = CPCompressedSparseAttention2.prepare_attention_inputs(
+                        module, inputs["input_ids"], {"main": (None, None)}, None,
+                        SimpleNamespace(packed=packed, global_length=64, batch_plan=None),
+                    )
+                    route = module.exchange_raw.call_args.args[2]
+                    self.assertEqual(sum(route.output_splits), 7 if graph else prefix)
+                    self.assertEqual(route.needs_exchange, graph or prefix > 0)
+                    pending.raw_handle.wait.return_value = bank[:, :, route.global_start:route.global_end]
+                    received = CPCompressedSparseAttention2.exchange_attention(module, pending, None)
+                    layout = DsaQueryLayout(query_offset=32, segment_starts=packed.local_segment_starts(bank.device))
+                    with patch.object(sparse_attention, "reference_sparse_attention",
+                                      wraps=sparse_attention.reference_sparse_attention) as attention:
+                        output = sparse_attention.native_deepseek_sparse_attention(
+                            query, received.key_value, None, None, sinks, scale=0.125, window=8,
+                            layout=layout, global_sequence_length=64, raw_key_offset=received.raw_key_offset,
+                        )
+                    values, indices = attention.call_args.args[1:3]
+                    torch.testing.assert_close(values, bank[:, :, 32 - prefix:], rtol=0, atol=0)
+                    self.assertEqual(indices[0, 0].tolist(), [-1] * (7 - prefix) + list(range(prefix + 1)))
+                    grads = torch.autograd.grad(output.float().square().sum(), (query, bank, sinks))
+                    results.append((indices, output, grads))
+                torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+
+    def test_cp_split_blocks_preserve_rope_and_ownership(self) -> None:
+        """Only complete global blocks contribute keys, even for empty local banks."""
+        for size, length in ((2, 5), (4, 5), (8, 1)):
+            total = length * size
+            for rank in range(size):
+                start = rank * length
+                options = {"cp_size": size, "cp_rank": rank, "compress_ratios": (2,)}
+                context = SimpleNamespace(size=size, rank=rank, mesh=Mock())
+                module = SimpleNamespace(is_kv_source=True, compress_ratio=2, cp_context=context)
+                for boundaries in ([0, total], [0, 6, total]):
+                    with self.subTest(size=size, rank=rank, boundaries=boundaries):
+                        packed = _inputs(boundaries, **options)["packed_seq_params"]
+                        packed = tree_unflatten(*tree_flatten(packed))
+                        document = SimpleNamespace(packed=packed, global_length=total, batch_plan=None)
+                        cos = torch.arange(total).view(1, total, 1)
+                        tables = torch.cat((cos, -cos), dim=-1)
+                        embeddings = {"compress": tables[:, start:start + length].chunk(2, dim=-1)}
+                        prefix = tables[:, start - start % 2:start].transpose(0, 1)
+                        with patch.object(compressed_document, "_is_tracing_or_compiling", return_value=True), \
+                                patch.object(compressed_document.funcol, "all_to_all_single_autograd",
+                                             return_value=prefix) as exchange, \
+                                patch.object(compressed_document.funcol, "wait_tensor") as wait:
+                            plan, positions = CPCompressedSparseAttention2.prepare_compression(
+                                module, document, embeddings, cos.device,
+                            )
+                        wait.assert_not_called()
+                        send, receives, sends, _ = exchange.call_args.args
+                        self.assertEqual(receives, [int(rank % 2 and peer == rank - 1) for peer in range(size)])
+                        self.assertEqual(sends, [int(rank % 2 == 0 and peer == rank + 1) for peer in range(size)])
+                        end = start + length
+                        torch.testing.assert_close(send, tables[:, end - end % 2:end].transpose(0, 1))
+                        self.assertEqual(plan.counts, (length // 2, length // 2 + 1) * (size // 2))
+                        torch.testing.assert_close(torch.cat(positions, -1), tables[:, start // 2 * 2:end // 2 * 2:2])
+
+    def test_cp_split_pool_and_compact_bank_gradients(self) -> None:
+        """Trace twice with warm eager caches and compare every row gradient to global pooling."""
+        model = _SplitBankModel()
+        rows = torch.arange(40, dtype=torch.float32).reshape(1, 10, 4)
+        model(rows)
+        inputs = {"model_inputs": {"rows": rows}}
+        for _ in range(2):
+            graph = trace_model_graph(model, _train_fn, inputs, dynamic=True)
+            for batch in (rows, rows.flip(1)):
+                values, scores = (batch * model.weight).reshape(1, 5, 2, 4).chunk(2, dim=-1)
+                expected = (values * scores.softmax(2)).sum(2).square().sum()
+                gradient = torch.autograd.grad(expected, model.weight)[0]
+                loss, gradients, _ = run_traced_graph(graph, model, {"model_inputs": {"rows": batch}})
+                torch.testing.assert_close(loss, expected.detach(), rtol=0, atol=0)
+                torch.testing.assert_close(gradients[0], gradient, rtol=0, atol=0)
 
     def test_graph_metadata_matches_eager_compressed_keys(self) -> None:
         """Restored graph inputs reproduce eager minima and causal bounds exactly."""
@@ -260,17 +521,14 @@ class TestCompressionGraphInputs(unittest.TestCase):
                     packed = _inputs(boundaries, graph=False)["packed_seq_params"]
                     prepared = packed.prepare(device, (ratio,))
                     query = torch.zeros(1, boundaries[-1], 1, 4)
-                    segment_upper, lower = attention._causal_key_bounds(  # pylint: disable=protected-access
-                        query, ratio, 0,
-                        prepared.minimum_key_indices(device, ratio),
-                        prepared.indexer_segments(ratio),
-                    )
-                    tensor_upper, tensor_lower = attention._causal_key_bounds(  # pylint: disable=protected-access
-                        query, ratio, 0,
-                        prepared.minimum_key_indices(device, ratio),
-                        None,
-                        prepared.causal_key_upper_bounds(device, ratio),
-                    )
+                    minima = prepared.minimum_key_indices(device, ratio)
+                    segment_upper, lower = DsaQueryLayout(
+                        compress_ratio=ratio, segments=prepared.indexer_segments(ratio), minimum_key_indices=minima,
+                    ).compressed_bounds(query)
+                    tensor_upper, tensor_lower = DsaQueryLayout(
+                        compress_ratio=ratio, causal_upper=prepared.causal_key_upper_bounds(device, ratio),
+                        minimum_key_indices=minima,
+                    ).compressed_bounds(query)
                     self.assertEqual(tensor_upper.ndim, 2)
                     torch.testing.assert_close(tensor_upper.long(), segment_upper.long())
                     torch.testing.assert_close(tensor_lower, lower)
@@ -279,6 +537,8 @@ class TestCompressionGraphInputs(unittest.TestCase):
         """Compression capture refuses boundaries that cross a complete block."""
         with self.assertRaisesRegex(ValueError, "multiple of 2"):
             _inputs([0, 3, 8], compress_ratios=(1, 2))
+        with self.assertRaisesRegex(ValueError, "multiple of 2"):
+            _inputs([0, 3, 10], cp_size=2, compress_ratios=(1, 2))
         # Even boundaries pass and restore one alignment fact for in-graph checks.
         leaves, spec = tree_flatten(_inputs([0, 4, 8], compress_ratios=(1, 2))["packed_seq_params"])
         restored = tree_unflatten(leaves, spec)
@@ -308,7 +568,7 @@ class TestCompressionGraphInputs(unittest.TestCase):
     def test_symbolic_graph_replays_compressed_keys_across_batches(self) -> None:
         """One guarded graph serves every document count and length with DSA metadata."""
         model = _CompressionPackingModel(compress_ratio=2)
-        initial = _inputs([0, 4, 8], compress_ratios=(1, 2))
+        initial = _inputs([0, 4, 8], compress_ratios=(1, 2), dynamic_sequence=True)
         graph = trace_model_graph(model, _train_fn, {"model_inputs": initial}, dynamic=True)
         for boundaries in ([0, 2, 4, 8], [0, 4, 8], [0, 8], [0, 6, 10]):
             with self.subTest(boundaries=boundaries):
@@ -338,39 +598,40 @@ class TestCompressionGraphInputs(unittest.TestCase):
         key = torch.randn(1, 256, 8)
         weights = torch.rand(1, 512, 2)
         shared = {
-            "compress_ratio": 2, "sparse_count": 3,
+            "compress_ratio": 2,
             "minimum_key_indices": prepared.minimum_key_indices(device, 2),
         }
         for chunk in (256, 100):
             with self.subTest(chunk=chunk):
-                from_segments = attention.compressed_causal_topk(
-                    query, key, weights, query_segments=prepared.indexer_segments(2),
-                    query_chunk_size=chunk, **shared,
+                from_segments = dsa_indexer(
+                    query, key, weights, layout=DsaQueryLayout(segments=prepared.indexer_segments(2), **shared),
+                    query_chunk_size=chunk, sparse_count=3,
                 )
-                from_tensors = attention.compressed_causal_topk(
+                from_tensors = dsa_indexer(
                     query, key, weights,
-                    causal_upper=prepared.causal_key_upper_bounds(device, 2),
-                    query_chunk_size=chunk, **shared,
+                    layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, 2), **shared),
+                    query_chunk_size=chunk, sparse_count=3,
                 )
                 self.assertEqual(tuple(from_tensors.shape), (1, 512, 3))
                 torch.testing.assert_close(from_tensors, from_segments)
         # Multi-document, multi-chunk tail on a tiny sequence.
         small = _inputs([0, 4, 8], graph=False)["packed_seq_params"].prepare(device, (2,))
         small_shared = {
-            "compress_ratio": 2, "sparse_count": 2,
+            "compress_ratio": 2,
             "minimum_key_indices": small.minimum_key_indices(device, 2),
         }
         small_query = torch.randn(1, 8, 1, 4)
         small_key = torch.ones(1, 4, 4)
         small_weights = torch.ones(1, 8, 1)
-        from_segments = attention.compressed_causal_topk(
-            small_query, small_key, small_weights, query_segments=small.indexer_segments(2),
-            query_chunk_size=3, **small_shared,
-        )
-        from_tensors = attention.compressed_causal_topk(
+        from_segments = dsa_indexer(
             small_query, small_key, small_weights,
-            causal_upper=small.causal_key_upper_bounds(device, 2),
-            query_chunk_size=3, **small_shared,
+            layout=DsaQueryLayout(segments=small.indexer_segments(2), **small_shared),
+            query_chunk_size=3, sparse_count=2,
+        )
+        from_tensors = dsa_indexer(
+            small_query, small_key, small_weights,
+            layout=DsaQueryLayout(causal_upper=small.causal_key_upper_bounds(device, 2), **small_shared),
+            query_chunk_size=3, sparse_count=2,
         )
         torch.testing.assert_close(from_tensors, from_segments)
 
@@ -385,14 +646,17 @@ class TestCompressionGraphInputs(unittest.TestCase):
         key = torch.ones(1, 3, 2)
         weights = torch.ones(1, 8, 1)
         shared = {
-            "compress_ratio": ratio, "sparse_count": 3,
+            "compress_ratio": ratio,
             "minimum_key_indices": prepared.minimum_key_indices(device, ratio),
         }
-        from_segments = attention.compressed_causal_topk(
-            query, key, weights, query_segments=prepared.indexer_segments(ratio), **shared,
+        from_segments = dsa_indexer(
+            query, key, weights, layout=DsaQueryLayout(segments=prepared.indexer_segments(ratio), **shared),
+            sparse_count=3,
         )
-        from_tensors = attention.compressed_causal_topk(
-            query, key, weights, causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared,
+        from_tensors = dsa_indexer(
+            query, key, weights,
+            layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared),
+            sparse_count=3,
         )
         torch.testing.assert_close(from_tensors, from_segments)
 

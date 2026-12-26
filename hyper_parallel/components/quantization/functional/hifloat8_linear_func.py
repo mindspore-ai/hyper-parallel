@@ -79,9 +79,15 @@ class HiFloat8LinearStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
-        """Quantize the weight with the weight-role recipe."""
+        """Select the optimizer-maintained HiFloat8 computation weight.
 
-        return self.weight_quantizer.quantize(
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
+
+        return self.weight_quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
             colwise=colwise,

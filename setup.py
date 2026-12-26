@@ -19,14 +19,19 @@ import os
 import shutil
 import stat
 import platform
+import re
 import subprocess
 from importlib import import_module
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from setuptools import setup, find_packages, find_namespace_packages, Distribution
 from setuptools.command.egg_info import egg_info
 from setuptools.command.build_py import build_py
 from setuptools.command.install import install
 
 ROOT_DIR = os.path.dirname(__file__)
+PYPI_COMMIT = os.environ.get("HYPER_PARALLEL_PYPI_COMMIT")
 logger = logging.getLogger(__name__)
 
 
@@ -40,11 +45,58 @@ def _read_requirements(requirements_path: str) -> list[str]:
         ]
 
 
-def get_readme_content() -> str:
-    """Read and return the contents of README.md for use as the package long description."""
-    pwd = os.path.dirname(os.path.realpath(__file__))
-    with open(os.path.join(pwd, 'README.md'), encoding='UTF-8') as f:
-        return f.read()
+def get_readme_content(root: Path = Path(ROOT_DIR), revision: str = "master") -> str:
+    """Resolve README links for PyPI without modifying the source document.
+
+    Args:
+        root: Source tree or unpacked source distribution containing README.md.
+        revision: Source commit for PyPI builds, or the default branch for ordinary builds.
+
+    Returns:
+        Markdown with repository links and direct image URLs.
+    """
+    repo = "mindspore-ai/hyper-parallel"
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    # A reference definition can point to either a document or a raw image.
+    image_labels = {
+        (label or alt).casefold()
+        for alt, label in re.findall(r"!\[([^\]\n]*)\](?!\()(?:\[([^\]\n]*)\])?", readme)
+    }
+
+    def absolute_url(target: str, *, image: bool) -> str:
+        parsed = urlsplit(target)
+        if parsed.scheme or not parsed.path or target.startswith("/"):
+            return target
+        relative = target.removeprefix("./")
+        if image:
+            return f"https://raw.githubusercontent.com/{repo}/{revision}/{relative}"
+        view = "tree" if (root / parsed.path).is_dir() else "blob"
+        return f"https://github.com/{repo}/{view}/{revision}/{relative}"
+
+    def resolve(match: re.Match[str]) -> str:
+        if match["srcset"]:
+            # Preserve the descriptors and spacing between image candidates.
+            return match["srcset"] + re.sub(
+                r"(^\s*|,\s*)(\S+?)(?=,\s|\s|$)",
+                lambda item: item[1] + absolute_url(item[2], image=True),
+                match["candidates"],
+            )
+        if not match["target"]:
+            return match.group()
+        prefix = match["prefix"]
+        label = match["label"]
+        image = label.casefold() in image_labels if label else prefix.startswith(("!", "src"))
+        return prefix + absolute_url(match["target"], image=image)
+
+    # Match code first so examples are copied verbatim.
+    links = (
+        r"^ {0,3}(?P<fence>```|~~~)[\s\S]*?^ {0,3}(?P=fence)[ \t]*$|`[^`\n]*`"
+        r"""|(?P<srcset>\bsrcset\s*=\s*["'])(?P<candidates>[^"']*)"""
+        r"""|(?P<prefix>!\[[^\]\n]*\]\(|\]\(|\b(?:href|src)\s*=\s*["']"""
+        r"|^ {0,3}\[(?P<label>[^\]\n]+)\]:[ \t]+)"
+        r"""(?P<target>[^"'\s)]+)"""
+    )
+    return re.sub(links, resolve, readme, flags=re.MULTILINE)
 
 
 def get_platform() -> str:
@@ -98,14 +150,14 @@ def write_commit_id(target_lib_dir: str) -> None:
             capture_output=True,
             text=True,
         ).stdout
-        commit = subprocess.run(
+        commit = PYPI_COMMIT or subprocess.run(
             ['git', 'rev-parse', '--short', 'HEAD'],
             cwd=ROOT_DIR,
             check=True,
             capture_output=True,
             text=True,
         ).stdout
-        content = branch + commit
+        content = branch + commit.strip() + "\n"
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         logger.warning('Cannot get Git revision information: %s', exc)
         content = 'git is not available while building.\n'
@@ -189,7 +241,7 @@ if __name__ == '__main__':
     }
     setup(
         name='hyper-parallel',
-        version='1.2.0.dev0',
+        version='1.2.0',
         author=(
             'The HyperParallel team with the help of all our contributors '
             '(https://github.com/mindspore-ai/hyper-parallel/graphs/contributors)'
@@ -201,13 +253,11 @@ if __name__ == '__main__':
             'Issue Tracker': 'https://github.com/mindspore-ai/hyper-parallel/issues',
         },
         description='A SuperPod-Affinity Training Acceleration Framework.',
-        long_description=get_readme_content(),
+        long_description=get_readme_content(revision=PYPI_COMMIT or "master"),
         long_description_content_type="text/markdown",
         test_suite="tests",
         packages=find_packages(exclude=["*tests*"]) + find_namespace_packages(
-            include=["hyper_parallel.rl", "hyper_parallel.rl.rl", "hyper_parallel.rl.rl.*",
-                     "hyper_parallel.rl.examples", "hyper_parallel.rl.examples.*",
-                     "examples.torch.module_family", "examples.torch.module_family.*", "examples.predict"],
+            include=["examples.torch.module_family", "examples.torch.module_family.*", "examples.predict"],
         ),
         platforms=[get_platform()],
         include_package_data=True,
@@ -220,10 +270,6 @@ if __name__ == '__main__':
             'hyper_parallel.models.qwen3_moe': [
                 'recipes/*.yaml', 'generated/*.json', 'generated/*.diff',
             ],
-            'hyper_parallel.models.deepseek_v41': [
-                'generated/*.json', 'generated/*.diff',
-            ],
-            'hyper_parallel.models.deepseek_v41.tools': ['*.sh', '*.yaml', '*.md'],
             'hyper_parallel.tools.dryrun': ['README.md'],
             'hyper_parallel.tools.dryrun.examples': ['*.yaml'],
             'hyper_parallel.auto_parallel': ['op_profiles/*.yaml', 'op_records.yaml'],

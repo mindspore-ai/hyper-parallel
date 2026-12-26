@@ -44,6 +44,8 @@ class PrecisionCase:
     kwargs: dict[str, Any] = field(default_factory=dict)
     precision_dtype: torch.dtype = torch.float32
     expert_parameters: tuple[int, ...] = ()
+    # Explicit per-input exceptions for fused VJPs; native/oracle checks keep default limits.
+    backend_gradient_tolerances: dict[str, Tolerance] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -59,13 +61,48 @@ _LIMITS = {
     torch.float64: (Tolerance(1e-10, 1e-8, 1e-9), Tolerance(1e-9, 1e-7, 1e-8)),
     torch.float32: (Tolerance(1e-5, 1e-4, 1e-5), Tolerance(1e-4, 1e-3, 1e-4)),
     torch.float16: (Tolerance(1e-3, 1e-3, 1e-3), Tolerance(3e-3, 3e-3, 3e-3)),
-    torch.bfloat16: (Tolerance(1e-2, 1e-2, 5e-3), Tolerance(2e-2, 2e-2, 1e-2)),
+    torch.bfloat16: (Tolerance(2e-3, 1e-2, 5e-3), Tolerance(8e-3, 2e-2, 1e-2)),
 }
+
+
+# GQA and MLA use the same FlashAttention kernel, including its FP32-input
+# reduction/rounding path on 910B. Bound that path without changing native checks.
+_BACKEND_LIMITS = {
+    ("attention", variant, "torch_npu", torch.float32): (
+        Tolerance(1e-4, 1e-4, 2e-4), Tolerance(1e-3, 1e-3, 3e-4),
+    ) for variant in ("gqa", "mla", "mla_with_stats")
+}
+
+# These BF16 kernel reductions differ from the FP32 native accumulation before
+# the final BF16 cast. Keep forward, other VJPs and relative/L2 limits unchanged.
+_BACKEND_GRADIENT_LIMITS = {
+    ("attention", "gqa", "torch_npu", torch.bfloat16): {
+        "args.3": Tolerance(2e-2, 2e-2, 1e-2),
+    },
+    ("deepseek_sparse_attention", "absorbed_with_stats", "cann", torch.bfloat16): {
+        "args.1": Tolerance(2e-2, 2e-2, 1e-2),
+    },
+}
+
+
+def _bf16_diagnostic(error: torch.Tensor, target: torch.Tensor, tolerance: Tolerance) -> str:
+    """Report relative accuracy outside the absolute-error region, without changing the gate."""
+    # Use the pointwise absolute budget as the near-zero boundary so cancellation
+    # and small gradients are reported separately from relative-error statistics.
+    relative_mask = target.abs() > tolerance.atol
+    count = int(relative_mask.sum())
+    passed = int((error[relative_mask] / target[relative_mask].abs() < 1e-3).sum())
+    rate = f"{passed / count:.6%}" if count else "n/a"
+    near_zero = error[~relative_mask]
+    maximum = near_zero.max().item() if near_zero.numel() else 0.0
+    return (f"bf16_relative_lt_1e-3={rate}, relative_count={count}, relative_passed={passed}, "
+            f"near_zero_boundary={tolerance.atol}, near_zero_count={near_zero.numel()}, "
+            f"near_zero_max_abs={maximum:.6g}")
 
 
 def assert_precision(
     actual: torch.Tensor, expected: torch.Tensor, *, dtype: torch.dtype,
-    backward: bool = False, label: str = "tensor",
+    backward: bool = False, label: str = "tensor", tolerance: Tolerance | None = None,
 ) -> None:
     """Check metadata, finite values, exact discrete values, allclose and relative L2.
 
@@ -91,6 +128,9 @@ def assert_precision(
     value, target = actual.detach().cpu().double(), expected.detach().cpu().double()
     difference = value - target
     error = difference.abs()
+    tolerance = tolerance or _LIMITS[dtype][int(backward)]
+    if dtype == torch.bfloat16:
+        logging.getLogger(__name__).info("%s: %s", label, _bf16_diagnostic(error, target, tolerance))
     target_norm, value_norm = target.norm(), value.norm()
     if target_norm == 0:
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"{label}: structural zero differs")
@@ -106,7 +146,6 @@ def assert_precision(
         f"expected={target.flatten()[worst].item():.6g}"
     )
     logging.getLogger(__name__).info(diagnostic)
-    tolerance = _LIMITS[dtype][int(backward)]
     torch.testing.assert_close(actual, expected, atol=tolerance.atol, rtol=tolerance.rtol, msg=diagnostic)
     if relative_l2 > tolerance.relative_l2:
         raise AssertionError(f"{diagnostic}; limit={tolerance.relative_l2}")
@@ -180,11 +219,29 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
     the caller's configuration even on failure and assert the actual selection.
     """
     failures = []
+    limits = _BACKEND_LIMITS.get(
+        (case.family, case.variant, backend, case.precision_dtype), _LIMITS[case.precision_dtype],
+    )
+    gradient_limits = _BACKEND_GRADIENT_LIMITS.get(
+        (case.family, case.variant, backend, case.precision_dtype), {},
+    )
 
-    def compare(value: torch.Tensor, target: torch.Tensor, label: str, backward: bool = False) -> None:
+    # SiTuGlu's tanh rounding near zero affects the product and dUp.
+    # Bound the small-input absolute errors well below the normal FP32 budgets.
+    if (case.family == "situ" and case.name == "small" and case.precision_dtype == torch.float32
+            and backend == "ascendc" and str(device).partition(":")[0] == "npu"):
+        limits = (Tolerance(1e-11, 1e-4, 2e-4), limits[1])
+        up_path = "args.1" if case.variant == "standard" else "args.0"
+        gradient_limits = {up_path: Tolerance(1e-7, 1e-3, 2e-4)}
+
+    def compare(
+        value: torch.Tensor, target: torch.Tensor, label: str, backward: bool = False,
+        tolerance: Tolerance | None = None,
+    ) -> None:
         """Collect a tensor comparison failure without hiding later VJP diagnostics."""
         try:
-            assert_precision(value, target, dtype=case.precision_dtype, backward=backward, label=label)
+            assert_precision(value, target, dtype=case.precision_dtype, backward=backward, label=label,
+                             tolerance=tolerance or limits[int(backward)])
         except AssertionError as error:
             # Report every VJP even when an earlier output fails its budget.
             failures.append(str(error))
@@ -197,6 +254,7 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
         ops.set_backends({case.family: backend})
         actual, gradients = _evaluate(case, case.operation, device)
         used = ops.used_backends()
+        logging.getLogger(__name__).info("%s: used=%s", case.name, used)
         if (case.family, case.variant, backend) not in used:
             raise AssertionError(f"{case.name}: selected={used}, expected={(case.family, case.variant, backend)}")
         _compare_outputs(case, backend, actual, expected, compare, failures)
@@ -207,7 +265,9 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
                 failures.append(f"{label}: actual={value}, expected={target}")
                 continue
             if target is not None:
-                compare(value, target, label, backward=True)
+                tolerance = (case.backend_gradient_tolerances.get(name, gradient_limits.get(name))
+                             if backend != "native" else None)
+                compare(value, target, label, backward=True, tolerance=tolerance)
                 if name in {f"args.{index}" for index in case.expert_parameters}:
                     for expert, (expert_value, expert_target) in enumerate(zip(value, target)):
                         compare(expert_value, expert_target, f"{label}/expert[{expert}]", backward=True)

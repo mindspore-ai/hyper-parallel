@@ -1,7 +1,7 @@
 # Eight-rank VLM training; fixed batches, no packing.
 # Vision: FSDP only. Decoder: FSDP + CP=2 (attention KV all-gather, GDN P2P) + EP=2.
 model:
-  _target_: hyper_parallel.models.qwen3_5_moe.adapter.vlm.build_qwen_vlm
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_hf_qwen_vlm
   pretrained_model_name_or_path: path/to/model_weights
   torch_dtype: bfloat16
   attn_implementation: sdpa
@@ -29,22 +29,19 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5MoeDecoderLayer
-    - Embedding
-    - Qwen3_5MoeVisionBlock
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
+  # Preserve the FP32 loss returned by the model before token-weighted reduction.
   mix_precision:
     param_dtype: bfloat16
     reduce_dtype: float32
-    output_dtype: bfloat16
   edp_shard_size: 4
   replicate_params: []
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -55,8 +52,7 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         ulysses_degree: 1
   - match: "model.language_model.layers.*.mlp.experts"
     replace:
@@ -96,7 +92,7 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5_moe.vlm_cp.QwenVLMParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenHFVLMParallelBatch
     sequence_alignment: 128
   sampler_type: cyclic
 
@@ -128,7 +124,8 @@ checkpoint:
   checkpoint_dir: ./outputs/qwen3_6_moe_vlm/p2p_kv_allgather/checkpoints
   restore_from: null
 
-debug:
-  check_nan_inf: false
 profiler:
   enable: false
+
+ops:
+  causal_conv1d: native

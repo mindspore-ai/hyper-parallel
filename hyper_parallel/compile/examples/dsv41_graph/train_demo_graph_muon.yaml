@@ -1,27 +1,76 @@
 # Run from the repository root with 8 Ascend ranks:
 # python -m torch.distributed.run --standalone --nproc_per_node=8 --module examples.training_demo.train_text hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml
-# model.config_path contains a copy of the V4.1 release config.json with
-# text_config.engram_head_dim changed from 256 to 32; the builder crops depth and experts.
 # Generate engram_d8.json from the original release config and matching tokenizer:
-# python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets --model-dir /path/to/original-release --output ./output/dsv41_graph/demo_assets/engram_d8.json --bucket-base 64 --parameter-divisor 8 --table-pad-multiple 2
+# python -m hyper_parallel.models.deepseek_v41.engram_assets --model-dir /path/to/original-release --output ./output/dsv41_graph/demo_assets/engram_d8.json --bucket-base 64 --parameter-divisor 8 --table-pad-multiple 2
 # Put the release tokenizer.json and tokenizer_config.json in the configured tokenizer directory.
 # dataset.data_path points to training JSONL with a text field. Weights are randomly initialized.
 model:
-  _target_: hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model.build_cropped_deepseek_v41
-  config_path: ./output/dsv41_graph/demo_assets/model
+  _target_: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.load_model
   engram_assets_path: ./output/dsv41_graph/demo_assets/engram_d8.json
-  text_parameter_divisor: 1
-  enable_vision: false
-  num_routed_experts: 16
-  exercise_post_training_indexer: false
-  enable_candidate_pool: true
-  indexer_loss_coeff: 0.001
-  moe_aux_loss_coeff: 0.0001
-  moe_router_bias_update_rate: 0.001
+  config:
+    vocab_size: 129280
+    hidden_size: 5120
+    num_hidden_layers: 4
+    num_attention_heads: 64
+    num_key_value_heads: 1
+    head_dim: 512
+    q_lora_rank: 1280
+    o_lora_rank: 1024
+    o_groups: 8
+
+    moe_intermediate_size: 2304
+    n_routed_experts: 96
+    n_shared_experts: 1
+    num_experts_per_tok: 6
+    scoring_func: sqrtsoftplus
+    norm_topk_prob: true
+    routed_scaling_factor: 1.5
+    hidden_act: silu
+    swiglu_limit: 10.0
+
+    hc_mult: 4
+    hc_sinkhorn_iters: 20
+    hc_eps: 1.0e-06
+    rms_norm_eps: 1.0e-20
+    initializer_range: 0.02
+    pad_token_id: 2
+    bos_token_id: 0
+    eos_token_id: 1
+    tie_word_embeddings: false
+    attention_bias: false
+    attention_dropout: 0.0
+
+    max_position_embeddings: 1048576
+    rope_theta: 10000
+    compress_rope_theta: 160000
+    partial_rotary_factor: 0.125
+    rope_parameters:
+      rope_type: yarn
+      factor: 16
+      beta_fast: 32
+      beta_slow: 1
+      original_max_position_embeddings: 65536
+    sliding_window: 128
+
+    index_n_heads: 32
+    index_head_dim: 128
+    index_topk: 512
+    v41_compress_ratios: [0, 0, 2, 2]
+    v41_kv_source_layer_ids: [2]
+    v41_index_source_layer_ids: [2]
+    v41_candidate_source_layer_id: -1
+    v41_candidate_topk_blocks: 2048
+    v41_candidate_block_size: 8
+    v41_engram_layer_ids: [1]
+    v41_engram_head_dim: 32
+
+    v41_vision_enabled: false
+    v41_indexer_loss_coeff: 0.001
+    moe_aux_loss_coeff: 0.0001
+    moe_router_bias_update_rate: 0.001
+    engram_storage_backend: device
   torch_dtype: bfloat16
   validate_placement: false
-  engram_storage_backend: device
-  num_hidden_layers: 4
   load_base_model: false
 model_init_dtype: bfloat16
 training:
@@ -47,27 +96,19 @@ accelerator:
 fsdp_config:
   dp_shard_size: 4
   edp_shard_size: 4
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
+
 plan_overrides:
-# Use the public mHC and Engram implementations with their declared layouts.
-- match:
-  - model.layers.*.attn_hc
-  - model.layers.*.ffn_hc
-  replace:
-    kind: module
-    implementation:
-      _target_: hyper_parallel.components.modules.PipelinedMhc
-- match: model.layers.*.engram
-  replace:
-    kind: module
-    implementation:
-      _target_: hyper_parallel.components.modules.Engram
 # The graph EP route keeps packed sequence IDs aligned and supports empty receive splits.
 - match: model.layers.*.mlp.forward
   when: ep
   replace:
     kind: method
     implementation:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      _target_: hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
       use_grouped_gemm: true
       fix_router: false
 mixed_precision:
@@ -80,7 +121,6 @@ compile:
   fsdp_allgather_prefetch: false
   fsdp_overlap_grad_reduce: false
   dynamic: true
-  dynamic_arg_dims: {}
 dataset:
   model_assets:
     chat_template: null
@@ -91,7 +131,7 @@ dataset:
       trust_remote_code: false
       use_fast: true
   data_transform:
-    _target_: hyper_parallel.models.deepseek_v41.adapter.data.text_transform.build_deepseek_v41_text_transform
+    _target_: hyper_parallel.models.deepseek_v41.data.text_transform.build_deepseek_v41_text_transform
     data_type: plaintext
     text_keys: text
     drop_ragged_tail: false
@@ -99,7 +139,7 @@ dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: ./output/datasets/wikitext-train.jsonl
   data_config:
-    max_seq_len: 2304
+    max_seq_len: 4096
     create_attention_mask_in_dataloader: true
     labels_are_shifted: true
     cache_dir: ./output/dsv41_graph/demo_muon/data_cache
@@ -114,11 +154,10 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.data.runtime.DeepseekV41Runtime
+      _target_: hyper_parallel.models.deepseek_v41.data.processor.DeepseekV41Runtime
       include_position_ids: false
       include_image_sequence_start: false
       compress_ratios:
-      - 1
       - 2
   sampler_type: cyclic
   data_rearrange_map: null
@@ -156,9 +195,9 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
   restore_dataloader_state: true
-debug:
-  check_nan_inf: false
-  check_dataset: warn
+monitor:
+  datasets:
+    log_level: warn
 loss_fn: null
 profiler:
   enable: false

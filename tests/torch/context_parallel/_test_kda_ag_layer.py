@@ -25,12 +25,13 @@ from torch.utils.checkpoint import checkpoint
 
 import hyper_parallel as hp
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
-from hyper_parallel.components.functional.kimi_delta_attention_triton import get_fla_kda_staged_ops
-from hyper_parallel.components.functional.kimi_delta_attention_triton import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import get_fla_kda_staged_ops
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (
     kda_state_gradient_summary_from_prepared,
     kda_state_summary_forward_from_prepared,
 )
 from hyper_parallel.components.modules import KimiDeltaAttention
+from hyper_parallel.components.ops import ops as op_select
 
 
 def _model():
@@ -108,7 +109,6 @@ def _assert_same(actual, expected, *, lifetime=False):
         raise AssertionError("The zero-loss invocation has a nonzero input gradient")
 
 
-
 def _assert_native_summary_contract(length: int, heads: int) -> None:
     """Catch feedback dtype and scale/cast regressions against native FLA consumers."""
     generator = torch.Generator().manual_seed(713)
@@ -143,6 +143,19 @@ def _assert_native_summary_contract(length: int, heads: int) -> None:
 
 def test_kda_ag_layer() -> None:
     """Check supported combinations with identical weights, inputs and upstream gradients."""
+    previous = op_select.get_backends()
+    try:
+        op_select.set_backends({"causal_conv1d": "native"})
+        _run_layer()
+        assert ("causal_conv1d", "standard", "native") in op_select.used_backends(), op_select.used_backends()
+    finally:
+        op_select.set_backends(previous)
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_layer() -> None:
+    """Compare KDA layer gradients and cached transitions across gather protocols."""
     torch.set_num_threads(1)
     torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
     torch.npu.matmul.allow_hf32 = False
@@ -168,7 +181,7 @@ def test_kda_ag_layer() -> None:
     for protocol, ulysses, width in cases:
         model = KimiDeltaAttention(module=copy.deepcopy(base).npu(), context={"cp_size": size},
                                    state_cp_method=protocol, ulysses_degree=ulysses,
-                                   allgather_group_size=width, backend="triton")
+                                   allgather_group_size=width, state_backend="triton")
         model.bind_parallel(SimpleNamespace(cp_context=CPContext(root)))
         gather = protocol != "p2p" and size // ulysses > 1
         result = _execute(model, [local], [local_do], root.get_group(), gather=gather)
@@ -184,4 +197,3 @@ def test_kda_ag_layer() -> None:
             del repeated
         print(f"PASS KDA {protocol}/U{ulysses}/g{width} gradients and local-M cache", flush=True)
         del result, model
-    dist.destroy_process_group()

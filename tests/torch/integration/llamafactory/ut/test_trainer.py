@@ -33,6 +33,8 @@ from hyper_parallel.integration.llamafactory.utils import (
     wrap_optimizer_with_skip_dtensor_dispatch,
 )
 from hyper_parallel.models._transformers import model_builder
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.registry import get_model_adapter, resolve_model_adapter
 from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig
 
 
@@ -62,10 +64,15 @@ def test_fsdp_block_discovery_preserves_registered_child_names():
     assert [block.fqn for block in blocks] == ["layers.2", "layers.7"]
 
 
-def test_parallelize_model_delegates_to_existing_model_infrastructure(monkeypatch):
+@pytest.mark.parametrize("use_model_spec", [False, True])
+def test_parallelize_model_delegates_to_existing_model_infrastructure(monkeypatch, use_model_spec):
     """The integration entry should compose existing Hyper model-building APIs."""
     model = torch.nn.Linear(2, 2, device="meta")
     setup = SimpleNamespace(mesh_context=object())
+    model_spec = None
+    if use_model_spec:
+        model.config = SimpleNamespace(model_type="integration_test_model")
+        model_spec = ModelAdapterSpec(architecture="IntegrationTestModel", model_type="integration_test_model")
     calls = {}
     monkeypatch.setattr(
         model_builder,
@@ -74,6 +81,7 @@ def test_parallelize_model_delegates_to_existing_model_infrastructure(monkeypatc
     )
 
     def _apply(input_model, **kwargs):
+        assert resolve_model_adapter(input_model) is model_spec
         calls.update(kwargs)
         return input_model
 
@@ -88,9 +96,11 @@ def test_parallelize_model_delegates_to_existing_model_infrastructure(monkeypatc
             "mode": "full",
             "full": {"recompute_layer": [0]},
         },
+        model_spec=model_spec,
     )
 
     assert result is model
+    assert get_model_adapter("integration_test_model") is None
     assert calls["mesh"] is setup.mesh_context
     assert calls["sharding_planner"] == "planner"
     assert calls["fsdp2_manager"] == "manager"
@@ -101,6 +111,63 @@ def test_parallelize_model_delegates_to_existing_model_infrastructure(monkeypatc
     assert activation_checkpoint.full.recompute_layers == (0,)
     assert "activation_swap" not in calls
     assert "swap_inputs" not in calls
+
+
+@pytest.mark.parametrize(
+    "explicit_classes,accelerate_classes,no_placement_params,expected_classes,expected_prefetch",
+    [
+        pytest.param([], None, (), [], 1, id="hyper-auto-wrap"),
+        pytest.param(
+            [],
+            "AccelerateDecoderLayer, AccelerateVisionBlock",
+            (),
+            ["AccelerateDecoderLayer", "AccelerateVisionBlock"],
+            1,
+            id="explicit-accelerate-classes",
+        ),
+        pytest.param(
+            ["ExplicitDecoderLayer"],
+            "AccelerateDecoderLayer",
+            (),
+            ["ExplicitDecoderLayer"],
+            1,
+            id="hyper-overrides-accelerate",
+        ),
+        pytest.param([], None, ("weight",), [], 0, id="oversized-parameter"),
+        pytest.param(
+            [], "AccelerateDecoderLayer", ("weight",), ["AccelerateDecoderLayer"], 0, id="qwen4-explicit-wrap"
+        ),
+    ],
+)
+def test_parallelize_model_resolves_fsdp_wrap_options(
+    monkeypatch, explicit_classes, accelerate_classes, no_placement_params, expected_classes, expected_prefetch
+):
+    """Resolve wrap classes and prefetch before creating the FSDP manager."""
+    if accelerate_classes is None:
+        monkeypatch.delenv("FSDP_TRANSFORMER_CLS_TO_WRAP", raising=False)
+    else:
+        monkeypatch.setenv("FSDP_TRANSFORMER_CLS_TO_WRAP", accelerate_classes)
+
+    model = torch.nn.Linear(2, 2, device="meta")
+    model._no_split_modules = ("ModelDecoderLayer", "MissingVisionBlock")
+    model._no_placement_params = no_placement_params
+    setup = SimpleNamespace(
+        mesh_context=object(),
+        strategy_config=lf_utils.FSDP2Config(wrapper_class=explicit_classes, backward_prefetch_depth=1),
+    )
+
+    observed_options = []
+
+    def _instantiate_infrastructure(distributed_setup, **_kwargs):
+        strategy = distributed_setup.strategy_config
+        observed_options.append((list(strategy.wrapper_class), strategy.backward_prefetch_depth))
+        return "planner", "manager"
+
+    monkeypatch.setattr(model_builder, "instantiate_infrastructure", _instantiate_infrastructure)
+    monkeypatch.setattr(model_builder, "apply_model_infrastructure", lambda input_model, **kwargs: input_model)
+
+    assert lf_utils.parallelize_model(model, setup, device=torch.device("cpu")) is model
+    assert observed_options == [(expected_classes, expected_prefetch)]
 
 
 def test_parallel_args_normalize_activation_checkpoint_config():
@@ -204,6 +271,48 @@ def test_parallel_args_do_not_enable_model_specific_replacements_by_default(monk
     cp_spec = setup.plan_overrides["*.self_attn"]
     assert cp_spec.inner_wrapper.callable.__name__ == "sdpa_hf_cp_wrapper"
     assert not setup.module_replacements
+
+
+def test_parallel_args_build_tp_fsdp_topology(monkeypatch):
+    """TP consumes model-parallel ranks while FSDP shards the remaining DP domain."""
+    build_calls = []
+    monkeypatch.setattr(lf_utils.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(lf_utils.dist, "get_world_size", lambda: 16)
+    monkeypatch.setattr(
+        lf_utils.MeshContext,
+        "build_meshs",
+        lambda self, device_type, world_size: build_calls.append((self, device_type, world_size)),
+    )
+
+    setup = HyperParallelArguments(
+        tp_size=2, loss_parallel=True, device_type="npu"
+    ).build_distributed_setup()
+
+    mesh = setup.mesh_context
+    assert (mesh.dp_size, mesh.tp_size, mesh.cp_size) == (8, 2, 1)
+    assert mesh.loss_parallel is True
+    assert (mesh.dp_replicate_size, mesh.dp_shard_size) == (1, 8)
+    assert setup.strategy_config.dp_shard_size == 8
+    assert build_calls == [(mesh, "npu", 16)]
+
+
+@pytest.mark.parametrize(
+    "tp_size,cp_size,error",
+    [
+        (1, 1, "loss_parallel requires tp_size > 1"),
+        (2, 2, "loss_parallel does not support cp_size > 1"),
+    ],
+)
+def test_parallel_args_rejects_incompatible_loss_parallel(monkeypatch, tp_size, cp_size, error):
+    """
+    Feature: Loss parallelism validation
+    Description: Enable loss parallelism with TP disabled or CP enabled.
+    Expectation: Validation raises a ValueError describing the incompatible setting.
+    """
+    monkeypatch.setattr(lf_utils.dist, "get_world_size", lambda: 4)
+
+    with pytest.raises(ValueError, match=error):
+        HyperParallelArguments(tp_size=tp_size, cp_size=cp_size, loss_parallel=True).validate()
 
 
 def test_wrap_optimizer_step_uses_skip_dtensor_dispatch(monkeypatch):
@@ -370,3 +479,28 @@ def test_parallel_args_fsdp_size_rejects_non_int():
         args = HyperParallelArguments(fsdp_size=bad)
         with pytest.raises(ValueError, match="fsdp_size"):
             args.validate()
+
+
+def test_load_hsdp_checkpoint_restores_fresh_adamw(monkeypatch, tmp_path):
+    """
+    Feature: HSDP optimizer checkpoint loading
+    Description: Load saved optimizer state into a fresh AdamW instance before its first step.
+    Expectation: The restored parameter groups and per-parameter state match the checkpoint.
+    """
+    model = torch.nn.Linear(2, 2)
+    source = torch.optim.AdamW(model.parameters(), lr=0.01)
+    model(torch.ones(1, 2)).sum().backward()
+    source.step()
+    saved_state = source.state_dict()
+    torch.save(saved_state, tmp_path / "optimizer_rank0.pt")
+    restored = torch.optim.AdamW(model.parameters(), lr=0.02)
+    monkeypatch.setattr(lf_utils.dist, "get_rank", lambda: 0)
+
+    lf_utils.load_hsdp_optimizer_and_scheduler(restored, None, str(tmp_path))
+
+    restored_state = restored.state_dict()
+    assert restored_state["param_groups"] == saved_state["param_groups"]
+    assert restored_state["state"].keys() == saved_state["state"].keys()
+    for index, state in saved_state["state"].items():
+        for key, value in state.items():
+            torch.testing.assert_close(restored_state["state"][index][key], value)

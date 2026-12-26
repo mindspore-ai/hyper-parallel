@@ -77,10 +77,8 @@ class HiFloat8GroupedLinear(GroupedLinear):
             group_list,
             group_list_type,
         )
-        if inputs.dtype not in (torch.float16, torch.bfloat16) or weight.dtype not in (
-            torch.float16,
-            torch.bfloat16,
-        ):
+        if inputs.dtype not in (torch.float16, torch.bfloat16) or (
+                not isinstance(weight, HiFloat8Tensor) and weight.dtype not in (torch.float16, torch.bfloat16)):
             raise TypeError(
                 "HiFloat8 grouped linear inputs and weight must use float16 or bfloat16."
             )
@@ -144,9 +142,15 @@ class HiFloat8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> HiFloat8Tensor:
-        """Quantize GMM-ready expert weights with the weight-role recipe."""
+        """Select persistent HiFloat8 weight buffers in GMM orientation.
 
-        return self.weight_quantizer.quantize(
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
+
+        return self.weight_quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
             colwise=colwise,

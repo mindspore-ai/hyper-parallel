@@ -1,0 +1,83 @@
+# Simple Model Training - config-driven graph-mode TextTrainer example.
+#
+# The whole run is driven by this TrainerConfig: the toy model, its synthetic
+# data and the graph-mode FSDP pass are all selected here. FSDP is enabled by
+# compiling the joint graph (compile.enabled + use_joint_graph) and sharding
+# the data-parallel axis (fsdp_config.dp_shard_size), exactly like a real
+# HyperParallel graph run — only the model/data are toy stand-ins.
+
+model:
+  _target_: models.fsdp_model.build_model
+  vocab_size: 128256
+  dim: 256
+  hidden_dim: 512
+  num_layers: 4
+  max_seq_len: 128
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  adamw_config:
+    lr: 3.0e-4
+    adamw_weight_decay: 0.0
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-2
+    lr_warmup_steps: 0
+
+training:
+  train_iters: 20
+  global_batch_size: 8
+  micro_batch_size: 1
+  init_device: meta
+  logging_steps: 1
+  seed: 42
+
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+
+fsdp_config:
+  dp_shard_size: 8
+
+compile:
+  enabled: true
+  use_joint_graph: true
+
+# Graph-mode activation checkpointing (recompute). The pass runs on the joint
+# fwd+bwd graph before FSDPPass; the model's repeated `layers` blocks (with the
+# `gradient_checkpointing` marker) define the recompute scope.
+activation_checkpoint:
+  # off       - save every activation (no recompute pass)
+  # full      - recompute every op in the discovered blocks
+  # selective - recompute only the declared target modules, save the rest
+  mode: full
+  full:
+    # Omit to recompute every block; list layer indices to narrow the scope.
+    recompute_layer: [0, 1, 2, 3]
+
+dataset:
+  _target_: models.data.build_dataset
+  vocab_size: 128256
+  data_config:
+    max_seq_len: 128
+  num_samples: 512
+  seed: 42
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  sampler_type: single
+  collate_fn:
+    _target_: models.data.build_collate_fn
+  get_batch:
+    _target_: models.data.build_get_batch
+    source_type: offline
+
+checkpoint:
+  save_ckpt: false

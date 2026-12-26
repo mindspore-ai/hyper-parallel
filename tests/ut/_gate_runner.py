@@ -39,8 +39,8 @@ SUITE = Path(__file__).resolve().parent
 # to select the serial tests and to exclude them from the parallel run.
 SERIAL_PATHS = (
     "auto_models",
-    "auto_parallel/hyper_offload/runtime/test_residency.py",
-    "models/deepseek_v41/adapter/validation/test_cropped_model.py",
+    "auto_parallel/auto_offload/runtime/test_residency.py",
+    "models/deepseek_v41/test_configuration.py",
 )
 PHASE = "HYPER_PARALLEL_UT_PHASE"
 

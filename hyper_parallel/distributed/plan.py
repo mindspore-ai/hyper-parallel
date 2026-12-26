@@ -51,6 +51,7 @@ class ShardingPlan:
     parallel_modules: Dict[str, Any] = field(default_factory=dict)
     owned_parameter_names: set[str] = field(default_factory=set)
     parameter_aliases: List[Tuple[str, str]] = field(default_factory=list)
+    vp_size: int = 1
 
     def _format_named_placement(self, named: Optional[NamedPlacement]) -> str:
         """Format a named placement as a compact one-line dictionary."""
@@ -59,7 +60,7 @@ class ShardingPlan:
         items = [
             (getattr(axis, "value", axis), placement)
             for axis, placement in named.items()
-            if not self.mesh_dim_names or getattr(axis, "value", axis) in self.mesh_dim_names
+            if not self.mesh_dim_names or getattr(axis, "value", axis) in (*self.mesh_dim_names, "vp")
         ]
         return "{" + ", ".join(f"{axis}: {placement!r}" for axis, placement in items) + "}"
 

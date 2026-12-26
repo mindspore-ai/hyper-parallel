@@ -1084,28 +1084,20 @@ class TestSappNDRunND(unittest.TestCase):
     def test_a_plan_per_layer_is_logged_as_the_trainer_runs_it(self) -> None:
         """
         Feature: run_nd's log of the activation checkpointing a search chose.
-        Description: A result of full recompute with layers 3 to 7 off, for a
-            trainer whose activation_checkpoint takes layers, then for one
-            whose does not; then a result of one mode for every layer.
-        Expectation: The mode and the plan where the trainer runs it; else
-            the mode for every layer, as the resolved yaml states it, and the
-            plan as advice the trainer cannot run; one mode alone as before,
-            the trainer not asked.
+        Description: A result of full recompute over layers 0 to 2, then a
+            result of one mode for every layer.
+        Expectation: The mode and the layers it recomputes, named as the
+            resolved yaml states them; the mode alone where the result names
+            no layers.
         """
-        plan = {"activation_checkpoint": "full", "activation_checkpoint_layers": {"3-7": "off"}}
-        lines = {}
-        for runs_plans in (True, False):
-            with patch.object(RunND, "trainer_runs_layer_plans", return_value=runs_plans), \
-                    patch.object(nd_logger, "output") as output:
-                RunND._log_activation_checkpoint(plan)  # pylint: disable=protected-access
-            lines[runs_plans] = [call.args[0] % call.args[1:] for call in output.call_args_list]
-        self.assertEqual(lines[True], ["Activation checkpoint mode full, and per layer: {'3-7': 'off'}"])
-        self.assertEqual(lines[False], ["Activation checkpoint mode for every layer: full, as the resolved yaml "
-                                        "states it. The plan per layer {'3-7': 'off'} is advice: the installed "
-                                        "trainer's activation_checkpoint has no layers field"])
-        with patch.object(RunND, "trainer_runs_layer_plans") as asked, patch.object(nd_logger, "output") as output:
+        plan = {"activation_checkpoint": "full", "activation_checkpoint_layers": [0, 1, 2]}
+        with patch.object(nd_logger, "output") as output:
+            RunND._log_activation_checkpoint(plan)  # pylint: disable=protected-access
+        lines = [call.args[0] % call.args[1:] for call in output.call_args_list]
+        self.assertEqual(lines, ["Activation checkpoint mode full, over the layers [0, 1, 2], as the resolved yaml "
+                                 "states them under activation_checkpoint.full.recompute_layer"])
+        with patch.object(nd_logger, "output") as output:
             RunND._log_activation_checkpoint({"activation_checkpoint": "full"})  # pylint: disable=protected-access
-        asked.assert_not_called()
         self.assertEqual(output.call_args.args, ("Activation checkpoint mode for every layer: %s", "full"))
 
     def test_run_nd_cli_uses_fake_parallelize(self) -> None:

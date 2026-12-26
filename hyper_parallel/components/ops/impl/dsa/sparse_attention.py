@@ -22,14 +22,16 @@ from typing import Protocol
 import torch
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.dsa_sparse_attention import dsa_sparse_attention as fused_packed_attention
-from hyper_parallel.components.functional.sparse_flash_mla import sparse_flash_mla, supports_fused_attention_inputs
+from hyper_parallel.components.ops.impl.dsa._dsa_sparse_attention import dsa_sparse_attention as fused_packed_attention
+from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla, supports_fused_attention_inputs
 
 from ..._dependency import load_cann, require_package, require_symbol
 from ...factory import _select_for_call
 from ...registry import OpRegistry
 from ...spec import OpSpec
-from ._utils import packed_segments, selected_packed_keys, selected_packed_scores
+from ._utils import (
+    batched_matmul, needs_symbolic_matmul_workaround, packed_segments, selected_packed_keys, selected_packed_scores,
+)
 from .layout import DsaQueryLayout
 
 
@@ -145,6 +147,7 @@ class PackedDeepseekSparseAttentionFn(Protocol):
         self, x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
         topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
         *, sink_key: torch.Tensor | None = None, sink_value: torch.Tensor | None = None, dropout: float = 0.0,
+        pad_output: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return padded BSND output and sparse max/sum in KV-head, token, group layout.
 
@@ -160,6 +163,7 @@ class PackedDeepseekSparseAttentionFn(Protocol):
             sink_key: Optional learned sink keys for the parameter-sink variant.
             sink_value: Optional learned sink values paired with sink_key.
             dropout: Attention probability dropout for the parameter-sink path.
+            pad_output: Append the zero rotary tail when the consumer needs the full width.
 
         Returns:
             A tuple of padded BSND outputs and detached sparse softmax maxima/sums in [kv_heads,
@@ -188,6 +192,7 @@ def deepseek_sparse_attention_absorbed(
     sink_key: torch.Tensor | None = None,
     sink_value: torch.Tensor | None = None,
     dropout: float = 0.0,
+    pad_output: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return padded BSND output and sparse max/sum in KV-head, token, group layout.
 
@@ -203,6 +208,7 @@ def deepseek_sparse_attention_absorbed(
         sink_key: Optional learned sink keys for the parameter-sink variant.
         sink_value: Optional learned sink values paired with sink_key.
         dropout: Attention probability dropout for the parameter-sink path.
+        pad_output: Append the zero rotary tail when the consumer needs the full width.
 
     Returns:
         A tuple of padded BSND outputs and detached sparse softmax maxima/sums in [kv_heads,
@@ -229,7 +235,7 @@ def deepseek_sparse_attention_absorbed(
         key_ends,
         sink_key=sink_key,
         sink_value=sink_value,
-        dropout=dropout,
+        dropout=dropout, pad_output=pad_output,
     )
 
 
@@ -295,6 +301,7 @@ def _native_absorbed(
     x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
     *, sink_key: torch.Tensor | None = None, sink_value: torch.Tensor | None = None, dropout: float = 0.0,
+    pad_output: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Accumulate shared KV gradients in FP32 before casting back to input dtype;
     # casting after gathering rounds contributions from each sparse slot first.
@@ -319,7 +326,8 @@ def _native_absorbed(
                 if sink_key is None:
                     probabilities = exp / total.clamp_min(torch.finfo(torch.float32).tiny)
                     output = torch.einsum("tngk,tnkd->tngd", probabilities, selected.float()).flatten(1, 2)
-                    output = F.pad(output, (0, q_rope.shape[-1]))
+                    if pad_output:
+                        output = F.pad(output, (0, q_rope.shape[-1]))
                 else:
                     output = _parameter_sink(
                         query[start:end], q_rope[start:end], selected, scores, sink_key, sink_value,
@@ -358,9 +366,11 @@ def _cann_absorbed(
     x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
     *, sink_key: torch.Tensor | None = None, sink_value: torch.Tensor | None = None, dropout: float = 0.0,
+    pad_output: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del sink_key, sink_value, dropout
-    return fused_packed_attention(x, key, query_rope, key_rope, topk_indices, scale, query_ends, key_ends)
+    return fused_packed_attention(x, key, query_rope, key_rope, topk_indices, scale, query_ends, key_ends,
+                                  pad_output=pad_output)
 
 
 def _load_cann_absorbed() -> PackedDeepseekSparseAttentionFn:
@@ -410,7 +420,7 @@ def build_sliding_window_indices(
     """Build fixed-width causal sliding-window indices."""
     if key_length is None:
         key_length = sequence_length
-    width = min(key_length, window_size)
+    width = torch.sym_min(key_length, window_size)
     query = torch.arange(
         query_offset,
         query_offset + sequence_length,
@@ -460,11 +470,15 @@ def reference_sparse_attention(
     )
     allowed_counts.scatter_add_(2, safe_indices, valid.to(torch.int32))
     allowed = allowed_counts > 0
-    logits = torch.matmul(query, key_value.transpose(-1, -2)) * scale
+    # Ascend supports symbolic key lengths and accumulates shared-bank gradients before rounding.
+    matmul = torch.matmul
+    if needs_symbolic_matmul_workaround(key_length) and query.device.type != "npu":
+        matmul = batched_matmul
+    logits = matmul(query, key_value.transpose(-1, -2)) * scale
     logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
     sink_logits = sinks.view(1, num_heads, 1, 1).expand(batch_size, -1, sequence_length, -1)
     probabilities = torch.cat((logits, sink_logits), dim=-1).softmax(dim=-1, dtype=torch.float32)
-    return torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
+    return matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
 
 
 def native_deepseek_sparse_attention(
@@ -507,7 +521,8 @@ def _attention_input_error(
     ratio = layout.compress_ratio
     topk = 0 if topk_indices is None else topk_indices.shape[-1]
     expected = global_sequence_length // max(1, ratio) if global_key_length is None else global_key_length
-    if (layout.segments is None or (topk_indices is not None and topk != min(512, expected))
+    if (layout.head_sharded or layout.candidate_pool or layout.segments is None
+            or (topk_indices is not None and topk != min(layout.attention_topk, expected))
             or not supports_fused_attention_inputs(x, ratio, window, topk)):
         return "Sparse Flash MLA requires supported BF16 NPU inputs, document segments and ordinary TopK"
     return None
@@ -527,6 +542,8 @@ def _cann_attention(
     output = sparse_flash_mla(
         x, raw_key, compressed_key, topk_indices, sinks, scale, layout.compress_ratio, window,
         layout.query_offset, layout.segments, raw_key_offset, main_key_offset, layout.raw_document_starts(),
+        **({"pad_96_heads": True} if layout.pad_96_heads else {}),
+        **({"native_96_heads": True} if layout.native_96_heads else {}),
     )
     if compressed_key is not None and all(end == start for _, _, start, end, _ in layout.segments):
         # Keep the shared bank's collective backward active on empty-prefix ranks.

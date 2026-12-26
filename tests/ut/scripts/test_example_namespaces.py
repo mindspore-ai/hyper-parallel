@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Public module and RL examples share a namespace in either import order."""
+"""Check the installed public model example from outside the checkout."""
 
 from importlib.util import find_spec
 import os
@@ -24,37 +24,31 @@ import unittest
 
 
 class TestExampleNamespaces(unittest.TestCase):
-    """Use fresh interpreters outside the checkout to expose import-order collisions."""
+    """Verify that the installed package exposes its public example namespace."""
 
-    def test_public_examples_coexist_with_rl_examples(self) -> None:
-        """Import both example trees before and after adding the independent RL root."""
-        # CI installs the wheel and stages tests separately, so resolve from the installed package.
+    def test_installed_module_family_example(self) -> None:
+        """Run the example forward pass from a fresh interpreter."""
+        # CI installs the wheel and stages tests separately.
         package_spec = find_spec("hyper_parallel")
         if package_spec is None or package_spec.origin is None:
             self.fail("hyper_parallel must be importable as a regular package")
         package_root = Path(package_spec.origin).resolve().parent
-        rl_root = package_root / "rl"
         environment = os.environ.copy()
         environment["PYTHONPATH"] = os.pathsep.join(
             filter(None, (str(package_root.parent), environment.get("PYTHONPATH")))
         )
-        for family_first in (True, False):
-            program = f"""
-import sys
-if {family_first!r}:
-    from examples.torch.module_family import DecoderConfig, FamilyDecoder
-sys.path.insert(0, {str(rl_root)!r})
-from examples import gsm8k
-from examples.torch.module_family import DecoderConfig, FamilyDecoder
+        program = """
 import torch
+
+from examples.torch.module_family import DecoderConfig, FamilyDecoder
+
 model = FamilyDecoder(DecoderConfig())
 assert model(torch.ones(1, 2, 8)).shape == (1, 2, 8)
-assert gsm8k.__file__
 """
-            with self.subTest(family_first=family_first), tempfile.TemporaryDirectory() as directory:
-                result = subprocess.run(
-                    [sys.executable, "-c", program], cwd=directory,
-                    capture_output=True, text=True, check=False, timeout=120,
-                    env=environment,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-c", program], cwd=directory,
+                capture_output=True, text=True, check=False, timeout=120,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

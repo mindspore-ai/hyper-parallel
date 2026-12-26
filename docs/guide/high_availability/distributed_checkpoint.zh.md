@@ -27,7 +27,7 @@ DCP 模块位于 `hyper_parallel/core/distributed_checkpoint/`：
 | `filesystem_storage.py` | 文件系统实现 `FileSystemWriter` / `FileSystemReader`（safetensors） |
 | `metadata.py` | `Metadata` / `ChunkStorageMetadata` / `ChunkInfo` / `BroadcastInfo` 等元数据结构 |
 | `async_persist.py` | 异步保存：staging（`DataCopier`）与子进程持久化 |
-| `ragged.py` | `RaggedShard`（非均匀切分）的几何适配 |
+| `ragged.py` | `_RaggedShard`（非均匀切分）的几何适配 |
 | `offline_transform.py` | Hugging Face safetensors ⇄ DCP 离线互转 |
 | `utils.py` | 去冗余、同分片组推导、区间求交、分阶段计时等公共能力 |
 | `broadcast.py` | 副本分片的广播：通信组的建立与销毁、发送与批量合并 |
@@ -153,6 +153,84 @@ load(
 
 ---
 
+## DCP 通用一致性检查
+
+通过同一个开关控制模型权重、优化器状态等 DCP payload 的额外一致性检查，默认关闭：
+
+```yaml
+checkpoint:
+  dcp_consistency_check: true
+```
+
+开启后，每次保存先在各 rank 对本地分片计算 SHA256，再单独交换包含 FQN、分片坐标和摘要的校验记录。
+只有 rank0 汇总并执行校验，向所有 rank 发布统一的成功或失败结果。
+相同分片的布局与内容必须一致。各 Tensor 的去重分片必须在全局形状内，无重叠且完整覆盖；支持多维切分，
+不创建全局大小的覆盖位图。标量和其他非 Tensor 叶子也通过序列化数据的摘要参与副本比较。
+保存计划仍可复用缓存；校验记录与计划独立交换，每次都重新计算摘要。校验只针对当前 payload，
+不读取、选择或清除缓存计划。关闭后不计算数据摘要，也不进行额外的校验记录交换；基本格式检查仍保留。
+
+同步保存检查当前 payload，异步保存在持久化子进程中检查已经 staging 的快照。
+存储协同模式额外使用 `CONSISTENCY_{rank}.pkl` 交换校验记录。该开关增加 CPU 扫描、必要的设备到主机拷贝和通信开销。
+摘要文件只由 rank0 读取，读完即删除。其他 rank 仅读取 `CONSISTENCY_RESULT_0.pkl` 统一结果文件；
+共享结果文件和 local plan 保留到下次向同一路径保存前统一清理。
+校验失败时也保留结果文件，确保较慢的 rank 能读取同一错误。
+所有通信文件均先写同目录的固定 `.tmp` 文件，关闭后通过 `os.replace()` 原子发布为最终文件名。
+读取方只读取最终文件，不再依赖尾部结束标志。同路径重试时先清理遗留通信文件和本 rank 的孤立临时文件。
+它不执行落盘后回读或文件内容校验。加载时，此开关也控制已有 metadata 的边界、重叠及覆盖检查。
+刻意保存部分分片的 rank-local metadata 只检查边界和重叠，不要求覆盖完整全局 Tensor。
+保存时所有 rank 必须使用相同开关值。
+
+直接使用 DCP 时，通过 `save()`、`async_save()` 的 `enable_consistency_check=True` 开启保存检查；
+通过 `load()` 的同名参数开启 metadata 布局检查。开关属于本次操作，不再放在 planner 上。
+key、shape 和 dtype 匹配检查不受此开关控制。
+Engram 不再单独执行副本内容、布局和行覆盖校验，仅保留模块资产及恢复条件的检查。
+
+## Trainer checkpoint 中的 Host Engram
+
+Trainer 将 dense 参数和 Host Engram 合并到同一个 DCP payload、同一个 checkpoint 目录。
+Host 权重以原始模型 FQN 放入 `model`，SparseAdam 矩状态和复制的标量 step 放入 `optimizer.host_sparse.state`，
+共同记录在根目录的 `.metadata` 中，并由同一次 DCP load 恢复。新 checkpoint 不再创建
+`engram_host/` DCP 子目录。
+
+Host 参数仍是普通的 CPU FP32 Tensor。保存、加载使用共享原存储的 detached view，通过
+`ChunkInfo` 声明逻辑全局形状和 VP owner 的有效行区间，view 统一剔除本地 padding 行。
+DCP 按这些坐标规划读取和副本去重；物理 padding 行数变化时，仍可恢复同一张逻辑表，
+加载后将当前权重和矩状态的 padding 行清零。
+表通过标准 `get_extra_state()` 提供 assets 摘要，以 `model.<table>._extra_state`
+随同模型 state_dict 保存，模块通过 `set_extra_state()` 校验 assets。
+仅支持原生 DCP checkpoint，不再设置 Host 格式版本号，也不兼容历史 owner 文件。
+摘要在构建 Host 状态时计算一次，对 JSON 规范化并排除 `padded_num_embeddings` 和 `table_pad_multiple`，
+仅改变 padding、空白或字段顺序不会改变摘要。
+逻辑形状和分片布局直接使用 DCP metadata，优化器配置和学习率直接使用普通优化器 payload；
+默认要求请求恢复的模型和优化器条目完整，包括 dense 矩状态、sparse 状态和 FP32 主参数。
+Trainer 配置 `checkpoint.partial_load_mode` 支持 `none`（默认）、`model`、`optimizer`、`all`。
+允许缺失的范围内告警并保留目标当前值，其余请求条目缺失在读取 Tensor 前报错，不再裁剪或补齐状态。
+不属于 `model.*`、`optimizer.*` 的其他请求 key，仅在 `all` 模式下允许缺失。
+shape、dtype 不匹配始终报错。PEFT 按可训练参数骨架检查；仅恢复权重时不请求优化器状态。
+Host 与 dense checkpoint 统一使用普通 DCP reader，不再设置 Host 专用 reader。
+新 checkpoint 不再生成独立的 schema JSON。
+不再扩展 DCP 的 `Metadata` 结构，Host checkpoint 与 dense 参数使用相同的保存和恢复配置，不再增加 Host 专属模式限制。
+DCP 将权重和矩状态恢复到当前 VP 分片。空 sparse gradient 也会推进各 owner 的 step，
+因此共享计数直接按普通复制标量保存，无需 owner 布局映射；可选的 DCP 一致性检查会比较其副本。
+
+HF 初始化时，Host materialize 只分配 CPU FP32 存储。`build_load_targets()` 统一通过
+`model.state_dict(keep_vars=True)` 收集目标，按保留名称排除 `_extra_state`。通用 HF planner 使用这些目标，
+将 Host 与 dense 目标共同交给一个 HF reader、一次 DCP 加载。
+HF 加载目标仍为参数和持久 buffer，不加载模块 extra state，也不检查 HF 中的 assets。
+HF Engram 来源只包含逻辑行，目标视图描述全局逻辑 shape 和 owner 区间，
+由普通 shape 校验及 DCP 区域规划完成加载，不增加来源 padding 的特殊处理。
+存在 owner 本地视图时，即使选择 legacy HF loader，也使用 DCP。
+
+HF reader 还支持可选的 `engram_host_rows.json` 清单。
+它将表的来源 metadata 替换为 FP32 行片段，以及对应文件和 Tensor key，
+dense 和 Host 行片段仍共用 reader、一次 DCP 加载。Remap 按来源 chunk 边界切分轴映射，
+读取 offset 转为片段文件内坐标，目标 owner 行区间及 padding 处理不变。
+第一版不支持多片段来源的 deferred 完整转换，以及将多个目标轴混合到同一来源轴的映射，遇到会明确报错。
+
+FSDP 保留原有的本地分片复制流程。重写 `_load_from_state_dict()` 的模块负责加载自身参数和持久 buffer，
+不再按 Tensor 类型分支。Host 通过该接口检查 assets 并清零 padding；其他模块及子模块仍走原有复制逻辑，
+不单独扩展通用 extra state 恢复。
+
 ## 异步保存的三种协同模式
 
 子进程无法直接复用训练侧的 HCCL/NCCL 通信域（`fork` 之后其 C++ 全局状态已失效），因此提供三档协同方式：
@@ -160,7 +238,7 @@ load(
 | 组合 | 行为 | 适用场景 |
 |------|------|----------|
 | `use_collectives=True, use_gloo=True` | 子进程重建一个独立的 **CPU gloo 通信域**交换 plan 与写结果 | 有可用端口，希望协同开销最低 |
-| `use_collectives=True, use_gloo=False` | 通过**存储介质**交换：各 rank 写 `LOCAL_PLAN_{rank}.pkl` / `STORAGE_DATA_{rank}.pkl`，带写完标记，多线程轮询并行读 | 不便再开通信域时的默认选择 |
+| `use_collectives=True, use_gloo=False` | 通过**存储介质**交换：各 rank 先写临时文件，再原子重命名为 `LOCAL_PLAN_{rank}.pkl` / `STORAGE_DATA_{rank}.pkl`，多线程轮询读取最终文件 | 不便再开通信域时的默认选择 |
 | `use_collectives=False` | 完全不跨 rank，各写各的 `{rank}.metadata` | 单机调试、或上层自行保证一致性 |
 
 使用 `use_gloo=True` 需要环境变量 `MASTER_ADDR` / `MASTER_PORT`，否则抛 `AssertionError`；使用存储介质协同则必须提供 `checkpoint_id`（需要一个目录当"信箱"）。
@@ -173,6 +251,18 @@ async_save(sd, checkpoint_id=path, use_collectives=True, use_gloo=False)
 # 不协同
 async_save(sd, checkpoint_id=path, use_collectives=False)
 ```
+
+Trainer 用户可以通过 YAML 的 `checkpoint.use_gloo` 选择异步保存的协同方式：
+
+```yaml
+checkpoint:
+  is_async: true
+  use_gloo: true  # true 使用 Gloo；false（默认）使用共享 checkpoint 存储
+```
+
+该配置经 Checkpointer 透传到 `async_save(use_gloo=...)`，仅影响异步保存。
+使用 Gloo 时需要设置 `MASTER_ADDR` 和 `MASTER_PORT`；使用 storage 时，各 rank 必须能访问同一份共享存储。
+直接构造 Checkpointer 时也可使用 `build_checkpointer(use_gloo=True)`。
 
 ---
 
@@ -209,7 +299,7 @@ load(state_dict, checkpoint_id=path, use_collectives=True,
 
 **谁读哪一份**由 `StandardLoadPlanner.build_global_plan` 决定，各 rank 用同一份 allgather 结果跑同一个算法，因此算出的结果一致，不需要额外通信来对齐：按字节数从大到小依次分配，每份交给组内当前已分配字节数最少的 rank。分配结果写在 plan 的 `ReadItem.source` 上，`FileSystemReader` 照着执行。
 
-**分组粒度是分片，不是整个张量。** 一个分片就是 `to_local()` 拿到的那块本地缓冲区，由 `dest_index`（`fqn` + `offset` + `index`）唯一标识；持有同一个 `dest_index` 的 rank 组成一个组，一次 broadcast 发整块缓冲区（`dist.broadcast` 要求连续内存，而 narrow 出来的子区域通常带 stride）。同一个张量的不同分片各广播各的，互不牵扯——0/2 卡持有分片 1、1/3 卡持有分片 2，就是 0→2 和 1→3 两次独立广播。`BYTE_IO`（存的是 pickle 出来的 Python 对象而非张量存储）永不参与。
+**分组粒度是分片，不是整个张量。** 一个分片就是 `to_local()` 拿到的那块本地缓冲区，由 `dest_index`（`fqn` + `offset` + `index`）唯一标识；持有同一个 `dest_index` 的 rank 组成一个组，一次 broadcast 发整块缓冲区（`dist.broadcast` 要求连续内存，而 narrow 出来的子区域通常带 stride）。同一个张量的不同分片各广播各的，互不牵扯——0/2 卡持有分片 1、1/3 卡持有分片 2，就是 0→2 和 1→3 两次独立广播。`BYTES`（存的是 pickle 出来的 Python 对象而非张量存储）永不参与。
 
 **读取与广播是流水化的。** `execute_read` 按 `(fqn, offset, index)` 的全序遍历分片，轮到自己读的读完立刻发起异步广播，不等它完成就继续下一片，因此一次广播总是和下一片的读取重叠；最多同时有 8 个广播在飞。各卡跑的是同一份 `all_plans`、走的是同一个全序，所以入队顺序天然一致——同一个通信组上的集合通信按入队顺序在流上串行执行，这既是数据不错乱的保证，也是不死锁的前提。没有别的卡等着的分片放在最后读：早读只会挡住广播，放最后还能填满尾部广播仍在飞的时间。
 

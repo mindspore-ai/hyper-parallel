@@ -101,7 +101,7 @@ HyperParallel v1.0.0 是项目的首个正式发布版本，标志着从快速�
 
 ---
 
-### HyperOffload：计算状态分离
+### AutoOffload：计算状态分离
 
 **Activation Checkpoint / Swap**
 
@@ -405,7 +405,7 @@ HyperParallel v1.0.0 是项目的首个正式发布版本，标志着从快速�
 - **DTensor**：centric communication、Cross Mesh redistribution 待实现
 - **EP**：dropless 基础流程、通算 overlap、专家热迁移/热点专家副本待实现
 - **PP**：ZBV、SeqPP 调度，每个 PP Stage 分配不同卡数待实现
-- **HyperOffload**：SAS/SPO/SAC 用户配置接口、内存语义 Offload、自动策略生成待实现
+- **AutoOffload**：SAS/SPO/SAC 用户配置接口、内存语义 Offload 待实现
 - **AutoParallel**：Fast-Tuner 和 PARADISE 当前为 demo 特性，持续优化中
 - **单边通信**：AllToAll、AllReduce、ReduceScatter、低精通信高精累加待实现
 

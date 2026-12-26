@@ -30,13 +30,6 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
 from hyper_parallel.models.replacement import module_replacement
 
 
-def validate_gated_mla_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Keep gated MLA's TP restriction independent of the model API adapter's family name."""
-    if member.axis_sizes["tp"] != 1:
-        raise ValueError("Gated MLA currently supports TP1 only")
-    validate_mla_family(config=config, module=module, context=context, member=member)
-
-
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
     strategy: str = "expanded_ulysses", overlap: bool = False,
@@ -89,5 +82,5 @@ register_module_family(ModuleFamily(
     )},
     default_variant="local", parallel_axis="cp",
     variant_rules=(VariantRule({"parallel": True}, "cp"),),
-    sharding=mla_sharding, validate=validate_gated_mla_family, parallel_spec=mla_local_parallel_spec,
+    sharding=mla_sharding, validate=validate_mla_family, parallel_spec=mla_local_parallel_spec,
 ))

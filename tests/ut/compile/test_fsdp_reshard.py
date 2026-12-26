@@ -44,7 +44,6 @@ from unittest.mock import MagicMock, patch
 import torch
 from torch import nn
 
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass,
@@ -191,7 +190,7 @@ def _trace_and_run(
         fsdp_degree=world_size,
         fsdp_reshard_after_forward=reshard,
     )
-    pass_obj = FSDPPass(parallel_plan=GraphParallelPlan().fsdp_mark_pattern("*"))
+    pass_obj = FSDPPass()
     with _patch_dist(world_size=world_size, rank=rank):
         pass_obj.run(graph, config, model=live, fsdp_group_name="fsdp")
     graph.graph.lint()

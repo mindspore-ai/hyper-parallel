@@ -361,7 +361,7 @@ gh api 'repos/mindspore-ai/hyper-parallel/codeowners/errors?ref=r1.0.0'
 | --- | --- | --- |
 | master | Protected by protect-master | Merge features through PRs |
 | Matching release branches such as r1.0.0 | Protected by release rules | Use the matching baseline and release plan |
-| Shared branches such as rl and trainer_dev | Not covered by those two rules | Administrators decide protection; do not assume it exists |
+| Shared branches such as trainer_dev | Not covered by those two rules | Administrators decide protection; do not assume it exists |
 | Personal fork feature branches | Personally managed | Not a substitute for upstream release/quality acceptance |
 
 **Recommended implementation:** Define writers, PR requirements, and mainline sync timing for shared integration branches. Release rules restrict branch creation; release owners must check permissions in advance rather than opening the whole repository on release day.

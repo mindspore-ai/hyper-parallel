@@ -16,11 +16,14 @@
 from __future__ import annotations
 
 from math import isfinite
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from torch import nn
 
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
 
@@ -82,23 +85,61 @@ def _validate_settings(num_stream: int, hidden_size: int | None = None, sinkhorn
         raise TypeError("use_gamma must be bool")
 
 
-def pipelined_mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any,
-                           context: Any) -> ModuleShardingSpec:
-    """Own every coefficient matrix and keep token-local coefficient outputs aligned."""
+def mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any,
+                 inputs: tuple[str, ...], outputs: tuple[str, ...], parameters: tuple[str, ...] = (),
+                 parameter_modules: tuple[str, ...] = ()) -> ModuleShardingSpec:
+    """Replicate declared coefficients and child parameters; preserve token-local ports."""
     del module_fqn, member
+    parameter_names = set(parameters)
+    for prefix in parameter_modules:
+        parameter_names.update(f"{prefix}.{name}" for name, _ in module.get_submodule(prefix).named_parameters())
+    unknown = set(dict(module.named_parameters())) - parameter_names
+    if unknown:
+        raise ValueError(f"MHC parameters have no declared sharding role: {sorted(unknown)}")
     replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
     tokens = dict(replicated)
     if context.axis_sizes["cp"] > 1:
         tokens["cp"] = Shard(1)
     if context.axis_sizes["tp"] > 1 and context.sequence_parallel:
         tokens["tp"] = Shard(1)
-    outputs = {name: dict(tokens) for name in ("pre", "post", "residual")}
     return ModuleShardingSpec(
         params={name: dict(replicated) for name, _ in module.named_parameters()},
-        in_src={"hidden_streams": dict(tokens)}, in_dst={"hidden_streams": dict(tokens)},
-        out_src=outputs, out_dst={name: dict(value) for name, value in outputs.items()},
-        out_names=("pre", "post", "residual"), is_boundary=True,
+        in_src={name: dict(tokens) for name in inputs}, in_dst={name: dict(tokens) for name in inputs},
+        out_src={name: dict(tokens) for name in outputs}, out_dst={name: dict(tokens) for name in outputs},
+        out_names=outputs, is_boundary=True,
     )
+
+
+def validate_mhc_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context: Any,
+                        provider: Callable[..., ModuleShardingSpec], shifted: bool = False) -> None:
+    """Reject unsupported computation layouts after explicit user overrides."""
+    expected = provider(module=module, module_fqn="", member=None, context=context)
+    if not sharding.is_boundary or sharding.out_names != expected.out_names:
+        raise ValueError("MHC requires its declared output boundary and names")
+    for field in ("params", "in_src", "in_dst", "out_src", "out_dst"):
+        actual, required = getattr(sharding, field), getattr(expected, field)
+        if actual is None or set(actual) != set(required):
+            raise ValueError(f"MHC must declare every {field} port or parameter")
+        for name, placements in required.items():
+            for axis in set(actual[name]) | set(placements):
+                placement = actual[name].get(axis, Replicate())
+                if axis == "tp" and field in ("in_src", "out_dst"):
+                    # advance bypasses forward, so all shifted state must keep
+                    # the same token ownership across coefficient prediction.
+                    if shifted and placement != placements.get(axis, Replicate()):
+                        raise ValueError("Shifted MHC advance requires unchanged TP token layouts")
+                    if placement not in (Replicate(), Shard(1)):
+                        raise ValueError("MHC external TP token ports support Replicate or Shard(1)")
+                elif placement != placements.get(axis, Replicate()):
+                    raise ValueError(f"MHC unsupported {field} layout for {name!r} on {axis}")
+
+
+def _mhc_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Validate owned layouts without introducing a communication owner."""
+    del module
+    return ParallelModuleSpec(f"{member.family.name}.local",
+                              validate=partial(validate_mhc_layout, provider=member.sharding,
+                                               shifted=member.selectors.get("shifted", False)))
 
 
 def _validate_pipelined(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:

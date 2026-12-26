@@ -17,15 +17,17 @@
 
 import copy
 import functools
+from dataclasses import replace
 from typing import Any, NamedTuple, Optional, Sequence, Union
 
 import numpy as np
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.placement_types import (
+    RaggedShard,
     Partial,
     Placement,
-    RaggedShard,
+    _RaggedShard,
     Replicate,
     Shard,
     StridedShard,
@@ -34,21 +36,21 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, _create_device_m
 
 
 class RaggedShardInfo(NamedTuple):
-    """RaggedShard placement and its corresponding mesh dimension."""
+    """_RaggedShard placement and its corresponding mesh dimension."""
 
     mesh_dim: int
-    placement: RaggedShard
+    placement: _RaggedShard
 
 
 def _extract_ragged_shard(placements: Sequence[Placement]) -> Optional[RaggedShardInfo]:
-    """Extract the single RaggedShard placement from a placement sequence."""
+    """Extract the single _RaggedShard placement from a placement sequence."""
     ragged_shard = None
     for mesh_dim, placement in enumerate(placements):
         if not placement.is_ragged_shard():
             continue
         if ragged_shard is not None:
             raise ValueError(
-                "Layout supports at most one RaggedShard placement, "
+                "Layout supports at most one _RaggedShard placement, "
                 f"but got placements={tuple(placements)!r}"
             )
         ragged_shard = RaggedShardInfo(mesh_dim, placement)
@@ -56,7 +58,7 @@ def _extract_ragged_shard(placements: Sequence[Placement]) -> Optional[RaggedSha
 
 
 def _replace_ragged_with_replicate(placements: Sequence[Placement]) -> tuple[Placement, ...]:
-    """Return placements with RaggedShard represented as Replicate."""
+    """Return placements with _RaggedShard represented as Replicate."""
     return tuple(
         Replicate() if placement.is_ragged_shard() else placement
         for placement in placements
@@ -80,7 +82,9 @@ def infer_ceil_chunk_range(
     shard_count: int,
     shard_rank: int,
 ) -> tuple[int, int]:
-    """Return one ceil-chunk range, including empty trailing ranks."""
+    """Return a ceil-chunk range, including empty tail ranks."""
+    if shard_count == 1:
+        return 0, tensor_size
     chunk_size = (tensor_size + shard_count - 1) // shard_count
     chunk_start = min(shard_rank * chunk_size, tensor_size)
     chunk_end = min(chunk_start + chunk_size, tensor_size)
@@ -105,6 +109,7 @@ def _infer_tensor_dimension_slice(
     mesh_shape: Sequence[int],
     mesh_coordinate: Sequence[int],
     uneven_shard_mesh_dims: set[int],
+    shard_split_sizes: dict[int, tuple[int, ...]],
 ) -> tuple[int, int]:
     """Infer the half-open slice for one tensor dimension."""
     mapped_dims = (tensor_mapping,) if isinstance(tensor_mapping, int) else tensor_mapping
@@ -113,16 +118,18 @@ def _infer_tensor_dimension_slice(
         if mapped_mesh_dim == -1:
             continue
         mesh_dim = len(mesh_shape) - mapped_mesh_dim - 1
-        infer_chunk_range = (
-            infer_ceil_chunk_range
-            if mesh_dim in uneven_shard_mesh_dims
-            else infer_balanced_chunk_range
-        )
-        chunk_start, chunk_end = infer_chunk_range(
-            slice_end - slice_start,
-            mesh_shape[mesh_dim],
-            mesh_coordinate[mesh_dim],
-        )
+        size = slice_end - slice_start
+        count, rank = mesh_shape[mesh_dim], mesh_coordinate[mesh_dim]
+        if mesh_dim in shard_split_sizes:
+            sizes = shard_split_sizes[mesh_dim]
+            if len(sizes) != count or sum(sizes) != size:
+                raise ValueError(f"Explicit split sizes {sizes} do not partition size {size} over {count} ranks")
+            chunk_start = sum(sizes[:rank])
+            chunk_end = chunk_start + sizes[rank]
+        elif mesh_dim in uneven_shard_mesh_dims:
+            chunk_start, chunk_end = infer_ceil_chunk_range(size, count, rank)
+        else:
+            chunk_start, chunk_end = infer_balanced_chunk_range(size, count, rank)
         slice_start += chunk_start
         slice_end = slice_start + chunk_end - chunk_start
     return slice_start, slice_end
@@ -134,6 +141,7 @@ def _infer_slice_area_by_rank(
     rank_id: int,
     full_shape: Sequence[int],
     uneven_shard_mesh_dims: set[int],
+    shard_split_sizes: dict[int, tuple[int, ...]],
 ) -> tuple[tuple[int, int], ...]:
     """Return one rank's slice using placement-specific shard geometry."""
     mesh_coordinate = _calculate_mesh_coordinate_for_rank(mesh_shape, rank_id)
@@ -144,6 +152,7 @@ def _infer_slice_area_by_rank(
             mesh_shape,
             mesh_coordinate,
             uneven_shard_mesh_dims,
+            shard_split_sizes,
         )
         for tensor_dim, global_size in enumerate(full_shape)
     )
@@ -155,6 +164,7 @@ def infer_slice_area_by_rank(
     rank_id: int,
     full_shape: Sequence[int],
     uneven_shard_mesh_dims: Optional[Sequence[int]] = None,
+    shard_split_sizes: Sequence[tuple[int, tuple[int, ...]]] = (),
 ) -> tuple[tuple[int, int], ...]:
     """Return one rank's global slice using placement-specific shard semantics."""
     return _infer_slice_area_by_rank(
@@ -163,6 +173,7 @@ def infer_slice_area_by_rank(
         rank_id,
         full_shape,
         set(uneven_shard_mesh_dims or ()),
+        dict(shard_split_sizes),
     )
 
 
@@ -178,6 +189,7 @@ def infer_slice_area_by_layout(
         rank_id,
         full_shape,
         layout.uneven_shard_mesh_dims,
+        layout.shard_block_sizes,
     )
 
 
@@ -449,7 +461,7 @@ class Layout:
     @staticmethod
     def _placement_split_factor(placement):
         """Return the effective split factor carried by a placement."""
-        return placement.split_factor if isinstance(placement, StridedShard) else 1
+        return placement.split_factor if isinstance(placement, (StridedShard, RaggedShard)) else 1
 
     @staticmethod
     def _build_order_positions(shard_order):
@@ -545,6 +557,17 @@ class Layout:
                 readable_map.append(_map_dim(item))
         return tuple(readable_map)
 
+    def _get_preserved_shard_placements(self):
+        """Retain uneven and explicit shard geometry when rebuilding placements."""
+        uneven_shard_dims = {}
+        block_placements = {}
+        for mesh_idx, placement in enumerate(self.placements or ()):
+            if isinstance(placement, Shard) and placement.uneven_shard:
+                uneven_shard_dims[mesh_idx] = placement.dim
+            if isinstance(placement, RaggedShard):
+                block_placements[mesh_idx] = placement
+        return uneven_shard_dims, block_placements
+
     def tensor_map_to_placement(self):
         """
         Transform tensor map to placement.
@@ -562,11 +585,7 @@ class Layout:
         """
         if self._tensor_map is None:
             raise ValueError("The tensor_map is None, cannot transform to placements.")
-        uneven_shard_dims = {
-            mesh_idx: placement.dim
-            for mesh_idx, placement in enumerate(self.placements or ())
-            if isinstance(placement, Shard) and placement.uneven_shard
-        }
+        uneven_shard_dims, block_placements = self._get_preserved_shard_placements()
         mesh_ndim = len(self.mesh_shape)
         placements = [Replicate()] * mesh_ndim
         for tensor_dim, mapping in enumerate(self._tensor_map):
@@ -589,6 +608,8 @@ class Layout:
                     if split_factor > 1
                     else Shard(dim=tensor_dim, uneven_shard=uneven_shard)
                 )
+                if uneven_shard and mesh_idx in block_placements:
+                    placement = replace(block_placements[mesh_idx], split_factor=split_factor)
                 placements[mesh_idx] = placement
         for mesh_idx, op in enumerate(self.partial):
             if op is not None:
@@ -688,7 +709,7 @@ class Layout:
         return self._placements
 
     def set_placements(self, placements: Optional[Sequence[Placement]]) -> None:
-        """Set placements and retain the RaggedShard omitted from tensor_map."""
+        """Set placements and retain the _RaggedShard omitted from tensor_map."""
         self._placements = placements
         self._ragged_shard = (
             None if placements is None else _extract_ragged_shard(placements)
@@ -719,6 +740,15 @@ class Layout:
         )
 
     @property
+    def shard_block_sizes(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        """Derive valid axis lengths from FSDP block geometry for slice inference."""
+        return tuple(
+            (axis, tuple(placement.local_shape(rank)[placement.dim] for rank in range(placement.shard_size)))
+            for axis, placement in enumerate(self._placements or ())
+            if isinstance(placement, RaggedShard)
+        )
+
+    @property
     def has_uneven_shard(self) -> bool:
         """Return whether any placement uses FSDP ceil-chunk geometry."""
         return bool(self.uneven_shard_mesh_dims)
@@ -743,14 +773,14 @@ class Layout:
 
     @property
     def normal_placements(self) -> Optional[tuple[Placement, ...]]:
-        """Return placements with RaggedShard represented as Replicate."""
+        """Return placements with _RaggedShard represented as Replicate."""
         if self._placements is None:
             return None
         return _replace_ragged_with_replicate(self._placements)
 
     @property
     def ragged_shard(self) -> Optional[RaggedShardInfo]:
-        """Return the RaggedShard placement and its mesh dimension, if present."""
+        """Return the _RaggedShard placement and its mesh dimension, if present."""
         return self._ragged_shard
 
     @property
@@ -939,6 +969,7 @@ class Layout:
             self._tensor_map,
             self.partial,
             self.uneven_shard_mesh_dims,
+            self.shard_block_sizes,
             self._tensor_shape,
             self._tensor_stride,
             str(self._tensor_dtype),
@@ -1020,6 +1051,7 @@ class Layout:
             self.partial,
             self.rank_list,
             self.uneven_shard_mesh_dims,
+            self.shard_block_sizes,
             self.tensor_shape,
             self.tensor_stride,
             self.tensor_dtype,
@@ -1029,6 +1061,7 @@ class Layout:
             other.partial,
             other.rank_list,
             other.uneven_shard_mesh_dims,
+            other.shard_block_sizes,
             other.tensor_shape,
             other.tensor_stride,
             other.tensor_dtype,

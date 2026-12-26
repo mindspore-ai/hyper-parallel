@@ -38,6 +38,7 @@ from hyper_parallel.components.quantization.config import (
 from hyper_parallel.components.quantization.functional._saved_quantized import (
     restore_quantized_operands,
     save_quantized_operands,
+    save_weight_references,
 )
 
 
@@ -45,8 +46,8 @@ class GroupedLinear(ABC):
     """Own the common grouped-linear flow and expose format-specific hooks.
 
     The weight contract is fixed to the HuggingFace live layout ``[E, O, K]``
-    (contracting ``K`` at ``-1``): strategies quantize ``[E, O, K]`` directly
-    in place, ``forward`` runs ``layout="NT"``, ``dgrad`` runs ``layout="NN"``,
+    (contracting ``K`` at ``-1``): strategies select persistent ``[E, O, K]``
+    weights, ``forward`` runs ``layout="NT"``, ``dgrad`` runs ``layout="NN"``,
     and ``wgrad`` runs ``grad_output^T @ inputs`` (``layout="TN"``) to emit
     contiguous ``[E, O, K]`` gradients directly without physical transpose copies.
     """
@@ -128,7 +129,13 @@ class GroupedLinear(ABC):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Create the format-specific weight representation."""
+        """Select the persistent format-specific weight representation.
+
+        Args:
+            weight: Persistent computation weight in model parameter orientation.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
+        """
 
     @abstractmethod
     def quantize_grad_output(
@@ -164,7 +171,15 @@ class GroupedLinear(ABC):
         group_list: torch.Tensor,
         group_list_type: int,
     ) -> torch.Tensor:
-        """Run the complete forward lifecycle using this strategy's hooks."""
+        """Run the complete forward lifecycle using this strategy's hooks.
+
+        Args:
+            ctx: Autograd context used to save operands for backward.
+            inputs: Current input activations.
+            weight: Persistent computation weight in model parameter orientation.
+            group_list: Per-expert token counts or cumulative boundaries.
+            group_list_type: Encoding used by group_list.
+        """
 
         # Shared validation gate for live [E, O, K] geometry and group
         # invariants. Errors use FORMAT_NAME as their prefix.
@@ -192,6 +207,8 @@ class GroupedLinear(ABC):
         ctx.strategy = self
         ctx.empty_input = inputs.shape[0] == 0
         if ctx.empty_input:
+            if isinstance(weight, QuantizedTensor):
+                save_weight_references(ctx, weight)
             # Return the output width O even when the input is empty.
             ctx.save_for_backward(effective_group_list)
             return inputs.new_empty((0, self.output_features(weight)))
@@ -208,13 +225,12 @@ class GroupedLinear(ABC):
         )
         # The forward NT and dgrad NN kernels consume opposite weight views.
         forward_rowwise = self.weight_forward_is_rowwise
-        # Always build the forward view; build the opposite dgrad view only
-        # when the input gradient needs the weight.
+        backward_view = needs_grad_input and not isinstance(weight, QuantizedTensor)
         if forward_rowwise:
-            weight_rowwise, weight_colwise = True, needs_grad_input
+            weight_rowwise, weight_colwise = True, backward_view
         else:
-            weight_rowwise, weight_colwise = needs_grad_input, True
-        # Quantize the live HuggingFace [E, O, K] weight directly without copying.
+            weight_rowwise, weight_colwise = backward_view, True
+        # Recipes select persistent compute buffers; floating weights are rejected.
         weight_quant = self.quantize_weight(
             weight,
             rowwise=weight_rowwise,
@@ -240,15 +256,16 @@ class GroupedLinear(ABC):
         # The forward view is spent; keep only the direction backward needs.
         input_quant.update_usage(rowwise=False, colwise=needs_grad_weight)
         # Dgrad consumes the opposite view. Release both views when it is unused.
-        if not needs_grad_input:
-            weight_quant.update_usage(rowwise=False, colwise=False)
-        elif forward_rowwise:
-            weight_quant.update_usage(rowwise=False, colwise=True)
-        else:
-            weight_quant.update_usage(rowwise=True, colwise=False)
+        if not isinstance(weight, QuantizedTensor):
+            if not needs_grad_input:
+                weight_quant.update_usage(rowwise=False, colwise=False)
+            elif forward_rowwise:
+                weight_quant.update_usage(rowwise=False, colwise=True)
+            else:
+                weight_quant.update_usage(rowwise=True, colwise=False)
         operands = (
             input_quant if needs_grad_weight else None,
-            weight_quant if needs_grad_input else None,
+            weight if isinstance(weight, QuantizedTensor) else weight_quant if needs_grad_input else None,
         )
         ctx.quantized_operands_saved = all(
             operand is None or isinstance(operand, QuantizedTensor)
@@ -300,6 +317,10 @@ class GroupedLinear(ABC):
             (group_list,) = ctx.saved_tensors
             input_quant = ctx.input_quant
             weight_quant = ctx.weight_quant
+        if needs_grad_input and isinstance(weight_quant, QuantizedTensor):
+            weight_quant = self.quantize_weight(
+                weight_quant, rowwise=not self.weight_forward_is_rowwise, colwise=self.weight_forward_is_rowwise,
+            )
         # Quantize grad_output with the views required by backward.
         grad_quant = self.quantize_grad_output(
             grad_output,

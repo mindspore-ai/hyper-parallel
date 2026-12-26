@@ -208,6 +208,7 @@ class TestChunkMoE(unittest.TestCase):
             experts(states, torch.zeros(2, 13), scores)
         with self.assertRaisesRegex(ValueError, "NPU"):
             experts(states, None, scores)
+        self.assertEqual(experts.runtime_group_key(), experts.runtime_group_key())
         runtime = experts._executor
         cm.ChunkMoE.share_workspace([runtime, other])
         self.assertIs(runtime.workspace, other.workspace)

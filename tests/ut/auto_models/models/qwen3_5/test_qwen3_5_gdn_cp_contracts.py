@@ -31,7 +31,7 @@ from torch import nn
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention, Qwen3_5TextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeAttention, Qwen3_5MoeTextConfig
 
-from hyper_parallel.components.functional.gated_delta_net import (
+from hyper_parallel.components.ops._linear_attention.gated_delta_net import (
     torch_chunk_gated_delta_rule,
 )
 from hyper_parallel.distributed._builder.forward_rewriter import (
@@ -44,7 +44,7 @@ from hyper_parallel.distributed.recipe_spec import (
     ModuleShardingSpec,
 )
 from hyper_parallel.core.dtensor.placement_types import Replicate
-from hyper_parallel.models.qwen3_5.adapter import linear_attention_decoder as adapter_context_parallel
+from hyper_parallel.models.qwen3_5 import modeling_qwen3_5 as adapter_context_parallel
 from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.components.modules import GatedGroupedQueryAttention
 from hyper_parallel.models.module_build import prepare_model_components
@@ -53,16 +53,6 @@ from hyper_parallel.trainer.config import entries_to_plan_overrides
 from hyper_parallel.trainer.config.parser import parse_training_args
 from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
 from tests.common.mark_utils import arg_mark
-
-
-
-
-
-
-
-
-
-
 
 
 class TestQwen35GdnCpContracts(unittest.TestCase):
@@ -156,9 +146,6 @@ class TestQwen35GdnCpContracts(unittest.TestCase):
         ):
             wrapper = getattr(adapter_context_parallel, name)
             self.assertEqual(wrapper._injection_meta.kind, INNER_WRAPPER)
-
-
-
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

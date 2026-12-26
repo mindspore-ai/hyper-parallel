@@ -3,7 +3,7 @@
 # Launch from the repository root with the NPU environment and editable install ready:
 # torchrun --standalone --nproc_per_node=8 --module scripts.train_vl hyper_parallel/models/qwen3_8/recipes/train_online_vlm.yaml
 model:
-  _target_: hyper_parallel.models.qwen3_5_moe.adapter.vlm.build_qwen_vlm
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_hf_qwen_vlm
   pretrained_model_name_or_path: path/to/model_weights
   torch_dtype: bfloat16
   attn_implementation: sdpa
@@ -31,10 +31,9 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5DecoderLayer
-    - Embedding
-    - Qwen3_5VisionBlock
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
   mix_precision:
     param_dtype: bfloat16
@@ -44,8 +43,6 @@ fsdp_config:
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -56,8 +53,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: triton
         ulysses_degree: null
   - match: "model.language_model.layers.*.self_attn.forward"
     when: cp
@@ -90,7 +85,7 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5_moe.vlm_cp.QwenVLMParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenHFVLMParallelBatch
     sequence_alignment: 128
   sampler_type: cyclic
 
@@ -122,7 +117,9 @@ checkpoint:
   checkpoint_dir: ./outputs/qwen3_8_vlm/checkpoints
   restore_from: null
 
-debug:
-  check_nan_inf: false
 profiler:
   enable: false
+
+ops:
+  gdn: triton_ascend
+  causal_conv1d: triton_ascend

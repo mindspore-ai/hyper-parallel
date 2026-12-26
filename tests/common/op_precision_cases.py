@@ -16,7 +16,8 @@
 
 from tests.common.op_precision_basic import pointwise_cases
 from tests.common.op_precision_experts import expert_cases
+from tests.common.op_precision_pooled import pooled_cases
 from tests.common.op_precision_inputs import Inputs
 from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 
-__all__ = ["Inputs", "pointwise_cases", "expert_cases", "attention_cases", "linear_attention_cases"]
+__all__ = ["pooled_cases", "Inputs", "pointwise_cases", "expert_cases", "attention_cases", "linear_attention_cases"]

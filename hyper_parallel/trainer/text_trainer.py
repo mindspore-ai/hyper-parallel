@@ -22,7 +22,9 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
+from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
 from hyper_parallel.data.text import build_chat_template
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -54,6 +56,7 @@ class TextTrainer:
         self.base.config = config
 
         self.base._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -64,6 +67,7 @@ class TextTrainer:
         self.base._build_loss()
 
         # datasets
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self.base._build_dataset()
@@ -76,6 +80,7 @@ class TextTrainer:
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
         self.base._compute_train_iters()
+        timers("data_build").stop()
 
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
@@ -90,7 +95,10 @@ class TextTrainer:
 
         if config.dataset is None:
             raise ValueError("dataset must define a build target")
-
+        template_logging = (
+            config.monitor.enabled
+            and config.monitor.datasets.log_first_rendered_template
+        )
         assets_config = config.dataset.model_assets
         tokenizer_target = assets_config.tokenizer
 
@@ -114,10 +122,10 @@ class TextTrainer:
                     assets_config.chat_template,
                     self.base.tokenizer,
                     chat_template_kwargs=assets_config.chat_template_kwargs,
-                    log_first_rendered_template=config.debug.log_first_rendered_template,
+                    log_first_rendered_template=template_logging,
                 )
             else:
-                if assets_config.chat_template_kwargs or config.debug.log_first_rendered_template:
+                if assets_config.chat_template_kwargs or template_logging:
                     raise ValueError(
                         "dataset.model_assets chat-template options require chat_template='tokenizer'"
                     )
@@ -171,6 +179,9 @@ class TextTrainer:
             max_seq_len=max_seq_len,
         )
 
+        if dataloader_config.load_balance is not None and isinstance(self.base.collate_fn, TextPackingCollator):
+            self.base.collate_fn.independent_rows = True
+
     def _build_get_batch(self) -> None:
         """Build the DataLoader-to-LLM batch runtime."""
         config = self.base.config
@@ -186,6 +197,9 @@ class TextTrainer:
             data_config=getattr(config.dataset, "data_config", {}),
             pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
         )
+        monitor = getattr(self.base, "monitor", None)
+        if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
+            get_batch.statistics_callback = monitor.record_component
         self.base.get_batch = get_batch
 
     @property
@@ -305,7 +319,7 @@ class TextTrainer:
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
-        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None:
+        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None or self.base.graph_pipeline_enabled:
             batches = (self.base.get_batch(data_iterator) for _ in range(num_micro_steps))
             total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
         else:
@@ -352,7 +366,7 @@ class TextTrainer:
         return iter(loader) if loader is not None else None
 
     def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
-        """Consume complete optimizer steps and report whether the source epoch ended."""
+        """Report whether the loader ran out or a full ordinary epoch completed."""
         data_iterator = self._create_data_iterator()
         start_step = self.base.state.global_step - epoch * self.base.train_steps
         train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
@@ -375,7 +389,11 @@ class TextTrainer:
                 )
                 return True
 
-        return False
+        return (
+            not balanced_loader
+            and self.base.state.global_step >= (epoch + 1) * self.base.train_steps
+            and not self.base.train_steps_is_fallback
+        )
 
     @recovery_train_loop
     def train(self) -> None:
@@ -406,13 +424,14 @@ class TextTrainer:
                 self.base.state.epoch = epoch
                 self.on_epoch_begin()
                 epoch_start_step = self.base.state.global_step
-                epoch_exhausted = self._train_epoch(epoch, balanced_loader)
+                epoch_completed = self._train_epoch(epoch, balanced_loader)
 
                 if balanced_loader and epoch != start_epoch and self.base.state.global_step == epoch_start_step:
                     raise ValueError("Offline source epoch cannot provide one complete optimizer step")
 
-                self.on_epoch_end()
-                self.base.state.epoch = epoch + 1 if not balanced_loader or epoch_exhausted else epoch
+                if epoch_completed:
+                    self.on_epoch_end()
+                    self.base.state.epoch = epoch + 1
                 print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
 
                 if self.base.state.global_step >= self.base.train_iters:
@@ -429,9 +448,11 @@ class TextTrainer:
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
             raise
 
-        if balanced_loader:
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
             try:
                 train_dataloader.wait_for_prefetch()
             finally:

@@ -23,8 +23,19 @@ Reports (Chinese): `.agent/skills/dist-op-dev/reports/{OpName}_report.md` (gitig
 2. **Implement** — templates, Path A/B/C, YAML — see
    [references/implement-and-test.md](references/implement-and-test.md).
    Must comply with `.agent/rules/distributed-op-dev.md`.
+   If the change replaces a function/module interface, migrate its network,
+   adapter, recipe and tool callers in the same change and remove the replaced
+   interface, exports and compatibility wrappers. Follow
+   [OpSelect interface migration](../op-select-dev/SKILL.md#迁移现有-functional-和-module)
+   and [numerical acceptance](../op-select-dev/SKILL.md#精度标准与例外验收)
+   for local operator integrations; this does not replace distributed-layout tests.
 3. **UT** — `tests/ut/core/shard/ops/test_parallel_{op}.py` per
    `.agent/rules/distributed-op-testing.md`.
+   For interface replacements, also protect the actual network call boundary:
+   compare pre-change behavior with the new interface using the same quantized
+   inputs, weights and upstream gradients; check outputs, all input/parameter
+   gradients and applicable updates/checkpoint state. Keep the baseline as a
+   test reference, not a second runtime API.
 4. **ST** (if plan requires) — Torch `cases/case_{op}.py`
    (details + commands in implement-and-test).
 5. **Run & fix** until all **executable** tests pass; log to report.

@@ -1357,10 +1357,6 @@ def _define_attention_symbols(monkeypatch):
     """Define model-module symbols adapted by the MLA/DSA wrapper."""
     module = sys.modules[__name__]
 
-    def apply_mome(hidden_states, mome_mask, conv, use_fused):
-        del mome_mask, conv, use_fused
-        return hidden_states
-
     def mla_backend(module, query, key, value, attention_mask, **kwargs):
         del module, key, value, attention_mask, kwargs
         return query
@@ -1374,7 +1370,6 @@ def _define_attention_symbols(monkeypatch):
         del module, index_key, merge_weight, actual_q_len, actual_kv_len
         return index_query
 
-    monkeypatch.setattr(module, "_apply_mome", apply_mome, raising=False)
     monkeypatch.setattr(module, "ATTENTION_FUNCTIONS", {
         "npu_fa_rescale": mla_backend,
         "dsa_sparse_attention": sparse_backend,
@@ -1384,12 +1379,12 @@ def _define_attention_symbols(monkeypatch):
     monkeypatch.setattr(
         module, "SparseLightningIndexerKLLossTrainFunction", _ToyKLLoss,
         raising=False)
-    return module, apply_mome, mla_backend, sparse_backend, indexer
+    return module, mla_backend, sparse_backend, indexer
 
 
 def test_mla_dsa_wrapper_configures_adaptations(monkeypatch):
     """Verify that one wrapper call configures every model-side adaptation."""
-    module, old_mome, old_mla, old_sparse, old_indexer = (
+    module, old_mla, old_sparse, old_indexer = (
         _define_attention_symbols(monkeypatch))
     model = _ToyModel()
     original_model_forward = model.forward
@@ -1405,7 +1400,6 @@ def test_mla_dsa_wrapper_configures_adaptations(monkeypatch):
 
     assert model.forward != original_model_forward
     assert model.text_model.forward != original_text_forward
-    assert getattr(module, "_apply_mome") is not old_mome
     assert module.ATTENTION_FUNCTIONS["npu_fa_rescale"] is not old_mla
     assert module.ATTENTION_FUNCTIONS["dsa_sparse_attention"] is not old_sparse
     assert module.dsa_lightning_indexer_forward is not old_indexer

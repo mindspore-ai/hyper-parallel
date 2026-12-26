@@ -34,6 +34,7 @@ from hyper_parallel.components.quantization.ops.npu_hifloat8 import (
     validate_hifloat8_runtime,
 )
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import validate_npu_runtime
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 
 
 def build_linear_strategy(
@@ -75,7 +76,7 @@ def build_linear_strategy(
                 f"{MX_BLOCK_SIZE_32}."
             )
         validate_npu_runtime()
-        return MXFP8LinearStrategy()
+        return MXFP8LinearStrategy(MXFP8Quantizer(enable_2d_quantization=config.enable_2d_quantization))
 
     if (
         not config.is_fake_quantize

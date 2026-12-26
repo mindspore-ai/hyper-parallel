@@ -32,14 +32,16 @@ The inter-group chain has `R/g` owners, but each owner still applies its group's
 Select the complete KDA module family in training `plan_overrides`:
 
 ```yaml
+ops:
+  kda: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "*.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         state_cp_method: grouped_allgather_p2p
         ulysses_degree: 2
         allgather_group_size: 2
@@ -52,11 +54,11 @@ See [module families](linear_attention_module_families.md) for ownership, TND la
 With CP8, this example creates U2, state CP4, within-group AG2, and a two-owner P2P chain.
 Total CP size comes from the training parallel configuration. `state_cp_method` selects only the state CP method; the full strategy also depends on
 `ulysses_degree` and `allgather_group_size`. For example, `state_cp_method: p2p` with `ulysses_degree: 2`
-means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends require 64, while eager accepts other positive sizes.
+means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends require 64, while native accepts other positive sizes.
 
 | Parameter | Default | Meaning and constraints |
 |------|--------|------------|
-| `backend` | `eager` | Local KDA backend. Local and pure-U execution support `eager`; P2P, AG, sparse AllToAllV, grouped AG, RD, and their Ulysses combinations support `triton` and `ascendc`. |
+| `state_backend` | unset | Select `triton` or `ascendc` for cross-rank recurrence. Local and pure Ulysses calls read top-level `ops.kda`. |
 | `state_cp_method` | `p2p` | State CP method: `p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, or `recursive_doubling`. |
 | `p2p_head_chunks` | `1` | Ascend C state P2P only: relay H/dH in this many head packets. Prepare and S/M/G/N production retain the full local head count. Packet count must not exceed heads after TP/Ulysses; uneven head partitions are allowed. |
 | `ulysses_degree` | `1` | U, a positive integer dividing CP size; both query/key and value head counts must be divisible by U. |
@@ -80,7 +82,7 @@ Common CP8 combinations:
 With `U=1`, Ulysses is skipped. With `U=P`, state CP size is 1 and only local KDA runs.
 The grouped protocol reduces to P2P at `g=1` and to AG at `g=R`.
 Legacy wrappers have been removed. Migrate their configuration to the complete module family.
-Choose convolution independently with `conv_backend`, and use `input_layout: TH` for flat packed tokens.
+Choose convolution independently with `ops.causal_conv1d`, and use `input_layout: TH` for flat packed tokens.
 `ulysses_degree: null` selects pure-U scheduling with convolution after head exchange; integer `U=P` preserves pre-exchange halo/convolution.
 
 ## Input and Mesh Constraints
@@ -112,18 +114,19 @@ Different combinations change floating-point operation order and do not guarante
 ## Local Operators and Numerical Scope
 
 The Triton path reuses FLA prepare, h, dAv, dhu, and local gradient operators; custom summaries output only states needed for communication.
-The currently validated FLA commit is `6b6f546f9bd10a97be1e8cf2f0120de70cfca482`. Passing the minimum-version check does not imply all later versions have been validated.
+Use the official [FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0). When upgrading, check the kernel interfaces and numerical behavior of the new version.
 S follows Ascend FLA h's FP32 state and residual feedback, corresponding to the final h state from zero initialization. G preserves Ascend FLA dhu's
 order of scaling before conversion to matrix-input dtype and its two K64 groups' addition/subtraction structure, matching dhu's output-state gradient with zero terminal gradient.
 
 M follows the FLA CP formulation, first constructing each chunk's explicit transition matrix, then multiplying the chain in FP32 without BF16 conversion during feedback.
-Its output doubles as exclusive loop-feedback storage for each program, avoiding a full-segment chunk-transition workspace. The compiler may still allocate temporary workspace,
+Each program carries its FP32 transition through the chunk loop and writes its final output once, avoiding explicit global-memory feedback after every chunk. The compiler may still allocate temporary workspace,
 so local M cache size is not the operator's peak runtime memory. Backward reuses the transpose of forward's local M;
 generic FLA CP instead regenerates transition matrices during backward. The real-number formulas are equivalent, but floating-point multiplication order and recomputed inputs may differ.
 
-S/G parity is measured against Ascend's local h/dhu; rounding in generic FLA CP summaries is not identical. Zero-state parity also does not imply
-bitwise equality between full CP and native nonzero-state recurrence: native dhu includes BF16 rounding dependent on the input-state gradient, while affine communication propagates gradients through G
-and the transpose of M. Different CP merge orders also change rounding. Recheck parity whenever the FLA implementation changes.
+The Triton state path keeps the FP32 entry state through the output dot product and casts the result back to the training dtype.
+Both the local dhu and the communicated gradient summary G use FP32 gated keys and feedback weights to reduce sensitivity
+to the merge order in recursive doubling and P2P. These temporaries increase compute and memory use.
+Recheck layer outputs, state and input gradients after changing FLA versions.
 
 For pure P2P with a zero initial state, the first state rank does not generate or save M when no downstream consumer needs it. AG and grouped AG retain
 local M on every rank. Each invocation owns its state cache independently to support multiple in-flight forwards, reverse-order backwards, and checkpoint recomputation.
@@ -155,7 +158,7 @@ for layer in local_layers:
 Passing raw `cu_seq_lens` to every layer remains correct but rebuilds the snapshot and loses the benefit of reusing metadata within a batch.
 Sharing CPU plans does not share communication buffers or backward-state caches, which remain isolated per call.
 
-Communication and caches are isolated per call, supporting validated paths for reverse-order backward and non-reentrant checkpointing. Triton RD transition caches grow with the number of rounds;
+Communication and caches are isolated per call, supporting reverse-order backward and non-reentrant checkpointing. Triton RD transition caches grow with the number of rounds;
 AG's single-local-M retention rule cannot be used to estimate RD. Graph capture, empty ranks, and unequal-length ranks are currently unsupported. TP/SP uses the module-family layouts above.
 All low-level communication uses the public `torch.distributed.batch_isend_irecv`, leaving internal implementation selection to the backend.
 The framework does not switch private coalescing APIs by version or device model. Protocol qualification and full-layer training qualification must be assessed separately;
@@ -163,11 +166,14 @@ logarithmic round counts do not guarantee performance at arbitrary CP sizes.
 
 ## Ascend C Ulysses Backend
 
-Pure Ulysses can select `backend: ascendc` for fla-npu local attention.
-Choose ShortConv independently with `conv_backend`; the example below uses Ascend C for both.
+Pure Ulysses can select `ops.kda: ascendc` for fla-npu local attention.
+Choose ShortConv independently with `ops.causal_conv1d`; the example below uses Ascend C for both.
 For dependencies and public operator interfaces, see the [functional documentation](../../hyper_parallel/components/functional/README.md#linear-attention-backends).
 
 ```yaml
+ops:
+  kda: ascendc
+  causal_conv1d: ascendc
 plan_overrides:
   - match: "*.self_attn"
     replace:
@@ -176,8 +182,6 @@ plan_overrides:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
         ulysses_degree: 8
         state_cp_method: p2p
-        backend: ascendc
-        conv_backend: ascendc
 ```
 
 When `ulysses_degree` equals the CP mesh size, the state communication group has size 1 and only Ulysses AllToAll runs.
@@ -192,7 +196,8 @@ It releases gk/W/U/qg/kg and h/v_new after forward. Backward rebuilds WY with `c
 then h/v_new with `chunk_fwd_h` from the saved entry; neither step communicates states.
 This default save/rebuild structure matches Triton, without requiring bitwise equality across backends.
 An outer checkpoint covering the whole CP module normally replays forward communication.
-For native P2P/AllGather, `reuse_cp_state_on_recompute: true` can retain the actual entry state and skip state-protocol replay;
+For Triton and native state protocols, `reuse_cp_state_on_recompute: true` can retain the actual entry state and skip state-protocol replay;
+Triton also retains the forward transfers required by its backward (including active per-round RD transfers).
 see the [checkpoint entry-cache contract](linear_attention_module_families.md).
 
 TND calls pass global document offsets; after Ulysses exchange, local operators execute using complete document boundaries.
@@ -202,7 +207,7 @@ Initial/final states and their gradients, and double backward, are not yet expos
 
 ## Ascend C State P2P, AllGather, RD, and Hybrids
 
-With an unmodified fla-npu package providing native CP summaries and separate backward-phase interfaces, `backend: ascendc` supports
+With an unmodified fla-npu package providing native CP summaries and separate backward-phase interfaces, `state_backend: ascendc` supports
 `state_cp_method: p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, and `recursive_doubling`.
 All compose with `ulysses_degree`; the grouped method also uses `allgather_group_size`.
 Every combination in the preceding CP8 configuration table can use this backend.

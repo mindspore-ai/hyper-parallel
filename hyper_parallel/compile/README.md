@@ -16,12 +16,7 @@ Graph-mode architecture for automatic parallelization with FSDP.
 ### Layer 1: Configuration
 
 ```python
-from hyper_parallel.compile import GraphParallelPlan, PassConfig
-
-# Configure which modules to mark for FSDP
-parallel_plan = GraphParallelPlan()
-parallel_plan.fsdp_mark("tok_embeddings")
-parallel_plan.fsdp_mark_pattern("layers.*")
+from hyper_parallel.compile import PassConfig
 
 # Parallel configuration
 pass_config = PassConfig(enable_overlap=True)
@@ -34,12 +29,15 @@ pass_config = PassConfig(enable_overlap=True)
 - Parameters/buffers are static inputs (placeholders), not `get_attr` nodes
 - `torch.autograd.grad` runs inside the traced function
 - Uses `FakeTensorMode` + `make_fx` for symbolic tracing
+- Unused parameters have `None` gradients after replay. For each parameter, usage must remain fixed across
+  replays and agree across all ranks in its gradient reduction groups. The compiler does not check this
+  condition. Mismatches can discard gradients or cause deferred collectives to hang.
 
 ### Layer 3: Pass Pipeline
 
 ```text
-DeadCodeElimination → CanonicalizeGraph → [AC: ActivationCheckpointPass]
-    → [Offload: CpuOffloadPass] → FSDPPass → [Bucketing: FsdpBucketingPass]
+DeadCodeElimination → CanonicalizeGraph → [AC + swap: ActivationCheckpointPass]
+    → FSDPPass → [Bucketing: FsdpBucketingPass]
     → AutoOverlapPass → FsdpOverlapPass → [PP: PpPass] → [Inductor: InductorPass]
 ```
 
@@ -65,15 +63,18 @@ scheduled FX regions after FSDP and communication scheduling.
   rebuilt during backward instead of being held across the whole step
 - Reuses the dynamic-graph configuration vocabulary
   (`hyper_parallel/trainer/config` `activation_checkpoint:` section):
-  `mode: off / full / selective` maps to `ac_mode` (graph mode rejects
-  `hybrid`, which has no one-policy-per-scope equivalent), the full-mode
+  `mode: off / full / selective / hybrid` maps to `ac_mode`, the full-mode
   `recompute_layer` selector becomes `ac_layer_indices`, and the selective
   `recompute` module/region targets become `ac_selective_recompute_*`, so
-  graph selective recomputes the same modules as the eager path.
+  graph recomputes the same modules as the eager path. `hybrid` composes the
+  two: the `full.recompute_layers` blocks plus the selective targets
+  recompute, while `full.exclude_region.save` modules stay saved inside the
+  full-layer scope (`ac_save_regions`). Excluded layers must fall inside the
+  full recompute selection, mirroring eager `FullCheckpointConfig`.
   `swap_inputs` / `allow_cache_entry_mutation` are ignored with a warning (no
   eager checkpoint cache exists in graph mode), and `selective.swap` /
-  `full.exclude_region` save/swap regions are not supported yet and are
-  ignored with a warning
+  `full.exclude_region.swap` regions are not supported yet and are ignored
+  with a warning
 - The recompute scope and the per-layer boundary units are the discovered
   transformer blocks — the same HuggingFace-marker discovery the eager path
   requires — so a model is AC-eligible in both modes under the same
@@ -81,15 +82,20 @@ scheduled FX regions after FSDP and communication scheduling.
   chain) always stay saved. For `full`, without a selector every discovered
   block recomputes; `ac_layer_count` / `ac_layer_indices` narrow the scope to
   the chosen blocks. For `selective`, only the declared target modules
-  recompute
+  recompute. For `hybrid`, the selected full blocks and the selective target
+  modules recompute, with `ac_save_regions` kept saved
 - `"full"` recomputes every scoped node; `"selective"` recomputes every node
-  inside the declared target modules and saves everything else, matching the
-  eager module/region wrapping semantics
+  inside the declared target modules and saves everything else; `"hybrid"`
+  unions the selected full blocks with the selective targets and honors the
+  save exclusions, matching the eager module/region wrapping semantics
 - Always saved regardless of mode: RNG ops (the graph cannot replay random
   state), in-place mutations, their forward consumers, and the mutated
-  tensor's forward readers, SymInt scalars, and nodes read forward across a
-  block boundary (their original stays alive anyway, so recomputing them
-  would be pure waste)
+  tensor's forward readers, SymInt scalars, and full-block nodes read forward
+  across a block boundary (their original stays alive anyway, so recomputing
+  them would be pure waste). Selective-target outputs are exempt and recompute
+  in backward like an eager module wrap, so `lm_head` logits / embedding
+  outputs / router scores are freed at their last forward use and rebuilt
+  during backward instead of spanning the whole step
 - Recompute duplicates carry `autograd_backward`, so `FSDPPass` counts them
   as backward consumers and inserts the backward re-gather for them;
   `PpPass` phase classification and the overlap passes inherit the rewrite
@@ -102,90 +108,94 @@ Trainer configuration (graph mode reuses the eager section):
 
 ```yaml
 activation_checkpoint:
-  mode: full            # off (default) / full / selective (hybrid is rejected)
+  mode: full            # off (default) / full / selective / hybrid
   full:
     recompute_layer: [0, 1, 2, 3]   # projected to ac_layer_indices
+    exclude_region:
+      save:
+        self_attn: [1]   # projected to ac_save_regions (stays saved)
 # or, matching the eager selective targets:
 # mode: selective
 # selective:
 #   recompute:
 #     mlp: [0, 1]      # layer-relative module targets -> ac_selective_recompute_regions
 #     norm: [2]
+# or both (disjoint full/selective layers):
+# mode: hybrid
+# full:
+#   recompute_layer: [0-19]
+# selective:
+#   recompute:
+#     mlp.gate: [20-39]
 ```
 
 `full.recompute_layer` follows the trainer schema (integer indices and closed
 ranges such as `"1-3"`); graph mode consumes the normalized indices.
+`full.exclude_region.save` modules must sit inside the full recompute layers.
 
 Or drive it directly: `PassConfig(ac_mode="full", ac_layer_count=8)` or
-`PassConfig(ac_mode="selective", ac_selective_recompute_regions=[("mlp", [0, 1])])`.
+`PassConfig(ac_mode="selective", ac_selective_recompute_regions=[("mlp", [0, 1])])`,
+or `PassConfig(ac_mode="hybrid", ac_layer_indices=[0, 1],
+ac_selective_recompute_modules=["lm_head"], ac_save_regions=[("self_attn", [1])])`.
 Layer selectors require the model to advertise the HuggingFace
 `gradient_checkpointing` marker on a repeated block container (the same
 contract as the eager path).
 
-**CpuOffloadPass** (activation swap, `PassConfig.activation_swap`):
+**Activation swap** (`ActivationCheckpointPass` + `apply_swap_offload`):
 
-- Reuses the dynamic-graph top-level `activation_swap` configuration:
-  `activation_swap: attention` enables it, `none` (default) disables it.
-  Graph mode does not wrap the live model with the eager `SwapManager`; the
-  pass owns host offload instead, so the two paths never offload twice.
-- Selects saved forward activations produced inside modules named
-  `self_attn` (the same discovery contract as the eager attention swap),
-  skipping collectives/waits, DTensors, non-contiguous values, and tensors
-  below 1 MiB. Aliases are grouped by real storage identity (so replay ops
-  without schema `alias_info`, e.g. `aten._unsafe_view`, are covered); only the
-  storage owner is offloaded and the whole group shares one lifetime. Groups
-  with external/mutating sharers or graph outputs are skipped. In-place writes
-  are read from each node's schema, so ops that return no tensor but mutate a
-  `Tensor(a!)[]` argument (e.g. `aten._foreach_add_`) still mark the written
-  storage unsafe; when the write target cannot be proven (schema-less node or
-  an unresolvable write argument), every tensor argument is marked unsafe
-  instead. Candidates are
-  chosen largest-first under
-  `offload_budget_gb` (default 64 GiB per rank; `0` means unlimited). The
-  budget caps *offloaded activation bytes*, not the pinned host buffer
-  footprint, so size it against the host's free memory. Dynamic shapes are
-  supported: the 1 MiB/budget heuristics use the trace-time size hints without
-  specializing the graph, and unbacked (data-dependent) sizes are skipped.
-- Forward inserts `cpu = ao.offload(gpu)` right after the producer and
-  `ao.wait_tensor(cpu, keepalive=gpu, last_use_of_storage=...)` after the
-  activation's last forward use, so the D2H copy overlaps the remaining
-  forward compute and the GPU storage is released at the wait.
-- Backward inserts `gpu = ao.reload(cpu, device)` plus a wait before the first
-  backward consumer, replays the alias chain on the reloaded tensor and
-  redirects its consumers, and optionally prefetches reloads
-  `offload_prefetch_n_layers` attention regions earlier. The runtime
-  shape/contiguous stride come from the offloaded host tensor, so no symbolic
-  size is baked into the graph.
-- Runs before `FSDPPass` (reload waits are ordinary backward consumers, so
-  FSDP inserts the matching parameter re-gathers).
-- Follows the dynamic incompatibility rules: attention swap cannot combine
-  with activation checkpointing or pipeline parallelism. `InductorPass` keeps
-  the `ao::` transfer ops eager in both `regional` and `full` modes.
+- Graph offload follows the eager `activation_checkpoint.*.swap` configuration.
+  Full mode uses `full.exclude_region.swap`; selective/hybrid modes use
+  `selective.swap`; swap-only selective configs are supported. Recompute,
+  save-exclusion (`full.exclude_region.save`), and swap regions resolve
+  through the eager `resolve_activation_plan` helper, so both modes pick the
+  same modules and validate the same conflicts.
+- Swap regions stay saved (never recomputed), exactly like eager
+  `CheckpointExcludeWrapper(swap=True)` / `SwapWrapper`. `ac_swap` tags on
+  forward nodes select candidates; in-place writes and storage aliases are
+  still guarded (only the storage owner is offloaded, aliases replay onto the
+  reloaded value).
+- Forward inserts `cpu = ao.offload(gpu)` right after the producer and the
+  group `ao.wait_tensor(cpu, keepalive=gpu, last_use_of_storage=...)` at the
+  swap group's forward boundary. Backward inserts `gpu = ao.reload(cpu,
+  device)` plus a wait before the group's first backward consumer and
+  prefetches each reload one swap group earlier, mirroring the eager
+  layer-chain H2D prefetch. The final swap group is skipped, matching eager
+  `SwapManager.is_last_group`. Contiguous activations reload from the host
+  tensor, so dynamic shapes add no guard and bake no `SymInt`; a non-contiguous
+  static activation (e.g. `channels_last`) replays its concrete stride, while a
+  symbolic non-contiguous layout stays on device.
+- Runs inside the activation-checkpoint pass before `FSDPPass` (reload waits
+  are ordinary backward consumers, so FSDP inserts the matching parameter
+  re-gathers). `InductorPass` keeps the `ao::` transfer ops eager in both
+  `regional` and `full` modes.
+- `group_swap` / `cpu_pool` are eager-only tuning options: graph mode downgrades
+  both to per-tensor transfers and logs a warning (copy fusion and a bounded
+  pinned pool are not implemented yet), so the eager default `group_swap: true`
+  still works. Pipeline parallelism is rejected when swap regions are present.
 - Requires torch's `torch._functorch._activation_offloading.offload_ops`
-  (private API) and pinned host memory. Enabling the pass without those ops
-  raises instead of silently disabling offload; validate it on the target
-  backend (the UTs exercise the graph rewrite with CPU-safe stand-ins).
+  (private API) and pinned host memory. Enabling swap without those ops raises
+  instead of silently disabling offload; validate it on the target backend
+  (the UTs exercise the graph rewrite with CPU-safe stand-ins).
 
 ```yaml
-activation_swap: attention   # reuse the dynamic-graph setting
-compile:
-  use_joint_graph: true
-  offload_budget_gb: 64.0          # default per-rank host budget; 0 = unlimited
-  offload_prefetch_n_layers: 1
+activation_checkpoint:
+  mode: selective
+  selective:
+    recompute: {self_attn: [0, 1]}   # recompute targets
+    swap: {mlp: [0, 1]}              # host-offload targets
 ```
 
-`build_pass_config_from_trainer_config` projects the two graph-only
-`compile.*` knobs (siblings of `max_in_flight_gb`) onto the graph
-`PassConfig`; they can also be set directly on `PassConfig`:
-
 ```python
-PassConfig(activation_swap="attention", offload_budget_gb=64.0,
-           offload_prefetch_n_layers=1)
+PassConfig(
+    ac_mode="selective",
+    ac_selective_recompute_regions=[("self_attn", [0, 1])],
+    ac_selective_swap_regions=[("mlp", [0, 1])],
+)
 ```
 
 **FSDPPass** (data-parallel, `PassConfig.dp_mode`):
 
-- Identifies DP parameter placeholders via GraphParallelPlan
+- Identifies trainable DP parameter placeholders
 - Sinks `all_gather` to each parameter's first forward use (Shard → Replicate)
 - Frees the replicated parameter after its last forward read, then re-gathers
   it for the backward and rematerializes any saved forward view of it
@@ -214,14 +224,15 @@ Disable reshard with `PassConfig(fsdp_reshard_after_forward=False)`.
   `r, r + pp_degree, ...`, and `pp_schedule: vpp` (alias
   `interleaved_1f1b`) pipelines them with the classic interleaved-1F1B
   warmup / steady / cooldown order
-- Pure PP: `fsdp_enabled=False`, `pp_degree == world_size`; the PP+FSDP /
-  PP+DDP hybrid uses the 2-D `(pp, DP)` mesh built by the compiler, which
-  registers the intra-stage DP group (`"fsdp"` / `"dp_replicate"`) and the
-  cross-stage `"pp"` group — `FSDPPass` shards parameters over the
-  intra-stage group (its collectives for foreign stages are never copied
-  into the stage slices) and `PpPass` pipelines each DP replica with the
-  same DP replica of the neighbouring stages. PP+HSDP and PP composed with
-  an external `MeshContext` are not supported yet.
+- Pure PP: `fsdp_enabled=False`, `pp_degree == world_size`. The PP+FSDP /
+  PP+DDP hybrid registers the intra-stage DP group (`"fsdp"` /
+  `"dp_replicate"`) and the cross-stage `"pp"` group — `FSDPPass` shards
+  parameters over the intra-stage group (its collectives for foreign stages
+  are never copied into the stage slices) and `PpPass` pipelines each DP
+  replica with the same DP replica of the neighbouring stages. With an eager
+  `MeshContext` the compiler reuses its `pp_mesh` and per-stage tile, which is
+  what makes PP+HSDP and PP+TP/CP compose on the same mesh as eager; without a
+  context it self-builds a 2-D `(pp, DP)` mesh (FSDP/DDP only).
 
 **AutoOverlapPass**:
 
@@ -391,8 +402,8 @@ rejects an incompatible input before any peer enters captured HCCL work. This
 coordination also runs when the inputs are unchanged. Dynamic mode uses the same
 CPU group to coordinate recapture. All ranks must enable the same
 mode and execute the same region order. To change tensor shapes across calls,
-also enable `dynamic` or `dynamic_arg_dims` on the compiler; ACLGraph does not
-remove the tracer's input guards. Dynamic mode re-records graphs; it does not
+mark the varying input dimensions with `torch._dynamo.mark_dynamic` before
+capture. ACLGraph retains the tracer's input guards. Dynamic mode re-records graphs; it does not
 update recorded kernel dimensions or collective splits in place.
 
 The YAML-driven Trainer exposes the same option:
@@ -405,7 +416,7 @@ compile:
 ```
 
 The Trainer projects this setting onto `PassConfig` and releases captures before
-its distributed teardown. Standalone `GraphCompiler` and `GraphTrainer` callers
+its distributed teardown. Standalone `GraphCompiler` callers
 must call `close()` before destroying process groups. Capture requires `torch_npu`
 and task queue mode 0 or 1; mode 2 is switched to 1 using the runtime API when
 available. CPU-only graphs keep normal FX execution without loading this backend.
@@ -485,17 +496,22 @@ same memory budget and dependency constraints.
 ### Layer 4: Execution
 
 ```python
-from hyper_parallel.compile import GraphTrainer
+import torch
 
-trainer = GraphTrainer(
+from hyper_parallel.compile import GraphCompiler
+
+compiler = GraphCompiler(
     model=model,
     train_fn=train_fn,
     pass_config=pass_config,
-    parallel_plan=parallel_plan,
 )
 
 # Compile on first batch, then run forward + backward + optimizer
-trainer.train(dataloader, max_steps=100, log_interval=10)
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+for batch in dataloader:
+    loss, _ = compiler.forward_backward(**batch)
+    optimizer.step()
+    optimizer.zero_grad()
 ```
 
 The compiled graph is a `GraphModule` that:
@@ -509,73 +525,79 @@ The compiled graph is a `GraphModule` that:
 ## Usage
 
 ```python
-from hyper_parallel.compile import GraphParallelPlan, GraphTrainer, PassConfig
+import torch
+
+from hyper_parallel.compile import GraphCompiler, PassConfig
 
 # 1. Model
 model = Llama3Model(config)
 
-# 2. Parallel plan
-parallel_plan = GraphParallelPlan()
-parallel_plan.fsdp_mark_pattern("layers.*")
-
-# 3. Trainer
-trainer = GraphTrainer(
+# 2. Compiler
+compiler = GraphCompiler(
     model=model,
-    train_fn=lambda m, x, y: m(x).loss(y),
+    train_fn=lambda m, x, y: ((m(x) - y) ** 2).mean(),
     pass_config=PassConfig(enable_overlap=True),
-    parallel_plan=parallel_plan,
 )
 
-# 4. Training
-trainer.train(dataloader, max_steps=1000)
+# 3. Training
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+for batch in dataloader:
+    loss, _ = compiler.forward_backward(**batch)
+    optimizer.step()
+    optimizer.zero_grad()
 ```
 
 ## Dynamic input shapes
 
-Static tracing remains the default. Enable symbolic user inputs with one option:
-
-```python
-compiler = GraphCompiler(model=model, train_fn=train_fn, dynamic=True)
-```
-
-For precise control, pass `dynamic_arg_dims` to `GraphCompiler` or `GraphTrainer`:
+By default, inputs have static shapes. With `dynamic=True`, the joint tracer
+only symbolizes dimensions marked with `torch._dynamo.mark_dynamic`. Mark the
+final tensors after device transfers, slicing and padding, before capture.
 
 ```python
 compiler = GraphCompiler(
     model=model,
     train_fn=lambda m, x, y: ((m(x) - y) ** 2).mean(),
-    dynamic_arg_dims={"x": [0, 1], "y": [0, 1]},
+    dynamic=True,
 )
-# x: [batch, sequence, input_features]; y: [batch, sequence, output_features]
+# x and y have shape [batch, sequence, features].
+torch._dynamo.mark_dynamic(x, [0, 1])
+torch._dynamo.mark_dynamic(y, [0, 1])
 loss, loss_dict = compiler.forward_backward(x=x, y=y)
 ```
 
-The first call captures one symbolic forward/backward graph. Later batches with
-compatible batch/sequence lengths reuse it; gradients still accumulate into the
-live parameters. `GraphTrainer` exposes the same options and owns optimizer steps.
-Numerical and graph-reuse regressions live in
-[the CPU unit tests](../../tests/ut/compile/test_dynamic_shapes.py).
+The first call captures one forward/backward graph. Later batches can reuse it
+with compatible batch and sequence lengths. The original marks and min/max
+bounds apply even if replay tensors have no marks. See the
+[CPU regression tests](../../tests/ut/compile/test_dynamic_shapes.py).
 
-For the existing **BaseTrainer + GraphCompiler** path, configure:
+For BaseTrainer, enable the joint tracer in YAML and mark varying dimensions
+in the input producer or the model adapter's `prepare_graph_inputs` hook.
 
 ```yaml
 compile:
   enabled: true
   use_joint_graph: true
-  dynamic_arg_dims:
-    model_inputs.input_ids: [0, 1]
-    labels: [0, 1]
+  dynamic: true
 ```
 
-Add paths for other tensors whose sizes vary, such as
-`model_inputs.attention_mask: [0, 1]`. Paths refer to the keyword arguments of
-`train_fn`; BaseTrainer supplies `model_inputs` and `labels`. Use `dynamic: true`
-instead of the mapping to automatically symbolize all user tensor dimensions.
-
-- `dynamic_arg_dims` overrides `dynamic`; unlisted dimensions stay static.
-  Nested input paths and negative dimension indices are supported.
+- Mark each independently allocated input that varies, including loss targets.
+  The tracer reads marks on tensor leaves of the prepared input pytree.
+  An explicit mark also enables symbolic tracing when `dynamic=False`.
+- With Indexed packing and supported native attention, the DSV4.1 adapter
+  marks document block counts automatically when `dynamic: true` and CP is 1.
+  A fixed token length can coexist with a variable number of blocks.
 - Model parameters and buffers keep static shapes. Runtime guards reject
   incompatible shapes, metadata and Python constants without recompiling.
+- Static and dynamic graphs check the input structure, tensor metadata,
+  object and storage sharing between inputs, and Python constants. Static
+  graphs also require matching sizes and strides. Pipeline schedules check
+  inputs against the traced microbatch before communication.
+- Keep training computations independent of tensor mutation history and
+  backing allocations. Python branches on `_version`, `.grad`, `is_leaf`,
+  view identity, storage offsets, allocation sizes or exact Python tensor
+  types can be frozen during tracing and silently give incorrect results.
+  Pass any required base tensor or scalar as an explicit input and use it
+  directly in the computation. Reading data through `x._base` is unsupported.
 - Use a representative first batch with dynamic dimensions **greater than 1**;
   sizes 0/1 and shape-dependent Python branches may specialize the graph.
 - Dynamic shapes support joint forward/backward graphs, gradient accumulation
@@ -594,19 +616,17 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 
 3. **FSDP-Agnostic Optimizer**: FSDPPass shards the live model's parameters in place. `model.parameters()` returns shards, so optimizer needs no FSDP awareness.
 
-4. **Declarative Sharding**: GraphParallelPlan uses FQN patterns (`layers.*`) instead of imperative module wrapping.
-
 ## Parallelism support
 
 | Axis | Status | Notes |
 |------|--------|-------|
 | FSDP / DDP / HSDP | Implemented | `FSDPPass`; `PassConfig.dp_mode` selects the mode |
-| PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (2-D `(pp, DP)` mesh) |
+| PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (eager `MeshContext.pp_mesh`, or the self-built 2-D `(pp, DP)` fallback without a context) |
 | TP (+ SP / LP) | Via `mesh_context` | TP collectives are baked into automodel boundary forwards; graph mode reuses the mesh |
-| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets) |
-| Activation offload | Implemented | `CpuOffloadPass`; reuses the dynamic `activation_swap: attention` config, offloads saved attention activations to host with a largest-first budget |
-| PP + HSDP / PP + TP | Planned | HSDP needs a 3-D mesh; TP-in-stage needs per-stage TP collectives in the graph |
-| EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh`, `fsdp_enabled=True`, and `PP=1`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
+| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective` / `hybrid`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets, `full.exclude_region.save` exclusions) |
+| Activation offload | Implemented | Graph swap follows the eager `activation_checkpoint.*.swap` targets; emitted by `ActivationCheckpointPass` as the `ao::` offload/reload chain; `group_swap` / `cpu_pool` are not implemented yet |
+| PP + HSDP / PP + TP / PP + CP / PP + EP | Via `MeshContext` | Reuses the eager mesh: `mesh_context.pp_mesh` becomes the cross-stage `"pp"` group and FSDP/HSDP/TP/CP/EP take their per-stage tile (HSDP uses the per-stage 3-D tile). Without a context the self-built 2-D `(pp, DP)` fallback supports FSDP/DDP only |
+| EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh` and `fsdp_enabled=True`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
 
 ## Limitations
 
@@ -618,50 +638,80 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   be padded (eager `fully_shard` rejects scalars too); it stays replicated and
   its gradient is `all_reduce`d over the shard axis (and the `dp_replicate` axis
   for HSDP), so replicas stay synchronized instead of silently diverging.
-- **Partial plans fall back to DDP**: with an explicit `GraphParallelPlan` that
-  leaves some trainable parameters unmarked, those parameters are not
-  FSDP-sharded; they stay replicated and their gradient is `all_reduce`d over
-  the DP group (DDP semantics, so replicas stay in sync). `FSDPPass` logs the
-  fallback naming them.
-- **PP pure / hybrid split**: pure PP runs with `fsdp_enabled=False` and
-  `pp_degree == world_size`. The PP+FSDP / PP+DDP hybrid is supported
-  through the 2-D `(pp, DP)` mesh: set `fsdp_enabled=True`, `pp_enabled=True`
-  and `pp_degree` plus `fsdp_degree` (or `dp_replicate_degree` for DDP) with
-  `pp_degree * dp_degree == world_size`; the compiler registers the
-  intra-stage DP group and the cross-stage `"pp"` group. PP+HSDP (3-D mesh)
-  and PP composed with an external `MeshContext` are not supported yet.
+- **PP pure / hybrid split**: pure PP without a context runs with
+  `fsdp_enabled=False` and `pp_degree == world_size`. The PP+FSDP / PP+DDP
+  hybrid has two paths:
+  - **Eager-mesh reuse** (preferred): supply a `MeshContext` (built by
+    `MeshContext.build_meshs`) and the compiler registers its `pp_mesh` as the
+    cross-stage `"pp"` group, then wires FSDP/HSDP/TP/CP from the per-stage
+    `fsdp_non_moe_mesh` tile. This keeps graph PP on the same device mesh as
+    eager, including PP+HSDP and PP+TP/CP.
+  - **Self-built 2-D fallback** (no context): set `fsdp_enabled=True`,
+    `pp_enabled=True` and `pp_degree` plus `fsdp_degree` (or
+    `dp_replicate_degree` for DDP) with `pp_degree * dp_degree == world_size`;
+    the compiler builds the 2-D `(pp, DP)` mesh and registers the intra-stage
+    DP group. This path supports FSDP/DDP only (HSDP needs the eager mesh).
+  - With the eager-mesh path, a `dp_replicate_size > 1` topology and sharding
+    disabled (`dp_shard_size == 1`) is promoted to `dp_mode="ddp"`: the
+    parameters stay whole and `FSDPPass` all-reduces their gradients over the
+    per-stage `dp_replicate` group, matching eager `fully_shard`, so replicas
+    stay synchronized instead of silently diverging. The same promotion applies
+    without PP: a non-PP mesh with `dp_shard_size == 1` and
+    `dp_replicate_size > 1` runs as effective DDP instead of leaving its
+    replicas unsynchronized. A mesh that shards (`dp_shard_size > 1`) while
+    `fsdp_enabled=False` is a conflict and is rejected on both the PP and non-PP
+    paths (sharded parameters would otherwise be left unsynchronized).
   Without a pp group (direct `PpPass` use), `fsdp_enabled=True` is rejected.
+- **PP + FSDP mixed precision** supports `FSDP2Config.mix_precision` with
+  `fsdp_enabled=True`, `cp_size=1`, `requires_grad_sync=True` and an empty
+  `replicate_params` list. Each virtual stage casts reduced parameter gradients
+  to the parameter storage dtype before accumulating microbatches, or to FP32
+  when `optimizer.fp32_main_params=True` selects `main_grad`. Boundary gradients
+  retain their traced dtype. The PP + EP tests cover BF16 compute with FP32
+  reduction and storage, with and without full activation recomputation.
 - **Graph EP topology**: expert parameters require a `MeshContext` whose
   `fsdp_moe_mesh` has an `edp_shard` axis. `edp_replicate>1` is supported: each
   rank shards on `edp_shard` and then all-reduces the local gradient on the
   separate `edp_replicate` group (`fsdp_expert_replicate`); with
   `edp_shard_size == 1` the expert weights stay full and only the replicate
   axis is reduced. Dense `dp_mode="fsdp"` / `"hsdp"` / `"ddp"` may compose with
-  expert EDP, but `fsdp_enabled` must be `True`; PP remains unsupported
-  (`PP=1`). CP is supported: `MeshContext.build_meshs` folds the CP axis into
+  expert EDP with `fsdp_enabled=True`. For PP + EP, enable `pp_enabled`
+  and build the mesh with `MeshContext.build_meshs`. Each stage uses its own
+  EP and EDP groups. For example, eight ranks with `pp_size=2`, `dp_size=4`,
+  `dp_shard_size=4`, `ep_size=2` and `edp_shard_size=2` give each stage
+  four ranks. The regression tests cover GPipe and 1F1B with a single
+  expert copy, two EDP shards or two EDP replicas. Run them with
+  `pytest -q tests/torch/compile/test_ragged_graph_ep.py -k pipeline`.
+  CP is supported: `MeshContext.build_meshs` folds the CP axis into
   the dense `fsdp_shard` and the expert data-parallel domain, and the expert
   gradient normalization divides by `dp_size * cp_size` exactly like eager.
   A missing expert mesh, an unbound expert model, or `fsdp_enabled=False`
   fails fast instead of leaving experts silently unsharded.
-- **VPP stage plan**: with `pp_chunks > 1`, a manual `GraphParallelPlan`
-  must declare `pp_degree * pp_chunks` exact module FQNs (one list per
-  virtual stage); auto split distributes layers evenly across the virtual
-  stages. The interleaved schedule ships boundary values between adjacent
-  virtual stages, including the last-stage -> rank-0 wrap edge.
+- **VPP stage plan**: with `pp_chunks > 1`, auto split distributes layers
+  evenly across the `pp_degree * pp_chunks` virtual stages. The interleaved
+  schedule ships boundary values between adjacent virtual stages, including
+  the last-stage -> rank-0 wrap edge.
 - **`AutoOverlapPass` is a placeholder no-op** — see the pass note above.
-- **Activation offload is attention-scoped**: `CpuOffloadPass` reuses the
-  dynamic `activation_swap="attention"` contract, so it requires modules named
-  `self_attn` and (matching the eager rule) cannot combine with activation
-  checkpointing or pipeline parallelism. Host transfers are opaque `ao::` ops;
-  regional/full Inductor leaves them eager, so they remain observable but are
-  not fused. The transfer ops live in torch's private
+- **Activation swap follows the eager config**: graph offload uses the
+  `activation_checkpoint.full.exclude_region.swap` /
+  `activation_checkpoint.selective.swap` targets, so it can compose with
+  full/selective/hybrid recompute. Swap regions stay saved, the final swap
+  group is skipped, and `group_swap` / `cpu_pool` are downgraded to per-tensor
+  transfers with a warning (eager-only optimizations not ported yet).
+  Pipeline parallelism is rejected only when swap regions are configured. Host
+  transfers are opaque
+  `ao::` ops; regional/full Inductor leaves them eager, so they remain
+  observable but are not fused. The transfer ops live in torch's private
   `_functorch._activation_offloading` module and use pinned host memory, so the
   feature is gated on that torch build and must be validated on the target
   backend (Ascend/Nvidia).
 - **Activation checkpointing shares the eager contract**: the recompute scope
   is the discovered HuggingFace-marker transformer blocks, so a model without
   the `gradient_checkpointing` marker + repeated block container is rejected
-  (the eager path raises the same way). `swap_inputs` and
+  (the eager path raises the same way) whenever full-layer or hybrid-layer
+  selection is active. `hybrid` and `full.exclude_region.save` are supported
+  (`ac_save_regions`); only `exclude_region.swap` / `selective.swap` remain
+  unsupported and are ignored with a warning. `swap_inputs` and
   `allow_cache_entry_mutation` from the eager `activation_checkpoint` section
   are ignored in graph mode (with a warning / info log). RNG ops inside the
   recompute scope are always saved (the graph cannot replay random state),

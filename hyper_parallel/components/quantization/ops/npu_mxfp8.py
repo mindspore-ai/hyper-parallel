@@ -28,6 +28,7 @@ from hyper_parallel.components.quantization.config import (
     MATRIX_NDIM,
     MX_BLOCK_SIZE_32,
     MX_SCALE_ALG_CUBALS,
+    MX_SCALE_ALG_OCP,
 )
 from hyper_parallel.components.quantization.tensor import MXFP8Tensor
 
@@ -127,6 +128,20 @@ class MXFP8NpuOps:
             axis=axis,
             dst_type=quant_dtype or torch.float8_e4m3fn,
             scale_alg=MX_SCALE_ALG_CUBALS,
+        )
+
+    def dynamic_block_mx_quant(
+        self,
+        tensor: torch.Tensor,
+        *,
+        quant_dtype: Optional[torch.dtype] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return one FP8 weight and both packed E8M0 scales for 32x32 blocks."""
+
+        return self._torch_npu.npu_dynamic_block_mx_quant(
+            tensor,
+            dst_type=quant_dtype or torch.float8_e4m3fn,
+            scale_alg=MX_SCALE_ALG_OCP,
         )
 
     def dynamic_mx_quant_dual_axis(

@@ -46,10 +46,6 @@ from hyper_parallel.auto_parallel.config_adapter._strategy_output import (
     write_strategy_config,
 )
 
-# Whether the installed trainer runs a plan per layer, as the yaml writer asks it.
-_TRAINER_RUNS_PLANS = "hyper_parallel.auto_parallel.config_adapter._strategy_output._trainer_runs_layer_plans"
-
-
 def _make_dense_model_spec(**overrides) -> Dict[str, Any]:
     """Create a default dense model spec dict for testing."""
     spec = {
@@ -468,6 +464,11 @@ recompute: per_layer
                 _write_yaml(path, model + f"recompute_modes: {stated}\n")
                 with self.assertRaises(ValueError):
                     read_search_config(path)
+        # The trainer's selective mode states the module targets it
+        # recomputes, which this search neither chooses nor prices.
+        _write_yaml(path, model + "recompute_modes: [off, selective, full]\n")
+        with self.assertRaisesRegex(ValueError, "selective is no mode this search chooses"):
+            read_search_config(path)
 
     def test_recompute_as_a_parallelism_dimension(self) -> None:
         """
@@ -507,7 +508,8 @@ model:
         refused = (
             ("parallelism:\n  recompute: [off, full]\nrecompute_modes: [full]\n", "stated twice"),
             ("parallelism:\n  recompute: [off, full]\nrecompute: selective\n", "fixes selective"),
-            ("parallelism:\n  recompute: [off, swap]\n", "expected some of off, selective and full"),
+            ("parallelism:\n  recompute: [off, swap]\n", "expected some of off and full"),
+            ("parallelism:\n  recompute: [off, selective]\n", "selective is no mode this search chooses"),
         )
         for stated, message in refused:
             with self.subTest(stated=stated):
@@ -1453,28 +1455,29 @@ class TestWriter(unittest.TestCase):
         self.assertEqual(written["auto_models"]["activation_checkpoint"], {"mode": "off", "swap_inputs": True})
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
-    @patch(_TRAINER_RUNS_PLANS, return_value=True)
-    def test_write_resolved_yaml_sets_the_chosen_plan_per_layer(self, runs_plans: Any) -> None:
+    def test_write_resolved_yaml_names_the_layers_the_search_recomputes(self) -> None:
         """
-        Feature: write_resolved_yaml, activation_checkpoint_layers, for a
-            trainer whose activation_checkpoint declares layers.
-        Description: A search that chose full recompute with layers 3 to 7
-            off, written over an AutoModels train.yaml stating a plan of its
-            own and over one stating none; then over the older schema; then a
-            search that chose one mode for every layer, written over the
-            train.yaml with a plan.
-        Expectation: The plan is written as activation_checkpoint.layers,
-            replacing the train.yaml's, whose replacement is logged, with
-            the mode and the train.yaml's other options kept; YAML reads it
-            back with off a string. The older schema has no field for it and
-            is refused. One mode for every layer leaves no plan.
+        Feature: write_resolved_yaml, activation_checkpoint_layers.
+        Description: A search that chose full recompute over layers 0, 1, 2
+            and 8, written over an AutoModels train.yaml stating a full
+            section of its own and over one stating none; then over the
+            older schema; then a search that chose one mode for every layer,
+            written over the train.yaml with a full section.
+        Expectation: The layers are written as
+            activation_checkpoint.full.recompute_layer, replacing the
+            train.yaml's full section, whose replacement is logged: the
+            search priced no exclude_region, and a save region outside the
+            new selection is one the trainer refuses. The older schema names
+            no layers and is refused. One mode for every layer leaves the
+            mode alone, the trainer recomputing its whole scope under it.
         """
-        with_plan = os.path.join(self.tmpdir, "auto_models_plan.yaml")
-        with open(with_plan, "w", encoding="utf-8") as fh:
+        stated_full = {"recompute_layer": [0, 1, 2, 3], "exclude_region": {"save": {"self_attn": [1]}}}
+        with_section = os.path.join(self.tmpdir, "auto_models_full.yaml")
+        with open(with_section, "w", encoding="utf-8") as fh:
             yaml.dump({"model": {"pretrained_model_name_or_path": "local/model"}, "training": {},
                        "accelerator": {}, "fsdp_config": {},
-                       "activation_checkpoint": {"mode": "full", "swap_inputs": False, "layers": {"6-7": "off"}}}, fh)
-        without = os.path.join(self.tmpdir, "auto_models_no_plan.yaml")
+                       "activation_checkpoint": {"mode": "full", "full": stated_full}}, fh)
+        without = os.path.join(self.tmpdir, "auto_models_no_full.yaml")
         with open(without, "w", encoding="utf-8") as fh:
             yaml.dump({"model": {"pretrained_model_name_or_path": "local/model"}, "training": {},
                        "accelerator": {}, "fsdp_config": {}}, fh)
@@ -1484,64 +1487,66 @@ class TestWriter(unittest.TestCase):
 
         config = _make_full_config()
         config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full",
-                                    "activation_checkpoint_layers": {"3-7": "off"}}
+                                    "activation_checkpoint_layers": [0, 1, 2, 8]}
         out = os.path.join(self.tmpdir, "resolved_plan.yaml")
         with self.assertLogs("hyper_parallel.auto_parallel.config_adapter._strategy_output", "INFO") as logs:
-            write_resolved_yaml(config, with_plan, out)
-        self.assertIn("activation_checkpoint.layers {'6-7': 'off'} in the train yaml", " ".join(logs.output))
-        with open(out, "r", encoding="utf-8") as fh:
-            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"],
-                             {"mode": "full", "swap_inputs": False, "layers": {"3-7": "off"}})
-        write_resolved_yaml(config, without, out)
-        with open(out, "r", encoding="utf-8") as fh:
-            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full", "layers": {"3-7": "off"}})
-        with self.assertRaisesRegex(ValueError, "activation_checkpoint.layers"):
+            write_resolved_yaml(config, with_section, out)
+        self.assertIn("in the train yaml", " ".join(logs.output))
+        for path in (with_section, without):
+            write_resolved_yaml(config, path, out)
+            with open(out, "r", encoding="utf-8") as fh:
+                self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"],
+                                 {"mode": "full", "full": {"recompute_layer": [0, 1, 2, 8]}})
+        with self.assertRaisesRegex(ValueError, "activation_checkpoint.full.recompute_layer"):
             write_resolved_yaml(config, legacy, out)
 
         config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full"}
-        write_resolved_yaml(config, with_plan, out)
+        write_resolved_yaml(config, with_section, out)
         with open(out, "r", encoding="utf-8") as fh:
-            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full", "swap_inputs": False})
-        runs_plans.assert_called()
+            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full"})
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
-    @patch(_TRAINER_RUNS_PLANS, return_value=False)
-    def test_write_resolved_yaml_advises_a_plan_the_trainer_cannot_run(self, runs_plans: Any) -> None:
+    def test_write_resolved_yaml_refuses_layers_beside_a_mode_that_is_not_full(self) -> None:
         """
-        Feature: write_resolved_yaml, activation_checkpoint_layers, for a
-            trainer whose activation_checkpoint declares no layers.
-        Description: A search that chose full recompute with layers 3 to 7
-            off, written over an AutoModels train.yaml stating a plan of its
-            own; then a search that chose one mode for every layer.
-        Expectation: The yaml runs every layer the plan's mode, full, with
-            no layers, which that trainer refuses: the train.yaml's own plan
-            is dropped too, and a warning gives the search's plan as advice
-            the trainer cannot run. One mode for every layer is written as
-            ever, with no warning.
+        Feature: write_resolved_yaml, activation_checkpoint_layers.
+        Description: A resolved strategy that names layers beside the off
+            mode.
+        Expectation: Refused: full.recompute_layer names the layers of full
+            recompute alone, so off with layers named states no choice the
+            trainer runs.
         """
-        with_plan = os.path.join(self.tmpdir, "auto_models_plan.yaml")
-        with open(with_plan, "w", encoding="utf-8") as fh:
+        path = os.path.join(self.tmpdir, "auto_models_off.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            yaml.dump({"model": {"pretrained_model_name_or_path": "local/model"}, "training": {},
+                       "accelerator": {}, "fsdp_config": {}}, fh)
+        config = _make_full_config()
+        config.resolved_strategy = {"tp": 2, "activation_checkpoint": "off",
+                                    "activation_checkpoint_layers": [0, 1]}
+        with self.assertRaisesRegex(ValueError, "names the layers of full recompute alone"):
+            write_resolved_yaml(config, path, os.path.join(self.tmpdir, "resolved_off.yaml"))
+
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_write_resolved_yaml_drops_the_replaced_schemas_layers_key(self) -> None:
+        """
+        Feature: write_resolved_yaml, activation_checkpoint.layers.
+        Description: An AutoModels train.yaml stating a mode per layer under
+            the ``layers`` key the replaced schema used, and a search that
+            chose one mode for every layer.
+        Expectation: The key is dropped: the trainer declares no such field
+            and refuses a yaml that states one, so leaving it would carry a
+            yaml the run cannot load.
+        """
+        path = os.path.join(self.tmpdir, "auto_models_layers.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
             yaml.dump({"model": {"pretrained_model_name_or_path": "local/model"}, "training": {},
                        "accelerator": {}, "fsdp_config": {},
-                       "activation_checkpoint": {"mode": "off", "swap_inputs": False, "layers": {"6-7": "full"}}}, fh)
+                       "activation_checkpoint": {"mode": "off", "layers": {"6-7": "full"}}}, fh)
         config = _make_full_config()
-        config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full",
-                                    "activation_checkpoint_layers": {"3-7": "off"}}
-        out = os.path.join(self.tmpdir, "resolved_advice.yaml")
-        with self.assertLogs("hyper_parallel.auto_parallel.config_adapter._strategy_output", "WARNING") as logs:
-            write_resolved_yaml(config, with_plan, out)
-        self.assertIn("mode full with layers {'3-7': 'off'}", " ".join(logs.output))
-        self.assertIn("has no layers field", " ".join(logs.output))
+        config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full"}
+        out = os.path.join(self.tmpdir, "resolved_layers.yaml")
+        write_resolved_yaml(config, path, out)
         with open(out, "r", encoding="utf-8") as fh:
-            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full", "swap_inputs": False})
-
-        config.resolved_strategy = {"tp": 2, "activation_checkpoint": "selective"}
-        with self.assertNoLogs("hyper_parallel.auto_parallel.config_adapter._strategy_output", "WARNING"):
-            write_resolved_yaml(config, with_plan, out)
-        with open(out, "r", encoding="utf-8") as fh:
-            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "selective", "swap_inputs": False})
-        # Asked for the plan, not for one mode.
-        self.assertEqual(runs_plans.call_count, 1)
+            self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full"})
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_write_resolved_yaml_leaves_out_the_cost_models_context(self) -> None:

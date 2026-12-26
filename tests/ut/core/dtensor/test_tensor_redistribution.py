@@ -27,7 +27,7 @@ import numpy as np
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.layout import Layout, infer_slice_area_by_rank
-from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard, StridedShard
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Partial, Replicate, Shard, StridedShard
 from hyper_parallel.core.dtensor.tensor_redistribution import TensorRedistribution
 from hyper_parallel.core.fully_shard.state_dict_utils import get_model_state_dict
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
@@ -129,7 +129,7 @@ class TestUnevenShardRedistribution(unittest.TestCase):
         def _slice_for(peer):
             """Construct the reference shard for a peer."""
             area = infer_slice_area_by_rank(
-                mesh_shape, mappings, ranks.index(peer), full.shape, source.uneven_shard_mesh_dims,
+                mesh_shape, mappings, ranks.index(peer), full.shape, source.uneven_shard_mesh_dims, source.shard_block_sizes,
             )
             return full[tuple(slice(start, end) for start, end in area)].clone()
 
@@ -191,6 +191,16 @@ class TestUnevenShardRedistribution(unittest.TestCase):
             with self.subTest(size=size, count=count):
                 self._check_full_tensor(torch.arange(size, dtype=torch.float32), (count,),
                                         (Shard(0, uneven_shard=True),), tuple(range(count)))
+
+    def test_full_tensor_block_shards(self):
+        """Export block shards, including empty ranks and TP on the same axis."""
+        for rows, sizes in ((25, (7, 7, 7, 4)), (10, (2, 2, 2, 2, 2, 0)), (3, (1, 1, 1, 0))):
+            count = len(sizes)
+            with self.subTest(rows=rows, count=count):
+                self._check_full_tensor(torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2), (count,),
+                                        (RaggedShard((rows, 2), count),), tuple(range(count)))
+        self._check_full_tensor(torch.arange(640 * 2, dtype=torch.float32).reshape(640, 2), (2, 2),
+                                (RaggedShard((320, 2), 2, block_size=64, split_factor=2), Shard(0)), (0, 1, 2, 3))
 
     def test_full_tensor_mixed_mesh_and_nonzero_dimension(self):
         """Feature: Mixed-mesh uneven export.

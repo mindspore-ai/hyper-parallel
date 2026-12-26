@@ -54,6 +54,7 @@ accelerator:
   tp_size: 1  # The fused CSA2 attention path requires TP1.
   cp_size: 4
   ep_size: 8
+  vp_size: 8
   pp_size: 1
   sequence_parallel: true
   loss_parallel: false
@@ -62,6 +63,7 @@ fsdp_config:
   # The DP+CP domain has 16 ranks: two replicas of each eight-rank shard group.
   dp_shard_size: 8
   edp_shard_size: 1
+  vdp_shard_size: 1
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16
@@ -87,7 +89,6 @@ plan_overrides:
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         # Fused CSA2 requires candidate pools to remain disabled and TP=1.
-        use_fused_ops: true
   # The public expert family owns EP transport and runtime preparation.
   - match: "model.layers.*.mlp.experts"
     replace:
@@ -118,8 +119,7 @@ mixed_precision:
   enabled: false
 
 activation_checkpoint:
-  # Recompute full early layers, selected late-layer routers, and model-level
-  # embedding/output modules.
+  # Recompute early layers and the embedding/output modules. Gate keeps its original TopK.
   mode: hybrid
   full:
     recompute_layer: [0-19]
@@ -130,7 +130,6 @@ activation_checkpoint:
         self_attn: [2, 8, 14]
   selective:
     recompute:
-      - mlp.gate: [20-39]
       - model.embed_tokens
       - lm_head
 
@@ -244,9 +243,9 @@ checkpoint:
   restore_train_state: true
   restore_dataloader_state: true
 
-debug:
-  check_nan_inf: false
-  check_dataset: warn
+monitor:
+  datasets:
+    log_level: warn
 
 loss_fn: null
 
@@ -266,3 +265,8 @@ memory:
   save_path: ./output/training_demo/deepseek_v41/text_memory_snapshot
   dump_ranks: [0]
   stacks: all
+
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann

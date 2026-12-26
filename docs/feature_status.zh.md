@@ -54,12 +54,8 @@
 
 #### CP
 
-- [x] ContextParallel 基础上下文并行
-- [x] AsyncContextParallel 异步上下文并行
-- [x] DSA 系列（Indexer / Loss / SparseAttention）
-- [x] TP DTensor local rewrap
+- [x] 分布式上下文并行通信原语与 Ring Attention
 - [ ] DeepSpeed Ulysses
-- [ ] Ring Attention
 - [ ] 3D 序列并行
 
 - [ ] Overlap
@@ -102,7 +98,7 @@
 - [x] 基于多核并行优化 MoE 通算掩盖
 - [ ] 基于多核并行优化 PP 1F1B 通算掩盖
 
-## HyperOffload
+## AutoOffload
 
 - [x] Activation Checkpoint（checkpoint / checkpoint_wrapper / CheckpointPolicy）
 - [x] Activation Swap（swap / swap_wrapper / swap_tensor_wrapper / SwapManager）
@@ -111,7 +107,7 @@
 - [ ] SAS（Selective Activation Swap）
 - [ ] SPO（Selective Parameter/Gradient/Optimizer Offload）
 - [ ] 基于内存语义的Offload
-- [ ] 自动Activation Swap策略生成
+- [x] 基于 `PeakResidencyPlanner` 的自动 Activation Swap 策略生成
 
 ## Optimizer
 

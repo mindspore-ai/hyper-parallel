@@ -28,10 +28,9 @@ from typing import Any, Callable, Iterable, Optional
 
 from torch import nn
 
-from hyper_parallel.components.modules.family import resolve_module_family_target
 from hyper_parallel.components.modules.module_family import (
     FamilyRequest, _module_aliases, _validate_initialization_contract,
-    build_family, get_family_build_info, get_module_family,
+    build_family, get_family_build_info, get_module_family, resolve_module_family_target,
 )
 from hyper_parallel.models.build_context import collect_module_contexts
 
@@ -703,7 +702,7 @@ def _apply_module_replacement_actions(
         weights_mapping = get_model_conversion_mapping(model)
     context = context or {}
     active_model_parallel_axes = [
-        axis for axis in ("tp", "cp", "ep", "pp") if context.get(axis)
+        axis for axis in ("tp", "cp", "ep", "pp", "vp") if context.get(axis)
     ]
     low_precision = context.get("low_precision")
     if low_precision is not None and low_precision.enabled and active_model_parallel_axes:

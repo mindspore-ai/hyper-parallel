@@ -103,7 +103,7 @@ HyperParallel v1.0.0 is the project's first official release, marking the transi
 
 ---
 
-### HyperOffload: Separating Computation and State
+### AutoOffload: Separating Computation and State
 
 **Activation Checkpoint / Swap**
 
@@ -407,7 +407,7 @@ Thank you to the following contributors to v1.0.0, ordered by commit count:
 - **DTensor**: centric communication and cross-mesh redistribution remain unimplemented
 - **EP**: the basic dropless workflow, communication/computation overlap, hot expert migration, and replicas of heavily used experts remain unimplemented
 - **PP**: ZBV and SeqPP scheduling, and assigning different device counts to individual PP stages, remain unimplemented
-- **HyperOffload**: SAS/SPO/SAC user configuration interfaces, offload with memory semantics, and automatic strategy generation remain unimplemented
+- **AutoOffload**: SAS/SPO/SAC user configuration interfaces and offload with memory semantics remain unimplemented
 - **AutoParallel**: Fast-Tuner and PARADISE are currently demo features under continued optimization
 - **One-sided communication**: AllToAll, AllReduce, ReduceScatter, and low-precision communication with high-precision accumulation remain unimplemented
 

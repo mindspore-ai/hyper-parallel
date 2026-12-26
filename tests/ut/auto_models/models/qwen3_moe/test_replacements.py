@@ -137,4 +137,6 @@ def test_lazy_providers_resolve_without_accelerator_initialization() -> None:
     assert callable(spec.attention().run_qwen3_moe_flash_attention)
     assert callable(spec.expert_parallel().qwen3moe_ep_compute_fn)
     assert spec.loss().__name__ == "hyper_parallel.models.qwen3_moe.adapter.runtime.chunked_loss", "Qwen3-MoE loss"
-    assert spec.codegen().__name__ == "hyper_parallel.models.qwen3.adapter.codegen", "shared Qwen3 codegen"
+    codegen = spec.codegen()
+    assert codegen.__name__ == "hyper_parallel.models.qwen3_moe.adapter.codegen", "Qwen3-MoE renderer module"
+    assert callable(codegen.render_replacement_source), "Qwen3-MoE replacement renderer must be callable"

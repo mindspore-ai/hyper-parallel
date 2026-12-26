@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyperInsight"
+  short_description: "解析 Ascend Profiling，生成全局总览、并行通信图和算子详情的离线 HTML 报告"
+  default_prompt: "使用 $hyper-insight 分析我提供的 Ascend profiling 目录并生成离线 HTML 报告。"

@@ -22,10 +22,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from hyper_parallel.components.ops import ops
 from hyper_parallel.components.ops.impl import (
-    aggregate_hidden, grouped_matmul, grouped_swiglu, mhc_post, moe_router, moe_token_permute, moe_token_unpermute,
+    grouped_matmul, grouped_swiglu, mhc_post, moe_router, moe_token_permute, moe_token_unpermute,
     rms_norm, rope, sinkhorn, swiglu,
 )
 from tests.common.op_precision_suite import precision_cases
@@ -41,14 +42,14 @@ class TestFoundationAdapters(unittest.TestCase):
         ops.set_backends({})
         blocker = patch.dict(sys.modules, {
             f"hyper_parallel.components.functional.{name}": None
-            for name in ("mhc_post", "sinkhorn", "rms_norm", "rotary_embedding", "grouped_matmul", "aggregate_hidden")
+            for name in ("mhc_post", "sinkhorn", "rms_norm", "rotary_embedding", "grouped_matmul")
         })
         blocker.start()
         self.addCleanup(blocker.stop)
 
     def test_a_families_do_not_depend_on_functional(self) -> None:
         """Check eager and delayed imports across all A-owned families."""
-        for module in (aggregate_hidden, rms_norm, swiglu, rope, mhc_post, sinkhorn, grouped_matmul,
+        for module in (rms_norm, swiglu, rope, mhc_post, sinkhorn, grouped_matmul,
                        grouped_swiglu, moe_router, moe_token_permute, moe_token_unpermute):
             with self.subTest(module=module.__name__):
                 tree = ast.parse(inspect.getsource(module))
@@ -56,6 +57,81 @@ class TestFoundationAdapters(unittest.TestCase):
                 imports += [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
                             for alias in node.names]
                 self.assertFalse([name for name in imports if name and "components.functional" in name])
+
+    def test_npu_token_adapters_capture_data_dependent_routes(self) -> None:
+        """Capture routed token counts once and replay outputs and VJPs for empty and nonempty batches."""
+        def permute_kernel(states, indices):
+            """Emulate the vendor permutation boundary using ordinary CPU tensor operations."""
+            order = indices.flatten().argsort(stable=True)
+            return states.repeat_interleave(indices.shape[1], dim=0)[order], order.argsort().int()
+
+        def restore_kernel(states, positions, weights):
+            """Emulate the vendor weighted reduction without specializing the token count."""
+            routed = states[positions.long()].reshape(*weights.shape, states.shape[-1])
+            return (routed * weights.unsqueeze(-1)).sum(dim=1)
+
+        extension = SimpleNamespace(npu_moe_token_permute=permute_kernel, npu_moe_token_unpermute=restore_kernel)
+        with patch.object(moe_token_permute, "require_package", return_value=extension), patch.object(
+            moe_token_unpermute, "require_package", return_value=extension,
+        ):
+            permute = moe_token_permute._load_npu()  # pylint: disable=protected-access
+            restore = moe_token_unpermute._load_npu()  # pylint: disable=protected-access
+
+        def routed_forward(states, indices, weights, mask):
+            """Produce an unbacked route count as EP dispatch does before token restoration."""
+            rows = mask.nonzero().flatten()
+            selected = states.index_select(0, rows)
+            routes = indices.index_select(0, rows)
+            scores = weights.index_select(0, rows)
+            permuted, order, positions = permute(selected, routes)
+            return restore(permuted, positions, scores), order, positions
+
+        states = torch.arange(12, dtype=torch.float32).reshape(4, 3).div(16)
+        indices = torch.tensor([[1, 0], [2, 1], [0, 2], [1, 2]])
+        weights = torch.tensor([[0.25, 0.5], [0.75, 0.125], [0.5, 0.25], [0.125, 0.75]])
+        mask = torch.tensor([True, False, True, False])
+        captured = make_fx(routed_forward, tracing_mode="symbolic")(states, indices, weights, mask)
+        for mask in (mask, torch.ones(4, dtype=torch.bool), torch.zeros(4, dtype=torch.bool)):
+            with self.subTest(mask=mask.tolist()):
+                actual_states = states.clone().requires_grad_()
+                actual_weights = weights.clone().requires_grad_()
+                reference_states = states.clone().requires_grad_()
+                reference_weights = weights.clone().requires_grad_()
+                actual, order, positions = captured(actual_states, indices, actual_weights, mask)
+                expected = reference_states[mask] * reference_weights[mask].sum(dim=1, keepdim=True)
+                expected_order = indices[mask].flatten().argsort(stable=True)
+                torch.testing.assert_close(order, expected_order, atol=0, rtol=0)
+                torch.testing.assert_close(positions, expected_order.argsort(), atol=0, rtol=0)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                upstream = torch.arange(actual.numel(), dtype=actual.dtype).reshape_as(actual).div(8)
+                actual_gradients = torch.autograd.grad(actual, (actual_states, actual_weights), upstream)
+                expected_gradients = torch.autograd.grad(expected, (reference_states, reference_weights), upstream)
+                for actual_grad, expected_grad in zip(actual_gradients, expected_gradients):
+                    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+
+    def test_npu_token_adapters_empty_input_retains_gradients(self) -> None:
+        """Concrete empty inputs retain state and route-weight gradients without invoking NPU kernels."""
+        kernel = Mock(side_effect=AssertionError("NPU token kernels must not receive concrete empty inputs"))
+        extension = SimpleNamespace(npu_moe_token_permute=kernel, npu_moe_token_unpermute=kernel)
+        with patch.object(moe_token_permute, "require_package", return_value=extension), patch.object(
+            moe_token_unpermute, "require_package", return_value=extension,
+        ):
+            permute = moe_token_permute._load_npu()  # pylint: disable=protected-access
+            restore = moe_token_unpermute._load_npu()  # pylint: disable=protected-access
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                states = torch.empty(0, 4, dtype=dtype, requires_grad=True)
+                weights = torch.empty(0, 2, dtype=torch.float32, requires_grad=True)
+                permuted, order, positions = permute(states, torch.empty(0, 2, dtype=torch.int32))
+                output = restore(permuted, positions, weights)
+                torch.testing.assert_close(output, torch.empty_like(states), atol=0, rtol=0)
+                for mapping in (order, positions):
+                    torch.testing.assert_close(mapping, torch.empty(0, dtype=torch.int64), atol=0, rtol=0)
+                    self.assertFalse(mapping.requires_grad)
+                output.sum().backward()
+                torch.testing.assert_close(states.grad, torch.zeros_like(states), atol=0, rtol=0)
+                torch.testing.assert_close(weights.grad, torch.zeros_like(weights), atol=0, rtol=0)
+        kernel.assert_not_called()
 
     def test_rms_norm_loads_kernel_without_functional(self) -> None:
         """The tuple-returning NPU kernel keeps epsilon and FP32-affine conversion."""
@@ -108,22 +184,6 @@ class TestFoundationAdapters(unittest.TestCase):
         self.assertIs(custom.npu_sinkhorn_grad.call_args.args[1], norm)
         self.assertIs(custom.npu_sinkhorn_grad.call_args.args[2], sums)
         torch.testing.assert_close(x.grad, torch.full_like(x, 2))
-
-    def test_mome_aggregate_bridge_backward(self) -> None:
-        """The low-level compatibility interface retains its mask and both differentiable inputs."""
-        x = torch.ones(4, 2, 3, dtype=torch.bfloat16, requires_grad=True)
-        weight = torch.ones(2, 3, dtype=torch.bfloat16, requires_grad=True)
-        mask = torch.ones(2, 4, dtype=torch.bool)
-        custom = SimpleNamespace(
-            npu_aggregate_hidden=Mock(side_effect=lambda states, _weight, *, mask: states.clone()),
-            npu_aggregate_hidden_grad=Mock(return_value=(torch.full_like(x, 2), torch.full_like(weight, 3))),
-        )
-        with patch.object(aggregate_hidden, "require_package"), patch.object(torch.ops, "custom", custom):
-            operation = aggregate_hidden.load_omni_aggregate_hidden()
-            operation(x, weight, mask).sum().backward()
-        torch.testing.assert_close(x.grad, torch.full_like(x, 2))
-        torch.testing.assert_close(weight.grad, torch.full_like(weight, 3))
-        self.assertIs(custom.npu_aggregate_hidden_grad.call_args.kwargs["mask"], mask)
 
     def test_npu_interleaved_layout_and_gradients_without_functional(self) -> None:
         """Preserve partial rotation and the NPU sequence/batch layout conversion."""

@@ -1,0 +1,81 @@
+# Pipeline Parallel (VPP / Interleaved 1F1B) graph-mode example.
+#
+# The run is driven entirely by this TrainerConfig: the toy model, synthetic
+# data, graph capture and pipeline topology are all selected here. Eager and
+# graph mode read the same `accelerator.pp_size` / `pipeline` fields; graph
+# mode projects them onto PassConfig (pp_degree / pp_chunks / pp_split_points /
+# pp_schedule) inside `GraphCompiler`, so no example-local training loop or
+# stage plan is involved.
+
+model:
+  _target_: models.pipeline_model.build_model
+  vocab_size: 512
+  dim: 64
+  hidden_dim: 128
+  num_layers: 4     # >= pp_size * virtual_stages_per_rank (virtual stage count)
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  adamw_config:
+    lr: 3.0e-4
+    adamw_weight_decay: 0.0
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-2
+    lr_warmup_steps: 0
+
+training:
+  train_iters: 20
+  global_batch_size: 8
+  micro_batch_size: 4
+  init_device: meta
+  logging_steps: 5
+  seed: 42
+
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 2          # physical pipeline ranks (pure PP: == world_size)
+  sequence_parallel: false
+  loss_parallel: false
+
+pipeline:
+  schedule: interleaved_1f1b
+  virtual_stages_per_rank: 2   # 2 physical ranks x 2 chunks -> 4 virtual stages
+  # Global decoder-layer indices after virtual stage zero. 4 layers and
+  # `pp_size * virtual_stages_per_rank == 4` require exactly 3 cuts:
+  #   virtual 0 -> layers.0, virtual 1 -> layers.1,
+  #   virtual 2 -> layers.2, virtual 3 -> layers.3.
+  # Omit this key to fall back to the automatic even split.
+  split_points: [1, 2, 3]
+
+fsdp_config:
+  dp_shard_size: 1    # pure PP; the PP+DP hybrid reuses MeshContext.pp_mesh
+
+compile:
+  enabled: true
+  use_joint_graph: true
+
+dataset:
+  _target_: models.data.build_dataset
+  vocab_size: 512
+  data_config:
+    max_seq_len: 32
+  num_samples: 512
+  seed: 42
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  sampler_type: single
+  collate_fn:
+    _target_: models.data.build_collate_fn
+  get_batch:
+    _target_: models.data.build_get_batch
+    source_type: offline
+
+checkpoint:
+  save_ckpt: false

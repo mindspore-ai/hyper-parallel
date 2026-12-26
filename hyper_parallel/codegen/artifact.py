@@ -32,11 +32,13 @@ from dataclasses import dataclass
 import errno
 import logging
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import shutil
 import tempfile
 import time
 from typing import Iterator
+
+from hyper_parallel.models.registry import validate_model_type
 
 # Bundle directory name shared by every layout constructor.
 _GENERATED_DIR = "generated"
@@ -87,17 +89,31 @@ class ArtifactLayout:
         warning is emitted and the directory is created on demand, so a
         model without a family directory still gets its own bundle home
         instead of silently falling back to another location.
+
+        Args:
+            model_type: ASCII model family name used as a single directory component.
+            model_name: Optional model name used in the generated filename.
+
+        Raises:
+            ValueError: If ``model_type`` is not an ASCII family name or
+                existing links redirect the bundle away from its requested location.
         """
-        if not model_type or model_type == ".." or PureWindowsPath(model_type).name != model_type:
-            raise ValueError(f"model_type must be a single directory name, got {model_type!r}")
+        validate_model_type(model_type)
         # ``artifact.py`` lives in ``hyper_parallel/codegen/``; the models
         # tree is its sibling — package-relative, never cwd-dependent.
-        models_root = Path(__file__).resolve().parents[1] / "models"
-        family_root = models_root / model_type
-        bundle_dir = family_root / _GENERATED_DIR
-        resolved_family = family_root.resolve()
-        if resolved_family.parent != models_root.resolve() or bundle_dir.resolve().parent != resolved_family:
-            raise ValueError(f"model_type {model_type!r} must keep its generated bundle inside its model directory")
+        models_root = (Path(__file__).resolve().parents[1] / "models").resolve()
+        family_root = (models_root / model_type).resolve()
+        bundle_root = (family_root / _GENERATED_DIR).resolve()
+        # A valid family token can still name a pre-existing link or junction.
+        if (
+            family_root.parent != models_root
+            or family_root != models_root / model_type
+            or bundle_root != family_root / _GENERATED_DIR
+        ):
+            raise ValueError(
+                f"model_type {model_type!r} must keep its generated bundle inside its model directory "
+                "without redirecting the requested location"
+            )
         if not family_root.is_dir():
             _LOGGER.warning(
                 "codegen: model type %r has no directory under "
@@ -105,9 +121,9 @@ class ArtifactLayout:
                 "%s (add an adapter package there to colocate it with the "
                 "model's conversion code)",
                 model_type,
-                bundle_dir,
+                bundle_root,
             )
-        artifact_dir = str(bundle_dir)
+        artifact_dir = str(bundle_root)
         modeling_name = _default_modeling_name(model_name)
         return cls(
             artifact_dir=artifact_dir,

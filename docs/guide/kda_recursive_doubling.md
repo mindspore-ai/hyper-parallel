@@ -12,14 +12,16 @@ Kimi Delta Attention（KDA）可以将各序列片段的状态写成仿射摘要
 ## 配置
 
 ```yaml
+ops:
+  kda: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "*.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         state_cp_method: recursive_doubling
         ulysses_degree: 2
 ```

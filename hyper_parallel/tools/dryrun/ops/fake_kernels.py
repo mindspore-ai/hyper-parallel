@@ -21,9 +21,10 @@ differentiated forward inputs without copying values or launching device work.
 from typing import Any, Optional
 
 import torch
+from torch._subclasses import fake_impls
 
-from hyper_parallel.components.functional import lightning_indexer as lightning_indexer_ops
-from hyper_parallel.components.functional import sparse_flash_mla as sparse_flash_mla_ops
+from hyper_parallel.components.ops.impl.dsa import _lightning_indexer as lightning_indexer_ops
+from hyper_parallel.components.ops.impl.dsa import _sparse_flash_mla as sparse_flash_mla_ops
 from hyper_parallel.tools.dryrun.ops.registry import (
     register_fake_ops,
     register_lazy_op_loader,
@@ -128,17 +129,6 @@ def indexer_kl_loss_grad_fake(
         torch.empty_like(weights),
         torch.empty((), dtype=torch.float32, device=weights.device),
     )
-
-
-def aggregate_hidden_grad_fake(
-        grad_output: torch.Tensor,
-        input: torch.Tensor,  # pylint: disable=redefined-builtin
-        weight: torch.Tensor,
-        mask: Any = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gradients mirror the differentiated forward inputs."""
-    del grad_output, mask
-    return torch.empty_like(input), torch.empty_like(weight)
 
 
 def mhc_pre_grad_fake(
@@ -276,7 +266,6 @@ def flash_attention_score_grad_enhance_fake(
 CUSTOM_FAKE_KERNELS = {
     "custom::npu_sparse_flash_attention_grad_enhance": sparse_attention_grad_fake,
     "custom::npu_sparse_lightning_indexer_grad_kl_loss_enhance": indexer_kl_loss_grad_fake,
-    "custom::npu_aggregate_hidden_grad": aggregate_hidden_grad_fake,
     "custom::npu_manifold_constrained_hyper_connection_pre_grad": mhc_pre_grad_fake,
     "custom::npu_flash_attention_score_enhance": flash_attention_score_enhance_fake,
     "custom::npu_flash_attention_score_grad_enhance": flash_attention_score_grad_enhance_fake,
@@ -306,13 +295,15 @@ def cann_sparse_mla_forward_fake(
         **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Derive output and LSE shapes for ``cann_ops_transformer::sparse_flash_mla``."""
-    del return_softmax_lse, kwargs
-    if layout_q == "TND":
-        length, heads = q.shape[:2]
-        lse_shape = (heads, length)
+    raw = kwargs.get("ori_kv")
+    kv_heads = q.shape[-2] if raw is None else raw.shape[-2]
+    groups = q.shape[-2] // kv_heads
+    if not return_softmax_lse:
+        lse_shape = ()
+    elif layout_q == "TND":
+        lse_shape = (kv_heads, q.shape[0], groups)
     else:
-        batch, length, heads = q.shape[:3]
-        lse_shape = (batch, heads, length)
+        lse_shape = (q.shape[0], kv_heads, q.shape[1], groups)
     return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
 
 
@@ -387,9 +378,19 @@ _CANN_LAZY_LOADERS = (
 )
 
 
+def _cann_mla_fake_dispatch(mode, op, q, **kwargs):
+    """Use integer group sizes for CANN 9.1, whose Meta kernel divides head counts with /."""
+    del op  # FakeTensor dispatch passes the registered operator before its tensor arguments.
+    with mode:
+        return cann_sparse_mla_forward_fake(q, **kwargs)
+
+
 def register_cann_fake_ops() -> None:
     """Register shape-only fake kernels for loaded CANN sparse-attention operators."""
     register_fake_ops(CANN_FAKE_KERNELS, allow_missing=True, allow_existing=True)
+    packet = getattr(torch.ops.cann_ops_transformer, "sparse_flash_mla", None)
+    if packet is not None and packet.default not in fake_impls.op_implementations_dict:
+        fake_impls.register_op_impl(packet.default)(_cann_mla_fake_dispatch)
 
 
 def register_builtin_fake_ops() -> None:
@@ -405,7 +406,6 @@ __all__ = [
     "CANN_FAKE_KERNELS",
     "CUSTOM_FAKE_KERNELS",
     "HOST_FAKE_KERNELS",
-    "aggregate_hidden_grad_fake",
     "cann_lightning_indexer_fake",
     "cann_lightning_indexer_metadata_fake",
     "cann_sparse_mla_backward_fake",

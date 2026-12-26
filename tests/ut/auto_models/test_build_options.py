@@ -55,6 +55,18 @@ class TestDeviceDiscovery(unittest.TestCase):
                 actual = build_options._cuda_is_available()
                 self.assertEqual(actual, expected, f"CUDA availability={actual}, expected={expected}")
 
+    def test_cuda_availability_without_build_probe(self) -> None:
+        """
+        Feature: CUDA device discovery on compatibility backends.
+        Description: The CUDA namespace lacks is_built but runtime availability would return True.
+        Expectation: Report no CUDA support without querying the runtime.
+        """
+        with patch.object(torch.backends, "cuda", object()), patch.object(
+            torch.cuda, "is_available", return_value=True
+        ) as available:
+            self.assertFalse(build_options._cuda_is_available())
+            available.assert_not_called()
+
     def test_selects_device_namespace_and_current_id(self) -> None:
         """Prefer CUDA, then NPU, with CPU as the fallback."""
         for cuda, npu, expected in ((True, True, "cuda"), (False, True, "npu"), (False, False, "cpu")):
@@ -89,7 +101,6 @@ class TestBuildOptionsValidation(unittest.TestCase):
     def test_validation_messages(self) -> None:
         """Identify invalid option fields and preserve valid mixed precision overrides."""
         cases = (
-            (CompileConfig, {"dynamic_arg_dims": []}, ValueError, "dynamic_arg_dims"),
             (CompileConfig, {"backend": ""}, ValueError, "backend"),
             (CompileConfig, {"options": []}, TypeError, "options"),
             (CompileConfig, {"max_in_flight_gb": -1}, ValueError, "max_in_flight_gb"),
@@ -136,12 +147,9 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("backend", "None"),
                 ("options", "None"),
                 ("dynamo_cache_size_limit", "256"),
-                ("dynamic_arg_dims", "None"),
                 ("fsdp_allgather_prefetch", "True"),
                 ("fsdp_overlap_grad_reduce", "True"),
                 ("max_in_flight_gb", "0.25"),
-                ("offload_budget_gb", "64.0"),
-                ("offload_prefetch_n_layers", "1"),
                 ("dvm", "False"),
                 ("aclgraph_mode", "'off'"),
                 ("aclgraph_max_capture_regions", "0"),
@@ -149,8 +157,28 @@ class TestBuildOptionsFields(unittest.TestCase):
             ],
         )
 
+    def test_fsdp2_config_validates_selectors_and_reduce_comm_interval(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Construct FSDP2Config with duplicate selectors and invalid reduction intervals.
+        Expectation: Selectors are normalized and an explicit zero keeps its immediate-wait meaning.
+        """
+        config = FSDP2Config(comm_fusion_modules=[" root ", "Linear", " Linear ", "fqn:layers.1", "root"],
+                             reduce_comm_interval=0)
+        self.assertEqual(config.comm_fusion_modules, ["root", "Linear", "fqn:layers.1"])
+        self.assertEqual(config.reduce_comm_interval, 0)
+        self.assertIsNone(FSDP2Config().reduce_comm_interval)
+        for selectors in (
+            "root", ("root",), ["layers.1"], ["9"], ["class:Linear"], ["fqn:a..b"], [" "], [False]
+        ):
+            with self.subTest(selectors=selectors), self.assertRaisesRegex(ValueError, "comm_fusion_modules"):
+                FSDP2Config(comm_fusion_modules=selectors)
+        for interval in (True, -1, 2.0, "2"):
+            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "reduce_comm_interval"):
+                FSDP2Config(reduce_comm_interval=interval)
+
     def test_fsdp2_config_fields(self):
-        """FSDP2Config field order and defaults stay unchanged after the move."""
+        """Check the FSDP2Config fields and their topology defaults."""
         self.assertEqual(
             [name for name, _ in _field_snapshot(FSDP2Config)],
             [
@@ -159,12 +187,13 @@ class TestBuildOptionsFields(unittest.TestCase):
                 "reshard_after_backward", "requires_grad_sync",
                 "backward_prefetch_depth", "forward_prefetch_depth",
                 "comm_fusion", "comm_fusion_zero_copy",
-                "wrapper_class",
+                "wrapper_class", "vdp_shard_size", "comm_fusion_modules", "reduce_comm_interval",
             ],
         )
         config = FSDP2Config()
         self.assertEqual(config.dp_shard_size, 1)
         self.assertEqual(config.edp_shard_size, 1)
+        self.assertEqual(config.vdp_shard_size, 1)
         self.assertIsInstance(config.mix_precision, FSDP2MixedPrecisionConfig)
         self.assertIsNone(config.mix_precision.param_dtype)
         self.assertIsNone(config.comm_fusion_zero_copy)
@@ -195,10 +224,6 @@ class TestBuildOptionsFields(unittest.TestCase):
             CompileConfig(mode="reduce-overhead", options={"triton": True})
         with self.assertRaisesRegex(ValueError, "dynamo_cache_size_limit"):
             CompileConfig(dynamo_cache_size_limit=0)
-        with self.assertRaisesRegex(ValueError, "offload_budget_gb"):
-            CompileConfig(offload_budget_gb=-1)
-        with self.assertRaisesRegex(ValueError, "offload_prefetch_n_layers"):
-            CompileConfig(offload_prefetch_n_layers=-1)
 
     def test_use_joint_graph_selects_graph_compiler(self):
         """Graph-mode trainer selection is driven by compile.enabled + flag."""

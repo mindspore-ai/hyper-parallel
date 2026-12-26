@@ -20,6 +20,7 @@ from typing import Any
 
 from torch import Tensor, nn
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import validate_ep_layout
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig, GroupedExpertsModule, match_grouped_experts_inputs,
@@ -91,6 +92,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
         output_shape = tuple(hidden_states.shape)
         hidden_states = self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
+        report_statistics("expert_routes", self, indices=topk_ids, attempted=topk_ids.numel())
         hidden, ids, _, weights, source_inverse = self.permute(hidden_states, topk_ids, topk_weights)
         plan = self.ep_context.plan(ids)
         gate, down = self.gate_up_proj, self.down_proj

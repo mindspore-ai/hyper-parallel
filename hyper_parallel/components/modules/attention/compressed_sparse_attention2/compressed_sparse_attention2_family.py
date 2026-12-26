@@ -114,8 +114,6 @@ def _validate_quantization(*, member: Any) -> None:
 def _validate(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Validate the source contract and supported fusion, balance and communication options."""
     del context
-    if not isinstance(member.arguments.get("use_fused_ops", False), bool):
-        raise TypeError("CSA2 use_fused_ops must be a bool")
     _validate_quantization(member=member)
     if module is not None and not isinstance(module, CompressedSparseAttention2Module):
         raise TypeError("CSA2 source conversion requires the shared V4.1 attention parameter contract")
@@ -129,40 +127,40 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
     validate_indexer_hybrid_threshold(mode, arguments.get("indexer_zigzag_min_length"))
     if arguments.get("main_kv_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
         raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
-    if member.axis_sizes["tp"] > 1 and (member.arguments.get("use_fused_ops", False) or mode != "none"):
-        raise NotImplementedError("CSA2 fusion and Indexer load balancing currently require TP=1")
+    if arguments.get("index_k_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
+        raise ValueError("index_k_comm must be 'all_gather' or 'all_to_all_v'")
+    if member.axis_sizes["tp"] > 1 and mode != "none":
+        raise NotImplementedError("CSA2 Indexer load balancing currently requires TP=1")
 
 
 def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
-                 module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+                 module_fqn: str = "", context: Any = None,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
-                 indexer_zigzag_min_length: int | None = None,
-                 native_indexer_kl_top1024: bool = False) -> nn.Module:
+                 indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
-    del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
+    del module_fqn, indexer_load_balance, main_kv_comm, index_k_comm
+    del indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizedCompressedSparseAttention2Module)
-    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
-                          low_precision=_active_quantization_config(context),
-                          native_indexer_kl_top1024=native_indexer_kl_top1024)
+    return implementation(module, config=config, layer_idx=layer_idx,
+                          low_precision=_active_quantization_config(context))
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
-              module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+              module_fqn: str = "", context: Any = None,
               indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
               indexer_balance_block_size: int | None = None,
-              indexer_zigzag_min_length: int | None = None,
-              native_indexer_kl_top1024: bool = False) -> nn.Module:
+              indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Build the CP variant with the active cache quantization policy."""
     del module_fqn
     return CPCompressedSparseAttention2(
-        module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+        module, config=config, layer_idx=layer_idx,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
         low_precision=_active_quantization_config(context),
-        native_indexer_kl_top1024=native_indexer_kl_top1024,
+        index_k_comm=index_k_comm,
     )
 
 
@@ -213,19 +211,19 @@ def _quantize_linears(module: nn.Module, *, context: Any, module_fqn: str,
 
 def _build_quantized_module(*, linear_format: str, config: Any = None,
                             module: nn.Module | None = None, layer_idx: int = 0,
-                            module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+                            module_fqn: str = "", context: Any = None,
                             quantized_linears: tuple[str, ...] | None = None,
                             indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                             indexer_balance_block_size: int | None = None,
                             indexer_zigzag_min_length: int | None = None,
-                            native_indexer_kl_top1024: bool = False) -> nn.Module:
+                            index_k_comm: str = "all_gather") -> nn.Module:
     """Convert Linear modules only after local/CP child adaptation is complete."""
     scheme = LowPrecisionDtypeScheme(weight_format=linear_format, act_format=linear_format)
-    options = {"config": config, "module": module, "layer_idx": layer_idx, "use_fused_ops": use_fused_ops,
+    options = {"config": config, "module": module, "layer_idx": layer_idx,
                "indexer_load_balance": indexer_load_balance,
                "main_kv_comm": main_kv_comm, "indexer_balance_block_size": indexer_balance_block_size,
                "indexer_zigzag_min_length": indexer_zigzag_min_length,
-               "native_indexer_kl_top1024": native_indexer_kl_top1024}
+               "index_k_comm": index_k_comm}
     if (context or {}).get("cp_size", 1) > 1:
         result = _build_cp(**options, context=context, module_fqn=module_fqn)
     else:
@@ -240,12 +238,11 @@ def _build_quantized_module(*, linear_format: str, config: Any = None,
 def CompressedSparseAttention2(  # pylint: disable=invalid-name
         *, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
         module_fqn: str = "", context: Any = None, mesh: Any = None,
-        use_fused_ops: bool = False,
         linear_format: str = "",
         quantized_linears: tuple[str, ...] | None = None,
         indexer_load_balance: str = "none",
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
-        indexer_zigzag_min_length: int | None = None, native_indexer_kl_top1024: bool = False,
+        indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
 ) -> nn.Module:
     """Build complete CSA2, choosing CP automatically from the job's existing mesh.
 
@@ -256,27 +253,27 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         module_fqn: Model path supplied by the generic replacement executor.
         context: Job topology and construction facts.
         mesh: Optional prebuilt mesh for direct construction and layout binding.
-        use_fused_ops: Select all three native entries; unsupported calls raise explicitly.
         linear_format: Native weight/activation format, mxfp8 or hif8; empty disables Linear replacement.
         quantized_linears: Relative paths of native Linear modules; o_a_proj is unsupported.
             A non-empty explicit list is required when linear_format is selected.
             No linears are selected by default.
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
+        index_k_comm: Independent Index K all_gather or document-prefix all_to_all_v.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
-        native_indexer_kl_top1024: Enable native KL for single-document TopK1024.
     """
     return build_family(
         CompressedSparseAttention2, config=config, module=module, layer_idx=layer_idx,
-        module_fqn=module_fqn, context=context, mesh=mesh, use_fused_ops=use_fused_ops,
+        module_fqn=module_fqn, context=context, mesh=mesh,
         linear_format=linear_format,
         quantized_linears=quantized_linears,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
-        native_indexer_kl_top1024=native_indexer_kl_top1024,
+        index_k_comm=index_k_comm,
     )
+
 
 # Declare direct cache formats separately from W/A quantization.
 CompressedSparseAttention2.low_precision_formats = frozenset(("indexer_qk", "main_kv", "swa_kv"))

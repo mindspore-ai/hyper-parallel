@@ -26,6 +26,7 @@ from torch.utils.checkpoint import checkpoint
 import hyper_parallel as hp
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.components.modules import KimiDeltaAttention
+from hyper_parallel.components.ops import ops as op_select
 from tests.torch.context_parallel._test_kda_ag_layer import _model
 
 
@@ -48,14 +49,15 @@ def _setup():
     generator = torch.Generator().manual_seed(1103)
     full = torch.randn(1, length * mesh.size(), 512, generator=generator, dtype=torch.bfloat16)
     full_do = torch.randn(full.shape, generator=generator, dtype=torch.bfloat16) * .01
-    local, grad_output = [value.chunk(mesh.size(), 1)[mesh.get_local_rank()].contiguous().npu() for value in (full, full_do)]
+    rank = mesh.get_local_rank()
+    local, grad_output = [value.chunk(mesh.size(), 1)[rank].contiguous().npu() for value in (full, full_do)]
     return mesh, _model(), local, grad_output
 
 
 def _wrap(base, mesh, protocol, ulysses):
     """Install the explicit state CP method on a fresh copy of the same layer."""
     model = KimiDeltaAttention(module=copy.deepcopy(base).npu(), context={"cp_size": mesh.size()},
-                               backend="triton", state_cp_method=protocol, ulysses_degree=ulysses)
+                               state_backend="triton", state_cp_method=protocol, ulysses_degree=ulysses)
     model.bind_parallel(SimpleNamespace(cp_context=CPContext(mesh)))
     return model
 
@@ -133,6 +135,19 @@ def test_kda_rd_layer():
     Description: Compare pure/hybrid RD with same-U controls and concurrent graphs.
     Expectation: Outputs and gradients meet the existing budget; saved caches are compact.
     """
+    previous = op_select.get_backends()
+    try:
+        op_select.set_backends({"causal_conv1d": "native"})
+        _run_layer()
+        assert ("causal_conv1d", "standard", "native") in op_select.used_backends(), op_select.used_backends()
+    finally:
+        op_select.set_backends(previous)
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_layer() -> None:
+    """Check recursive doubling against P2P with and without checkpoint replay."""
     mesh, base, local, grad_output = _setup()
     for ulysses in (1, 2):
         model = _wrap(base, mesh, "recursive_doubling", ulysses)
@@ -148,7 +163,6 @@ def test_kda_rd_layer():
         _assert_compatible(actual, expected)
         print(f"PASS RD/U{ulysses} rank={mesh.get_local_rank()} same-input P2P comparison", flush=True)
         del control, actual, expected
-    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

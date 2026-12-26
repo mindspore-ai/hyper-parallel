@@ -70,7 +70,6 @@ python -c "import hyper_parallel; print(hyper_parallel.__file__)"
 原生组件还需按照安装指南执行构建及环境激活，单独的 Python editable 安装不会构建这些组件。
 
 依赖详情见[开发环境](docs/contributing/dev_environment.zh.md)，身份认证与账号配置见 [GitHub 协作手册](docs/contributing/github_development_manual.zh.md)。
-涉及 RL 的工作从 [RL 入口规则](.agent/rules/hyper-rl.md)开始，并完成其独立运行时配置。
 
 ## 遵循编程与文档规范
 
@@ -123,8 +122,6 @@ python -m pytest -vs tests/ut/
 ```
 
 单元测试不能初始化分布式任务。分布式 ST 使用测试规则中指定的仓库启动器，遵循选定用例的设备要求，不要统一再套一层 `torchrun`。
-RL ST 独立于主项目 PR 门禁运行，主项目 CI 通过不代表 RL ST 已完成验收。
-
 在 PR 中记录被测提交、命令、模型与配置、Python 和 PyTorch 版本、设备型号与数量及结果。
 Ascend 还需记录 `torch-npu`、CANN 和驱动版本；NVIDIA GPU 需记录 CUDA 和驱动版本。
 明确列出缺少的硬件与未运行用例，并与维护者协调必要的硬件验证。跳过测试或仅成功解析配置不能记为硬件验证通过。

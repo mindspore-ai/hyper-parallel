@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""torchrun worker tests that smoke-run every Torch llama3 example end-to-end.
+"""torchrun worker tests that smoke-run the remaining Torch llama3 examples.
 
 Each function imports the corresponding script under
 ``examples/torch/llama3/`` and calls its ``main()`` once. The launcher in
 ``test_llama3_examples.py`` decides the world size for each case so that the
-example's hard-coded mesh / sequence-parallel / context-parallel constraints
-are satisfied.
+example's mesh and sequence-parallel constraints are satisfied.
 
 Pass criterion: ``main()`` completes without raising. The examples themselves
 already check for non-finite losses, so a successful return is sufficient
@@ -132,35 +131,3 @@ def test_fsdp_tp_example_npu():
     # Fix the TP width so this test does not depend on the ambient env.
     os.environ["LLAMA3_TP_SIZE"] = "2"
     _run_example_main("fsdp_tp_example", expected_world_size=4)
-
-
-def test_tp_cp_example_npu():
-    """Feature: examples/torch/llama3/tp_cp_example.py — TP + ContextParallel smoke run.
-
-    Description:
-        1. Launcher provides world_size=4 with TP=2, CP=2.
-        2. ``main()`` constructs the 2-D ``(tp, cp)`` mesh, applies
-           ``parallelize_llama3`` and ``ContextParallel`` on every layer's
-           ``sdpa_core``, and runs one training step.
-    Expectation: ``main()`` returns without raising.
-    """
-    os.environ["LLAMA3_TP_SIZE"] = "2"
-    os.environ["LLAMA3_CP_SIZE"] = "2"
-    _run_example_main("tp_cp_example", expected_world_size=4)
-
-
-def test_dp_tp_cp_sp_fsdp_example_npu():
-    """Feature: examples/torch/llama3/dp_tp_cp_sp_fsdp_example.py — full 4-D combo smoke run.
-
-    Description:
-        1. Launcher provides world_size=8 with default ``(dp,fsdp,cp,tp)=(1,2,2,2)``.
-        2. ``main()`` builds the 4-D mesh, applies TP+SP, ContextParallel, and
-           ``fully_shard`` over the ``(dp, fsdp)`` HSDP slice, then runs two
-           training steps.
-    Expectation: ``main()`` returns without raising.
-    """
-    os.environ["LLAMA3_DP_SIZE"] = "1"
-    os.environ["LLAMA3_FSDP_SIZE"] = "2"
-    os.environ["LLAMA3_CP_SIZE"] = "2"
-    os.environ["LLAMA3_TP_SIZE"] = "2"
-    _run_example_main("dp_tp_cp_sp_fsdp_example", expected_world_size=8)

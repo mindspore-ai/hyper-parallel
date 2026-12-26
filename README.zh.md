@@ -2,12 +2,16 @@
 <!-- The branded README header and QR images use HTML for layout and sizing. -->
 
 <div align="center">
-  <img src="docs/images/hyperparallel-logo.png" alt="HyperParallel Logo" title="HyperParallel logo" width="50%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hyperparallel-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hyperparallel-light.svg">
+    <img src="docs/images/hyperparallel-light.svg" alt="HyperParallel" width="50%">
+  </picture>
 
 [![WeChat 微信交流群](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
-[![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
+[![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#hyperparallel-技术博客)
 [![Document 文档中心](https://img.shields.io/badge/Document-0088CC?style=flat&logo=readthedocs&logoColor=white)](docs/index.zh.md)
-[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#technical-reports)
+[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#-技术报告)
   <h3>简化超节点编程 &nbsp;·&nbsp; 释放并行算力</h3>
 
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
@@ -15,13 +19,13 @@
   <p>
     <a href="#-快速开始">快速开始</a>
     &emsp;·&emsp;
-    <a href="#supported-models">支持模型</a>
+    <a href="#-支持模型">支持模型</a>
     &emsp;·&emsp;
     <a href="docs/index.zh.md">文档中心</a>
     &emsp;·&emsp;
     <a href="docs/api/api_reference.zh.md">API 参考</a>
     &emsp;·&emsp;
-    <a href="#technical-reports">技术报告</a>
+    <a href="#-技术报告">技术报告</a>
   </p>
 </div>
 
@@ -48,6 +52,7 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 ## 📣 最新消息
 
 - [Nov. 26, 2026]: [HyperParallel 加速 VeOmni 昇腾训练](https://github.com/ByteDance-Seed/VeOmni)
+- [Nov, 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B 模型支持](hyper_parallel/models/qwen3_omni/recipe/qwen3_omni_single.yaml)
 - [Oct. 15, 2026]: [DeepSeek-V4.1-Flash 模型支持](docs/deepseek_v41_article/README.zh.md)
 - [Oct, 9, 2026]: [moonshotai/Kimi-K2.6 模型支持](hyper_parallel/models/kimi_k26/README.zh.md)
 - [Aug. 25, 2026]: [Qwen/Qwen3-30B-A3B 模型支持](examples/training_demo/README.md#full-pretrained-model)
@@ -66,7 +71,9 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 | Qwen3 | [模型入口](hyper_parallel/models/qwen3) |
 | Qwen3-MoE | [recipes](hyper_parallel/models/qwen3_moe/recipes) |
 | Qwen3-VL-MoE | [模型适配](hyper_parallel/models/qwen3_vl_moe) |
+| Qwen3-Omni | [模型适配](hyper_parallel/models/qwen3_omni) |
 | Qwen3.5 Dense | [模型入口](hyper_parallel/models/qwen3_5) |
+| Qwen3.5-MoE | [模型入口](hyper_parallel/models/qwen3_5_moe) |
 | DeepSeek-V3 | [recipes](hyper_parallel/models/deepseek_v3/recipes) |
 | DeepSeek-V3.2 | [recipes](hyper_parallel/models/deepseek_v32/recipes) |
 | DeepSeek-V4.1 | [文本配置](examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml) · [多模态配置](examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml) |
@@ -105,7 +112,7 @@ torchrun --standalone --nproc_per_node=8 \
 
 字段定义与解析规则见 [训练配置与组件](hyper_parallel/models/README.zh.md)。
 
-KDA/GDN 的 Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
+KDA/GDN 的 Triton 后端使用官方 FLA `v0.6.0` release；Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
 安装与运行时要求见 [后端说明](hyper_parallel/components/functional/README.md#linear-attention-backends)，
 并行组合与重计算配置见 [线性注意力 CP 指南](docs/guide/linear_attention_tnd_cp.md)。
 
@@ -172,6 +179,7 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 ## 📄 技术报告
 
+- AMAI: Algebraic Modelling of Distributed AI Computations for Symbolic Performance Analysis [[paper](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100c690/2lkuGIXkQh2)]
 - HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods [[paper](https://arxiv.org/abs/2609.21594)]
 - HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters [[paper](https://arxiv.org/abs/2607.03229)]
 - HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs [[paper](https://arxiv.org/abs/2605.23764)]
@@ -186,6 +194,26 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 - [鹏城实验室（Pengcheng Laboratory）](https://www.pcl.ac.cn/)
 - [LlamaFactory](https://github.com/hiyouga/LlamaFactory)
+
+---
+
+## 引用
+
+如果您在研究中使用了 HyperParallel，请引用 [HyperParallel-FSDP 论文](https://arxiv.org/pdf/2609.21594)。
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
 
 ---
 

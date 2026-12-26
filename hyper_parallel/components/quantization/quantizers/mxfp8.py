@@ -21,12 +21,13 @@ import torch
 from hyper_parallel.components.quantization.config import (
     GROUP_LIST_COUNTS,
     GROUP_LIST_OFFSETS,
+    MX_SCALE_TILE,
 )
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import (
     MXFP8NpuOps,
     _get_npu_ops,
 )
-from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.quantizers.base import Quantizer, WeightQuantizationContext, empty_parameter
 from hyper_parallel.components.quantization.tensor import (
     MXFP8Tensor,
     QuantizedTensor,
@@ -36,15 +37,25 @@ from hyper_parallel.components.quantization.tensor import (
 class MXFP8Quantizer(Quantizer):
     """Build E4M3 data and E8M0 scales for MX block computation."""
 
+    parameter_shard_block_size = MX_SCALE_TILE
+
     def __init__(
         self,
         quant_dtype: Optional[torch.dtype] = None,
         *,
         npu_ops: Optional[MXFP8NpuOps] = None,
+        enable_2d_quantization: bool = False,
     ) -> None:
-        """Create a quantizer with lazy NPU operator resolution."""
+        """Create a quantizer with lazy NPU operator resolution.
+
+        Args:
+            quant_dtype: FP8 payload dtype, defaulting to E4M3FN.
+            npu_ops: Optional operator adapter for testing.
+            enable_2d_quantization: Share 32x32 data across weight directions.
+        """
 
         self.quant_dtype = quant_dtype or torch.float8_e4m3fn
+        self.enable_2d_quantization = enable_2d_quantization
         self._npu_ops = npu_ops
 
     @property
@@ -151,3 +162,30 @@ class MXFP8Quantizer(Quantizer):
             col_scale=col_scale,
             device=tensor.device,
         )
+
+    def quantize_parameter(
+        self, tensor: torch.Tensor, *, context: Optional[WeightQuantizationContext] = None,
+    ) -> MXFP8Tensor:
+        """Quantize a valid optimizer shard in model orientation.
+
+        Args:
+            tensor: BF16 optimizer update shard.
+            context: FSDP shard geometry validated before installation.
+        """
+        del context
+        if tensor.numel() == 0:
+            weight = empty_parameter(MXFP8Tensor, tensor, self, data_dtype=self.quant_dtype)
+            if self.enable_2d_quantization:
+                weight.col_data = weight.row_data
+                weight.is_2d_scaled = True
+            return weight
+
+        if self.enable_2d_quantization:
+            data, row_scale, col_scale = self.npu_ops.dynamic_block_mx_quant(
+                tensor, quant_dtype=self.quant_dtype,
+            )
+            return MXFP8Tensor(
+                tensor.shape, tensor.dtype, quantizer=self, is_2d_scaled=True,
+                row_data=data, row_scale=row_scale, col_data=data, col_scale=col_scale,
+            )
+        return self.quantize(tensor, rowwise=True, colwise=True)

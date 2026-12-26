@@ -92,6 +92,10 @@ def _load_npu() -> MoePermuteFn:
 
     def permute(x: torch.Tensor, indices: torch.Tensor) -> PermutedTokens:
         """Return routed rows and the shared int64 slot mapping."""
+        # EP routing lengths can be unbacked SymInts during graph capture.
+        if isinstance(x.shape[0], int) and x.shape[0] == 0:
+            positions = indices.reshape(-1).long()
+            return x.repeat_interleave(indices.shape[1], dim=0), positions, positions.clone()
         states, positions = extension.npu_moe_token_permute(x, indices.to(torch.int32))
         positions = positions.to(torch.int64)
         order = torch.empty_like(positions)

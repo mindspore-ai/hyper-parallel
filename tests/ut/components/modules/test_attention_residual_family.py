@@ -16,13 +16,13 @@
 
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 import torch
 
 from hyper_parallel.components.modules import AttentionResidual, AttentionResidualModule
 from hyper_parallel.components.modules.common.attention_residual import attention_residual_sharding
 from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.ops import ops
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 
 
@@ -35,7 +35,6 @@ class TestAttentionResidualFamily(unittest.TestCase):
             hidden_size=8,
             rms_norm_eps=1e-6,
             initializer_range=0.02,
-            attention_residual_backend="eager",
         )
         self.module = AttentionResidual(config=self.config)
 
@@ -54,7 +53,10 @@ class TestAttentionResidualFamily(unittest.TestCase):
 
         prefix = torch.randn(2, 3, 8, requires_grad=True)
         history = torch.randn(2, 3, 2, 8, requires_grad=True)
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        ops.set_backends({})
         output = self.module(prefix, history)
+        self.assertIn(("block_attention_residuals", "standard", "native"), ops.used_backends())
         output.square().sum().backward()
         self.assertEqual(output.shape, prefix.shape)
         self.assertIsNotNone(prefix.grad)
@@ -72,21 +74,17 @@ class TestAttentionResidualFamily(unittest.TestCase):
         self.assertIs(replacement.projection, self.module.projection)
         self.assertIs(replacement.norm_weight, self.module.norm_weight)
 
-    def test_backend_is_read_from_config_and_legacy_recompute_is_ignored(self) -> None:
-        """Feature: config-owned Attention Residual backend selection.
-        Description: Build the family with backend alias and legacy recompute flags in config.
-        Expectation: Backend aliases are normalized and legacy recompute flags are ignored.
-        """
+    def test_legacy_recompute_is_ignored(self) -> None:
+        """Trainer owns recomputation and the module does not cache a backend."""
         config = SimpleNamespace(
             hidden_size=8,
             rms_norm_eps=1e-6,
             initializer_range=0.02,
-            attention_residual_backend="torch",
             attention_residual_recompute=True,
             attn_res_recompute=True,
         )
         module = AttentionResidual(config=config)
-        self.assertEqual(module.backend, "eager")
+        self.assertFalse(hasattr(module, "backend"))
         self.assertFalse(hasattr(module, "recompute"))
 
     def test_sharding_tracks_cp_and_tensor_sequence_parallelism(self) -> None:
@@ -109,33 +107,3 @@ class TestAttentionResidualFamily(unittest.TestCase):
         self.assertEqual(spec.in_src["prefix"], {"tp": Shard(1), "cp": Shard(1), "dp": Replicate()})
         self.assertEqual(spec.in_src["history"], spec.in_src["prefix"])
         self.assertEqual(spec.out_dst["output"], spec.in_src["prefix"])
-
-    def test_ascendc_backend_delegates_to_functional_api(self) -> None:
-        """Feature: ascendc backend delegation on AttentionResidualModule.
-        Description: Run forward with attention_residual_backend='ascendc' and mocked functional op.
-        Expectation: Delegates flattened tensors, parameters, and backend='ascendc' to block_attention_residuals.
-        """
-        config = SimpleNamespace(
-            hidden_size=8,
-            rms_norm_eps=1e-6,
-            initializer_range=0.02,
-            attention_residual_backend="ascendc",
-        )
-        module = AttentionResidual(config=config)
-        prefix = torch.randn(2, 3, 8, dtype=torch.bfloat16)
-        history = torch.randn(2, 3, 2, 8, dtype=torch.bfloat16)
-        expected = torch.randn(2, 3, 8, dtype=torch.bfloat16)
-
-        with patch(
-            "hyper_parallel.components.modules.common.attention_residual.block_attention_residuals",
-            return_value=expected.reshape(-1, 8),
-        ) as mock_op:
-            output = module(prefix, history)
-
-        mock_op.assert_called_once()
-        args, kwargs = mock_op.call_args
-        self.assertIs(args[2], module.projection)
-        self.assertIs(args[3], module.norm_weight)
-        self.assertEqual(kwargs["backend"], "ascendc")
-        self.assertEqual(kwargs["norm_eps"], 1e-6)
-        torch.testing.assert_close(output, expected)

@@ -19,6 +19,7 @@ import os
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -27,10 +28,14 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
+from hyper_parallel.compile.passes.parallel.pp_schedule import SCHEDULE_REGISTRY, Schedule1F1B
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
+from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.distributed.expert_parallel.experts import bind_local_expert_forward, ep_routed_forward
 from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from tests.torch.utils import get_device_type
 
 
@@ -342,3 +347,262 @@ def test_ragged_tp_ep_fsdp_joint_graph(dtype):
         sharded=True,
         topology=_Topology(dp_size=4, tp_size=2, ep_size=4, edp_shard_size=2),
     )
+
+
+class _PipelineMoE(nn.Module):
+    """Place one routed block on each pipeline stage."""
+
+    def __init__(self, group: object, device_type: str) -> None:
+        """Use the stage-local EP group for all reference layers."""
+        super().__init__()
+        self.gradient_checkpointing = False
+        self.layers = nn.ModuleList(
+            _RaggedMoE(group, use_grouped_gemm=device_type == "npu") for _ in range(2)
+        )
+
+    def forward(self, hidden: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Keep routed tokens local to the block's stage."""
+        for layer in self.layers:
+            hidden = layer(hidden, ids)
+        return hidden
+
+
+def _pipeline_loss(model, hidden, ids):
+    """Use a scalar loss for the whole-step schedule."""
+    return model(hidden, ids).float().square().mean()
+
+
+def _bf16_pipeline_loss(model, hidden, ids):
+    """Differentiate through separate BF16 compute weights for each microbatch."""
+    weights = {name: param.bfloat16() for name, param in model.named_parameters()}
+    output = torch.func.functional_call(model, weights, (hidden.bfloat16(), ids))
+    return output.float().square().mean()
+
+
+@pytest.mark.parametrize("schedule", ["gpipe", "1f1b"])
+@pytest.mark.parametrize("layout", ["single", "shard", "replicate"])
+def test_pipeline_ragged_ep(layout: str, schedule: str) -> None:
+    """Compare both pipeline stages with an unpartitioned eager EP reference."""
+    _run_pipeline_ragged_ep("off", layout, schedule, mixed=False)
+
+
+def test_pipeline_mixed_ep() -> None:
+    """Check BF16 compute with FP32 storage and reduction across two stages."""
+    _run_pipeline_ragged_ep("full", "shard", "1f1b", mixed=True)
+
+
+def test_pipeline_main_grad_ep() -> None:
+    """Accumulate BF16 reductions into FP32 main gradients and update BF16 weights."""
+    observed = []
+
+    class RecordingSchedule(Schedule1F1B):
+        """Record shard dtypes while running the normal 1F1B accumulation."""
+
+        def _accumulate_grads(self, accumulated, param_grads, stage_index=0):
+            inputs = {grad.dtype for grad in param_grads}
+            result = super()._accumulate_grads(accumulated, param_grads, stage_index)
+            observed.append((inputs, {grad.dtype for grad in result}))
+            return result
+
+    with patch.dict(SCHEDULE_REGISTRY, {"1f1b": RecordingSchedule}):
+        _run_pipeline_ragged_ep("full", "single", "1f1b", mixed=True, reduce_dtype="bfloat16", use_main=True)
+    assert len(observed) == 4, f"Expected two microbatches per step, got {observed}"
+    for inputs, outputs in observed:
+        assert inputs == {torch.bfloat16} and outputs == {torch.float32}, (inputs, outputs)
+
+
+def _build_pipeline_models(context, device, schedule, ac_mode, mixed, reduce_dtype, use_main):
+    """Initialize matching eager and compiled models on the pipeline mesh."""
+    ep = context.fsdp_moe_mesh["ep"].get_group()
+    torch.manual_seed(42)
+    reference = _PipelineMoE(ep, device).to(device)
+    # Distinguish expert owners while keeping the dense weights and EDP replicas identical.
+    with torch.no_grad():
+        for layer in reference.layers:
+            layer.experts.down_proj.mul_(1 + dist.get_rank(ep))
+    candidate = _PipelineMoE(ep, device).to(device)
+    if use_main:
+        candidate.bfloat16()
+        # Start eager FP32 master weights from exactly the same rounded BF16 values.
+        reference.bfloat16().float()
+    candidate.load_state_dict(reference.state_dict())
+    trainer_config = source_shard_info = None
+    if mixed:
+        fsdp_config = FSDP2Config(
+            dp_shard_size=context.fsdp_non_moe_mesh["fsdp_shard"].size(),
+            edp_shard_size=context.fsdp_moe_mesh["edp_shard"].size(),
+            wrapper_class=["_RaggedMoE"],
+            mix_precision=FSDP2MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype=reduce_dtype),
+        )
+        trainer_config = SimpleNamespace(
+            optimizer=SimpleNamespace(fp32_main_params=use_main), fsdp_config=fsdp_config,
+        )
+        source_shard_info = {
+            name: ((Shard(0),), context.fsdp_moe_mesh["ep"])
+            for name, _ in candidate.named_parameters() if ".experts." in name
+        }
+    compiler = GraphCompiler(
+        candidate,
+        _pipeline_loss,
+        PassConfig(
+            pp_enabled=True, pp_degree=2, pp_schedule=schedule, fsdp_enabled=True,
+            enable_overlap=False, ac_mode=ac_mode,
+        ),
+        device=torch.device(device),
+        mesh_context=context,
+        trainer_config=trainer_config,
+        source_shard_info=source_shard_info,
+    )
+    return reference, candidate, compiler
+
+
+def _pipeline_mesh(layout, device, mixed, reduce_dtype):
+    """Build a two-stage mesh for the requested expert layout."""
+    if reduce_dtype == "bfloat16":
+        assert mixed and layout == "single", "BF16 reference requires mixed precision and one EDP rank"
+    world = dist.get_world_size()
+    assert world == (4 if layout == "single" else 8), f"Unexpected world size {world} for {layout}"
+    dp = world // 2
+    edp_shard_size = 2 if layout == "shard" else 1
+    context = MeshContext(
+        pp_size=2, dp_size=dp, dp_shard_size=dp, ep_size=2, edp_shard_size=edp_shard_size
+    )
+    context.build_meshs(device, world)
+    return context
+
+
+def _register_pipeline_optimizers(compiler, reference, candidate, use_main):
+    """Return the optimizer list populated by the post-compile hook."""
+    optimizers = []
+
+    def build_optimizers() -> None:
+        """Initialize main weights after sharding and before the first backward."""
+        optimizers.append(torch.optim.SGD(reference.parameters(), lr=0.1))
+        optimizer = torch.optim.SGD(candidate.parameters(), lr=0.1)
+        if use_main:
+            for name, param in candidate.named_parameters():
+                param.model_name = name
+            optimizer = Float16OptimizerWithFloat16Params(ChainedOptimizer(candidate, {"sgd": optimizer}), candidate)
+        optimizers.append(optimizer)
+
+    compiler.add_post_compile_hook(build_optimizers)
+    return optimizers
+
+
+def _run_pipeline_ragged_ep(
+    ac_mode: str, layout: str, schedule: str, mixed: bool, reduce_dtype: str = "float32",
+    use_main: bool = False,
+) -> None:
+    """Compare loss, stage gradients and updates for two uneven routing steps."""
+    device = get_device_type()
+    context = _pipeline_mesh(layout, device, mixed, reduce_dtype)
+    ep = context.fsdp_moe_mesh["ep"].get_group()
+    dense = context.fsdp_non_moe_mesh["fsdp_shard"]
+    expert = context.fsdp_moe_mesh["edp_shard"]
+    replica = context.fsdp_moe_mesh["edp_replicate"] if layout == "replicate" else None
+    reference, candidate, compiler = _build_pipeline_models(
+        context, device, schedule, ac_mode, mixed, reduce_dtype, use_main
+    )
+    torch.manual_seed(71 + dense.get_local_rank())
+    # Swap the overloaded expert rank between microbatches.
+    routes = ((0, 1), (2, 3)) if dist.get_rank(ep) == 0 else ((0, 2), (1, 3))
+    rank = context.pp_mesh.get_local_rank()
+    prefix = f"layers.{rank}."
+    owned = {name for name, _ in reference.named_parameters() if name.startswith(prefix)}
+    optimizers = _register_pipeline_optimizers(compiler, reference, candidate, use_main)
+    # On replay, send every token to one EP rank and then switch owners.
+    for step, pairs in enumerate((routes, ((0, 1), (2, 3)))):
+        for optimizer in optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        batches = [
+            {
+                "hidden": torch.randn(1, 8, 64, device=device),
+                "ids": torch.tensor(pair, device=device).expand(8, 2).contiguous(),
+            }
+            for pair in pairs
+        ]
+        reference_loss = _bf16_pipeline_loss if mixed else _pipeline_loss
+        if reduce_dtype == "bfloat16":
+            expected = _bf16_reduced_reference(reference, batches, dense)
+        else:
+            expected = sum(reference_loss(reference, **batch) for batch in batches)
+            expected.backward()
+            _reduce_reference_grads(reference, dense, expert, replica)
+        actual, _, _ = compiler.forward_backward_micro_batches(batches)
+        torch.testing.assert_close(actual, expected.detach())
+        if step == 0:
+            _check_pipeline_graphs(compiler, ac_mode, mixed, prefix)
+            assert set(dict(candidate.named_parameters())) == owned, f"Expected stage parameters {owned}"
+        _check_pipeline_update(reference, candidate, optimizers, dense, expert, use_main)
+
+
+def _check_pipeline_graphs(compiler, ac_mode, mixed, prefix):
+    """Check compute dtype and recomputation on every local stage."""
+    stage = compiler.joint_graph.graph_module.pp_schedule
+    fwd, bwd = stage.fwd_gm, stage.bwd_gm
+    recomputed = any(node.meta.get("ac_recomputed") for node in bwd.graph.nodes)
+    assert recomputed == (ac_mode == "full"), f"Stage {prefix} expected ac_mode={ac_mode}"
+    if mixed:
+        assert any(
+            getattr(node.meta.get("val"), "dtype", None) == torch.bfloat16
+            for node in fwd.graph.nodes if node.op == "call_function"
+        ), f"Stage {prefix} expected BF16 forward operations"
+
+
+def _bf16_reduced_reference(reference, batches, dense):
+    """Single EDP rank owns each expert. Only dense gradients need a collective."""
+    total = 0
+    params = dict(reference.named_parameters())
+    for batch in batches:
+        loss = _bf16_pipeline_loss(reference, **batch)
+        total = total + loss.detach()
+        grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True)
+        for (name, param), grad in zip(params.items(), grads, strict=True):
+            if grad is None:
+                # Match the tracer when a rank receives no tokens for its experts.
+                assert ".experts." in name, f"Unexpected unused dense parameter {name}"
+                grad = torch.zeros_like(param)
+            # Source-layout reduction scales every BF16 gradient before the dense SUM.
+            reduced = grad.bfloat16().mul_(1.0 / dense.size())
+            if ".experts." not in name:
+                reduced = reduced.contiguous()
+                dist.all_reduce(reduced, group=dense.get_group())
+            shard = reduced.float()
+            param.grad = shard if param.grad is None else param.grad.add_(shard)
+    return total
+
+
+def _reduce_reference_grads(reference, dense, expert, replica):
+    """Reduce eager gradients over stage-local groups."""
+    # The eager reference executes both layers again on the next step, including the remote stage.
+    for name, ref in reference.named_parameters():
+        is_expert = ".experts." in name
+        mesh = expert if is_expert else dense
+        if mesh.size() > 1:
+            dist.all_reduce(ref.grad, group=mesh.get_group())
+        if is_expert and replica is not None:
+            dist.all_reduce(ref.grad, group=replica.get_group())
+        ref.grad.div_(dense.size())
+
+
+def _check_pipeline_update(reference, candidate, optimizers, dense, expert, use_main):
+    """Compare each optimizer shard and its update."""
+    for name, param in candidate.named_parameters():
+        mesh = expert if ".experts." in name else dense
+        grad = reference.get_parameter(name).grad.chunk(mesh.size())[mesh.get_local_rank()]
+        if use_main:
+            assert param.dtype == torch.bfloat16 and param.grad is None, name
+            assert param.main_grad.dtype == torch.float32, name
+        actual = param.main_grad if use_main else param.grad
+        torch.testing.assert_close(actual, grad, msg=lambda msg, key=name: f"{key}: {msg}")
+    for optimizer in optimizers:
+        optimizer.step()
+    for name, param in candidate.named_parameters():
+        mesh = expert if ".experts." in name else dense
+        expected = reference.get_parameter(name).chunk(mesh.size())[mesh.get_local_rank()]
+        if use_main:
+            torch.testing.assert_close(param.main_param, expected, msg=lambda msg, key=name: f"{key}: {msg}")
+            expected = param.main_param.bfloat16()
+            torch.testing.assert_close(param, expected, rtol=0, atol=0, msg=name)
+            continue
+        torch.testing.assert_close(param, expected, msg=lambda msg, key=name: f"{key}: {msg}")

@@ -31,6 +31,9 @@ plan_overrides:
         # ulysses_degree: 2
 
 fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 4
   reshard_after_forward: true
   mix_precision:

@@ -34,3 +34,15 @@ def test_native_geometry_cp8_gloo():
     with patch.dict("os.environ", {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}):
         torchrun_case(str(Path(__file__).with_name("_test_deepseek_v41_fused_cp.py")),
                       "test_native_geometry_cp8_gloo", num_proc=8)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_indexer_tp_gloo() -> None:
+    """Feature: Candidate pools with TP-sharded student and teacher heads.
+    Description: Compare two-rank TopK, Reindex and KL to unsharded tensors.
+    Expectation: Selected IDs, scalar loss and student gradients agree.
+    """
+    with patch.dict("os.environ", {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}):
+        torchrun_case(str(Path(__file__).with_name("_test_deepseek_v41_dsa_cp.py")),
+                      "test_deepseek_v41_indexer_tp_gloo", num_proc=2)

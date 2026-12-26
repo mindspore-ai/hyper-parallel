@@ -58,6 +58,10 @@ from typing import Any, Iterator, List, Optional, Sequence, Tuple
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from hyper_parallel.components.ops import ops
+from hyper_parallel.components.ops.registry import builtin_registry
+from hyper_parallel.components.ops.spec import OpSpec
+
 # The softmax statistics the fused attention keeps per head and token.
 _STATS = 8
 
@@ -374,6 +378,34 @@ def _stand_in() -> types.ModuleType:
 TORCH_NPU = _stand_in()
 
 
+def _contract_select(spec: OpSpec, *, device: torch.device) -> Any:
+    """Resolve migrated fused modules against NPU contracts without caching them."""
+    selection = ops.get_backends().get(spec.config_key, "auto")
+    execution_device = torch.device("npu") if device.type == "cpu" else device
+    return builtin_registry.resolve(spec, selection, execution_device)[1]
+
+
+@contextlib.contextmanager
+def _op_select_contracts() -> Iterator[None]:
+    """Apply the existing kernel contracts to OpSelect's CPU fake-tensor calls.
+
+    Only families migrated from direct NPU calls participate. Resolve without
+    the process cache so neither real kernels nor census stand-ins escape their
+    own contexts. Explicit native selections remain native.
+    """
+    modules = [importlib.import_module(f"hyper_parallel.components.ops.impl.{family}")
+               for family in ("attention", "rms_norm", "swiglu", "rope", "grouped_matmul", "grouped_swiglu",
+                              "moe_token_permute", "moe_token_unpermute")]
+    previous = [module._select_for_call for module in modules]  # pylint: disable=protected-access
+    try:
+        for module in modules:
+            module._select_for_call = _contract_select  # pylint: disable=protected-access
+        yield
+    finally:
+        for module, select in zip(modules, previous):
+            module._select_for_call = select  # pylint: disable=protected-access
+
+
 def _drop_fake_caches() -> None:
     """Drop the fake tensors what ran under the contracts left in the runtime's caches.
 
@@ -410,7 +442,8 @@ def npu_contracts() -> Iterator[types.ModuleType]:
     for module in _holders(previous):
         module.torch_npu = TORCH_NPU
     try:
-        yield TORCH_NPU
+        with _op_select_contracts():
+            yield TORCH_NPU
     finally:
         _drop_fake_caches()
         if previous is _ABSENT:
@@ -483,11 +516,9 @@ def v41_attention_contract(rope_head_dim: int) -> Iterator[bool]:
             setattr(module, name, value)
 
 
-# The Lightning Indexer's selection functions, which return the chosen
-# indices and nothing else.  One of the four already states that it needs no
-# autograd graph; the other three do not, which is the whole of this contract.
+# Wrap the selection names used by the Indexer, including its OpSelect entry point.
 _V41_SELECTION = (
-    "compressed_causal_topk",
+    "dsa_indexer",
     "compressed_causal_candidates",
     "compressed_causal_topk_and_candidates",
     "compressed_candidate_topk",
@@ -516,10 +547,6 @@ def v41_indexer_contract() -> Iterator[bool]:
     reference path holds 26.542 GiB a rank at 4096 tokens with this contract
     and without it, so it changes no figure the census reports and only
     spares the census recording a graph no run keeps.
-
-    Of the four, ``compressed_causal_topk`` already carries
-    ``@torch.no_grad()``.  The other three record the graph and drop it,
-    which costs a run nothing it holds once the selection returns.
 
     Yields:
         Whether the selection was there to wrap, which is False on a tree

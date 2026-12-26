@@ -126,6 +126,10 @@ bash examples/qwen3_6_moe/launch_1node_8dies.sh \
 
 ## 4. Loss 曲线对比
 
+比较不同 CP 配置的 loss 时，两组都应省略 `fsdp_config.mix_precision.output_dtype`。模型以 FP32
+计算本地交叉熵，Trainer 随后按有效 token 在 DP 和 CP 上汇总。若 FSDP 先把本地 loss 转成
+BF16，CP 切分会改变参与舍入的局部值，进而改变全局 loss。
+
 ![Qwen3.6 MoE FSDP、CP 与 EP 的 100-step loss 曲线](loss_comparison.png)
 
 性能与显存参考如下。步时统计使用 steps 11–100 的平均值；online 样本长度不同，单步耗时会有波动。

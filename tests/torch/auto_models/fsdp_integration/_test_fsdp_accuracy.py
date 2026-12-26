@@ -235,10 +235,21 @@ def _build_dual_mode_model(
         replicate_parameter,
         forward_prefetch_depth=fsdp_manager.config.forward_prefetch_depth,
         backward_prefetch_depth=fsdp_manager.config.backward_prefetch_depth,
-        expected_nested_unit_count=_QWEN2_NUM_LAYERS * 2,
         reshard_after_forward=fsdp_manager.config.reshard_after_forward,
     )
     return model, source_shard_info_by_fqn
+
+
+def _assert_prefetch_targets(units: list, stride: int, direction: str) -> None:
+    """Check the initial window and subsequent cross-layer prefetches in execution order."""
+    for index, unit in enumerate(units):
+        # Embedding (forward) or head (backward) seeds the first window.
+        expected = units[1:1 + stride] if index == 0 else []
+        if index and stride:
+            expected = units[index + stride:index + stride + 1]
+        actual = getattr(unit.hsdp_scheduler, f"{direction}_prefetch_cells")
+        if actual != expected:
+            raise AssertionError(f"FSDP unit {index}: {direction} prefetch does not match stride {stride}")
 
 
 def _assert_runtime_fsdp_configuration(
@@ -246,39 +257,23 @@ def _assert_runtime_fsdp_configuration(
     replicate_parameter: torch.nn.Parameter,
     forward_prefetch_depth: int,
     backward_prefetch_depth: int,
-    expected_nested_unit_count: int,
     reshard_after_forward: bool,
 ) -> None:
     """Verify configured prefetch depths, replicate params, and root policy."""
-    nested_fsdp_units = [
-        module
-        for module in model.modules()
+    # Use Qwen2-MoE execution order, which differs from module registration order.
+    parts = ("self_attn", "mlp.shared_expert", "mlp.gate", "mlp.experts")
+    names = ["model.embed_tokens"]
+    names.extend(f"model.layers.{i}.{part}" for i in range(_QWEN2_NUM_LAYERS) for part in parts)
+    names.append("lm_head")
+    wrapped = {
+        name: module for name, module in model.named_modules()
         if module is not model and isinstance(module, HSDPModule)
-    ]
-    if len(nested_fsdp_units) != expected_nested_unit_count:
-        raise AssertionError(
-            f"expected {expected_nested_unit_count} nested FSDP units, "
-            f"got {len(nested_fsdp_units)}"
-        )
-    for unit_index, fsdp_unit in enumerate(nested_fsdp_units):
-        expected_forward = nested_fsdp_units[
-            unit_index + 1:unit_index + 1 + forward_prefetch_depth
-        ]
-        expected_backward = list(reversed(
-            nested_fsdp_units[
-                max(0, unit_index - backward_prefetch_depth):unit_index
-            ]
-        ))
-        if fsdp_unit.hsdp_scheduler.forward_prefetch_cells != expected_forward:
-            raise AssertionError(
-                f"FSDP unit {unit_index}: forward prefetch does not match depth "
-                f"{forward_prefetch_depth}"
-            )
-        if fsdp_unit.hsdp_scheduler.backward_prefetch_cells != expected_backward:
-            raise AssertionError(
-                f"FSDP unit {unit_index}: backward prefetch does not match depth "
-                f"{backward_prefetch_depth}"
-            )
+    }
+    if set(wrapped) != set(names):
+        raise AssertionError(f"unexpected Qwen2-MoE FSDP boundaries: {set(wrapped) ^ set(names)}")
+    units = [wrapped[name] for name in names]
+    _assert_prefetch_targets(units, len(parts) * forward_prefetch_depth, "forward")
+    _assert_prefetch_targets(units[::-1], len(parts) * backward_prefetch_depth, "backward")
     root_scheduler = model.hsdp_scheduler
     if root_scheduler.hsdp_state.raw_replicate_params != {replicate_parameter}:
         raise AssertionError("root replicate_params does not contain model.norm.weight")

@@ -84,17 +84,7 @@ global step, RNG, and dataloader cursor for another N steps. Both paths must use
 When the user supplies no data, the agent should first create a small reproducible dataset, without requiring the user to understand Dataset, collator,
 or label-shift details.
 
-For text models, the default is local JSONL. Previous DeepSeek V4.1 validation used 128 long texts with unique IDs,
-repeating fixed sentences so the Online tokenizer and packing could reliably form 4K sequences:
-
-```bash
-python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_online_data \
-  --output output/training_demo/deepseek_v41/online_4k.jsonl \
-  --num-samples 128 \
-  --sequence-length 4096
-```
-
-Each line has only one generic field, such as `{"text": "..."}`. The model's transform handles tokenization,
+Text models use local JSONL by default. Each line has only one generic field, such as `{"text": "..."}`. The model's transform handles tokenization,
 packing, and labels. With fixed files, random seed, and sampler, all parallel cases must produce the same
 `global_input_sha256`.
 
@@ -414,7 +404,7 @@ case = ModuleParityCase(
 )
 ```
 
-When the reference repository conflicts with production module names or can only be imported in a separate interpreter, use `execution="isolated_process"` and `isolated_runner`. DeepSeek-V4.1 uses this approach for Engram, MoE, and CSA2.
+When the reference repository conflicts with production module names or can only be imported in a separate interpreter, use `execution="isolated_process"` and `isolated_runner`.
 
 ### 3.4 Explicit Activation-Memory Regions
 
@@ -740,39 +730,7 @@ checkpoint continuation still determine core numerical-accuracy status; throughp
 use separately predeclared same-topology paired experiments as the performance gate. Their results determine only that
 optimization target's `PERFORMANCE_PASS/FAIL/INCONCLUSIVE` and cannot conceal numerical failures.
 
-## 8. DeepSeek-V4.1 Example
-
-Start with the [DeepSeek-V4.1 validation manifest](../../../hyper_parallel/models/deepseek_v41/tools/deepseek_v41_validation.yaml). Model structure, Online data, 4K sequence length, and dtype are still defined by Trainer recipes in `examples/training_demo/deepseek_v41/`, referenced through relative paths in the manifest. Users provide the shell environment and local assets.
-
-The DeepSeek adapter's validation declarations include:
-
-- Parameter-lifecycle probes for Engram `q_weight`, `k_weight`, and `wkv.weight`;
-- Probes for CSA2 sinks and MoE gate bias;
-- Direct construction of executable Attention, Engram, mHC, and Router modules in the production model, without mandatory replacements;
-- Correct special initialization and finite gradients for attention sinks, mHC base/scale, and similar parameters covered by direct wrappers;
-- Official initialization of Engram q/k in scratch crops;
-- Cross-layer publish/consume checks for `compressed_kv`, `index_key`, `topk_indices`, and `candidate_blocks`;
-- Checks for packed runtime fields, vision input fields, and vision/aligner gradients;
-- Native Engram/MoE/CSA2 forward/backward comparisons in isolated processes;
-- CSA2 recomputation boundaries keep Full/Reindex indexer modules outside replay; state writes remain forward-only, as determined by `is_recomputing()`, and autograd holds cross-layer entries until backward ends.
-
-DeepSeek-V4.1 core model modules and optimized paths correspond one to one, but do not replace each other's responsibilities:
-
-| Model semantics | Production reference module | Optional recipe candidate | Selection |
-|---|---|---|---|
-| pipelined mHC | `DeepseekV41PipelinedHyperConnection` | `hyper_parallel.components.modules.PipelinedMhc` | `replace.kind: module` + `implementation` |
-| Engram | `DeepseekV41Engram` | `hyper_parallel.components.modules.Engram` | `replace.kind: module` + `implementation` |
-| CSA2 Attention | `DeepseekV41Attention` | `CompressedSparseAttention2` | `replace.kind: module` + `implementation` |
-
-The `CompressedSparseAttention2` family owns the complete attention algorithm, parameter layouts
-and CP/TP stages. The model spec selects it by default; recipe options choose `use_fused_ops`
-and communication policies. The native model and family use the same `CompressedSparseAttention2Module`
-algorithm. Setting `use_fused_ops: false` selects reference operations; removing an explicit recipe
-override retains the model-spec default. A separate attention forward wrapper is not required.
-
-The example uses EP16 for `recompute_topology` and EP1 for the baseline, so the recomputation group deliberately uses cross-topology thresholds. To validate only the explicitly specified set of recomputed layers, make the parallel fields in `recompute_topology` match the baseline.
-
-## 9. Common Failures and Remedies
+## 8. Common Failures and Remedies
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
@@ -788,7 +746,7 @@ The example uses EP16 for `recompute_topology` and EP1 for the baseline, so the 
 
 If two cases have different `global_input_sha256` values, fix data replay before evaluating loss/norm. If aggregate loss/norm passes but parameter probes fail, the parameter probes take precedence: they detect local errors in small parameters, expert-local parameters, and optimizer states.
 
-## 10. Completion Criteria for a New Model Integration
+## 9. Completion Criteria for a New Model Integration
 
 An integration is complete only when all of the following hold:
 

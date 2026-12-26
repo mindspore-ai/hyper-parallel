@@ -28,7 +28,7 @@ from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import distribute_tensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41TopKRouter
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_gate
 
 
 def test_partitioned_router_gradients() -> None:
@@ -49,7 +49,7 @@ def test_partitioned_router_gradients() -> None:
         mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("balance",))
         for num_tokens in (5, 1):
             torch.manual_seed(2026)
-            router = DeepseekV41TopKRouter(config)
+            router = deepseek_v41_gate(config=config)
             torch.nn.init.normal_(router.weight)
             with torch.no_grad():
                 router.bias.copy_(torch.tensor([10., 9., -10., -11.]))
@@ -80,15 +80,10 @@ def test_partitioned_router_gradients() -> None:
             aux_map = functional.one_hot(  # pylint: disable=not-callable
                 scores.topk(config.num_experts_per_tok, dim=-1).indices, config.num_local_experts,
             ).sum(1).float()
-            sample_losses = []
-            for sample in range(2):
-                selected = sequence_ids == sample
-                if selected.any():
-                    counts = aux_map[selected].sum(0)
-                    sample_losses.append(config.num_local_experts * torch.dot(
-                        counts / counts.sum(), probabilities[selected].mean(0),
-                    ))
-            aux = torch.stack(sample_losses).mean()
+            # Flattened packed tokens form a single physical batch row.
+            aux = torch.dot(aux_map.sum(0), probabilities.sum(0)) * config.num_local_experts / (
+                config.num_experts_per_tok * num_tokens ** 2
+            )
             (aux * config.router_aux_loss_coef * 0.25).backward()
             torch.testing.assert_close(router.last_aux_loss, aux.detach())
             torch.testing.assert_close(router.weight.grad, reference.weight.grad, atol=1.0e-7, rtol=1.0e-5)

@@ -24,8 +24,9 @@ from torch.utils.checkpoint import checkpoint
 import torch_npu
 
 import hyper_parallel as hp
+from hyper_parallel.components.ops import ops
 from hyper_parallel.core.activation_memory import checkpoint as hp_checkpoint
-from hyper_parallel.components.functional.kimi_delta_attention_ascendc import ascendc_chunk_kda
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_ascendc import ascendc_chunk_kda
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo,
 )
@@ -83,7 +84,7 @@ def _check_core(mesh, offsets):
     expected = ascendc_chunk_kda(*full[:5], a_log=full[5], dt_bias=full[6], cu_seqlens=offsets)
     expected_grads = torch.autograd.grad(expected, full, grad_output)
     local, info = _local_core_inputs(full, rank, offsets)
-    executor = _projected_core(mesh, heads=4, ulysses_degree=size, backend="ascendc")
+    executor = _projected_core(mesh, heads=4, ulysses_degree=size, state_backend="ascendc")
 
     def run(*values: torch.Tensor) -> torch.Tensor:
         """Preserve packed metadata through non-reentrant checkpoint replay."""
@@ -112,7 +113,7 @@ def _check_layer(mesh):
     size, rank = dist.get_world_size(), dist.get_rank()
     torch.manual_seed(83)
     model = KimiDeltaAttention(hidden_size=32, num_heads=4, conv_kernel_size=4).float().npu()
-    wrapper = _bind_family(KimiDeltaAttention, mesh, module=model, backend="ascendc", ulysses_degree=size)
+    wrapper = _bind_family(KimiDeltaAttention, mesh, module=model, state_backend="ascendc", ulysses_degree=size)
     local = (torch.randn(4096, 32)*.05).bfloat16().npu()
     do = torch.randn_like(local)*.01
     offsets = (0, 4097, 4096*size-1, 4096*size)
@@ -131,13 +132,16 @@ def test_kda_ascendc_ulysses() -> None:
     torch.npu.config.allow_internal_format = False
     torch.use_deterministic_algorithms(True)
     dist.init_process_group("hccl", timeout=timedelta(seconds=300))
+    previous = ops.get_backends()
     try:
+        ops.set_backends({"kda": "ascendc", "causal_conv1d": "ascendc"})
         size = dist.get_world_size()
         mesh = hp.init_device_mesh("npu", (size,), mesh_dim_names=("cp",))
         _check_core(mesh, None)
         _check_core(mesh, (0, 4097, 4096*size-1, 4096*size))
         _check_layer(mesh)
     finally:
+        ops.set_backends(previous)
         dist.destroy_process_group()
 
 
@@ -149,7 +153,7 @@ def _check_dense_halo_layer(mesh):
     do = torch.randn_like(local) * .01
     offsets = (0, 4096 * mesh.size())
     for method in ("p2p", "allgather", "recursive_doubling"):
-        wrapper = _bind_family(KimiDeltaAttention, mesh, module=model, backend="ascendc", state_cp_method=method)
+        wrapper = _bind_family(KimiDeltaAttention, mesh, module=model, state_backend="ascendc", state_cp_method=method)
         expected = _execute(model, wrapper, [local], [do], [offsets])
         actual = _execute(model, wrapper, [local], [do], [None])
         _assert_same(actual, expected, exact=False)
@@ -164,7 +168,7 @@ def _check_dense_batch_state(mesh):
                torch.zeros(6, device="npu"), torch.full((6, 128), -4., device="npu")]
     do = torch.randn_like(source[0]) * .1
     for method, packets in (("p2p", 3), ("allgather", 1)):
-        executor = _projected_core(mesh, heads=6, backend="ascendc", ulysses_degree=1,
+        executor = _projected_core(mesh, heads=6, state_backend="ascendc", ulysses_degree=1,
                                    state_cp_method=method, p2p_head_chunks=packets,
                                    reuse_cp_state_on_recompute=True)
 
@@ -199,7 +203,9 @@ def test_kda_ascendc_state() -> None:
     torch.npu.matmul.allow_hf32 = False
     torch.use_deterministic_algorithms(True)
     dist.init_process_group("hccl", timeout=timedelta(seconds=300))
+    previous = ops.get_backends()
     try:
+        ops.set_backends({"kda": "ascendc", "causal_conv1d": "ascendc"})
         size, rank = dist.get_world_size(), dist.get_rank()
         if size != 4:
             raise ValueError("The native state CP regression requires four ranks.")
@@ -230,12 +236,12 @@ def test_kda_ascendc_state() -> None:
         for metadata in (None, info):
             for degree in (1, 2):
                 reference = run(_projected_core(
-                    mesh, backend="ascendc", ulysses_degree=degree, state_cp_method="allgather"))
+                    mesh, state_backend="ascendc", ulysses_degree=degree, state_cp_method="allgather"))
                 methods = ("p2p", "grouped_allgather_p2p", "recursive_doubling") if degree == 1 else (
                     "p2p", "recursive_doubling")
                 for method in methods:
                     executor = _projected_core(
-                        mesh, backend="ascendc", ulysses_degree=degree, state_cp_method=method,
+                        mesh, state_backend="ascendc", ulysses_degree=degree, state_cp_method=method,
                         allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
                     actual = run(executor)
                     if method == "recursive_doubling":
@@ -244,4 +250,5 @@ def test_kda_ascendc_state() -> None:
                         _assert_same(actual, reference, exact=False)
         _check_dense_halo_layer(mesh)
     finally:
+        ops.set_backends(previous)
         dist.destroy_process_group()

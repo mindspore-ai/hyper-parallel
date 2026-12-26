@@ -44,6 +44,7 @@ from hyper_parallel.codegen.snapshot import CodegenSnapshot, CodegenStatus
 from hyper_parallel.models.registry import (
     artifact_model_type,
     family_dir_for_model_type,
+    validate_model_type,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,18 @@ def ensure_codegen_artifact_from_snapshot(
     construction, offline meshes, replacement matching, and planner calls.
     Distributed launchers must use a dedicated sidecar instead of invoking
     this function independently on every training rank.
+
+    Args:
+        snapshot: Frozen observations from a completed model build.
+        artifact_dir: Optional explicit bundle destination.
+        timeout_s: Maximum wait time for the publication lock.
+
+    Returns:
+        The layout of the published bundle.
+
+    Raises:
+        TypeError: If the input is not a CodegenSnapshot.
+        ValueError: If the snapshot is incomplete or its model identity is invalid.
     """
     if not isinstance(snapshot, CodegenSnapshot):
         raise TypeError("snapshot must be a CodegenSnapshot")
@@ -73,15 +86,17 @@ def ensure_codegen_artifact_from_snapshot(
     if not source.get("file_path"):
         raise ValueError("snapshot source must include a modeling file_path")
     model_type = source.get("model_type")
-    public_model_type = artifact_model_type(str(model_type)) if model_type else None
+    if model_type is not None:
+        model_type = validate_model_type(model_type)
+    public_model_type = artifact_model_type(model_type) if model_type is not None else None
     model_name = (
-        _model_type_to_modeling_token(str(public_model_type))
-        if model_type
+        _model_type_to_modeling_token(public_model_type)
+        if model_type is not None
         else source.get("architecture")
     )
-    if artifact_dir is None and source.get("model_type"):
+    if artifact_dir is None and model_type is not None:
         layout = resolve_model_artifact_layout(
-            family_dir_for_model_type(str(source["model_type"])),
+            family_dir_for_model_type(model_type),
             model_name=str(model_name) if model_name else None,
         )
     else:

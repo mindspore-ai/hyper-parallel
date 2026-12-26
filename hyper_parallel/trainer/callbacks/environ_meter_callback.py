@@ -22,7 +22,7 @@ from typing import Any
 
 from hyper_parallel.trainer.runtime.distributed import get_world_size_safe
 from hyper_parallel.trainer.runtime.distributed import all_reduce
-from hyper_parallel.trainer.runtime.flops import estimate_step_flops
+from hyper_parallel.trainer.runtime.monitor.flops import model_blocks
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.trainer.runtime.device import (
     get_device_type,
@@ -41,14 +41,22 @@ class EnvironMeterCallback(Callback):
     consume those dictionaries without recalculating or reducing metrics.
     """
 
-    def __init__(self, trainer: Any, *, microbatch_mean_metrics: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        trainer: Any,
+        *,
+        microbatch_mean_metrics: Sequence[str] = (),
+        microbatch_sum_metrics: Sequence[str] = (),
+    ) -> None:
         """Initialize per-step and cumulative counters.
 
         Args:
             trainer: Trainer that owns the callback lifecycle.
-            microbatch_mean_metrics: Raw metric names to average over observed
-                micro-batches before the existing DP+CP mean reduction. Other
-                metrics retain the step values supplied by the Trainer.
+            microbatch_mean_metrics: Explicit names to average over observed
+                micro-batches. With Trainer-provided objective names, all
+                non-objective metrics are averaged as well.
+            microbatch_sum_metrics: Diagnostic names that keep the Trainer's
+                accumulated sum.
         """
         super().__init__(trainer)
         self._step_start_time = 0.0
@@ -57,9 +65,16 @@ class EnvironMeterCallback(Callback):
         self._local_step_seq_len_sq: Any = None
         self._local_step_samples = 0
         self._microbatch_mean_metrics = tuple(microbatch_mean_metrics)
+        self._microbatch_sum_metrics = tuple(microbatch_sum_metrics)
         self._local_mean_metrics: dict[str, tuple[Any, int]] = {}
         self._consumed_tokens = 0
         self._consumed_samples = 0
+        monitor_config = getattr(getattr(trainer, "config", None), "monitor", None)
+        self._flops_estimator = (
+            model_blocks(trainer.model, trainer.model_config)
+            if getattr(monitor_config, "enabled", False) and getattr(monitor_config, "log_tflops", False)
+            else None
+        )
         self.trainer.step_train_metrics = {}
         self.trainer.step_env_metrics = {}
 
@@ -120,7 +135,7 @@ class EnvironMeterCallback(Callback):
         return 0
 
     @classmethod
-    def _batch_input_geometry(cls, batch: Mapping[str, Any]) -> tuple[Any, Any] | None:
+    def _batch_input_geometry(cls, batch: Mapping[str, Any], cp_size: int = 1) -> tuple[Any, Any] | None:
         """Return model-input tokens and the sum of squared sequence lengths.
 
         The loss token count drops masked prompt tokens, but the model still
@@ -133,6 +148,7 @@ class EnvironMeterCallback(Callback):
 
         Args:
             batch: One micro-batch mapping.
+            cp_size: Number of ranks sharing the global packed boundaries.
 
         Returns:
             ``(input_tokens, sum_seq_len_sq)`` for the sequences that reach
@@ -143,10 +159,10 @@ class EnvironMeterCallback(Callback):
             local_tokens = cls._tensor_numel(batch.get("input_ids"))
             lengths = cu_seq_lens.diff()
             covered = int(lengths.sum())
-            # Packed boundaries are only usable when they describe the tokens
-            # this rank actually holds. Under context parallelism the packed
-            # boundaries may still span the global sequence, and then the local
-            # ``input_ids`` fallbacks below are the honest answer.
+            # Global packed boundaries are replicated across CP. Normalize their
+            # square sum for the later DP+CP sum and cp_size correction.
+            if cp_size > 1 and local_tokens is not None and covered == local_tokens * cp_size:
+                return local_tokens, (lengths * lengths).sum() / (cp_size * cp_size)
             if covered > 0 and (local_tokens is None or covered == local_tokens):
                 return lengths.sum(), (lengths * lengths).sum()
 
@@ -170,7 +186,9 @@ class EnvironMeterCallback(Callback):
 
     @staticmethod
     def _batch_samples(batch: Mapping[str, Any]) -> int:
-        """Count logical samples in one micro-batch."""
+        """Count logical samples even when packed rows share one physical token axis."""
+        if "logical_batch_size" in batch:
+            return int(batch["logical_batch_size"])
         value = batch.get("input_ids")
         if value is None:
             value = batch.get("labels")
@@ -253,7 +271,7 @@ class EnvironMeterCallback(Callback):
             self._local_step_tokens = self._accumulate_scalar(
                 self._local_step_tokens, self._batch_tokens(batch)
             )
-            geometry = self._batch_input_geometry(batch)
+            geometry = self._batch_input_geometry(batch, self._cp_size())
             if geometry is not None:
                 input_tokens, seq_len_sq = geometry
                 self._local_step_input_tokens = self._accumulate_scalar(
@@ -387,9 +405,14 @@ class EnvironMeterCallback(Callback):
         self._accumulate_batches(micro_batch)
 
     def on_micro_step_end(self, state: TrainerState, loss_dict: dict[str, Any], **kwargs: Any) -> None:
-        """Accumulate explicitly registered micro-batch means without host reads."""
+        """Accumulate diagnostic means over observed micro-batches without host reads."""
         del state, kwargs
-        for name in self._microbatch_mean_metrics:
+        metric_names = set(self._microbatch_mean_metrics)
+        loss_names = getattr(self.trainer, "loss_names", None)
+        if loss_names is not None:
+            metric_names.update(loss_dict.keys() - loss_names)
+        metric_names.difference_update(self._microbatch_sum_metrics)
+        for name in metric_names:
             value = loss_dict.get(name)
             if value is not None:
                 total, count = self._local_mean_metrics.get(name, (None, 0))
@@ -475,21 +498,21 @@ class EnvironMeterCallback(Callback):
             **self._memory_metrics(),
         }
 
-        training_config = getattr(getattr(self.trainer, "config", None), "training", None)
-        model_config = getattr(self.trainer, "model_config", None)
-        if (
-            getattr(training_config, "log_tflops", False)
-            and model_config is not None
-            and global_input_tokens > 0
-            and global_step_time > 0
-        ):
-            step_flops = estimate_step_flops(
-                model_config, global_input_tokens, global_seq_len_sq
-            )
-            if step_flops is not None:
+        monitor = getattr(self.trainer, "monitor", None)
+        if self._flops_estimator is not None and global_input_tokens > 0:
+            work = self._flops_estimator.estimate(global_input_tokens, global_seq_len_sq)
+            if work and global_step_time > 0:
                 env_metrics["performance/tflops_per_device"] = (
-                    step_flops / (global_step_time * get_world_size_safe()) / 1e12
+                    sum(work.values()) / (global_step_time * get_world_size_safe()) / 1e12
                 )
+            if monitor is not None and monitor.enabled:
+                monitor.record_flops(work, self._flops_estimator.missing)
 
+        if monitor is not None and monitor.enabled:
+            env_metrics["data/step_input_tokens"] = global_input_tokens
+            env_metrics["performance/input_tokens_per_second"] = (
+                global_input_tokens / global_step_time if global_step_time > 0 else 0.0
+            )
+            env_metrics.update(monitor.end_step())
         self.trainer.step_train_metrics = train_metrics
         self.trainer.step_env_metrics = env_metrics

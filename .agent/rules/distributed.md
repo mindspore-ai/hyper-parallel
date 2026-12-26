@@ -20,7 +20,7 @@ paths:
 ## Collective Calling Conventions
 
 The `platform/` abstraction is gone — these conventions now apply to direct Torch calls and to
-the shared wrappers in `core/context_parallel/utils.py` and `core/dtensor/_utils.py`. Stream
+the shared wrappers in `core/utils/communication.py` and `core/dtensor/_utils.py`. Stream
 ordering, autograd correctness, and memory-lifetime requirements below still apply everywhere.
 
 ### `differentiable_*` vs eager collectives
@@ -31,9 +31,9 @@ ordering, autograd correctness, and memory-lifetime requirements below still app
 
 ### `group` vs `group_info` parameter types
 
-- The eager helpers in `core/context_parallel/utils.py` expect a **`group_info` object** with a `.group` attribute.
-- The `differentiable_*` helpers in `core/dtensor/_utils.py` expect a **raw group**.
-- `create_group()` (`core/dtensor/_utils.py`) returns a **raw group** — wrap it with `SimpleNamespace(group=group)` before passing it to an eager helper.
+- Eager `torch.distributed` collectives take a process group directly.
+- The `differentiable_*` helpers in `core/utils/communication.py` and `core/dtensor/_utils.py` take a **raw group**.
+- `create_group()` (`core/dtensor/_utils.py`) returns a raw process group.
 - When in doubt, read the wrapper signature before wiring a call.
 
 ## Stream Synchronization

@@ -9,7 +9,7 @@ micro-batch size of 1.
 | --- | --- |
 | [`run_qwen3_graph.sh`](run_qwen3_graph.sh) | Launch either recipe with `scripts/train_lm.py`. |
 | [`train_qwen3_graph_tp2_fsdp2.yaml`](train_qwen3_graph_tp2_fsdp2.yaml) | Default fixed-shape recipe with SP, BF16, and 128-token indexed batches. |
-| [`train_qwen3_graph_dynamic_tp2_fsdp2.yaml`](train_qwen3_graph_dynamic_tp2_fsdp2.yaml) | FP32 recipe with online packing and symbolic sequence lengths. |
+| [`train_qwen3_graph_dynamic_tp2_fsdp2.yaml`](train_qwen3_graph_dynamic_tp2_fsdp2.yaml) | FP32 recipe with online packing and optional variable-length padding. |
 
 ## Prepare the resources
 
@@ -76,6 +76,9 @@ bash hyper_parallel/compile/examples/qwen3_graph/run_qwen3_graph.sh
 ```
 
 For online packing, select the dynamic recipe and supply the raw training file.
+The default pads to `max_seq_len`. To pad each batch to its longest row rounded
+up to a multiple of TP × CP, set `pad_to_length: false` under
+`dataloader.collate_fn` and keep `compile.dynamic: true`.
 
 ```bash
 CONFIG=hyper_parallel/compile/examples/qwen3_graph/train_qwen3_graph_dynamic_tp2_fsdp2.yaml \
@@ -98,8 +101,7 @@ degrees and batch sizes.
 | Setting under `compile` | Effect |
 | --- | --- |
 | `enabled` and `use_joint_graph` | Set both to `true` to capture a joint forward/backward graph with GraphCompiler. Set both to `false` for an eager run. |
-| `dynamic` | Capture symbolic user input dimensions. The indexed recipe uses static shapes and the online recipe sets `true`. |
-| `dynamic_arg_dims` | Select symbolic dimensions by dotted argument path, for example `model_inputs.input_ids: [1]`. A mapping takes precedence over `dynamic`. |
+| `dynamic` | Enable symbolic tracing. Only dimensions marked with `torch._dynamo.mark_dynamic` may vary. With variable padding the text collator marks the token, target and dense attention mask sequence axes automatically. |
 | `fsdp_allgather_prefetch` | Launch FSDP parameter all-gathers early and delay their waits. Defaults to `true`. |
 | `fsdp_overlap_grad_reduce` | Independently advance FSDP gradient reduce-scatter and delay its waits. Defaults to `true`. |
 | `max_in_flight_gb` | Cap prefetched full parameter replicas before their first use, per phase, in GiB. `0.25` is 256 MiB. A value of `0` disables early launches. |

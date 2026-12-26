@@ -19,13 +19,15 @@ from __future__ import annotations
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.modules import Gate
 from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 
 
 class AuxiliaryModel(nn.Module):
@@ -100,3 +102,32 @@ class TestTrainerAuxLossScaling(unittest.TestCase):
                 else:
                     self.assertIsNone(trainer.model.router.grad)
                     self.assertIsNone(trainer.model.indexer.grad)
+
+    def test_postforward_synchronizes_router_metrics_without_changing_task_loss(self) -> None:
+        """Feature: Trainer auxiliary loss metrics.
+        Description: Complete a partitioned router metric before the trainer reads the logging dictionary.
+        Expectation: A detached global metric is logged and excluded from the training objective.
+        """
+        trainer = BaseTrainer.__new__(BaseTrainer)
+        trainer.mesh = SimpleNamespace(dp_cp_mesh=None, sequence_parallel=False, dp_size=1, cp_size=1)
+        trainer.loss_fn = lambda model_output, labels: model_output
+        gate = Gate(config=SimpleNamespace(
+            hidden_size=2, num_experts=2, top_k=1, scoring_func="softmax", normalize_topk=False,
+            routed_scaling_factor=1.0, initializer_range=0.02, moe_router_load_balancing_type="aux_loss",
+            moe_aux_loss_coeff=0.1,
+        ))
+        trainer.model = gate
+        trainer.moe_monitor = MoEMonitorCallback(gate)
+        with torch.no_grad():
+            gate.weight.copy_(torch.eye(2))
+        with patch("torch.distributed.all_reduce", side_effect=lambda tensor, group: tensor.mul_(2)) as reduce:
+            gate(torch.tensor([[0.8, 0.2]]).log(), sequence_partition_groups=("cp",))
+            self.assertIsNone(gate.last_aux_loss)
+            loss, metrics = trainer.postforward(
+                torch.tensor(3.0, requires_grad=True), None,
+                current_token_counts={"foundation_tokens": torch.tensor(1)},
+            )
+            self.assertEqual([tuple(c.args[0].shape) for c in reduce.call_args_list], [(2,), (1,)])
+        torch.testing.assert_close(loss, torch.tensor(3.0))
+        torch.testing.assert_close(metrics["router_aux_loss"], torch.tensor(1.6))
+        self.assertFalse(metrics["router_aux_loss"].requires_grad)

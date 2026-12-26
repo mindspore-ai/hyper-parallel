@@ -14,7 +14,7 @@ for the question.
 | Feature behavior, interfaces, and constraints | `docs/**`, including `docs/guide/**`, `docs/api/**`, and `docs/feature_status.md` |
 | DTensor, TP, FSDP, PP, EP, CP, activation, and checkpoint implementation | `hyper_parallel/core/**` |
 | Public assembly of distributed strategies | `hyper_parallel/distributed/**`, including `expert_parallel/`, `context_parallel/`, and `activation_checkpoint.py` |
-| Automatic parallelization, strategy search, and offload planning | `hyper_parallel/auto_parallel/**`, including `sapp_nd`, `sapp_ppb`, `hyper_offload`, and `config_adapter` |
+| Automatic parallelization, strategy search, and offload planning | `hyper_parallel/auto_parallel/**`, including `sapp_nd`, `sapp_ppb`, `auto_offload`, and `config_adapter` |
 | Model-family adapters | `hyper_parallel/models/<family>/adapter/**` |
 | Shared components and operator wrappers | `hyper_parallel/components/**` |
 | Trainer and configuration fields | `hyper_parallel/trainer/**` |
@@ -24,7 +24,6 @@ for the question.
 | External framework integration | `hyper_parallel/integration/**`, currently LlamaFactory |
 | Generation, KV cache, and sampling | `hyper_parallel/infer/**` |
 | General tools outside a particular parallel implementation | `hyper_parallel/tools/**` |
-| Reinforcement learning | Start with `.agent/rules/hyper-rl.md`, the dedicated RL entry point |
 | Contracts and expected behavior | `tests/ut/**` and distributed system tests under `tests/**` |
 | Runnable recipes and launchers | `examples/**` |
 

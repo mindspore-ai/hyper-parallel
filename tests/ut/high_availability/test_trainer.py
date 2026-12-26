@@ -14,16 +14,20 @@
 # ============================================================================
 """Trainer reentry and counter conventions, with actual CPU optimizer updates."""
 
+import random
 import unittest
 from contextlib import ExitStack, contextmanager
 from types import MethodType, SimpleNamespace
 from typing import Any, Iterator
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import torch
 
 from hyper_parallel.high_availability.recovery_state import ModelOptimizerState
-from hyper_parallel.data.batching.build_dataloader import TokenBatchLoader
+from hyper_parallel.data.batching.build_dataloader import FixedBatchDataLoader, RepeatingDataLoader, TokenBatchLoader
+from hyper_parallel.data.parallel import build_dataset_batch_sampler
+from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -146,11 +150,78 @@ class _CpuBaseTrainer(BaseTrainer):
 class TestTrainerReentry(unittest.TestCase):
     """Both Base and Text counter positions must restore the same transaction."""
 
+    def test_receiver_without_loader_reenters_text_and_vlm_epoch(self) -> None:
+        """Feature: Native Trainer reentry without a local loader.
+
+        Description: Restore an input receiver through Text and VLM epoch initialization.
+        Expectation: No iterator is built and committed progress and RNG are restored.
+        """
+        for trainer_type in (TextTrainer, VLMTrainer):
+            with self.subTest(trainer=trainer_type.__name__):
+                base = SimpleNamespace(
+                    train_dataloader=None, lr_scheduler=None, state=TrainerState(),
+                    dataloader_context=DataLoaderParallelContext(build_on_rank=lambda: False),
+                )
+                state = _build_train_state(base, None)
+                self.assertIsNone(base.train_dataloader)
+                self.assertEqual(state.generators, {})
+                saved = state.capture()
+                expected = torch.rand(3)
+                base.state.global_step = 9
+                state.restore(saved["rank_state"], saved["replica_state"])
+                base.recovery = SimpleNamespace(train_state=state)
+                trainer = SimpleNamespace(base=base)
+                self.assertIsNone(trainer_type._create_data_iterator(trainer))
+                self.assertEqual(base.state.global_step, 0)
+                self.assertEqual(state.restore_generation, 1)
+                torch.testing.assert_close(torch.rand(3), expected, rtol=0, atol=0)
+                self.assertFalse(state.restore_pending_rng())
+
+    def test_data_owner_without_loader_is_rejected(self) -> None:
+        """Feature: Reader ownership validation before recovery setup.
+
+        Description: Build recovery state for a data owner with no loader.
+        Expectation: Setup rejects the missing loader instead of accepting a receiver.
+        """
+        base = SimpleNamespace(train_dataloader=None, dataloader_context=DataLoaderParallelContext())
+        with self.assertRaisesRegex(ValueError, "ranks that own data input"):
+            _build_train_state(base, None)
+
+    def test_ordinary_factory_matches_loader_without_recovery(self) -> None:
+        """Feature: Installing recovery must preserve ordinary epoch random consumption.
+
+        Description: Run two complete epochs with and without the recovery adapter.
+        Expectation: Samples, random collations and both random streams are identical.
+        """
+        results = []
+        initial_rng = torch.get_rng_state()
+        try:
+            for enabled in (False, True):
+                torch.manual_seed(17)
+
+                def _collate(samples):
+                    return samples, torch.rand(3).tolist()
+
+                loader = FixedBatchDataLoader(list(range(4)), collate_fn=_collate, batch_size=1)
+                base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
+                if enabled:
+                    _build_train_state(base, None)
+                batches = []
+                for epoch in range(2):
+                    base.train_dataloader.set_epoch(epoch)
+                    batches.extend(list(base.train_dataloader))
+                results.append((batches, torch.get_rng_state(), loader.generator.get_state()))
+            self.assertEqual(results[0][0], results[1][0])
+            for expected, actual in zip(results[0][1:], results[1][1:]):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        finally:
+            torch.set_rng_state(initial_rng)
+
     def test_dynamic_source_generator_resumes_after_iterator_rebuild(self) -> None:
         """Feature: Dynamic batching retains its inner loader's committed RNG.
 
         Description: Reconstruct a real TokenBatchLoader after committing its first batch.
-        Expectation: Epoch finalization removes the extra inner iterator seed draw.
+        Expectation: Explicit source reconstruction removes its extra seed draw without exporting state.
         """
         loader = TokenBatchLoader(
             [{"input_ids": torch.tensor([1, 2])}, {"input_ids": torch.tensor([3, 4])}],
@@ -174,9 +245,233 @@ class TestTrainerReentry(unittest.TestCase):
             """Construct the actual inner source iterator through the native wrapper."""
             return iter(active.train_dataloader)
 
-        restored = _initialize(base)
+        source = loader.source_dataloader.source
+        with patch.object(source, "state_dict", side_effect=AssertionError("iteration must not export state")):
+            restored = _initialize(base)
+            torch.testing.assert_close(source.generator.get_state(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(next(restored)[0]["input_ids"], torch.tensor([3, 4]))
         torch.testing.assert_close(loader.source_dataloader.generator.get_state(), expected, rtol=0, atol=0)
-        torch.testing.assert_close(next(restored)[0]["input_ids"], torch.tensor([3, 4]))
+
+    def test_lazy_reentry_keeps_buffered_batches_random_transforms_and_source_repeats(self) -> None:
+        """Feature: Recovery preserves lazy packing and source repeat semantics.
+
+        Description: Resume with cached candidates, consume random collations, then cross source EOF twice.
+        Expectation: No eager source initialization; samples, random draws and final streams match baseline.
+        """
+        draws = []
+
+        def _collate(samples):
+            draws.append((random.random(), float(np.random.rand()), torch.rand(3).tolist()))
+            return list(samples)
+
+        loader = TokenBatchLoader(
+            [{"input_ids": torch.tensor([i, i + 1])} for i in range(1, 9)],
+            batch_sampler=build_dataset_batch_sampler(
+                total_samples=8, micro_batch_size=4, global_batch_size=4,
+                dp_rank=0, dp_world_size=1, sampler_type="single", drop_last=False,
+            ),
+            collate_fn=_collate, batch_size=1, dp_world_size=1, max_seq_len=2,
+            min_buffered_samples=1, repeat=True,
+        )
+        base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
+        state = _build_train_state(base, None)
+        base.recovery = SimpleNamespace(train_state=state)
+        source = loader.source_dataloader.source
+        original = iter(loader)
+        next(original)
+        saved = state.capture()
+        self.assertGreater(len(loader.candidate_buffer.buffer), 0)
+        start = len(draws)
+        expected = [next(original)[0]["input_ids"].clone() for _ in range(19)]
+        expected_draws = draws[start:]
+        expected_rng = torch.get_rng_state()
+        expected_generator = source.generator.get_state()
+        expected_repeat = loader.source_repeat_num
+        state.restore(saved["rank_state"], saved["replica_state"])
+
+        @recovery_epoch_initialized
+        def _initialize(active):
+            return iter(active.train_dataloader)
+
+        start = len(draws)
+        with patch.object(source, "_get_iterator", wraps=source._get_iterator) as create:
+            restored = _initialize(base)
+            create.assert_not_called()
+            first = next(restored)[0]["input_ids"]
+            create.assert_not_called()
+            torch.testing.assert_close(first, expected[0], rtol=0, atol=0)
+            self.assertIs(iter(loader), restored)
+            for sample in expected[1:]:
+                torch.testing.assert_close(next(restored)[0]["input_ids"], sample, rtol=0, atol=0)
+            self.assertGreaterEqual(create.call_count, 2)
+        self.assertEqual(draws[start:], expected_draws)
+        self.assertEqual(loader.source_repeat_num, expected_repeat)
+        torch.testing.assert_close(torch.get_rng_state(), expected_rng, rtol=0, atol=0)
+        torch.testing.assert_close(source.generator.get_state(), expected_generator, rtol=0, atol=0)
+
+    def test_finite_source_checkpoint_at_epoch_and_eof_boundaries(self) -> None:
+        """Feature: Epoch transitions retain legitimate iterator seed consumption.
+
+        Description: Restore before the first batch, before/after EOF, or after the epoch counter advances.
+        Expectation: New-epoch samples, random transforms and generator state match uninterrupted training.
+        """
+        def _make_collate(recorded_draws):
+            def _collate(samples):
+                recorded_draws.append(torch.rand(3).tolist())
+                return list(samples)
+
+            return _collate
+
+        boundaries = ("before_first_batch", "last_batch", "eof_observed", "next_epoch_not_started")
+        kinds = ("dynamic", "fixed", "fixed_global_rng")
+        for kind, boundary in ((kind, boundary) for kind in kinds for boundary in boundaries):
+            with self.subTest(kind=kind, boundary=boundary):
+                draws = []
+
+                loader = self._build_finite_source(kind, _make_collate(draws))
+                base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
+                state = _build_train_state(base, None)
+                base.recovery = SimpleNamespace(train_state=state)
+                source = loader.source_dataloader if kind == "dynamic" else loader
+                saved = self._snapshot_finite_boundary(base, loader, boundary)
+                start = len(draws)
+                expected = [batch[0]["input_ids"].clone() for batch in iter(loader)]
+                expected_draws = draws[start:]
+                expected_rng = torch.get_rng_state()
+                generator = source.generator or torch.default_generator
+                expected_generator = generator.get_state()
+                state.restore(saved["rank_state"], saved["replica_state"])
+                if kind != "dynamic" and boundary == "eof_observed":
+                    # Native EOF already ended this epoch; initialize the next
+                    # epoch once, rather than creating and discarding another pass.
+                    base.state.epoch = 1
+
+                @recovery_epoch_initialized
+                def _initialize(active):
+                    active.train_dataloader.set_epoch(active.state.epoch)
+                    return iter(active.train_dataloader)
+
+                restored = _initialize(base)
+                if boundary == "last_batch":
+                    with self.assertRaises(StopIteration):
+                        next(restored)
+                if boundary != "before_first_batch" and base.state.epoch == 0:
+                    base.state.epoch = 1
+                    restored = _initialize(base)
+                start = len(draws)
+                actual = [batch[0]["input_ids"] for batch in restored]
+                self.assertEqual(len(actual), len(expected))
+                for batch, reference in zip(actual, expected):
+                    torch.testing.assert_close(batch, reference, rtol=0, atol=0)
+                self.assertEqual(draws[start:], expected_draws)
+                torch.testing.assert_close(torch.get_rng_state(), expected_rng, rtol=0, atol=0)
+                torch.testing.assert_close(generator.get_state(), expected_generator, rtol=0, atol=0)
+
+    @staticmethod
+    def _build_finite_source(kind: str, collate: Any) -> Any:
+        """Build fixed or dynamic finite sources with explicit or global RNG."""
+        dataset = [{"input_ids": torch.tensor([i, i + 1])} for i in range(1, 5)]
+        if kind == "dynamic":
+            loader = TokenBatchLoader(
+                dataset, collate_fn=collate, batch_size=1, dp_world_size=1, max_seq_len=2,
+                min_buffered_samples=1, repeat=False,
+            )
+        else:
+            loader = FixedBatchDataLoader(dataset, collate_fn=collate, batch_size=1)
+            if kind == "fixed_global_rng":
+                loader.generator = None
+        return loader
+
+    def _snapshot_finite_boundary(self, base: Any, loader: Any, boundary: str) -> dict[str, Any]:
+        """Save at the requested boundary and advance the reference to its next pass."""
+        original = None if boundary == "before_first_batch" else iter(loader)
+        if boundary != "before_first_batch":
+            for _ in range(4):
+                next(original)
+        if boundary not in ("before_first_batch", "last_batch"):
+            with self.assertRaises(StopIteration):
+                next(original)
+        if boundary == "next_epoch_not_started":
+            base.state.epoch = 1
+            loader.set_epoch(1)
+        saved = base.recovery.train_state.capture()
+        if boundary == "last_batch":
+            with self.assertRaises(StopIteration):
+                next(original)
+        loader.set_epoch(0 if boundary == "before_first_batch" else 1)
+        return saved
+
+    def test_source_factory_rebinding_uses_latest_recovery_state_without_stacking(self) -> None:
+        """Feature: Recovery setup may bind the same source more than once.
+
+        Description: Rebind top-level and nested loaders, then resume a partial pass.
+        Expectation: Only the current recovery state handles reconstruction; native iteration does not export state.
+        """
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                source = FixedBatchDataLoader(list(range(4)), collate_fn=list, batch_size=1)
+                loader = RepeatingDataLoader(source) if nested else source
+                base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
+                old = _build_train_state(base, None)
+                state = _build_train_state(base, None)
+                original = iter(base.train_dataloader)
+                self.assertEqual(next(original), [0])
+                saved = state.capture()
+                expected = next(original)
+                expected_generator = source.generator.get_state()
+                state.restore(saved["rank_state"], saved["replica_state"])
+
+                @recovery_epoch_initialized
+                def _initialize(active):
+                    return iter(active.train_dataloader)
+
+                with patch.object(old, "restore_pending_rng", side_effect=AssertionError("stale adapter")), \
+                        patch.object(source, "state_dict", side_effect=AssertionError("iteration exports state")):
+                    self.assertEqual(next(_initialize(base)), expected)
+                torch.testing.assert_close(source.generator.get_state(), expected_generator, rtol=0, atol=0)
+
+    def test_repeating_source_checkpoint_on_last_batch_and_training_epoch_change(self) -> None:
+        """Feature: Source EOF and Trainer epochs are separate repeat boundaries.
+
+        Description: Restore on the last source batch or after changing the Trainer epoch mid-pass.
+        Expectation: The first normal source restart keeps its seed draw; Trainer epochs reuse the iterator.
+        """
+        for kind, consumed in ((kind, count) for kind in ("dynamic", "repeating") for count in (2, 4)):
+            with self.subTest(kind=kind, consumed=consumed):
+                dataset = [{"input_ids": torch.tensor([i, i + 1])} for i in range(1, 5)]
+                if kind == "dynamic":
+                    loader = TokenBatchLoader(
+                        dataset, collate_fn=list, batch_size=1, dp_world_size=1, max_seq_len=2,
+                        min_buffered_samples=1, repeat=True,
+                    )
+                else:
+                    loader = RepeatingDataLoader(FixedBatchDataLoader(dataset, collate_fn=list, batch_size=1))
+                base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
+                state = _build_train_state(base, None)
+                base.recovery = SimpleNamespace(train_state=state)
+                original = iter(loader)
+                for _ in range(consumed):
+                    next(original)
+                base.state.epoch = 1
+                loader.set_epoch(1)
+                self.assertIs(iter(loader), original)
+                saved = state.capture()
+                expected = [next(original)[0]["input_ids"].clone() for _ in range(9)]
+                expected_generator = loader.source_dataloader.generator.get_state()
+                expected_repeat = loader.source_repeat_num
+                state.restore(saved["rank_state"], saved["replica_state"])
+
+                @recovery_epoch_initialized
+                def _initialize(active):
+                    active.train_dataloader.set_epoch(active.state.epoch)
+                    return iter(active.train_dataloader)
+
+                restored = _initialize(base)
+                for reference in expected:
+                    torch.testing.assert_close(next(restored)[0]["input_ids"], reference, rtol=0, atol=0)
+                self.assertEqual(loader.source_repeat_num, expected_repeat)
+                torch.testing.assert_close(
+                    loader.source_dataloader.generator.get_state(), expected_generator, rtol=0, atol=0)
 
     def test_enabled_profiling_providers_use_existing_snapshot_transport(self) -> None:
         """Feature: Profiling progress is protected only for enabled features.

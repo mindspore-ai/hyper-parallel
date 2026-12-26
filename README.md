@@ -2,12 +2,16 @@
 <!-- The branded README header and QR images use HTML for layout and sizing. -->
 
 <div align="center">
-  <img src="docs/images/hyperparallel-logo.png" alt="HyperParallel Logo" title="HyperParallel logo" width="50%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hyperparallel-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hyperparallel-light.svg">
+    <img src="docs/images/hyperparallel-light.svg" alt="HyperParallel" width="50%">
+  </picture>
 
 [![WeChat community](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
-[![HyperParallel on REDnote](https://img.shields.io/badge/REDnote-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
+[![HyperParallel on REDnote](https://img.shields.io/badge/REDnote-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#hyperparallel-technical-blog)
 [![Documentation](https://img.shields.io/badge/Document-0088CC?style=flat&logo=readthedocs&logoColor=white)](docs/index.md)
-[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#technical-reports)
+[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#-technical-reports)
   <h3>Simplify SuperPoD Programming &nbsp;·&nbsp; Unleash Parallel Computing Power</h3>
 
   <p><strong>English</strong> | <a href="README.zh.md">简体中文</a></p>
@@ -15,13 +19,13 @@
   <p>
     <a href="#-quick-start">Quick Start</a>
     &emsp;·&emsp;
-    <a href="#supported-models">Supported Models</a>
+    <a href="#-supported-models">Supported Models</a>
     &emsp;·&emsp;
     <a href="docs/index.md">Documentation</a>
     &emsp;·&emsp;
     <a href="docs/api/api_reference.md">API Reference</a>
     &emsp;·&emsp;
-    <a href="#technical-reports">Technical Reports</a>
+    <a href="#-technical-reports">Technical Reports</a>
   </p>
 </div>
 
@@ -48,6 +52,7 @@ HyperParallel provides distributed parallel acceleration for Ascend SuperPoDs. D
 ## 📣 Latest News
 
 - [Nov. 26, 2026]: [HyperParallel accelerates VeOmni training on Ascend NPUs](https://github.com/ByteDance-Seed/VeOmni)
+- [Nov. 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B model support](hyper_parallel/models/qwen3_omni/recipe/qwen3_omni_single.yaml)
 - [Oct. 15, 2026]: [DeepSeek-V4.1-Flash model support](docs/deepseek_v41_article/README.md)
 - [Oct. 9, 2026]: [moonshotai/Kimi-K2.6 model support](hyper_parallel/models/kimi_k26/README.md)
 - [Aug. 25, 2026]: [Qwen/Qwen3-30B-A3B model support](examples/training_demo/README.md#full-pretrained-model)
@@ -65,7 +70,9 @@ See the [model roadmap](https://github.com/mindspore-ai/hyper-parallel/issues/13
 | Qwen3 | [Model entry](hyper_parallel/models/qwen3) |
 | Qwen3-MoE | [Recipes](hyper_parallel/models/qwen3_moe/recipes) |
 | Qwen3-VL-MoE | [Model adapter](hyper_parallel/models/qwen3_vl_moe) |
+| Qwen3-Omni | [Model adapter](hyper_parallel/models/qwen3_omni) |
 | Qwen3.5 Dense | [Model entry](hyper_parallel/models/qwen3_5) |
+| Qwen3.5-MoE | [Model entry](hyper_parallel/models/qwen3_5_moe) |
 | DeepSeek-V3 | [Recipes](hyper_parallel/models/deepseek_v3/recipes) |
 | DeepSeek-V3.2 | [Recipes](hyper_parallel/models/deepseek_v32/recipes) |
 | DeepSeek-V4.1 | [Text configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml) · [Multimodal configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml) |
@@ -104,7 +111,8 @@ torchrun --standalone --nproc_per_node=8 \
 
 See [Training Configuration and Components](hyper_parallel/models/README.md) for field definitions and parsing rules.
 
-KDA/GDN Ascend C backends use the official FLA-NPU `26.10.0+feature` release.
+KDA/GDN Triton backends use the official FLA `v0.6.0` release; Ascend C backends use
+the official FLA-NPU `26.10.0+feature` release.
 See [backend installation](hyper_parallel/components/functional/README.md#linear-attention-backends)
 and [linear-attention CP configuration](docs/guide/linear_attention_tnd_cp.md) for supported protocols and runtime requirements.
 
@@ -172,11 +180,13 @@ Scan the QR code below to follow HyperParallel on REDnote (account: `hyperparall
 
 ## 📄 Technical Reports
 
-- HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods [[paper](https://arxiv.org/abs/2609.21594)]
-- HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters [[paper](https://arxiv.org/abs/2607.03229)]
-- HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs [[paper](https://arxiv.org/abs/2605.23764)]
-- HyperParallel: A Supernode-Affinity AI Framework [[paper](https://arxiv.org/abs/2603.03731)]
-- HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures [[paper](https://arxiv.org/abs/2602.00748)]
+1. W. Xue et al., “HyperInfraRSI: Evidence-Guided Optimization of Distributed Model Training,” [arXiv:2612.05885](https://arxiv.org/abs/2612.05885), 2026.
+2. Rubén Coll Sánchez et al., “AMAI: Algebraic Modelling of Distributed AI Computations for Symbolic Performance Analysis,” [SC26-W](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100c690/2lkuGIXkQh2), 2026.
+3. M. Sun et al., “HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods,” [arXiv:2609.21594](https://arxiv.org/abs/2609.21594), 2026.
+4. C. Li et al., “HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters,” [arXiv:2607.03229](https://arxiv.org/abs/2607.03229), 2026.
+5. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+6. X. Zhang et al., “HyperParallel: A Supernode-Affinity AI Framework,” [arXiv:2603.03731](https://arxiv.org/abs/2603.03731), 2026.
+7. F. Liu et al., “HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures,” [arXiv:2602.00748](https://arxiv.org/abs/2602.00748), 2026.
 
 ---
 
@@ -186,6 +196,26 @@ We thank the following partners and projects for their work and support:
 
 - [Pengcheng Laboratory](https://www.pcl.ac.cn/)
 - [LlamaFactory](https://github.com/hiyouga/LlamaFactory)
+
+---
+
+## Citation
+
+If you use HyperParallel in your research, please cite the [HyperParallel-FSDP paper](https://arxiv.org/pdf/2609.21594).
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
 
 ---
 

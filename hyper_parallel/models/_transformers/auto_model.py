@@ -19,7 +19,9 @@ Stub — provides from_pretrained/from_config as entry points.
 """
 
 import importlib
+import json
 import logging
+import os
 from typing import Any, Literal, Optional, Union
 
 import torch
@@ -30,6 +32,18 @@ from transformers import (
     PretrainedConfig,
     PreTrainedModel,
 )
+
+# ``AutoModelForMultimodalLM`` was introduced in transformers 5.x. On older
+# installs the omni-class architectures map instead under
+# ``AutoModelForTextToWaveform`` (MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING_NAMES).
+# Pick whichever the installed transformers exposes so
+# ``HyperAutoModelForMultimodalLM`` resolves a valid HF parent on both.
+try:
+    from transformers import AutoModelForMultimodalLM  # pylint: disable=import-outside-toplevel
+except ImportError:  # pragma: no cover - depends on installed transformers version
+    from transformers import (  # pylint: disable=import-outside-toplevel
+        AutoModelForTextToWaveform as AutoModelForMultimodalLM,
+    )
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import resolve_hf_loader
 from hyper_parallel.components.checkpoint.weight_verifier import verify_hf_weights as check_hf_weights
@@ -44,6 +58,7 @@ from hyper_parallel.models._transformers.config_resolver import (
 from hyper_parallel.models.module_build import (
     attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
 )
+from hyper_parallel.distributed.compile import _normalize_compile_config
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.build_options import (  # pylint: disable=syntax-error
     CompileConfig,
@@ -54,6 +69,7 @@ from hyper_parallel.components.checkpoint.quantized_hf_storage import supports_h
 from hyper_parallel.models.registry import get_model_adapter
 
 logger = logging.getLogger(__name__)
+
 
 def _current_device() -> torch.device:
     """Return the current accelerator device, or CPU when no accelerator exists."""
@@ -78,13 +94,23 @@ _CONFIG_ONLY_KWARGS = {
     "use_auth_token",
 }
 
+_REMOVED_ACTIVATION_OPTIONS = {
+    "activation_checkpoint_selection",
+    "activation_swap",
+    "allow_cache_entry_mutation",
+    "swap_inputs",
+}
 
-def _reject_removed_activation_swap(kwargs: dict[str, Any]) -> None:
-    """Reject the removed standalone activation-swap build option."""
-    if "activation_swap" in kwargs:
+
+def _reject_removed_activation_options(kwargs: dict[str, Any]) -> None:
+    """Reject legacy activation options before they reach model constructors."""
+    removed_options = sorted(set(kwargs) & _REMOVED_ACTIVATION_OPTIONS)
+    if removed_options:
+        option_names = ", ".join(removed_options)
+        auxiliary_verb = "has" if len(removed_options) == 1 else "have"
         raise ValueError(
-            "activation_swap has been removed; configure swap through "
-            "activation_checkpoint.full.exclude_region.swap or activation_checkpoint.selective.swap"
+            f"{option_names} {auxiliary_verb} been removed; "
+            "use the structured activation_checkpoint configuration"
         )
 
 
@@ -167,7 +193,7 @@ def _validate_weight_check_options(verify_hf_weights: Optional[str], load_base_m
 
 def _prepare_pretrained_build(
         distributed_setup: DistributedSetup,
-        compile_config: Optional[Union[CompileConfig, dict]],
+        compile_config: Optional[CompileConfig],
         pretrained_model_name_or_path: str,
         attn_implementation: str,
         torch_dtype: Union[str, torch.dtype],
@@ -193,12 +219,13 @@ def _prepare_pretrained_build(
     return sharding_planner, fsdp2_manager, hf_config, is_hf_model
 
 
-def _resolve_module_construction(kwargs, hf_config, distributed_setup, dtype):
+def _resolve_module_construction(kwargs, hf_config, distributed_setup, dtype, compile_config):
     """Consume model construction arguments and create one shared build context."""
     factory = kwargs.pop("model_factory", None)
     spec = resolve_effective_model_spec(hf_config, kwargs.pop("model_spec", None))
     context = build_module_context(
         distributed_setup, device=_current_device(), dtype=dtype, model_spec=spec, config=hf_config,
+        graph_compiler=compile_config is not None and compile_config.selects_graph_compiler(),
     )
     return factory, context
 
@@ -227,6 +254,7 @@ class _BaseHyperAutoModelClass:
             AutoModelForCausalLM,
             AutoModelForImageTextToText,
             AutoModelForSequenceClassification,
+            AutoModelForMultimodalLM,
         )
         for parent_class in parent_classes:
             if issubclass(cls, parent_class):
@@ -276,8 +304,9 @@ class _BaseHyperAutoModelClass:
         ④ get_is_hf_model → custom/HF path
         ⑤ _build_model → meta + shard + load
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         _validate_weight_check_options(verify_hf_weights, load_base_model)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -360,16 +389,14 @@ class _BaseHyperAutoModelClass:
             compile_config: Optional compilation settings.
             freeze_config: Optional parameter-freezing rules.
             activation_checkpoint: Activation checkpointing policy.
-            swap_inputs: Enable input swapping.
-            allow_cache_entry_mutation: Permit cache-entry mutation during replay.
-            activation_swap: Activation swapping policy.
             model_init_dtype: Random initialization dtype before mixed precision.
             **kwargs: Additional model or infrastructure construction arguments.
 
         Returns:
             Materialized model with the requested infrastructure applied.
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -422,7 +449,7 @@ class _BaseHyperAutoModelClass:
         distributed_setup=None,
         qat_config=None,
         fp8_config=None,
-        compile_config=None,
+        compile_config: Optional[CompileConfig] = None,
         freeze_config=None,
         activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
@@ -436,7 +463,7 @@ class _BaseHyperAutoModelClass:
         Step 3-12: apply_model_infrastructure (PEFT, QAT, ShardingPlan,
         activation checkpoint, FSDP2, load, layer compile)
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         # Step 1: Determine meta device (inline world-size probe: auto_models
         # must not import the trainer runtime).
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
@@ -450,7 +477,7 @@ class _BaseHyperAutoModelClass:
         ) and not quantized_init
 
         model_factory, module_context = _resolve_module_construction(
-            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype,
+            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype, compile_config,
         )
         init_ctx = _model_init_context(is_meta_device)
 
@@ -572,9 +599,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         peft_config: Optional[Any] = None,
         torch_dtype: Union[str, torch.dtype] = "bfloat16",
         attn_implementation: str = "sdpa",
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
@@ -584,6 +609,8 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Resolve a provider and run the common DiT construction pipeline."""
+        _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -633,8 +660,6 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()
@@ -650,14 +675,14 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         distributed_setup: Optional[DistributedSetup] = None,
         peft_config: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Build a DiT model from a provider-owned config."""
+        _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -695,9 +720,103 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()
         return model
+
+
+class HyperAutoModelForMultimodalLM(_BaseHyperAutoModelClass, AutoModelForMultimodalLM):
+    """Hyper-Parallel multimodal LM — equivalent to AutoModelForMultimodalLM.
+
+    Covers architectures registered in Transformers' multimodal-LM mapping that
+    the image-text-to-text / causal-LM auto classes do not cover (e.g.
+    ``*OmniMoeForConditionalGeneration`` thinker/talker wrappers).
+    The HF-native path (``force_hf=True``) loads the stock Transformers model.
+
+    Some ``*ForConditionalGeneration`` wrappers in this class are
+    generation-only: they expose ``generate`` but no training ``forward`` —
+    the trainable module is the ``thinker`` submodule, which computes the LM
+    loss from ``labels``. When audio output is disabled the talker/code2wav
+    are not built, so the wrapper holds only the thinker. The owning family
+    adapter applies any required stock-modeling fixes (delegating
+    ``forward``, packed audio, patch-embed Linear, deepstack masks) through
+    its registered ``stock_model_patches`` provider.
+    """
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, **kwargs: Any) -> PreTrainedModel:
+        """Apply family stock-model patches, then load via the shared path.
+
+        The patch set is family-scoped and idempotent; families without a
+        patch module are untouched (the import is guarded on the model type
+        resolving to a registered family).
+        """
+        _apply_family_model_patches(*args, **kwargs)
+        return super().from_pretrained(*args, **kwargs)
+
+
+def _apply_family_model_patches(*args: Any, **kwargs: Any) -> None:
+    """Run the target family's stock-model patch set, when one exists.
+
+    Resolves the family from the ``from_pretrained`` source (the HF
+    checkpoint id or config) through the model registry; a family that
+    registers no ``stock_model_patches`` provider (the default for every
+    family) is a no-op. This keeps the shared auto-model free of per-family
+    knowledge: the registry, not this module, decides what runs.
+
+    The source may arrive positionally or as the
+    ``pretrained_model_name_or_path`` keyword — config-driven trainers
+    (Hydra ``_target_: ...from_pretrained``) build the call from a mapping.
+    """
+    source = args[0] if args else kwargs.get("pretrained_model_name_or_path")
+    if source is None:
+        return
+    model_type = _resolve_model_type_hint(source)
+    if model_type is None:
+        return
+    adapter = get_model_adapter(model_type)
+    if adapter is None:
+        return
+    patches = getattr(adapter, "stock_model_patches", None)
+    if patches is None:
+        return
+    patches()
+
+
+def _resolve_model_type_hint(source: Any) -> Optional[str]:
+    """Best-effort model_type/architecture hint from a ``from_pretrained`` arg.
+
+    A string is treated as a checkpoint path: its ``config.json`` (when
+    readable) provides ``model_type``/``architectures``; the directory name
+    is the fallback hint. An HF ``PretrainedConfig`` (or any object exposing
+    ``model_type`` / ``architectures``) is read directly.
+    """
+    hints = []
+    if isinstance(source, str):
+        hints.append(source.rstrip("/").split("/")[-1])
+        config_path = os.path.join(source, "config.json")
+        try:
+            with open(config_path, encoding="utf-8") as handle:
+                summary = json.load(handle)
+        except (OSError, ValueError):
+            summary = None
+        if isinstance(summary, dict):
+            model_type = summary.get("model_type")
+            if isinstance(model_type, str):
+                hints.append(model_type)
+            for architecture in summary.get("architectures") or []:
+                if isinstance(architecture, str):
+                    hints.append(architecture)
+    else:
+        config = getattr(source, "config", source)
+        model_type = getattr(config, "model_type", None)
+        if isinstance(model_type, str):
+            hints.append(model_type)
+        for architecture in getattr(config, "architectures", None) or []:
+            if isinstance(architecture, str):
+                hints.append(architecture)
+    for hint in hints:
+        if get_model_adapter(hint) is not None:
+            return hint
+    return None

@@ -49,7 +49,7 @@ def _plan():
     plan._buffers = []
     for i in range(5):
         tensor = torch.arange(16, dtype=torch.float32) / 13 + i
-        owner = SimpleNamespace(shard_world_size=2, offload_to_cpu=False, param_dtype=torch.bfloat16,
+        owner = SimpleNamespace(uses_fsdp_extension=False, shard_world_size=2, offload_to_cpu=False, param_dtype=torch.bfloat16,
                                 _assert_in_states=Mock(), _bf16_gather_shadow=None, _sharded_param_data=tensor,
                                 sharded_param=SimpleNamespace(_local_tensor=tensor.view(2, 8)))
         plan._buffers.append((owner, tensor, torch.empty_like(tensor)))

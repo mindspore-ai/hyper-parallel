@@ -26,6 +26,7 @@ from hyper_parallel.models._transformers.auto_model import (
     HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText,
     HyperAutoModelForSequenceClassification,
 )
+from hyper_parallel.models.build_options import CompileConfig
 
 
 _TARGET = "hyper_parallel.models._transformers.auto_model"
@@ -70,15 +71,81 @@ class TestDeferredPretrained(unittest.TestCase):
         self.assertIs(result, model)
         parent.assert_called_once_with(config, trust_remote_code=True)
 
-    def test_removed_activation_swap_option_is_rejected(self):
-        """The standalone activation-swap option must not pass through generic kwargs."""
-        with self.assertRaisesRegex(ValueError, "activation_swap has been removed"):
-            HyperAutoModelForImageTextToText._build_model(
-                None, is_hf_model=False, hf_config=None, mesh=None, sharding_planner=None,
-                fsdp2_manager=None, peft_config=None, torch_dtype=torch.float32,
-                attn_implementation="eager", validate_placement=False, load_base_model=False,
-                activation_swap="attention",
-            )
+    def test_public_entry_points_normalize_compile_config_before_build(self):
+        """Use one normalized config for graph selection in both AutoModel entry points."""
+        config = BertConfig()
+        model = torch.nn.Linear(2, 2)
+        auto_model = HyperAutoModelForSequenceClassification
+        entry_points = (
+            (auto_model.from_config, config),
+            (auto_model.from_pretrained, "/weights"),
+        )
+
+        for entry_point, source in entry_points:
+            for compile_config, expected in (
+                ({}, None),
+                ({"use_joint_graph": True}, True),
+                ({"use_joint_graph": True, "enabled": True}, True),
+                ({"use_joint_graph": True, "enabled": False}, False),
+            ):
+                original = compile_config.copy()
+                with self.subTest(entry_point=entry_point.__name__, compile_config=compile_config), \
+                        patch(_TARGET + "._load_pretrained_config", return_value=config), \
+                        patch(_TARGET + ".get_is_hf_model", return_value=True), \
+                        patch(_TARGET + "._current_device", return_value=torch.device("cpu")), \
+                        patch(_TARGET + "._init_model", return_value=(None, model)), \
+                        patch(_TARGET + ".build_module_context") as build_context, \
+                        patch(_TARGET + ".instantiate_infrastructure", return_value=(None, None)) as instantiate, \
+                        patch(_TARGET + ".apply_model_infrastructure", return_value=model) as apply:
+                    result = entry_point(source, compile_config=compile_config)
+
+                    self.assertIs(result, model)
+                    normalized = instantiate.call_args.kwargs["compile_config"]
+                    self.assertIs(apply.call_args.kwargs["compile_config"], normalized)
+                    if expected is None:
+                        self.assertIsNone(normalized)
+                    else:
+                        self.assertIsInstance(normalized, CompileConfig)
+                    self.assertIs(build_context.call_args.kwargs["graph_compiler"], bool(expected))
+                    self.assertEqual(compile_config, original)
+
+    def test_removed_activation_options_are_rejected_by_public_entry_points(self):
+        """Legacy activation options must fail before public model construction begins."""
+        entry_points = (
+            (HyperAutoModelForImageTextToText.from_config, (object(),)),
+            (HyperAutoModelForImageTextToText.from_pretrained, ("/weights",)),
+        )
+        legacy_options = {
+            "activation_checkpoint_selection": object(),
+            "activation_swap": "attention",
+            "allow_cache_entry_mutation": True,
+            "swap_inputs": True,
+        }
+
+        for entry_point, args in entry_points:
+            for option, value in legacy_options.items():
+                with self.subTest(entry_point=entry_point.__name__, option=option):
+                    with self.assertRaisesRegex(ValueError, option):
+                        entry_point(*args, **{option: value})
+
+    def test_removed_activation_options_are_rejected_by_build_model(self):
+        """The internal build boundary must not pass legacy options to custom models."""
+        legacy_options = {
+            "activation_checkpoint_selection": object(),
+            "activation_swap": "attention",
+            "allow_cache_entry_mutation": True,
+            "swap_inputs": True,
+        }
+
+        for option, value in legacy_options.items():
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, option):
+                    HyperAutoModelForImageTextToText._build_model(
+                        None, is_hf_model=False, hf_config=None, mesh=None, sharding_planner=None,
+                        fsdp2_manager=None, peft_config=None, torch_dtype=torch.float32,
+                        attn_implementation="eager", validate_placement=False, load_base_model=False,
+                        **{option: value},
+                    )
 
     def test_loader_selects_initial_construction_and_preserves_final_load(self):
         """Feature: automatic deferred HF loading.

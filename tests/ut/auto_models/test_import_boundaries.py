@@ -116,15 +116,15 @@ for module, entry in (("kimi_delta_attention.cp_kimi_delta_attention", "ascendc_
     assert callable(getattr(loaded, entry))
 
 from hyper_parallel.components.modules import KimiDeltaAttention, KimiRMSNormGated
-from hyper_parallel.components.functional import fused_chunk_kda
-assert callable(fused_chunk_kda)
+from hyper_parallel.components.ops import kda
+assert callable(kda)
 assert KimiRMSNormGated.__module__ == prefix + "kimi_delta_attention.kimi_delta_attention"
 layer = KimiDeltaAttention(hidden_size=8, num_heads=2, head_k_dim=4, head_v_dim=4, chunk_size=4)
 values = torch.randn(1, 7, 8, requires_grad=True)
 layer(values).sum().backward()
 assert torch.isfinite(values.grad).all()
 try:
-    backend = importlib.import_module("hyper_parallel.components.functional.kimi_delta_attention_triton")
+    backend = importlib.import_module("hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton")
     backend.get_fla_kda_staged_ops()
 except ModuleNotFoundError as error:
     assert error.name in ("triton", "fla"), str(error)
@@ -156,9 +156,9 @@ optional_modules = ("triton", "fla", "fla_npu")
 for name in optional_modules:
     sys.modules[name] = None
 
-from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
+from hyper_parallel.components.modules.attention.gated_multi_latent_attention import GatedMultiLatentAttention
 
-assert callable(KimiMultiLatentAttention)
+assert callable(GatedMultiLatentAttention)
 assert "hyper_parallel.distributed.context_parallel.kimi_delta_attention" not in sys.modules
 assert all(sys.modules[name] is None for name in optional_modules)
 print("MLA_IMPORT_ISOLATED")

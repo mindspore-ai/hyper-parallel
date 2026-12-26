@@ -16,12 +16,17 @@
 
 import copy
 import unittest
+from importlib import import_module
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.components import functional
+from hyper_parallel.components.modules.mlp import MLP
+from hyper_parallel.components.modules.mlp.swiglu_mlp import local_swiglu
+from hyper_parallel.components.ops import ops
 from hyper_parallel.core.optimizer.muon import Muon
 
 
@@ -43,6 +48,27 @@ class SourceMLP(nn.Module):
 class TestSeparateSwiGLU(unittest.TestCase):
     """Test optimizer semantics and source ownership of the public member."""
 
+    def test_local_swiglu_resolves_function_after_submodule_import(self) -> None:
+        """Feature: SwiGLU imports remain callable after sibling module discovery.
+
+        Description: Reproduce parent attribute shadowing while executing the public operator.
+        Expectation: Values and gradients match SiLU multiplication and selection records native.
+        """
+        submodule = import_module("hyper_parallel.components.functional.swiglu")
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        ops.set_backends({"swiglu": "native"})
+        value = torch.linspace(-2.0, 2.0, 24).reshape(3, 8).requires_grad_()
+        gate, up = value.chunk(2, dim=-1)
+        expected = torch.nn.functional.silu(gate) * up
+        with patch.object(functional, "swiglu", submodule):
+            actual = local_swiglu(value, limit=0.0, activation_dtype="input")
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.sum(), value)[0],
+            torch.autograd.grad(expected.sum(), value)[0],
+        )
+        self.assertEqual(ops.used_backends(), (("swiglu", "standard", "native"),))
+
     def test_muon_updates_match_source(self) -> None:
         """Feature: Separate SwiGLU Muon parity.
         Description: Train independent source and adopted family matrices for ten CPU steps.
@@ -51,7 +77,7 @@ class TestSeparateSwiGLU(unittest.TestCase):
         torch.manual_seed(42)
         source = SourceMLP()
         adopted = copy.deepcopy(source)
-        target = SwiGLUMLP(module=adopted, state_layout="separate")
+        target = MLP(module=adopted)
         self.assertIs(target.gate_proj.weight, adopted.gate_proj.weight)
         self.assertEqual(target.make_transforms(), [])
         optimizers = [Muon(model.parameters()) for model in (source, target)]

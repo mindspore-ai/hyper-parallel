@@ -38,12 +38,15 @@ def _convolution(x, weight, bias, info=None, *, dilation=1, mask=None):
                 source = token - (weight.shape[-1] - 1 - tap) * dilation
                 if source >= start:
                     value = value + values[:, source] * kernels[:, 0, tap]
-            if offset is not None:
-                value = value + offset
-            results.append(value.to(x.dtype))
+            results.append(value)
     result = torch.stack(results, dim=1)
+    if offset is not None:
+        # Accumulate the shared bias VJP in FP32 before casting to its leaf dtype.
+        result = result + offset
+    result = result.to(x.dtype)
     if mask is None:
-        return (result.float() * result.float().sigmoid()).to(x.dtype)
+        activation = result.float()
+        return (activation * activation.sigmoid()).to(x.dtype)
     return x + result * mask[..., None].to(x.dtype)
 
 
@@ -116,12 +119,9 @@ def _delta_rule(x, key, value, gate, beta, *, chunk_size=64, normalize_qk=True, 
     output_dtype = x.dtype
     is_kda = a_log is not None
     if normalize_qk:
-        if is_kda:
-            x = (x.float() / (x.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(x.dtype)
-            key = (key.float() / (key.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(key.dtype)
-        else:
-            x = x * (x.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
-            key = key * (key.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+        query_fp32, key_fp32 = x.float(), key.float()
+        x = (query_fp32 / (query_fp32.square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(x.dtype)
+        key = (key_fp32 / (key_fp32.square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(key.dtype)
     x, key, value, beta = (tensor.float() for tensor in (x, key, value, beta))
     if is_kda:
         shifted = gate.float() + dt_bias.reshape(gate.shape[-2:]).float()

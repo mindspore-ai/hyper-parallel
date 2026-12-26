@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional.dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
+from hyper_parallel.components.ops.impl.dsa._dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
 
 
 class TestDenseDSA(unittest.TestCase):

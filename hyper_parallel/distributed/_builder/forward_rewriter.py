@@ -966,6 +966,7 @@ def _rollback_inner_rewrite(target, saved_state, committed_secondaries):
 def _prepare_inner_rewrite(target, apply_fn, name):
     """Apply an inner wrapper and retain the state needed for rollback."""
     orig_forward = target.forward
+    _validate_forward_rewrite(_ForwardRewriteRequest(target, orig_forward))
     # Record the pre-rewrite state for failure rollback: an in-place wrapper
     # writes an instance attribute, so __dict__ holds the full mutation.
     saved_state = {"forward": target.__dict__.get("forward", _MISSING)}
@@ -1084,6 +1085,10 @@ def _wrap_vocab_parallel_embedding(module, tp_mesh):
     v_local = local_weight.shape[0]
     lo = tp_mesh.get_local_rank() * v_local
     hi = lo + v_local
+    # Only the shard owning the padding token should suppress its embedding gradient.
+    padding_idx = module.padding_idx
+    if padding_idx is not None:
+        module.padding_idx = padding_idx - lo if lo <= padding_idx < hi else None
 
     @functools.wraps(original_forward)
     def masked_embedding_forward(
@@ -1132,11 +1137,35 @@ class _ForwardRewriteRequest:
         self.companion_attrs = dict(companion_attrs)
 
 
+def _validate_forward_rewrite(request):
+    """Keep companion state separate from registered model state before any writes."""
+    target = request.target
+    if not isinstance(target, nn.Module):
+        raise TypeError("forward rewrite target must be an nn.Module")
+    if not callable(request.forward) or isinstance(request.forward, nn.Module):
+        raise TypeError("forward rewrite must be a callable, not an nn.Module")
+    reserved = {"forward", "_modules", "_parameters", "_buffers", "_non_persistent_buffers_set"}
+    # Public named_* iterators omit None slots, which still reserve registered names.
+    registries = (target._modules, target._parameters, target._buffers)  # pylint: disable=protected-access
+    if any("forward" in registry for registry in registries):
+        raise ValueError("Forward rewrite cannot replace registered model state at 'forward'")
+    for name, value in request.companion_attrs.items():
+        if (not isinstance(name, str) or not name.isidentifier()
+                or name.startswith("__") or name in reserved):
+            raise ValueError(f"Invalid forward rewrite companion attribute: {name!r}")
+        if any(name in registry for registry in registries):
+            raise ValueError(f"Forward rewrite companion {name!r} cannot replace registered model state")
+        if isinstance(value, (nn.Module, nn.Parameter, nn.Buffer)):
+            raise TypeError(f"Forward rewrite companion {name!r} cannot register a module, parameter or buffer")
+
+
 def _restore_attr(module, name, saved):
-    """Restore one attribute to its pre-rewrite state (_MISSING deletes it)."""
-    if saved is _MISSING:
-        vars(module).pop(name, None)
-    else:
+    """Undo both ordinary assignments and unintended nn.Module registrations."""
+    # Include None registrations, which public named_* iterators do not expose.
+    if name in vars(module) or any(name in registry for registry in (
+            module._modules, module._parameters, module._buffers)):  # pylint: disable=protected-access
+        delattr(module, name)
+    if saved is not _MISSING:
         setattr(module, name, saved)
 
 
@@ -1148,6 +1177,7 @@ def _commit_forward_rewrite(request):
     injection goes through ``_wrap_inner_attention`` instead, which validates
     the signature and installs the dual-mode adapter.
     """
+    _validate_forward_rewrite(request)
     target = request.target
     saved = {
         "forward": target.__dict__.get("forward", _MISSING),
@@ -1191,6 +1221,8 @@ def _classify_rewrite_result(returned, target, wrapper_name):
                 f"{type(entry).__name__} — expected None (in-place forward "
                 "replacement), a replacement forward callable, or a "
                 "_ForwardRewriteRequest")
+    for request in requests:
+        _validate_forward_rewrite(request)
     primaries = [request for request in requests if request.target is target]
     if len(primaries) > 1:
         raise TypeError(

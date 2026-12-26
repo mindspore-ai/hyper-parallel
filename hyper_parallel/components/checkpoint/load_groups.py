@@ -155,7 +155,13 @@ def _index_sharded_checkpoint(directory: Path, index_path: Path) -> CheckpointIn
 
     files_by_key = {}
     for key, relative_path in weight_map.items():
-        file_path = directory / relative_path
+        # weight_map comes from the checkpoint itself, so its shard names are untrusted: keep every
+        # shard inside the checkpoint directory. The paths stay lexical on purpose, because Hub
+        # snapshots legitimately link shard files into the shared blob cache outside the snapshot.
+        shard = Path(relative_path)
+        if shard.is_absolute() or ".." in shard.parts or shard.suffix != ".safetensors":
+            raise ValueError(f"Safetensors shard path for {key} escapes the checkpoint directory: {relative_path}")
+        file_path = directory / shard
         if not file_path.is_file():
             raise ValueError(f"Safetensors shard for {key} does not exist: {file_path}")
         files_by_key[key] = file_path
@@ -220,19 +226,20 @@ def join_fqn(module_name: str, tensor_name: str) -> str:
 
 
 def build_load_targets(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Collect persistent parameters and buffers owned by the model."""
-    targets = {}
-    # Direct module registries preserve tied aliases and let us exclude
-    # non-persistent buffers without materializing an FSDP state_dict.
-    for module_name, module in model.named_modules(remove_duplicate=False):
-        for tensor_name, parameter in module._parameters.items():  # pylint: disable=W0212
-            if parameter is not None:
-                targets[join_fqn(module_name, tensor_name)] = parameter
-        non_persistent = module._non_persistent_buffers_set  # pylint: disable=W0212
-        for tensor_name, buffer in module._buffers.items():  # pylint: disable=W0212
-            if buffer is not None and tensor_name not in non_persistent:
-                targets[join_fqn(module_name, tensor_name)] = buffer
-    return targets
+    """Collect state-dict targets, excluding module extra state by its reserved name."""
+    return {
+        name: tensor for name, tensor in model.state_dict(keep_vars=True).items()
+        if name.rsplit(".", 1)[-1] != "_extra_state"
+    }
+
+
+def mark_loaded_tensors_initialized(model: nn.Module, loaded_keys: Iterable[str]) -> None:
+    """Mark live model tensors after loading their checkpoint views."""
+    loaded = set(loaded_keys)
+    for named_tensors in (model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)):
+        for name, tensor in named_tensors:
+            if name in loaded:
+                tensor._is_hf_initialized = True  # pylint: disable=protected-access
 
 
 def checkpoint_logical_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
@@ -301,15 +308,21 @@ def make_tensor_loader(index: CheckpointIndex, source_key: str) -> Callable[[], 
 
 def _scoped_candidates(candidates: Sequence[WeightConverter], target_name: str) -> list[WeightConverter]:
     """The candidates scoped to a module that holds ``target_name``."""
-    return [
-        converter
-        for converter in candidates
-        if converter.scope_prefix is not None
-        and (
-            target_name == converter.scope_prefix
-            or target_name.startswith(f"{converter.scope_prefix}.")
-        )
-    ]
+    exact = []
+    prefixed = []
+    for converter in candidates:
+        scope = converter.scope_prefix
+        if scope is None:
+            continue
+        if target_name == scope or target_name.startswith(f"{scope}."):
+            exact.append(converter)
+            continue
+        base = getattr(converter, "base_model_prefix", None)
+        if base and scope and scope != base and not scope.startswith(f"{base}."):
+            full_scope = f"{base}.{scope}"
+            if target_name == full_scope or target_name.startswith(f"{full_scope}."):
+                prefixed.append(converter)
+    return exact or prefixed
 
 
 def select_unique_converter(

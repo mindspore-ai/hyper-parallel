@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""RaggedShard geometry adapters for distributed checkpoint planners."""
+"""_RaggedShard geometry adapters for distributed checkpoint planners."""
 from math import prod
 from typing import Any, NamedTuple
 
@@ -120,10 +120,10 @@ def _decompose_flat_interval(
 
 
 def compute_ragged_boxes(tensor: DTensor) -> tuple[RaggedCheckpointBox, ...]:
-    """Return ordered N-D boxes covering one RaggedShard local flat tensor."""
+    """Return ordered N-D boxes covering one _RaggedShard local flat tensor."""
     layout = tensor.layout
     if layout.ragged_shard is None:
-        raise ValueError("compute_ragged_boxes requires a RaggedShard DTensor")
+        raise ValueError("compute_ragged_boxes requires a _RaggedShard DTensor")
 
     global_shape = tuple(tensor.shape)
     ragged_slice = _compute_ragged_slice(global_shape, layout)
@@ -155,7 +155,7 @@ def compute_ragged_boxes(tensor: DTensor) -> tuple[RaggedCheckpointBox, ...]:
 
 
 def create_ragged_write_items(fqn: str, tensor: DTensor) -> list[WriteItem]:
-    """Create one standard N-D checkpoint write item per RaggedShard box."""
+    """Create one standard N-D checkpoint write item per _RaggedShard box."""
     local_tensor = tensor.to_local()
     dtype_str = str(local_tensor.dtype) if hasattr(local_tensor, "dtype") else "unknown"
     properties = TensorProperties(dtype=dtype_str)

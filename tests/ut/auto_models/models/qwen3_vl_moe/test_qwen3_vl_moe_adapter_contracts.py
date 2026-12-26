@@ -21,7 +21,8 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import grouped_query_attention
+from hyper_parallel.components.ops.impl import attention as attention_ops
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
 from hyper_parallel.models import get_model_adapter
@@ -44,6 +45,7 @@ def test_model_adapter_registers_its_distributed_providers() -> None:
     assert spec.sharding_rules() == [("model.visual.", ParamRole.REPLICATED)]
 
 
+@patch.object(attention_ops, "_select_for_call", new=lambda *args, **kwargs: attention_ops._npu_dense)
 def test_text_cp_keeps_global_2d_padding_mask() -> None:
     """Retain global padding metadata and restore variable-length kernel output."""
     query = torch.arange(32, dtype=torch.float32).reshape(2, 1, 4, 4)
@@ -64,7 +66,7 @@ def test_text_cp_keeps_global_2d_padding_mask() -> None:
     assert kernel.call_args.kwargs["actual_seq_kvlen"] == (3, 5), f"Expected KV ends (3, 5): {kernel.call_args}"
     assert kernel.call_args.kwargs["sparse_mode"] == 3, f"Expected causal mode 3: {kernel.call_args}"
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fusion_attention=kernel)}):
-        direct, _ = npu_fusion_attention_forward(
+        direct, _ = grouped_query_attention(
             module, query, key, query, padding_mask, dropout=0.1, scaling=0.25,
         )
     torch.testing.assert_close(direct, expected)
@@ -85,6 +87,7 @@ def test_text_cp_keeps_global_2d_padding_mask() -> None:
             kernel.assert_not_called()
 
 
+@patch.object(attention_ops, "_select_for_call", new=lambda *args, **kwargs: attention_ops._npu_dense)
 def test_text_cp_window_uses_compressed_band_mask() -> None:
     """Unpad contiguous padding and pass the causal window to the NPU band mode."""
     query = torch.arange(32, dtype=torch.float32).reshape(2, 1, 4, 4)

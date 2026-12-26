@@ -17,13 +17,17 @@
 from . import catalog as _catalog
 from .factory import ops
 from .impl.dsa.layout import DsaQueryLayout
-from .impl.aggregate_hidden import aggregate_hidden
 from .impl.attention import (
     vision_attention,
     grouped_query_attention,
     multi_latent_attention,
     multi_latent_attention_with_stats,
 )
+from .impl.block_attention_residuals import block_attention_residuals
+from .impl.block_sparse_attention import block_sparse_attention
+from .impl.block_sparse_mla import block_sparse_mla
+from .impl.pooled_indexer import pooled_indexer, select_block_routes, prepare_block_routes
+from .impl.pooled_indexer_kl import pooled_indexer_kl, pooled_attention_kl
 from .impl.causal_conv1d import causal_conv1d
 from .impl.clipped_swiglu import clipped_swiglu
 from .impl.dsa.sparse_attention import (
@@ -33,6 +37,7 @@ from .impl.dsa.sparse_attention import (
 )
 from .impl.dsa.indexer import dsa_indexer, dsa_indexer_packed
 from .impl.dsa.indexer_kl import dsa_indexer_kl, dsa_indexer_kl_packed, dsa_indexer_kl_dense
+from .impl.gated_residual import gated_residual
 from .impl.gdn import gdn
 from .impl.grouped_matmul import grouped_matmul
 from .impl.grouped_swiglu import grouped_swiglu
@@ -44,13 +49,21 @@ from .impl.moe_token_unpermute import moe_token_unpermute
 from .impl.rms_norm import rms_norm, rms_norm_fp32_affine
 from .impl.rope import rope, rope_interleaved, rope_interleaved_single, rope_trailing_interleaved
 from .impl.sinkhorn import sinkhorn
+from .impl.situ import situ, situ_packed
 from .impl.swiglu import swiglu, swiglu_clamped
 
 __all__ = [
+    "block_attention_residuals",
+    "block_sparse_attention",
+    "block_sparse_mla",
+    "pooled_indexer",
+    "pooled_indexer_kl",
+    "select_block_routes",
+    "prepare_block_routes",
+    "pooled_attention_kl",
     "DsaQueryLayout",
     "ops",
     "router_scores",
-    "aggregate_hidden",
     "vision_attention",
     "grouped_query_attention",
     "multi_latent_attention",
@@ -65,6 +78,7 @@ __all__ = [
     "dsa_indexer_kl",
     "dsa_indexer_kl_packed",
     "dsa_indexer_kl_dense",
+    "gated_residual",
     "gdn",
     "grouped_matmul",
     "grouped_swiglu",
@@ -80,6 +94,8 @@ __all__ = [
     "rope_interleaved_single",
     "rope_trailing_interleaved",
     "sinkhorn",
+    "situ",
+    "situ_packed",
     "swiglu",
     "swiglu_clamped",
 ]

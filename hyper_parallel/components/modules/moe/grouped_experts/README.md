@@ -65,7 +65,7 @@ activated = silu(gate) * up                 -> [N_e,I]
 output = activated @ down_proj[e].T        -> [N_e,H]
 ```
 
-参数采用 Transformers packed 布局。两组权重以最后两维的转置视图传给 [grouped_matmul](../../../functional/grouped_matmul.py)。
+参数采用 Transformers packed 布局。两组权重以最后两维的转置视图传给 [grouped_matmul](../../../ops/impl/grouped_matmul.py)。
 
 默认激活不配置 limit 时，直接调用已有 [SwiGLU 封装](../../../functional/swiglu.py)，底层为
 `torch_npu.npu_swiglu`。正值 `swiglu_limit` 使用 FP32 pre-SiLU clamp 路径；模型明确提供的
@@ -302,7 +302,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 5. 所有 forward/backward 完成后，可显式调用 `close_module_runtimes(model)` 释放 native runtime。
    该方法不放在 optimizer step 中，不改变梯度缩放、裁剪或更新顺序。
 
-公共 [megakernel_utils.py](../../megakernel_utils.py) 只协调模块声明的生命周期：`_runtime_groups()` 按兼容 key 分组并对
+公共 [runtime.py](../../runtime.py) 只协调模块声明的生命周期：`_runtime_groups()` 按兼容 key 分组并对
 透明 wrapper 的真实 owner 去重；`prepare_module_runtimes()` 调用各组的准备接口；
 `close_module_runtimes()` 逐模块关闭 runtime。它不拥有专家参数、不执行 reset，也不负责 FSDP unshard/预取。
 具体 Mega executor 和共享 workspace 的实现仍在 `ep/ep_mega_grouped_experts.py`。
@@ -315,7 +315,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 因为它没有模型构建器的生命周期入口。释放接口供最后一次 backward 后显式使用，不是每步训练的额外操作。
 
 未使用 Hyper Trainer 的用户也可复用此流程：完成布局绑定、设备实例化与 dtype 转换后，调用
-`hyper_parallel.components.modules.megakernel_utils.prepare_module_runtimes(model)`；最终 backward 后调用同模块的
+`hyper_parallel.components.modules.runtime.prepare_module_runtimes(model)`；最终 backward 后调用同模块的
 `close_module_runtimes(model)`。直接对尚未绑定/prepare 的 Mega 成员 forward 会明确报错。
 
 独立组件可直接传入已有 EP>1 的 `MeshContext`，复用模块族的布局与绑定入口。
@@ -324,7 +324,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 ```python
 from hyper_parallel.components.modules import GroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
-from hyper_parallel.components.modules.megakernel_utils import close_module_runtimes, prepare_module_runtimes
+from hyper_parallel.components.modules.runtime import close_module_runtimes, prepare_module_runtimes
 
 experts = GroupedExperts(
     config=GroupedExpertsConfig(
@@ -594,9 +594,10 @@ DeepSeek-V4.1 可通过公共 target 将来源 `limit` 转为配置 `swiglu_limi
 `replace_deepseek_v41_grouped_experts` 仍保留显式 activation 回调，供旧配置使用；新配置无需经过它。
 这与 HF 原始逐专家循环未显式转 FP32 的实现存在精度路径差异，不能据此声称逐位对齐。
 
-Kimi-K3 尚未注册新专家族替换。旧 w1/w3 合并与 w2 堆叠、checkpoint 映射、SituAndMul 激活、
-父层的三 Tensor 调用及训练分支仍需在模型整改中一起完成。若存在 latent MoE，专家的 H 应是
-`routed_expert_hidden_size`；前后投影、norm、router 和共享专家保留在父层。
+[Kimi-K3 的 Latent MoE](../../../../models/kimi_k3/components/latent_moe.py) 直接复用本族的本地、EP 和 MoonEP 实现。
+模型侧负责将 w1/w3 合并、将 w2 堆叠，以及声明路由专家的输入输出布局。TP 开启且 SP 关闭时，
+仅在路由专家入口按行切分 token、专家编号和路由权重，在出口收集结果。SP 开启时沿用已有序列分片。
+专家的 H 为 `routed_expert_hidden_size`。前后投影、归一化、路由器和共享专家由父层组织。
 
 Qwen3-MoE 和 Qwen3-VL-MoE 使用上面的族替换规则，后者按实际文本塔 FQN 调整 `match`。
 接入 packed 专家时在 FC2 后应用路由权重。

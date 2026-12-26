@@ -33,15 +33,13 @@ if IS_NPU_AVAILABLE:
 
 
 def enable_high_precision_for_bf16() -> None:
-    """
-    Set high accumulation dtype for matmul and reduction.
-    """
+    """Disable TF32 or HF32 matmul and CUDA's reduced-precision BF16 reductions."""
     if IS_CUDA_AVAILABLE:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
     if IS_NPU_AVAILABLE:
-        torch.npu.matmul.allow_tf32 = False
+        torch.npu.matmul.allow_hf32 = False
         torch.npu.matmul.allow_bf16_reduced_precision_reduction = False
 
 
@@ -66,10 +64,11 @@ def enable_full_determinism(seed: int) -> None:
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
-    # Enable CUDNN deterministic mode
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.enabled = False
+    cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
+    if cudnn is not None:
+        cudnn.deterministic = True
+        cudnn.benchmark = False
+        cudnn.enabled = False
 
     if IS_NPU_AVAILABLE:
         torch.npu.manual_seed(seed)

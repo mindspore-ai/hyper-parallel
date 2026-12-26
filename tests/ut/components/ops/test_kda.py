@@ -54,7 +54,7 @@ class TestKdaPrecision(unittest.TestCase):
 
     def test_native_is_independent_of_model_integration(self) -> None:
         """The standalone contract must work before module and model migration lands."""
-        with patch.dict("sys.modules", {"hyper_parallel.components.functional.kimi_delta_attention": None}):
+        with patch.dict("sys.modules", {"hyper_parallel.components.ops._linear_attention.kimi_delta_attention": None}):
             for case in precision_cases("kda", torch.float32):
                 with self.subTest(case=case.name):
                     check_case(case)

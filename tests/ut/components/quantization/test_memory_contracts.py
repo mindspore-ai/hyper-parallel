@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.quantization.quantizers.base import Quantizer
 from hyper_parallel.components.quantization.tensor.hifloat8_tensor import HiFloat8Tensor, HiFloat8TensorStorage
 from hyper_parallel.components.quantization.functional.base_gmm_func import _GroupedLinearFunction
 from hyper_parallel.components.quantization.functional.base_linear_func import _LinearFunction
@@ -30,6 +31,8 @@ from hyper_parallel.components.quantization.ops.npu_hifloat8 import hifloat8_mat
 from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
     QuantizedGroupedExperts,
 )
+
+from tests.ut.components.quantization.test_mxfp8_memory import PreparedWeight
 
 
 class IdentityOps:
@@ -57,7 +60,7 @@ class IdentityOps:
         return torch.stack([x.float() @ g.float() for x, g in zip(xs, gs)]).to(kwargs['output_dtype'])
 
 
-class IdentityQuantizer:
+class IdentityQuantizer(Quantizer):
     """Retain real HiFloat8 wrappers while replacing only hardware quantization."""
 
     npu_ops = IdentityOps()
@@ -85,7 +88,7 @@ def hifloat8_linear(inputs: torch.Tensor, weight: torch.Tensor, input_quantizer:
     """
     return _LinearFunction.apply(
         inputs,
-        weight,
+        PreparedWeight.apply(weight, weight_quantizer),
         HiFloat8LinearStrategy(input_quantizer, weight_quantizer, grad_quantizer),
     )
 
@@ -108,7 +111,7 @@ def hifloat8_grouped_linear(
     """
     return _GroupedLinearFunction.apply(
         inputs,
-        weight,
+        PreparedWeight.apply(weight, weight_quantizer),
         group_list,
         HiFloat8GroupedLinear(input_quantizer, weight_quantizer, grad_quantizer),
         group_list_type,

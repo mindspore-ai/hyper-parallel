@@ -23,8 +23,8 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
-from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
+from hyper_parallel.components.ops import moe_token_permute
+from hyper_parallel.components.ops import moe_token_unpermute
 from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
     EPQuantizedGroupedExperts,
     MoonEPQuantizedGroupedExperts,
@@ -102,7 +102,7 @@ def _reference(experts, inputs, routes, scores, mode):
     dispatched, unpermute_indices, dispatch_indices, splits = [], [], [], []
     for states, indices in zip(inputs, routes):
         flat_indices = indices.flatten()
-        permuted, inverse = moe_token_permute(states.reshape(-1, 128), indices.to(torch.int32))
+        permuted, _, inverse = moe_token_permute(states.reshape(-1, 128), indices.to(torch.int32))
         order = torch.empty_like(inverse, dtype=torch.int64)
         order.scatter_(0, inverse.to(torch.int64), torch.arange(inverse.numel(), device=states.device))
         ordered_indices = flat_indices[order]

@@ -90,10 +90,10 @@ class TestShardingConfigContracts(unittest.TestCase):
         )
 
     def test_sharding_plan_fields(self):
-        """ShardingPlan field order and defaults stay unchanged.
+        """Check ShardingPlan field order and defaults.
 
         Feature: Public API contracts.
-        Description: ShardingPlan field order and defaults stay unchanged.
+        Description: The sharding plan includes the vocabulary parallel degree.
         Expectation: Public signatures, fields and exports match their snapshots.
         """
         self.assertEqual(
@@ -108,6 +108,7 @@ class TestShardingConfigContracts(unittest.TestCase):
                 ("parallel_modules", "<factory> {}"),
                 ("owned_parameter_names", "<factory> set()"),
                 ("parameter_aliases", "<factory> []"),
+                ("vp_size", "1"),
             ],
         )
 
@@ -158,10 +159,10 @@ class TestTrainerConfigContracts(unittest.TestCase):
     """Trainer-facing config dataclass field snapshots."""
 
     def test_accelerator_config_fields(self):
-        """AcceleratorConfig field order and defaults stay unchanged.
+        """Check AcceleratorConfig field order and defaults.
 
         Feature: Public API contracts.
-        Description: AcceleratorConfig field order and defaults stay unchanged.
+        Description: The accelerator config includes the vocabulary parallel degree.
         Expectation: Public signatures, fields and exports match their snapshots.
         """
         self.assertEqual(
@@ -179,6 +180,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                     "packed_attention=False, projector_mode='leader', overlap=False, "
                     "balance_cost='attention')",
                 ),
+                ("vp_size", "1"),
             ],
         )
 
@@ -199,12 +201,9 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 ("backend", "None"),
                 ("options", "None"),
                 ("dynamo_cache_size_limit", "256"),
-                ("dynamic_arg_dims", "None"),
                 ("fsdp_allgather_prefetch", "True"),
                 ("fsdp_overlap_grad_reduce", "True"),
                 ("max_in_flight_gb", "0.25"),
-                ("offload_budget_gb", "64.0"),
-                ("offload_prefetch_n_layers", "1"),
                 ("dvm", "False"),
                 ("aclgraph_mode", "'off'"),
                 ("aclgraph_max_capture_regions", "0"),
@@ -251,8 +250,10 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "DataLoaderConfig",
                 "DatasetConfig",
                 "DebugConfig",
+                "DryRunConfig",
                 "FSDP2Config",
                 "MemoryConfig",
+                "MonitorConfig",
                 "MixedPrecisionConfig",
                 "ModelIntegrationConfig",
                 "OptimizerConfig",
@@ -266,7 +267,6 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 "Target",
                 "TrainerConfig",
                 "TrainingConfig",
-                "WandbConfig",
                 "save_configs",
                 "CheckpointingConfig",
             ],

@@ -50,7 +50,8 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
-from hyper_parallel.auto_parallel.hyper_offload import OffloadSession
+from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
+from hyper_parallel.auto_parallel.auto_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.trainer.config import (
@@ -61,7 +62,7 @@ from hyper_parallel.trainer.config import (
 )
 from hyper_parallel.data.dataset_logging import enable_dataset_logging
 from hyper_parallel.data.batching import (
-    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, TokenBatchLoader, build_dataloader,
+    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, RuntimeInputAdapter, TokenBatchLoader, build_dataloader,
 )
 from hyper_parallel.data.parallel import DataLoaderParallelContext, create_dataloader_parallel_context
 from hyper_parallel.trainer.runtime.distributed import (
@@ -96,6 +97,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     Float16OptimizerWithFloat16Params,
     MixedPrecisionOptimizer,
 )
+from hyper_parallel.components.optim.quantized_parameters import prepare_quantized_parameters
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
@@ -110,6 +112,7 @@ from hyper_parallel.trainer.runtime.device import (  # pylint: disable=syntax-er
     synchronize,
 )
 
+from hyper_parallel.trainer.runtime.monitor.session import MonitorSession
 from hyper_parallel.trainer.callbacks import (
     EnvironMeterCallback,
     EvaluateCallback,
@@ -117,7 +120,6 @@ from hyper_parallel.trainer.callbacks import (
     LoggingCallback,
     ProfilerCallback,
     StressDetectCallback,
-    TqdmCallback,
     CheckpointerCallback,
     TrainerState,
 )
@@ -131,6 +133,17 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_quantized_weights(config: TrainerConfig) -> bool:
+    """Resolve persistent weight management from active configuration declarations."""
+    if config.training.low_precision.enabled:
+        return True
+    return any(
+        entry.replace is not None and entry.replace.kind == "module" and entry.when != "low_precision"
+        and getattr(entry.replace.implementation, "uses_quantization", False)
+        for entry in getattr(config, "plan_overrides", ())
+    )
 
 if TYPE_CHECKING:
     from hyper_parallel.compile.compiler import GraphCompiler
@@ -161,13 +174,12 @@ def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfi
 
 
 def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
-    """Attach optimizer-state swap to every Adam/AdamW leaf of ``optimizer``.
+    """Attach optimizer-state swap to the Adam, AdamW and Muon leaves of ``optimizer``.
 
     Every YAML optimizer target returns a ``ChainedOptimizer`` of leaf
     optimizers -- also for a single AdamW -- and the fp32 main-parameter wrapper
-    keeps the same leaf containers. The swap runtime wraps one concrete
-    Adam/AdamW and delegates everything else, so it is attached to the leaves
-    and the outer object keeps dispatching.
+    keeps the same leaf containers. Wrap the concrete leaves in place so the
+    outer optimizer and scheduler retain their parameter groups.
 
     Args:
         optimizer: Optimizer built by the configured target, optionally already
@@ -190,6 +202,22 @@ def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
     for name, leaf in zip(names, leaves):
         chained.optimizers_dict[name] = leaf
     return optimizer
+
+
+def _add_model_extra_metrics(
+    trainer: BaseTrainer, outputs: ModelOutput, loss_dict: dict[str, torch.Tensor],
+) -> None:
+    """Append model diagnostics without replacing the aggregated losses."""
+    extra_metrics = getattr(outputs, "extra_metrics", None)
+    if extra_metrics is None:
+        model = getattr(trainer, "model", None)
+        extra_metrics = getattr(model, "pending_extra_metrics", None)
+        if extra_metrics is not None:
+            model.pending_extra_metrics = None
+    if extra_metrics:
+        for name, value in extra_metrics.items():
+            if name not in loss_dict:
+                loss_dict[name] = value.detach().float()
 
 
 class BaseTrainer(Stateful, ABC):
@@ -215,7 +243,7 @@ class BaseTrainer(Stateful, ABC):
     Callback Hooks:
         The trainer calls callback methods at various stages:
         - evaluate_callback: evaluation callback
-        - trace_callback: tracing callback (meter, wandb, tqdm, profile)
+        - environ_meter_callback: shared step metrics and monitor finalization
         - checkpoint_callback: checkpointing callback
     """
 
@@ -273,7 +301,7 @@ class BaseTrainer(Stateful, ABC):
 
     # # Runtime metrics, controlled by trace_callback
     # environ_meter: helper.EnvironMeter  # see in trace_callback.EnvironMeterCallback
-    # step_env_metrics: Dict[str, Any]  # mfu, flops, tokens, etc
+    # step_env_metrics: Dict[str, Any]  # flops, tokens, etc
     # step_train_metrics: Dict[str, Any]  # loss, grad_norm, lr, etc
 
     # # Checkpointer
@@ -304,6 +332,7 @@ class BaseTrainer(Stateful, ABC):
         # ``_build_distributed_setup`` remains a reserved backend hook; the
         # trainer only defines its contract here.
         self._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.config.memory,
             global_rank=self.global_rank,
@@ -327,12 +356,14 @@ class BaseTrainer(Stateful, ABC):
         self._build_loss()
 
         # Build trainer-owned data components after the model finalizes parameters and sharding.
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self._build_dataset()
         self._build_collate_fn()
         self._build_dataloader()
         self._compute_train_iters()
+        timers("data_build").stop()
 
         self._build_optimizer()
         self.model_integration.attach_optimizer(self.optimizer)
@@ -344,19 +375,23 @@ class BaseTrainer(Stateful, ABC):
         """Initialize logging, distributed state, and the local device."""
         # log args
         setup_logging()
+        timers = configure_timers(self.config.monitor.enabled)
+        self.monitor = MonitorSession(self)
 
         # Initialize distributed process group
         backend = getattr(self.config.training, "backend", "nccl")
         if backend == "hccl" and self.config.training.enable_full_determinism:
             # HCCL reads this when creating communicators, before set_seed runs below.
             os.environ["HCCL_DETERMINISTIC"] = "true"
+        timers("distributed_init").start()
         initialize_distributed(backend=backend)
+        timers("distributed_init").stop()
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        if self.config.debug.check_dataset:
-            enable_dataset_logging(self.config.debug.check_dataset)
+        if self.config.monitor.enabled and self.config.monitor.datasets.log_level:
+            enable_dataset_logging(self.config.monitor.datasets.log_level)
 
         if self.config.training.seed is None:
             self.config.training.seed = self.default_seed
@@ -377,11 +412,15 @@ class BaseTrainer(Stateful, ABC):
         # Register distributed_setup; the Trainer-side desugar fills its
         # normalized plan_overrides/module_replacements (05 §15.2.6) so the
         # AutoModels build pipeline never sees raw YAML PlanOverride DTOs.
+        timers("process_groups").start()
         self.distributed_setup = create_distributed_setup_from_config(self.config)
+        timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
         self.mesh = self.distributed_setup.mesh_context
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
+
+        self.monitor.initialize()
 
         # Set random seed
         set_seed(self.config.training.seed, self.config.training.enable_full_determinism)
@@ -430,16 +469,21 @@ class BaseTrainer(Stateful, ABC):
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""
         if self.config.pipeline.schedule == "mpipe" and self.mesh.dp_size != 1:
             raise ValueError("MPipe currently requires DP1 for variable-image visual FSDP execution")
+        timers = get_timers()
+        timers("model_build").start()
         self.model = build(distributed_setup=self.distributed_setup)
         if self.config.accelerator.pp_size > 1 and not self.config.compile.selects_graph_compiler():
             if getattr(self.model, "_hp_pipeline_partition", None) is None:
                 raise ValueError("Eager Trainer PP requires a model factory that installs a pipeline partition")
             self.model = self._combine_pipeline_chunks(build)
+        timers("model_build").stop()
         _validate_optimize_dtype(
             self.model,
             fp32_main_params=self.config.optimizer.fp32_main_params,
         )
         self.model_config = self.model.config
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.bind_model()
         if self.global_rank == 0:
             logger.info(
                 "Model config:\n%s",
@@ -461,6 +505,7 @@ class BaseTrainer(Stateful, ABC):
             self.global_rank,
             self.mesh,
         )
+
         self.fsdp_runtime_diagnostics = (
             fsdp_runtime.build_fsdp_runtime_diagnostics(self.hsdp_model_parts)
             if getattr(self.config.debug, "check_fsdp_runtime", False)
@@ -588,8 +633,12 @@ class BaseTrainer(Stateful, ABC):
             model_assets=tuple(self.model_assets),
         )
 
+    # Explicit step plans define an epoch unless an unsized loader needs a fallback.
+    train_steps_is_fallback = False
+
     def _compute_train_iters(self) -> None:
         """Normalize configured limits into total steps, steps per epoch, and epoch count."""
+        self.train_steps_is_fallback = False
         source_type = self._get_data_source_type()
 
         if source_type == "online":
@@ -635,15 +684,28 @@ class BaseTrainer(Stateful, ABC):
         if training.epochs is None or training.max_steps is None:
             raise ValueError("Online requires training.epochs and training.max_steps")
 
-        if self.config.dataloader.load_balance is not None:
-            raise ValueError("epochs/max_steps requires a native DataLoader; load_balance retains the legacy plan")
-
         if self.config.dataset.data_config.get("repeat", True) is not True:
             raise ValueError("Online epochs/max_steps requires dataset.data_config.repeat=true")
 
         train_iters = training.epochs * training.max_steps
         train_steps = training.max_steps
         return train_iters, train_steps
+
+    def _offline_micro_batches_per_epoch(self) -> int:
+        """Use the TP source's loader length, or zero for an unknown epoch size."""
+        try:
+            count = len(self.train_dataloader)
+        except TypeError:
+            count = 0
+
+        # TP peers can receive batches without owning a loader. Share the count
+        # before deriving both the optimizer-step boundary and its fallback flag.
+        context = self.dataloader_context
+        if context is not None and context.tp_world_size > 1 and context.tp_source_rank is not None:
+            size = torch.tensor([count], dtype=torch.int64, device=self.device)
+            dist.broadcast(size, group=context.tp_group, group_src=context.tp_source_rank)
+            count = int(size.item())
+        return count
 
     def _compute_offline_train_iters(self) -> tuple[int, int]:
         """Convert Offline train_iters/train_samples into optimizer-step limits.
@@ -677,10 +739,7 @@ class BaseTrainer(Stateful, ABC):
         if train_iters <= 0:
             raise ValueError("training configuration must produce at least one train iteration")
 
-        try:
-            micro_batches_per_epoch = len(self.train_dataloader)
-        except TypeError:
-            micro_batches_per_epoch = 0
+        micro_batches_per_epoch = self._offline_micro_batches_per_epoch()
 
         if micro_batches_per_epoch:
             train_steps = micro_batches_per_epoch // self.num_micro_batches
@@ -690,6 +749,7 @@ class BaseTrainer(Stateful, ABC):
 
         else:
             # Preserve the legacy plan for loaders whose length is not known.
+            self.train_steps_is_fallback = True
             train_steps = train_iters
 
         return train_iters, train_steps
@@ -700,15 +760,22 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        self._pending_optimizer_swap: Optional[OptimizerSwapConfig] = None
+        monitor = getattr(self, "monitor", None)
+        persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
 
         if external is not None:
+            if persistent_quantized_weights:
+                raise ValueError("Quantized weights require the native FSDP optimizer path")
             def wrap_dense(dense_raw: Any) -> Any:
                 """Wrap dense parameters in FP32 main and optional state swap.
 
                 Args:
                     dense_raw: Constructed dense optimizer.
                 """
+                if monitor is not None:
+                    monitor.bind_optimizer(dense_raw)
                 dense = (
                     Float16OptimizerWithFloat16Params(dense_raw, self.model)
                     if config.optimizer.fp32_main_params else dense_raw
@@ -723,29 +790,27 @@ class BaseTrainer(Stateful, ABC):
             return
 
         optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
+        if monitor is not None:
+            monitor.bind_optimizer(optimizer)
+        if persistent_quantized_weights and config.compile.selects_graph_compiler():
+            raise ValueError("Quantized weights require eager FSDP parameter management")
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
-            if config.optimizer.swap.enabled:
-                raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
-            if config.checkpoint.restore_from is not None and config.checkpoint.restore_optimizer:
-                raise ValueError(
-                    "GraphCompiler cannot restore optimizer state for Muon or optimizer.fp32_main_params "
-                    "before parameter layouts are bound; set checkpoint.restore_optimizer=false "
-                    "to load model weights without optimizer state"
-                )
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
         self.optimizer = (
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer
         )
-
-        # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
-        # already reference their final parameters, and the lr scheduler built
-        # right after reads the wrapped ``self.optimizer.param_groups``.
+        if persistent_quantized_weights:
+            prepare_quantized_parameters(self.model)
         if config.optimizer.swap.enabled:
-            self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
+            if self._optimizer_needs_layouts:
+                # Swap slots must refer to the final parameter views and any restored state.
+                self._pending_optimizer_swap = config.optimizer.swap
+            else:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
 
     def _build_lr_scheduler(self) -> None:
         """Build the learning rate scheduler with the configured iteration budget."""
@@ -769,11 +834,11 @@ class BaseTrainer(Stateful, ABC):
         else:
             self.model_fwd_context = nullcontext()
         self.model_bwd_context = nullcontext()
-        offload = self.config.hyper_offload
-        self.hyper_offload_context = nullcontext()
+        offload = self.config.auto_offload
+        self.auto_offload_context = nullcontext()
         if offload.enable:
-            self.hyper_offload_context = OffloadSession(offload)
-            logger.info("HyperOffload enabled: peak planner with communication masking; %s", offload)
+            self.auto_offload_context = OffloadSession(offload)
+            logger.info("AutoOffload enabled: peak planner with communication masking; %s", offload)
         self.graph_compiler: Optional[GraphCompiler] = None
 
     def _build_graph_compiler(self) -> None:
@@ -792,6 +857,20 @@ class BaseTrainer(Stateful, ABC):
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
         )
+        batch_runtime = getattr(self, "get_batch", None)
+        runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)
+        if isinstance(runtime_adapter, RuntimeInputAdapter):
+            runtime_adapter.configure_graph_inputs(self.config.compile, model=self.model, batch_runtime=batch_runtime)
+
+        # PpPass removes foreign-stage modules from the live model. Align the
+        # pre-compile optimizer before any update or checkpoint save so its
+        # parameter groups only name parameters the pruned model still owns.
+        optimizer = getattr(self, "optimizer", None)
+        if self.graph_compiler.pass_config.pp_enabled and optimizer is not None:
+            optimizers = optimizer if isinstance(optimizer, (list, tuple)) else [optimizer]
+            self.graph_compiler.add_post_compile_hook(
+                lambda: self.graph_compiler.prune_optimizer_parameters(optimizers)
+            )
 
     def _graph_train_fn(
             self,
@@ -825,9 +904,10 @@ class BaseTrainer(Stateful, ABC):
             tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
         )
         self.state = TrainerState()
-        # Raw AUX is not normalized with the backward loss; average its observations.
-        self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
-        self.tqdm_callback = TqdmCallback(self)
+        adapter = resolve_model_adapter(self.model)
+        self.environ_meter_callback = EnvironMeterCallback(
+            self, microbatch_sum_metrics=() if adapter is None else adapter.microbatch_sum_metrics,
+        )
         self.logging_callback = LoggingCallback(self)
         self.evaluate_callback = EvaluateCallback(self)
         self.garbage_collection_callback = GarbageCollectionCallback(self)
@@ -835,7 +915,6 @@ class BaseTrainer(Stateful, ABC):
         self._callbacks = [
             self.environ_meter_callback,
             self.logging_callback,
-            self.tqdm_callback,
             self.evaluate_callback,
             self.garbage_collection_callback,
             self.profiler_callback,
@@ -866,11 +945,15 @@ class BaseTrainer(Stateful, ABC):
         # If collectives are required, process recovery must be adapted for that scenario.
         for callback in self._callbacks:
             callback.on_train_begin(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.start_output()
 
     def on_train_end(self) -> None:
         """Run all registered callbacks at the end of training."""
         for callback in self._callbacks:
             callback.on_train_end(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.close()
 
     def on_epoch_begin(self) -> None:
         """Run all registered callbacks at the start of an epoch."""
@@ -884,6 +967,10 @@ class BaseTrainer(Stateful, ABC):
 
     def on_step_begin(self, **kwargs: Any) -> None:
         """Run all registered callbacks at the start of a training step."""
+        step = self.state.global_step if "micro_batches" in kwargs else self.state.global_step + 1
+        get_timers().step = step
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.begin_step(step)
         for callback in self._callbacks:
             callback.on_step_begin(self.state, **kwargs)
 
@@ -894,6 +981,9 @@ class BaseTrainer(Stateful, ABC):
             micro_batch: Prepared inputs for the current micro step.
             **kwargs: Additional callback context.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None:
+            monitor.forward_active = True
         for callback in self._callbacks:
             callback.on_micro_step_begin(self.state, micro_batch, **kwargs)
 
@@ -973,6 +1063,10 @@ class BaseTrainer(Stateful, ABC):
 
         # chunk_mbs_config = getattr(self.config.training, "chunk_mbs_config", None)
         # self._chunk_mbs_ranges = build_chunk_mbs_ranges(micro_batch, chunk_mbs_config)
+        if getattr(self, "monitor", None) is not None and "input_ids" in micro_batch:
+            # Text get-batch records the canonical source before its distributed transfer.
+            if not hasattr(self, "get_batch"):
+                self.monitor.record_component("dataset", self, {"batch": micro_batch})
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}  # type: ignore
         # if getattr(self, "LOG_SAMPLE", True):
         #     self.LOG_SAMPLE = False
@@ -993,6 +1087,9 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Backward loss and named globally aggregated loss values.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None and not torch.compiler.is_compiling():
+            monitor.forward_active = False
         # The default empty-shard guard must use the same aligned supervision
         # count as loss weighting, including already-shifted packed targets.
         if isinstance(self.loss_fn, ModelOutputLoss):
@@ -1002,6 +1099,9 @@ class BaseTrainer(Stateful, ABC):
             )
         else:
             local_loss = self.loss_fn(model_output=outputs, labels=labels)
+        if (monitor is not None and getattr(self, "graph_compiler", None) is None
+                and not torch.compiler.is_compiling()):
+            monitor.record_loss(local_loss, current_token_counts)
         # Names are static graph metadata; diagnostics added below are not losses.
         self.loss_names = tuple(local_loss) if isinstance(local_loss, dict) else ("foundation_loss",)
         # Every foundation-family objective receives the same external token weight.
@@ -1019,24 +1119,77 @@ class BaseTrainer(Stateful, ABC):
             device_mesh=self.mesh,
         )
         loss = torch.stack(list(loss_dict.values())).sum()
-        # Model-declared extra metrics join the logged mapping only after
-        # the backward loss is fixed: log-only, never part of the loss.
-        extra_metrics = getattr(outputs, "extra_metrics", None)
-        if extra_metrics is None:
-            model_ref = getattr(self, "model", None)
-            extra_metrics = getattr(model_ref, "pending_extra_metrics", None)
-            if extra_metrics is not None:
-                model_ref.pending_extra_metrics = None
-        if extra_metrics:
-            for name, value in extra_metrics.items():
-                loss_dict[name] = value.detach().float()
+        # Finalize the backward loss before appending log-only diagnostics.
+        _add_model_extra_metrics(self, outputs, loss_dict)
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
+            # Every participating rank must enter collectives before rank-local logging.
+            moe_monitor.sync_aux_loss_metrics()
             aux_loss = moe_monitor.last_mean_aux_loss
             if aux_loss is not None:
                 loss_dict["router_aux_loss"] = aux_loss
         return loss, loss_dict
+
+    def _prepare_micro_batch(
+            self,
+            micro_batch: dict[str, torch.Tensor],
+            loss_inputs: Optional[dict[str, torch.Tensor]] = None,
+            *,
+            graph_inputs: bool = False,
+            preforwarded: bool = False,
+    ) -> tuple[dict[str, Any], Any]:
+        """Move one micro-batch to the device and resolve its model inputs.
+
+        Args:
+            micro_batch: Inputs forwarded to the model.
+            loss_inputs: Loss-only labels and masks from the get-batch runtime.
+            graph_inputs: Whether the batch feeds the graph compiler (which
+                additionally runs the runtime input adapter).
+            preforwarded: Whether ``micro_batch``/``loss_inputs`` already live
+                on the device. The pipeline whole-step path preforwards once to
+                count tokens and fire the micro-step callback, then reuses the
+                result here instead of moving the same tensors twice.
+
+        Returns:
+            The prepared model inputs and the labels for the loss.
+        """
+        if not preforwarded:
+            micro_batch = self.preforward(micro_batch)
+        # TextTrainer passes loss-only fields separately. Keep the legacy
+        # BaseTrainer/VLM one-dictionary call contract working as well.
+        if loss_inputs is None:
+            loss_inputs = {
+                name: micro_batch[name]
+                for name in ("labels", "shift_labels", "loss_mask")
+                if name in micro_batch
+            }
+        elif not preforwarded:
+            loss_inputs = self.preforward(loss_inputs)
+        labels = loss_inputs.get("labels", micro_batch.get("labels"))
+
+        # A model-integrated loss can translate the public batch fields into
+        # model-family protocol arguments before the model forward starts.
+        prepare_model_inputs = getattr(
+            self.loss_fn,
+            "prepare_model_inputs",
+            None,
+        )
+        if callable(prepare_model_inputs):
+            micro_batch = prepare_model_inputs(micro_batch, loss_inputs)
+        channel_loss_callback = getattr(self, "channel_loss_callback", None)
+        if channel_loss_callback is not None:
+            channel_loss_callback.strip_model_inputs(micro_batch)
+        self.model_integration.record_batch(micro_batch, loss_inputs)
+        if graph_inputs:
+            if hasattr(self, "collate_fn"):
+                mark_inputs = getattr(self.collate_fn, "mark_dynamic_inputs", None)
+                if callable(mark_inputs) and self.graph_compiler.dynamic:
+                    mark_inputs(micro_batch, labels)
+            runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
+            if runtime_adapter is not None:
+                micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)
+        return micro_batch, labels
 
     def forward_backward_step(
             self,
@@ -1061,38 +1214,13 @@ class BaseTrainer(Stateful, ABC):
             if channel_loss_callback is not None
             else nullcontext()
         )
-        offload_context = getattr(self, "hyper_offload_context", nullcontext())
+        offload_context = getattr(self, "auto_offload_context", nullcontext())
         with offload_context, micro_step_context, aux_loss_scale_context():
-            micro_batch = self.preforward(micro_batch)
-            # TextTrainer passes loss-only fields separately. Keep the legacy
-            # BaseTrainer/VLM one-dictionary call contract working as well.
-            if loss_inputs is None:
-                loss_inputs = {
-                    name: micro_batch[name]
-                    for name in ("labels", "shift_labels", "loss_mask")
-                    if name in micro_batch
-                }
-            else:
-                loss_inputs = self.preforward(loss_inputs)
-            labels = loss_inputs.get("labels", micro_batch.get("labels"))
-
-            # A model-integrated loss can translate the public batch fields into
-            # model-family protocol arguments before the model forward starts.
-            prepare_model_inputs = getattr(
-                self.loss_fn,
-                "prepare_model_inputs",
-                None,
+            micro_batch, labels = self._prepare_micro_batch(
+                micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
             )
-            if callable(prepare_model_inputs):
-                micro_batch = prepare_model_inputs(micro_batch, loss_inputs)
-            if channel_loss_callback is not None:
-                channel_loss_callback.strip_model_inputs(micro_batch)
-            self.model_integration.record_batch(micro_batch, loss_inputs)
 
             if self.graph_compiler is not None:
-                runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
-                if runtime_adapter is not None:
-                    micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)
                 if self.config.training.empty_cache_before_backward:
                     logger.warning(
                         "training.empty_cache_before_backward is ignored in graph compiler mode "
@@ -1140,18 +1268,102 @@ class BaseTrainer(Stateful, ABC):
             del micro_batch
             return loss, loss_dict
 
+    @property
+    def graph_pipeline_enabled(self) -> bool:
+        """Whether the graph compiler drives pipeline parallelism this run."""
+        compiler = getattr(self, "graph_compiler", None)
+        return compiler is not None and compiler.pass_config.pp_enabled
+
     def pipeline_forward_backward(
             self, batches: Iterator[tuple[dict, dict]], count: int,
     ) -> tuple[float, dict[str, float]]:
-        """Run one optimizer step through the model-owned pipeline partition.
+        """Run one optimizer step through the pipeline partition.
+
+        The eager path hands the micro-batches to the model-owned
+        ``TrainerPipeline``; the graph path runs them through one compiled
+        graph call, where the installed PP schedule pipelines them. Both keep
+        the per-micro-batch bookkeeping (token counts, micro-step callbacks)
+        on the Trainer.
 
         Args:
             batches: Model and loss inputs for the local data-parallel replica.
             count: Number of microbatches to schedule.
+
+        Returns:
+            The summed step objective and the summed named loss metrics.
         """
+        if self.graph_pipeline_enabled:
+            return self._graph_pipeline_forward_backward(batches, count)
         if self.pipeline_runtime is None:
             self.pipeline_runtime = TrainerPipeline(self)
         return self.pipeline_runtime.run(batches, count)
+
+    def _graph_pipeline_forward_backward(
+            self, batches: Iterator[tuple[dict, dict]], count: int,
+    ) -> tuple[float, dict[str, float]]:
+        """Run one optimizer step's micro-batches through one graph PP call.
+
+        The installed schedule pipelines every micro-batch of the step, so the
+        whole step goes into a single graph call. Per-micro-batch bookkeeping
+        (token counts, micro-step callbacks) stays on the Trainer, exactly like
+        the eager runtime.
+
+        Args:
+            batches: Model and loss inputs for the local data-parallel replica.
+            count: Number of microbatches to schedule.
+
+        Returns:
+            The summed step objective and the summed named loss metrics.
+        """
+        if getattr(self, "channel_loss_callback", None) is not None:
+            # A channel-scoped loss context must wrap each microbatch's forward.
+            # Graph PP runs the whole optimizer step inside one graph call, so
+            # there is no per-microbatch forward to enter the context around;
+            # fail clearly instead of passing a ``None`` batch to the callback.
+            raise ValueError(
+                "graph pipeline parallelism cannot drive per-microbatch channel "
+                "loss contexts (the whole optimizer step runs inside one graph "
+                "call); disable channel loss or run eager pipeline parallelism"
+            )
+        offload_context = getattr(self, "auto_offload_context", nullcontext())
+        prepared: list[dict[str, Any]] = []
+        with offload_context, aux_loss_scale_context():
+            for _ in range(count):
+                micro_batch, loss_inputs = next(batches)
+                # Eager pipeline preforwards before counting tokens and
+                # invoking the micro-step callback; mirror that here so token
+                # counts and callbacks see device tensors. The prepared batch is
+                # reused below (``preforwarded=True``) so tensors move once.
+                micro_batch = self.preforward(micro_batch)
+                loss_inputs = self.preforward(loss_inputs)
+                self.current_token_counts = count_loss_token(loss_inputs)
+                for name, value in self.current_token_counts.items():
+                    self.step_token_counts[name] = (
+                        self.step_token_counts.get(name, 0) + value.detach()
+                    )
+                self.on_micro_step_begin({
+                    **micro_batch,
+                    **loss_inputs,
+                    "token_count": self.current_token_counts["foundation_tokens"],
+                })
+                model_inputs, labels = self._prepare_micro_batch(
+                    micro_batch, loss_inputs, graph_inputs=True, preforwarded=True
+                )
+                prepared.append({
+                    "model_inputs": model_inputs,
+                    "labels": labels,
+                    "current_token_counts": self.current_token_counts,
+                })
+            loss, loss_dict, rows = self.graph_compiler.forward_backward_micro_batches(
+                prepared
+            )
+            for row in rows:
+                self.on_micro_step_end(row)
+        prefetch = getattr(self.train_dataloader, "prefetch", None)
+        if callable(prefetch):
+            prefetch()
+        totals = {name: float(value.item()) for name, value in loss_dict.items()}
+        return float(loss.item()), totals
 
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Reshard model after backward pass; policy lives in ``runtime/fsdp.py``.
@@ -1164,13 +1376,16 @@ class BaseTrainer(Stateful, ABC):
 
     def _configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int):
         """Configure FSDP gradient synchronization; policy lives in ``runtime/fsdp.py``."""
-        fsdp_runtime.configure_fsdp_gradient_sync(
+        replica_sync = fsdp_runtime.configure_fsdp_gradient_sync(
             self.hsdp_model_parts,
             self.config.fsdp_config,
             self.mesh.dp_replicate_size,
             micro_step,
             num_micro_steps,
         )
+        compiler = getattr(self, "graph_compiler", None)
+        if compiler is not None:
+            compiler.set_requires_replica_sync(replica_sync, new_step=micro_step == 0)
 
     def configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int) -> None:
         """Configure FSDP gradient synchronization for an external training loop.
@@ -1244,6 +1459,11 @@ class BaseTrainer(Stateful, ABC):
                         grad = grad.to_local()
                     grad.div_(denominator)
         for name in self.loss_names:
+            if name not in loss_dict and self.graph_pipeline_enabled:
+                # Graph PP can drop loss_dict metrics it cannot export; the
+                # loss scalar and gradient normalization still apply. The eager
+                # path keeps surfacing a genuinely missing metric as KeyError.
+                continue
             loss_dict[name] /= denominator
         return loss / denominator
 
@@ -1259,6 +1479,10 @@ class BaseTrainer(Stateful, ABC):
         """
         if self._optimizer_needs_layouts:
             self.optimizer.bind_parameter_layouts(self.graph_compiler.optimizer_parameter_layouts)
+            # The post-compile restore hook may already have bound and loaded the raw leaves.
+            if self._pending_optimizer_swap is not None:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, self._pending_optimizer_swap)
+                self._pending_optimizer_swap = None
         denominator = self._loss_denominator()
         loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
         return loss, self.clip_grad_norm(gradient_divisor=denominator)
@@ -1271,15 +1495,15 @@ class BaseTrainer(Stateful, ABC):
         external = get_model_external_state(self.model)
 
         if external is not None:
-            preparation = external.prepare_optimizer_step(max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
+            preparation = external.prepare_optimizer_step(
+                max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
             self.model_integration.after_clip(preparation.post_clip_norm)
             return preparation.global_norm
-
         grad_norm: Any = 0.0
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
-        if self.pipeline_runtime is not None:
+        if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
@@ -1386,7 +1610,7 @@ class BaseTrainer(Stateful, ABC):
         # token num for fixed_ce_loss in postforward
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
-        if getattr(self.model, "_hp_pipeline_partition", None) is not None:
+        if getattr(self.model, "_hp_pipeline_partition", None) is not None or self.graph_pipeline_enabled:
             batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")
                                 if name in batch}) for batch in micro_batches)
             total_loss, total_loss_dict = self.pipeline_forward_backward(batches, num_micro_steps)
@@ -1462,7 +1686,7 @@ class BaseTrainer(Stateful, ABC):
     @recovery_train_loop
     def train(self) -> None:
         """Run the configured training loop."""
-        offload_context = getattr(self, "hyper_offload_context", None)
+        offload_context = getattr(self, "auto_offload_context", None)
         try:
             config: TrainerConfig = self.config
             self.on_train_begin()
@@ -1515,12 +1739,14 @@ class BaseTrainer(Stateful, ABC):
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.abort_profilers()
+                if getattr(self, "monitor", None) is not None:
+                    self.monitor.close()
             if isinstance(offload_context, OffloadSession):
                 try:
                     offload_context.close()
                 # Preserve the causal training error if session cleanup fails.
                 except BaseException:  # pylint: disable=broad-exception-caught
-                    logger.exception("Failed to close the HyperOffload session after training error.")
+                    logger.exception("Failed to close the AutoOffload session after training error.")
             raise
 
         if isinstance(offload_context, OffloadSession):

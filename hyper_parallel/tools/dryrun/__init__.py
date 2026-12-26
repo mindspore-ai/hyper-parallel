@@ -27,9 +27,9 @@ __all__ = [
     "DryRunConfig",
     "DryRunOpRegistry",
     "DryRunRuntime",
-    "DryRunSnapshotConfig",
     "HyperModelsDryRunRunner",
     "LogicalMemoryTracker",
+    "format_memory_summary",
     "get_dryrun_op_registry",
     "install_dryrun_patches",
     "install_moe_replay",
@@ -37,6 +37,7 @@ __all__ = [
     "register_builtin_fake_ops",
     "register_fake_op",
     "register_model_patch",
+    "run_dry_run",
     "write_memory_snapshot",
 ]
 
@@ -45,9 +46,9 @@ _EXPORTS = {
     "DryRunConfig": ("config", "DryRunConfig"),
     "DryRunOpRegistry": ("ops.registry", "DryRunOpRegistry"),
     "DryRunRuntime": ("runtime", "DryRunRuntime"),
-    "DryRunSnapshotConfig": ("config", "DryRunSnapshotConfig"),
     "HyperModelsDryRunRunner": ("runner", "HyperModelsDryRunRunner"),
     "LogicalMemoryTracker": ("memory_tracker", "LogicalMemoryTracker"),
+    "format_memory_summary": ("memory_tracker", "format_memory_summary"),
     "get_dryrun_op_registry": ("ops.registry", "get_dryrun_op_registry"),
     "install_dryrun_patches": ("patches", "install_dryrun_patches"),
     "install_moe_replay": ("patches.models.moe", "install_moe_replay"),
@@ -55,6 +56,7 @@ _EXPORTS = {
     "register_builtin_fake_ops": ("ops.fake_kernels", "register_builtin_fake_ops"),
     "register_fake_op": ("ops.registry", "register_fake_op"),
     "register_model_patch": ("patches.registry", "register_model_patch"),
+    "run_dry_run": ("entry", "run_dry_run"),
     "write_memory_snapshot": ("memory_tracker", "write_memory_snapshot"),
 }
 

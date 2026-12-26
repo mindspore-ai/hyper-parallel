@@ -22,12 +22,9 @@ Covers the API contract asserted by the refactor:
 2. ``PassPipeline.run`` drives every pass with the pipeline's own config
    (``self.config``); the redundant ``pass_config`` parameter that
    shadowed it is gone — passing it raises a clean TypeError.
-3. ``PassPipeline.run`` auto-fills ``parallel_plan`` from the pipeline's
-   plan when the caller omits it.
-4. ``from_config`` builds + returns a ready pipeline.
+3. ``from_config`` builds + returns a ready pipeline.
 """
 
-import os
 import unittest
 from typing import Any, List, Tuple
 
@@ -37,9 +34,7 @@ from torch import fx
 
 from hyper_parallel.compile.pass_config import PassConfig
 from hyper_parallel.compile.passes.base import GraphPass
-from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
 from hyper_parallel.compile.passes.pipeline import PassPipeline
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
 
 
 class _RecordingPass(GraphPass):
@@ -95,6 +90,7 @@ class TestPassPipelineBuild(unittest.TestCase):
             names,
             (f"FSDPPass should be skipped when fsdp_enabled=False, got passes {names}"),
         )
+        self.assertIn("SourceGradientReductionPass", names)
         self.assertIn("AutoOverlapPass", names)
 
     def test_overlap_disabled_skips_auto_overlap_pass(self):
@@ -119,18 +115,6 @@ class TestPassPipelineBuild(unittest.TestCase):
         names = [type(p).__name__ for p in pipeline.passes]
         self.assertEqual(names[0], "DeadCodeEliminationPass")
         self.assertEqual(names[1], "CanonicalizeGraphPass")
-
-    def test_parallel_plan_forwarded_to_fsdp_pass(self):
-        """Test the pipeline's parallel_plan is forwarded to FSDPPass at build time."""
-        plan = GraphParallelPlan().fsdp_mark("foo")
-        pipeline = PassPipeline(PassConfig(), plan).build()
-        fsdp_pass = next(p for p in pipeline.passes if isinstance(p, FSDPPass))
-        self.assertIs(
-            fsdp_pass._parallel_plan,  # pylint: disable=protected-access
-            plan,
-            "FSDPPass should receive the pipeline's parallel_plan",
-        )
-
 
 class TestPassPipelineRun(unittest.TestCase):
     """``PassPipeline.run`` uses ``self.config`` and forwards kwargs."""
@@ -172,43 +156,6 @@ class TestPassPipelineRun(unittest.TestCase):
         with self.assertRaises(TypeError):
             pipeline.run(gm, pass_config=PassConfig())
 
-    def test_run_auto_fills_sharding_plan(self):
-        """Test ``parallel_plan`` is auto-filled from the pipeline when omitted."""
-        plan = GraphParallelPlan().fsdp_mark("auto")
-        cfg = PassConfig(fsdp_enabled=False, enable_overlap=False)
-        pipeline = PassPipeline(cfg, plan)
-        rec_pass = _RecordingPass()
-        pipeline.passes = [rec_pass]
-        gm = _simple_graph()
-
-        pipeline.run(gm)  # caller does NOT pass parallel_plan
-
-        _, _, kwargs = rec_pass.calls[0]
-        self.assertIs(
-            kwargs.get("parallel_plan"),
-            plan,
-            "run() should auto-fill parallel_plan from self.parallel_plan",
-        )
-
-    def test_run_does_not_override_explicit_sharding_plan(self):
-        """Test an explicitly-passed parallel_plan is NOT clobbered by the pipeline's."""
-        own_plan = GraphParallelPlan().fsdp_mark("pipeline-plan")
-        caller_plan = GraphParallelPlan().fsdp_mark("caller-plan")
-        cfg = PassConfig(fsdp_enabled=False, enable_overlap=False)
-        pipeline = PassPipeline(cfg, own_plan)
-        rec_pass = _RecordingPass()
-        pipeline.passes = [rec_pass]
-        gm = _simple_graph()
-
-        pipeline.run(gm, parallel_plan=caller_plan)
-
-        _, _, kwargs = rec_pass.calls[0]
-        self.assertIs(
-            kwargs.get("parallel_plan"),
-            caller_plan,
-            "explicit caller parallel_plan should win over the pipeline's own",
-        )
-
     def test_run_returns_transformed_graph(self):
         """Test ``run`` returns the (mutated) graph_module each pass returns."""
         cfg = PassConfig(fsdp_enabled=False, enable_overlap=False)
@@ -228,12 +175,6 @@ class TestPassPipelineFromConfig(unittest.TestCase):
         pipeline = PassPipeline.from_config(PassConfig())
         self.assertIsInstance(pipeline, PassPipeline)
         self.assertGreater(len(pipeline.passes), 0)
-
-    def test_from_config_with_sharding_plan(self):
-        """Test ``from_config`` forwards the sharding plan to the pipeline."""
-        plan = GraphParallelPlan().fsdp_mark_pattern("*")
-        pipeline = PassPipeline.from_config(PassConfig(), plan)
-        self.assertIs(pipeline.parallel_plan, plan)
 
 
 if __name__ == "__main__":

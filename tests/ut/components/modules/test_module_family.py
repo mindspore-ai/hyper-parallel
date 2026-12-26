@@ -25,7 +25,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules import family as registry
+from hyper_parallel.components.modules import module_family as registry
 from hyper_parallel.components.modules.common.rms_norm import (
     OffsetRMSNorm, RMSNorm, RMSNormModule,
 )

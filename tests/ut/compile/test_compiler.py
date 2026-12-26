@@ -14,8 +14,7 @@
 # ============================================================================
 """Unit tests for ``hyper_parallel.compile.compiler.GraphCompiler``.
 
-Covers the compiler surface extracted from (and now delegated to by)
-``GraphTrainer``:
+Covers the compiler surface:
 
 1. Single-process ``forward_backward`` (no ``torch.distributed`` init): the
    graph is compiled lazily on the first call and runs as plain graph mode,
@@ -33,9 +32,12 @@ Tracing uses a tiny ``nn.Linear`` model and the same joint-graph capture the
 tracer tests validate; only the compiler wiring is asserted here.
 """
 
+import math
 import os
+import random
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -43,6 +45,8 @@ from torch import nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
+from hyper_parallel.compile.replica_gradients import ReplicaGradients, ReplicaLayout
+from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
 )
@@ -52,6 +56,7 @@ from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.trainer.base import BaseTrainer
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -74,6 +79,258 @@ def _fixed_batch():
 
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
+
+    def test_static_input_guards(self) -> None:
+        """Reject changed constants or tensor metadata before a static graph runs."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x, scale: model(x).sum() * scale)
+        x, _ = _fixed_batch()
+        compiler.compile(x=x, scale=2)
+        for value, scale in ((x, 3), (x, 2.0), (x[:1], 2), (x.double(), 2), (x.T.contiguous().T, 2)):
+            with self.subTest(scale=scale, shape=value.shape, dtype=value.dtype, stride=value.stride()):
+                with self.assertRaisesRegex(ValueError, "Graph input"):
+                    compiler.forward_backward(x=value, scale=scale)
+        self.assertIsNone(model.weight.grad)
+        loss, _ = compiler.forward_backward(x=x.clone(), scale=2)
+        torch.testing.assert_close(loss, model(x).sum() * 2)
+
+    def test_tensor_dispatch_flags(self) -> None:
+        """Reject flag changes that can specialize Python branches during tracing."""
+        complex_input = torch.ones(4, dtype=torch.complex64)
+        with torch.inference_mode():
+            inference_input = torch.ones(4)
+        for flag, sample, changed in (
+            ("is_conj", complex_input, complex_input.conj()),
+            ("is_neg", complex_input.imag, complex_input.conj().imag),
+            ("is_inference", torch.ones(4), inference_input),
+        ):
+            with self.subTest(flag=flag):
+                model = _make_model()
+
+                def train_fn(model, x, attribute=flag):
+                    return model.weight.sum() * (2 if getattr(x, attribute)() else 1)
+
+                compiler = GraphCompiler(model, train_fn)
+                compiler.compile(x=sample)
+                with self.assertRaisesRegex(ValueError, "Graph input"):
+                    compiler.forward_backward(x=changed)
+                self.assertIsNone(model.weight.grad)
+
+    def test_packed_position_cache_replay(self) -> None:
+        """Trace the real version-aware cache and replay with updated positions."""
+        device = torch.device("cpu")
+        packed = GraphPackedSequence(torch.tensor([0, 4, 8], dtype=torch.int32), 0, 8, 8).prepare(device, (2,))
+        packed.prepare_graph_packing_geometry(device)
+
+        def train_fn(model, x, packing):
+            embeddings = (x, x)
+            positions = packing.cached_compressed_positions(2, embeddings)
+            if positions is None:
+                positions = tuple(value[::2] for value in embeddings)
+                packing.cache_compressed_positions(2, embeddings, positions)
+            return model.weight.sum() * positions[0].sum()
+
+        model = _make_model()
+        compiler = GraphCompiler(model, train_fn)
+        x = torch.ones(8)
+        compiler.compile(x=x, packing=packed)
+        x.add_(1)
+        compiler.forward_backward(x=x, packing=packed)
+        torch.testing.assert_close(model.weight.grad, torch.full_like(model.weight, 8))
+
+    def test_tensor_subclass_specialization(self) -> None:
+        """A frozen Parameter can share every ordinary tensor flag with a plain input."""
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                model = _make_model()
+
+                def train_fn(model, x):
+                    return model.weight.sum() * (2 if isinstance(x, nn.Parameter) else 1)
+
+                compiler = GraphCompiler(model, train_fn, dynamic=dynamic)
+                compiler.compile(x=torch.ones(4))
+                with self.assertRaisesRegex(ValueError, "tensor type"):
+                    compiler.forward_backward(x=nn.Parameter(torch.ones(4), requires_grad=False))
+                self.assertIsNone(model.weight.grad)
+
+    def test_signed_zero_constant(self) -> None:
+        """Distinguish both signs of zero when a Python constant is folded."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, scale: model.weight.sum() * math.copysign(1., scale))
+        compiler.compile(scale=0.0)
+        with self.assertRaisesRegex(ValueError, "Python constant"):
+            compiler.forward_backward(scale=-0.0)
+        self.assertIsNone(model.weight.grad)
+        loss, _ = compiler.forward_backward(scale=0.0)
+        torch.testing.assert_close(loss, model.weight.sum())
+
+    def test_model_state_aliases(self) -> None:
+        """Reject shared parameters and buffer views both at trace time and replay."""
+        model = _make_model()
+        model.register_buffer("cache", torch.ones(4, 4))
+        for value in (model.weight, model.cache.view_as(model.cache)):
+            with self.subTest(requires_grad=value.requires_grad):
+                compiler = GraphCompiler(model, lambda model, x: (model.weight * x).sum())
+                with self.assertRaisesRegex(ValueError, "aliases model"):
+                    compiler.compile(x=value)
+                compiler.compile(x=value.clone())
+                with self.assertRaisesRegex(ValueError, "aliases model"):
+                    compiler.forward_backward(x=value)
+                self.assertIsNone(model.weight.grad)
+
+    def test_static_storage_aliases(self) -> None:
+        """Guard storage sharing independently of tensor identity and allocation."""
+        def loss_fn(model, x, y):
+            shared = x.untyped_storage() is y.untyped_storage()
+            return model.weight.sum() * (2 if shared else 1)
+
+        x, y = torch.ones(4, 4).chunk(2)
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                model = _make_model()
+                compiler = GraphCompiler(model, loss_fn)
+                compiler.compile(x=x, y=y if shared else y.clone())
+                with self.assertRaisesRegex(ValueError, "aliasing"):
+                    compiler.forward_backward(x=x, y=y.clone() if shared else y)
+                self.assertIsNone(model.weight.grad)
+                left, right = torch.ones(4, 4).chunk(2)
+                if not shared:
+                    right = right.clone()
+                loss, _ = compiler.forward_backward(x=left, y=right)
+                torch.testing.assert_close(loss, loss_fn(model, left, right))
+
+    def test_replay_with_different_input_views(self) -> None:
+        """Logical inputs may move between slices of different allocations."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum())
+        compiler.compile(x=torch.ones(4, 4)[:2])
+        second = torch.randn(8, 4)[3:5]
+        loss, _ = compiler.forward_backward(x=second)
+        torch.testing.assert_close(loss, model(second).sum())
+
+    def test_swapped_trainable_parameters(self) -> None:
+        """Changing trainable names with equal shapes and counts must fail before execution."""
+        model = nn.Module()
+        model.a = nn.Parameter(torch.ones(()))
+        model.b = nn.Parameter(torch.ones(()), requires_grad=False)
+        compiler = GraphCompiler(model, lambda model, x: model.a * x + model.b * x * 5)
+        x = torch.tensor(2.)
+        compiler.compile(x=x)
+        model.a.requires_grad_(False)
+        model.b.requires_grad_(True)
+        with self.assertRaisesRegex(ValueError, "Trainable parameter names"):
+            compiler.forward_backward(x=x)
+        self.assertIsNone(model.b.grad)
+
+    def test_deferred_writeback_skips_unused_gradients(self) -> None:
+        """Accumulate two microbatches without cloning an unused gradient."""
+        model = _make_model()
+        model.extra = nn.Parameter(torch.ones(()))
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum())
+        x, _ = _fixed_batch()
+        compiler.set_requires_replica_sync(False)
+        compiler.compile(x=x)
+        joint = compiler._joint_graph
+        joint.graph_module.meta["deferred_replica_gradients"] = dict.fromkeys(range(3), (None, "sum"))
+        compiler._init_replica_gradients()
+        compiler.forward_backward(x=x)
+        self.assertIsNone(model.bias.grad)
+        compiler.set_requires_replica_sync(True)
+        compiler.forward_backward(x=x)
+        torch.testing.assert_close(model.bias.grad, torch.full_like(model.bias, 2 * x.size(0)))
+        self.assertIsNone(model.extra.grad)
+
+    def test_unused_gradient_preserves_adamw_semantics(self) -> None:
+        """AdamW must skip unused weights and still decay weights with a real zero gradient."""
+        model = _make_model()
+        model.extra = nn.Parameter(torch.ones(()))
+        # TorchNPU can probe the device during foreach selection even for CPU parameters.
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.1, foreach=False, fused=False)
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum() * 0, device=torch.device("cpu"))
+        x, _ = _fixed_batch()
+        with torch.no_grad():
+            weight = model.weight.clone()
+        compiler.forward_backward(x=x)
+        self.assertIsNone(model.extra.grad)
+        optimizer.step()
+        torch.testing.assert_close(model.extra, torch.ones(()))
+        self.assertNotIn(model.extra, optimizer.state)
+        torch.testing.assert_close(model.weight, weight * 0.99)
+        model.extra.grad = torch.tensor(3.)
+        compiler.forward_backward(x=x)
+        torch.testing.assert_close(model.extra.grad, torch.tensor(3.))
+
+    def test_compile_preserves_python_rng_on_success_and_failure(self) -> None:
+        """Feature: Recompilation preserves the checkpoint random stream.
+
+        Description: A graph pass consumes Python randomness, optionally failing.
+        Expectation: Compilation restores the exact RNG state on either path.
+        """
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                model = _make_model()
+                x, y = _fixed_batch()
+                compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+
+                def _pass_run(graph, *, should_fail: bool = fail, **_kwargs):
+                    """Consume compiler-only randomness before returning or failing."""
+                    random.random()
+                    if should_fail:
+                        raise RuntimeError("pass failed")
+                    return graph
+
+                state = random.getstate()
+                with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=_pass_run):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "pass failed"):
+                            compiler.compile(x=x, y=y)
+                    else:
+                        compiler.compile(x=x, y=y)
+                self.assertEqual(random.getstate(), state)
+
+    def test_failed_restore_hook_prevents_first_and_subsequent_graph_execution(self) -> None:
+        """Feature: Fail closed on post-compile restore errors.
+
+        Description: A registered restore hook raises after the graph passes finish.
+        Expectation: Neither the first nor subsequent calls execute the compiled graph.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        restore = MagicMock(side_effect=RuntimeError("optimizer load failed"))
+        compiler.add_post_compile_hook(restore)
+        with patch.object(compiler, "_run_graph") as run:
+            with self.assertRaisesRegex(RuntimeError, "optimizer load failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.add_post_compile_hook(MagicMock())
+        restore.assert_called_once()
+        run.assert_not_called()
+
+    def test_restore_hook_precedes_first_graph_execution(self) -> None:
+        """Feature: Restore before the first graph execution.
+
+        Description: Register a restore hook and execute two forward/backward calls.
+        Expectation: The hook runs once with final layouts and no accumulated gradients.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        calls = []
+
+        def restore() -> None:
+            """Check the restore boundary before the first actual backward."""
+            self.assertTrue(compiler.is_compiled)
+            self.assertTrue(all(parameter.grad is None for parameter in model.parameters()))
+            calls.append("restore")
+
+        compiler.add_post_compile_hook(restore)
+        compiler.forward_backward(x=x, y=y)
+        compiler.forward_backward(x=x, y=y)
+        self.assertEqual(calls, ["restore"])
+        self.assertTrue(all(parameter.grad is not None for parameter in model.parameters()))
 
     def test_unit_bindings_reach_passes_with_tied_expert(self) -> None:
         """Claim nested experts before the root and keep every alias on EDP."""
@@ -104,9 +361,78 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         self.assertEqual(groups["dense.weight"].degree, 4)
         self.assertIs(registered[groups["tied_expert"].group_name], expert["edp_shard"])
         self.assertIs(registered[groups["dense.weight"].group_name], dense["fsdp_shard"])
+        order = compiler._parameter_order
+        self.assertEqual(order["tied_expert"], order["mlp.experts.weight"])
+        self.assertNotEqual(order["dense.weight"][0], order["tied_expert"][0])
         self.assertIs(model.tied_expert, model.mlp.experts.weight)
         self.assertFalse(hasattr(model, "hsdp_scheduler"))
         self.assertFalse(hasattr(model.mlp.experts, "hsdp_scheduler"))
+
+    def test_unit_bindings_preserve_hsdp_replica_reduction(self) -> None:
+        """Feature: HSDP unit policies retain both gradient communication axes.
+
+        Description: Bind a dense parameter on two replicas of two shards.
+        Expectation: The per-parameter plan reuses the dense mesh's orthogonal replica group.
+        """
+        model = nn.Sequential(_make_model())
+        mesh = init_device_mesh(
+            "cpu", (2, 2, 1), mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"),
+            rank_list=(0, 1, 2, 3), init_backend=False,
+        )
+        context = MeshContext(fsdp_non_moe_mesh=mesh, dp_size=2, cp_size=2,
+                              dp_shard_size=2, dp_replicate_size=2)
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(fsdp_enabled=True), device="cpu",
+            trainer_config=SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=2, wrapper_class=["Linear"])),
+            mesh_context=context,
+        )
+        with patch.object(compiler, "_register_mesh_group") as register:
+            compiler._init_device_mesh(context)
+            compiler._bind_parameter_meshes()
+            plan = compiler._build_fsdp_plan()
+        registered = {call.args[0]: call.args[1] for call in register.call_args_list}
+        for name in ("0.weight", "0.bias"):
+            spec = plan.spec(name)
+            self.assertEqual((spec.degree, spec.replicate_degree), (2, 2))
+            self.assertEqual(spec.replicate_group_name, "dp_replicate")
+            self.assertEqual(tuple(registered[spec.group_name].rank_list), (0, 1))
+            self.assertEqual(tuple(registered[spec.replicate_group_name].rank_list), (0, 2))
+        self.assertEqual(sum(call.args[0] == "dp_replicate" for call in register.call_args_list), 1)
+
+    def test_singleton_shard_reduces_only_on_replica_group(self) -> None:
+        """A singleton shard keeps full parameters and only schedules replica SUMs."""
+        mesh = init_device_mesh(
+            "cpu", (2, 1, 1), mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"),
+            rank_list=(0, 1), init_backend=False,
+        )
+        context = MeshContext(fsdp_non_moe_mesh=mesh, dp_size=1, cp_size=2, dp_shard_size=1, dp_replicate_size=2)
+        config = SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=1, edp_shard_size=1, wrapper_class=["Linear"]))
+        compiler = GraphCompiler(
+            nn.Sequential(_make_model()), _mse_train_fn, device="cpu", trainer_config=config,
+            mesh_context=context, source_shard_info={},
+        )
+        self.assertTrue(compiler.pass_config.fsdp_enabled)
+        override = GraphCompiler(_make_model(), _mse_train_fn, PassConfig(fsdp_enabled=False),
+                                 device="cpu", trainer_config=config, mesh_context=context)
+        self.assertFalse(override.pass_config.fsdp_enabled)
+        x, y = _fixed_batch()
+        with patch.object(compiler, "_register_mesh_group"), \
+                patch("hyper_parallel.compile.compiler.dist") as dist, \
+                patch("hyper_parallel.compile.passes.parallel.fsdp_pass.dist", dist):
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 2
+            compiler.compile(x=x, y=y)
+        plan = compiler._build_fsdp_plan()
+        for name in ("0.weight", "0.bias"):
+            spec = plan.spec(name)
+            self.assertEqual((spec.mode, spec.degree), ("replicate", 1))
+            self.assertEqual((spec.replicate_group_name, spec.replicate_degree), ("dp_replicate", 2))
+        graph = compiler._joint_graph.graph_module
+        self.assertFalse(graph.fsdp_sharded_param_names)
+        self.assertNotIn("all_gather", graph.code)
+        self.assertNotIn("reduce_scatter", graph.code)
+        self.assertEqual(graph.meta["deferred_replica_gradients"],
+                         {0: ("dp_replicate", "sum"), 1: ("dp_replicate", "sum")})
 
     def test_external_parameters_rejected_before_compile_side_effects(self) -> None:
         """Reject external parameters at explicit and lazy graph entry points."""
@@ -193,7 +519,7 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         """Preserve packed geometry and share compressed KV across cast boundaries."""
         device = torch.device("cpu")
         packed = GraphPackedSequence(torch.tensor([0, 4, 8], dtype=torch.int32), 0, 8, 8).prepare(device, (2,))
-        packed.prepare_packing_geometry(device)
+        packed.prepare_graph_packing_geometry(device)
         observed_packing = []
 
         class CacheLinear(nn.Linear):
@@ -247,8 +573,8 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for actual, grad in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
 
-    def test_self_built_hsdp_rejects_gradient_dtype_conversion(self) -> None:
-        """Use the resolved replica degree for a mesh built without MeshContext."""
+    def test_self_built_hsdp_accepts_gradient_dtype_conversion(self) -> None:
+        """HSDP still applies the requested gradient dtype after resolving its mesh."""
         config = FSDP2Config(
             wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32"),
         )
@@ -267,9 +593,172 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         ):
             dist.is_initialized.return_value = True
             dist.get_world_size.return_value = 4
-            with self.assertRaisesRegex(ValueError, "requires one DP/EDP replica"):
-                compiler.compile(x=x.bfloat16(), y=y.bfloat16())
+            compiler.compile(x=x.bfloat16(), y=y.bfloat16())
         self.assertEqual(compiler.pass_config.dp_replicate_degree, 2)
+        self.assertTrue(compiler.is_compiled)
+        self.assertTrue(compiler._mixed_precision.has_param_or_grad_casts)
+
+    def test_replica_gradients_sync_only_after_accumulation(self):
+        """Reduce pending BF16 shards once, while exposing single-replica gradients per microbatch."""
+        replicas = ReplicaGradients({0: ("dense", "sum"), 2: ("experts", "sum")})
+        first = torch.tensor([1, 2], dtype=torch.bfloat16)
+        second = torch.tensor([3, 4], dtype=torch.bfloat16)
+        with patch.object(replicas._graph, "forward", side_effect=lambda *args: args) as reduce:
+            pending = [first.clone(), first, second.clone()]
+            replicas.accumulate(pending, synchronize=False)
+            self.assertIsNone(pending[0])
+            self.assertIs(pending[1], first)
+            self.assertIsNone(pending[2])
+            replicas.accumulate([first, first, second], synchronize=False)
+            reduce.assert_not_called()
+
+            final = [second, second, first]
+            replicas.accumulate(final, synchronize=True)
+            reduce.assert_called_once()
+            torch.testing.assert_close(final[0], 2 * first + second, rtol=0, atol=0)
+            torch.testing.assert_close(final[2], first + 2 * second, rtol=0, atol=0)
+            self.assertIs(final[1], second)
+            self.assertEqual(replicas._partials, {})
+
+    def test_replica_buckets_follow_unit_order_and_alignment(self):
+        """Keep BF16 sums in unit order, even when trace order differs and units share a group."""
+        grads = [torch.tensor([1, 2]), torch.arange(6).view(2, 3).t(), torch.tensor([3]), torch.tensor([4])]
+        grads = [grad.bfloat16() for grad in grads]
+        grads[-1] = grads[-1].float()
+        layouts = {
+            0: ReplicaLayout(0, 1, grads[0].dtype, grads[0].shape),
+            1: ReplicaLayout(0, 0, grads[1].dtype, grads[1].shape),
+            2: ReplicaLayout(1, 0, grads[2].dtype, grads[2].shape),
+            3: ReplicaLayout(0, 2, grads[3].dtype, grads[3].shape),
+        }
+        for fusion in (True, False):
+            replicas = ReplicaGradients(dict.fromkeys(layouts, ("replica", "sum")), layouts, comm_fusion=fusion)
+            with (
+                self.subTest(comm_fusion=fusion),
+                patch.object(torch.ops._c10d_functional, "all_reduce", side_effect=lambda x, op, group: x * 4) as ar,
+                patch.object(torch.ops._c10d_functional, "wait_tensor", side_effect=lambda x: x),
+            ):
+                pending = grads.copy()
+                replicas.accumulate(pending, synchronize=False)
+                self.assertEqual(pending, [None] * 4)
+                ar.assert_not_called()
+                result = grads.copy()
+                replicas.accumulate(result, synchronize=True)
+                buffers = [call.args[0] for call in ar.call_args_list]
+                self.assertEqual([buf.numel() for buf in buffers], [8, 1, 1] if fusion else [256, 256, 128])
+                expected = torch.cat((grads[1].flatten(), grads[0])) * 2
+                torch.testing.assert_close(buffers[0][:8], expected, rtol=0, atol=0)
+                self.assertEqual(torch.count_nonzero(buffers[0][8:]).item(), 0)
+                for actual, grad in zip(result, grads):
+                    torch.testing.assert_close(actual, grad * 8, rtol=0, atol=0)
+
+    def test_single_replica_fused_grad_accumulates_before_cast(self):
+        """A fused shard without a replica group should stay BF16 until writeback."""
+        replicas = ReplicaGradients({0: (None, "sum")})
+        first = torch.tensor([1.0], dtype=torch.bfloat16)
+        second = torch.tensor([0.00390625], dtype=torch.bfloat16)
+
+        pending = [first]
+        replicas.accumulate(pending, synchronize=False)
+        self.assertEqual(pending, [None])
+        ready = [second.clone()]
+        last_shard = weakref.ref(ready[0])
+        hook = replicas._graph.register_forward_pre_hook(lambda *_: self.assertIsNone(last_shard()))
+        self.addCleanup(hook.remove)
+        replicas.accumulate(ready, synchronize=True)
+        final, = ready
+
+        torch.testing.assert_close(final, first + second, rtol=0, atol=0)
+        self.assertFalse(torch.equal(final.float(), first.float() + second.float()))
+        self.assertEqual([node.op for node in replicas._graph.graph.nodes], ["placeholder", "output"])
+        self.assertEqual(replicas._partials, {})
+
+    def test_first_replica_sync_setting_requires_uncompiled_graph(self):
+        """Neither value can register deferred synchronization on an already compiled graph."""
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+        x, y = _fixed_batch()
+        compiler.compile(x=x, y=y)
+
+        for required in (False, True):
+            with self.subTest(required=required):
+                with self.assertRaisesRegex(RuntimeError, "set_requires_replica_sync before compiling"):
+                    compiler.set_requires_replica_sync(required)
+
+    def test_pp_hsdp_only_accepts_inline_replica_sync(self) -> None:
+        """PP must never pass global gradient indices to stage-local writeback or unit fusion."""
+        config = PassConfig(
+            pp_enabled=True, pp_degree=2, fsdp_enabled=True, dp_mode="hsdp",
+            fsdp_degree=2, dp_replicate_degree=2,
+        )
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, config, device=torch.device("cpu"))
+        compiler._fsdp_config = FSDP2Config(dp_shard_size=2, comm_fusion=True)
+        compiler._parameter_order = {"weight": (0, 0)}
+        for compiled in (False, True):
+            with self.subTest(compiled=compiled):
+                compiler._joint_graph = MagicMock() if compiled else None
+                with self.assertRaisesRegex(ValueError, "PP.*deferred"):
+                    compiler.set_requires_replica_sync(False)
+                for required in (True, None):
+                    compiler.set_requires_replica_sync(required)
+                    kwargs = compiler._build_pass_kwargs()
+                    self.assertNotIn("defer_replica_all_reduce", kwargs)
+                    self.assertNotIn("fsdp_unit_order", kwargs)
+                    self.assertEqual(kwargs["dp_replicate_group_name"], "dp_replicate")
+
+    def test_trainer_switches_replica_sync_after_compile(self):
+        """An explicitly compiled HSDP graph accepts changing microbatch counts."""
+        model = _make_model()
+        x, y = _fixed_batch()
+        expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
+        pass_config = PassConfig(fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2, dp_replicate_degree=2)
+        compiler = GraphCompiler(model, _mse_train_fn, pass_config, device=torch.device("cpu"))
+        trainer = SimpleNamespace(
+            graph_compiler=compiler,
+            config=SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=2)),
+            mesh=SimpleNamespace(dp_replicate_size=2),
+            hsdp_model_parts=[MagicMock()],
+        )
+
+        def simulate_partition(graph, **kwargs):
+            """Return the deferred-replica metadata normally produced by FSDPPass."""
+            self.assertTrue(kwargs["defer_replica_all_reduce"])
+            graph.meta["deferred_replica_gradients"] = {0: ("replica", "sum")}
+            return graph
+
+        with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=simulate_partition):
+            compiler.compile(x=x, y=y)
+
+        with patch.object(compiler._replica_gradients._graph, "forward", side_effect=lambda *args: args) as reduce:
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 1)
+            compiler.forward_backward(x=x, y=y)
+            reduce.assert_called_once()
+            torch.testing.assert_close(model.weight.grad, expected[0], atol=0, rtol=0)
+            model.zero_grad(set_to_none=True)
+            reduce.reset_mock()
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+            compiler.forward_backward(x=x, y=y)
+            self.assertIsNone(model.weight.grad)
+            torch.testing.assert_close(model.bias.grad, expected[1])
+            reduce.assert_not_called()
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 1, 2)
+            compiler.forward_backward(x=x, y=y)
+            reduce.assert_called_once()
+            torch.testing.assert_close(model.weight.grad, 2 * expected[0])
+            torch.testing.assert_close(model.bias.grad, 2 * expected[1])
+
+            model.zero_grad(set_to_none=True)
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+            _, graph_outputs, _ = compiler._run_graph(x=x, y=y)
+            compiler._accumulate_grads(graph_outputs)
+            self.assertEqual(graph_outputs, [])
+            self.assertTrue(compiler._replica_gradients._partials)
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 1)
+            compiler.forward_backward(x=x, y=y)
+            torch.testing.assert_close(model.weight.grad, expected[0], atol=0, rtol=0)
+            self.assertEqual(compiler._replica_gradients._partials, {})
 
     def test_compile_attaches_checkpoint_shard_metadata(self) -> None:
         """Compiled parameters expose the layout HF export and DCP consume."""
@@ -513,6 +1002,57 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for parameter, gradient in zip(model.parameters(), expected):
             torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
 
+    def test_ddp_keeps_param_grad_mixed_precision(self):
+        """Multi-rank DDP keeps whole params but still applies compute precision."""
+        config = FSDP2Config(
+            wrapper_class=["Linear"],
+            mix_precision=FSDP2MixedPrecisionConfig(param_dtype="bfloat16"),
+        )
+        compiler = GraphCompiler(
+            model=nn.Sequential(_make_model()),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=2
+            ),
+            device=torch.device("cpu"),
+            trainer_config=SimpleNamespace(fsdp_config=config),
+        )
+        mesh = init_device_mesh(
+            "cpu",
+            (2,),
+            mesh_dim_names=("fsdp_replicate",),
+            rank_list=(0, 1),
+            init_backend=False,
+        )
+        x, y = _fixed_batch()
+        with (
+            patch("hyper_parallel.compile.compiler.dist") as dist,
+            patch(
+                "hyper_parallel.compile.compiler.init_device_mesh",
+                return_value=mesh,
+            ),
+            patch.object(compiler, "_register_mesh_group"),
+        ):
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 2
+            compiler.compile(x=x, y=y)
+        precision = compiler._mixed_precision
+        self.assertIsNotNone(precision)
+        self.assertTrue(precision.has_param_or_grad_casts)
+        gm = compiler._joint_graph.graph_module
+        placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(placeholders[0].meta["fsdp_compute_dtype"], torch.bfloat16)
+        compute_dtypes = {
+            node.meta["val"].dtype
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target in (
+                torch.ops.aten.mm.default,
+                torch.ops.aten.addmm.default,
+            )
+        }
+        self.assertIn(torch.bfloat16, compute_dtypes)
+
     def test_tp_precision_uses_live_storage_dtype(self):
         """TP supports FP32 computation with either FP32 or BF16 parameter storage."""
         dense = init_device_mesh("cpu", (1, 2), mesh_dim_names=("fsdp_shard", "tp"),
@@ -563,6 +1103,32 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                     torch.testing.assert_close(
                         parameter.grad, gradient, rtol=1e-5, atol=1e-6
                     )
+
+    def test_accumulation_releases_each_graph_output_after_copy(self):
+        """Release each output before allocating the next parameter's gradient."""
+        model = _make_model()
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=False), device=torch.device("cpu"))
+        x, y = _fixed_batch()
+        compiler.compile(x=x, y=y)
+        weight_grad = torch.arange(16, dtype=model.weight.dtype).reshape(4, 4).T
+        expected = weight_grad.clone()
+        original = weakref.ref(weight_grad)
+        graph_outputs = [weight_grad, torch.ones_like(model.bias)]
+        del weight_grad
+        empty_like = torch.empty_like
+
+        def check_previous_output(parameter, **kwargs):
+            if parameter is model.bias:
+                self.assertIsNone(original(), f"expected the weight gradient output to be released, got {original()}")
+            return empty_like(parameter, **kwargs)
+
+        with patch.object(torch, "empty_like", side_effect=check_previous_output):
+            compiler._accumulate_grads(graph_outputs)
+
+        self.assertEqual(graph_outputs, [], f"expected consumed graph outputs, got {graph_outputs}")
+        self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+        torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.bias.grad, torch.ones_like(model.bias), rtol=0, atol=0)
 
     def test_grad_count_mismatch_raises(self):
         """Test the compiler refuses to assign on a trainable-count mismatch.
@@ -937,9 +1503,583 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         comp._pp_group_name = "pp"
         self.assertEqual(comp._build_pass_kwargs()["pp_group_name"], "pp")
 
+    def test_init_device_mesh_pp_reuses_context_pp_mesh(self):
+        """Test PP with a MeshContext reuses ``pp_mesh`` and the stage DP tile."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, pp_enabled=True, pp_degree=2, fsdp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        shard_sub = MagicMock()
+        shard_sub.size.return_value = 2
+        shard_sub.get_group.return_value = "SHARD_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_shard": shard_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG", "fsdp": "SHARD_PG"})
+        self.assertEqual(comp._pp_group_name, "pp")
+        self.assertTrue(comp._pp_from_context)
+        self.assertEqual(comp.pass_config.pp_degree, 2)
+        self.assertEqual(comp.pass_config.fsdp_degree, 2)
+        self.assertTrue(comp._build_pass_kwargs()["pp_from_context"])
+
+    def test_init_device_mesh_pp_context_allows_hsdp(self):
+        """Test a context-backed PP hybrid accepts HSDP (per-stage 3-D tile)."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, pp_enabled=True, pp_degree=2, dp_mode="hsdp"
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        shard_sub = MagicMock()
+        shard_sub.size.return_value = 2
+        shard_sub.get_group.return_value = "SHARD_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {
+            "fsdp_replicate": repl_sub,
+            "fsdp_shard": shard_sub,
+            ("fsdp_replicate", "fsdp_shard"): MagicMock(),
+        }.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(
+            registered,
+            {"pp": "PP_PG", "dp_replicate": "REPL_PG", "fsdp": "SHARD_PG"},
+        )
+        self.assertEqual(comp.pass_config.dp_mode, "hsdp")
+        self.assertEqual(comp.pass_config.fsdp_degree, 2)
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+
+    def test_register_mesh_group_idempotent_and_unique(self):
+        """Same PG is idempotent; a different PG gets a unique group name."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        first_mesh = MagicMock()
+        first_mesh.get_group.return_value = first_pg
+        second_mesh = MagicMock()
+        second_mesh.get_group.return_value = second_pg
+        comp = GraphCompiler(
+            _make_model(),
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            self.assertEqual(comp._register_mesh_group("pp", first_mesh), "pp")
+            self.assertEqual(comp._register_mesh_group("pp", first_mesh), "pp")
+            self.assertEqual(comp._register_mesh_group("pp", second_mesh), "pp_1")
+            self.assertEqual(comp._register_mesh_group("pp", second_mesh), "pp_1")
+        self.assertEqual(registry, {"pp": first_pg, "pp_1": second_pg})
+
+    def test_pp_group_name_survives_process_group_collision(self):
+        """Second compiler with a distinct pp PG passes its unique name on."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        def make_context(group):
+            pp_mesh = MagicMock()
+            pp_mesh.size.return_value = 2
+            pp_mesh.get_group.return_value = group
+            context = MagicMock()
+            context.pp_mesh = pp_mesh
+            context.pp_size = 2
+            context.ep_size = 1
+            context.tp_size = 1
+            context.cp_size = 1
+            context.dp_replicate_size = 1
+            context.dp_shard_size = 1
+            return context
+
+        def make_compiler():
+            return GraphCompiler(
+                _make_model(),
+                _mse_train_fn,
+                PassConfig(
+                    fsdp_enabled=False, pp_enabled=True, pp_degree=2
+                ),
+                device=torch.device("cpu"),
+            )
+
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            first = make_compiler()
+            first._init_device_mesh(make_context(first_pg))
+            same = make_compiler()
+            same._init_device_mesh(make_context(first_pg))
+            different = make_compiler()
+            different._init_device_mesh(make_context(second_pg))
+        self.assertEqual(first._pp_group_name, "pp")
+        self.assertEqual(same._pp_group_name, "pp")
+        self.assertEqual(different._pp_group_name, "pp_1")
+        self.assertEqual(
+            different._build_pass_kwargs()["pp_group_name"], "pp_1"
+        )
+
+    def test_source_group_name_is_unique_across_compilers(self):
+        """Source reduction groups avoid colliding with other compilers' groups."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        def make_compiler(group):
+            tp = MagicMock(mesh_dim_names=("tp",), rank_list=(0, 1))
+            tp.size.return_value = 2
+            tp.__getitem__.return_value = tp
+            tp.flatten.return_value = tp
+            tp.get_group.return_value = group
+            replica = MagicMock()
+            replica.is_replicate.return_value = True
+            context = MagicMock(
+                dp_size=1, cp_size=1, tp_size=2, loss_parallel=False, vp_size=1
+            )
+            return GraphCompiler(
+                _make_model(),
+                _mse_train_fn,
+                PassConfig(fsdp_enabled=False),
+                device=torch.device("cpu"),
+                mesh_context=context,
+                source_shard_info={"bias": ((replica,), tp)},
+            )
+
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            first = make_compiler(first_pg)._source_reduction_kwargs()
+            second = make_compiler(second_pg)._source_reduction_kwargs()
+        self.assertEqual(first["source_gradient_groups"], {"bias": "fsdp_source_0"})
+        self.assertEqual(second["source_gradient_groups"], {"bias": "fsdp_source_0_1"})
+
+    def test_init_device_mesh_pp_context_without_fsdp_registers_only_pp_group(self):
+        """Pure PP + TP/CP reuses ``pp_mesh`` without wiring any DP group.
+
+        With ``fsdp_enabled=False`` the compiler still initialises the mesh so
+        the cross-stage ``"pp"`` group exists; TP/CP are read straight from the
+        ``MeshContext`` by the source-layout path, so no FSDP/HSDP tile is bound.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=False, pp_enabled=True, pp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.tp_size = 2
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG"})
+        self.assertEqual(comp._pp_group_name, "pp")
+        self.assertTrue(comp._pp_from_context)
+        self.assertEqual(comp.pass_config.pp_degree, 2)
+        self.assertIsNone(comp._fsdp_mesh)
+        self.assertIsNone(comp._build_fsdp_plan())
+
+    def test_init_device_mesh_pp_context_promotes_pure_dp_to_ddp(self):
+        """PP + pure DP replica (shard=1) is promoted to effective DDP.
+
+        With ``dp_shard_size=1`` the sharded-DP intent is off, so a
+        ``dp_replicate_size>1`` topology has no pass to reduce the replicate
+        axis. The compiler must promote it to ``dp_mode="ddp"`` and register the
+        ``dp_replicate`` group so ``FSDPPass`` all-reduces gradients (matching
+        eager ``fully_shard``) instead of leaving replicas unsynchronized.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=False, pp_enabled=True, pp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_replicate": repl_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.tp_size = 1
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG", "dp_replicate": "REPL_PG"})
+        self.assertTrue(comp.pass_config.fsdp_enabled)
+        self.assertEqual(comp.pass_config.dp_mode, "ddp")
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+        self.assertEqual(comp._pp_group_name, "pp")
+
+    def test_needs_mesh_init_true_for_pp_enabled_context(self):
+        """A PP-enabled context must initialise even when ``pp_size==1``.
+
+        Returning False here would skip ``_init_pp_from_context`` (and thus the
+        ``pp_size`` / ``pp_degree`` validation and ``_reject_shard_without_fsdp``)
+        and let ``PpPass`` split the world (DP) ranks into pipeline stages on
+        its fallback group. The gate must let the init flow reject the mismatch.
+        """
+        mesh_context = MagicMock(vp_size=1)
+        mesh_context.pp_size = 1
+        mesh_context.dp_shard_size = 1
+        mesh_context.dp_replicate_size = 1
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False, pp_enabled=True),
+            device=torch.device("cpu"),
+            mesh_context=mesh_context,
+        )
+        self.assertTrue(comp._needs_mesh_init())
+
+    def test_init_device_mesh_pp_context_rejects_pp_size_one(self):
+        """``pp_enabled=True`` against a ``pp_size==1`` context fails loudly.
+
+        A context with no PP axis cannot host pipeline stages; the compiler must
+        reject it instead of silently treating the DP ranks as PP stages.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=4),
+            device=torch.device("cpu"),
+        )
+        mesh_context = MagicMock()
+        mesh_context.pp_size = 1
+        mesh_context.ep_size = 1
+        mesh_context.tp_size = 1
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 4
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            with self.assertRaisesRegex(ValueError, "pp_size>1"):
+                comp._init_device_mesh(mesh_context)
+        mock_register.assert_not_called()
+
+    def test_needs_mesh_init_promotes_non_pp_replica_only_dp(self):
+        """A non-PP shard-less replicate mesh must initialise ``dp_replicate``.
+
+        Without PP, ``_resolve_fsdp_intent`` disables FSDP because it keys on
+        the shard size, so a pure-DP mesh (shard=1, replicate>1) would otherwise
+        never register a group or all-reduce gradients. The compile gate must
+        still initialise the mesh so the promotion below can happen.
+        """
+        mesh_context = MagicMock(vp_size=1)
+        mesh_context.ep_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+            mesh_context=mesh_context,
+        )
+        self.assertTrue(comp._needs_mesh_init())
+
+        mesh_context.dp_replicate_size = 1
+        self.assertFalse(comp._needs_mesh_init())
+
+        # A sharding mesh must still reach the conflict check (and be rejected),
+        # not silently skip mesh init and leave its shards unsynchronized.
+        mesh_context.dp_shard_size = 2
+        self.assertTrue(comp._needs_mesh_init())
+
+    def test_init_device_mesh_rejects_non_pp_shard_without_fsdp(self):
+        """A non-PP sharding mesh with fsdp_enabled=False is a conflict."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        mesh_context = MagicMock()
+        mesh_context.ep_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            with self.assertRaisesRegex(ValueError, "needs sharded DP"):
+                comp._init_device_mesh(mesh_context)
+        mock_register.assert_not_called()
+        self.assertFalse(comp.pass_config.fsdp_enabled)
+
+    def test_init_device_mesh_promotes_non_pp_pure_dp_to_ddp(self):
+        """A non-PP ``dp_shard_size==1`` replicate mesh runs as effective DDP."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_replicate": repl_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"dp_replicate": "REPL_PG"})
+        self.assertTrue(comp.pass_config.fsdp_enabled)
+        self.assertEqual(comp.pass_config.dp_mode, "ddp")
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+        self.assertEqual(
+            comp._build_pass_kwargs()["dp_replicate_group_name"], "dp_replicate"
+        )
+
+    def test_compile_promotes_replica_only_dp_with_ep(self) -> None:
+        """Dense DDP and replicated experts use distinct groups even with both shard sizes one."""
+        dense = MagicMock(mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"))
+        dense["fsdp_replicate"].size.return_value = 4
+        expert = MagicMock(mesh_dim_names=("edp_replicate", "edp_shard", "ep"))
+        axes = {name: MagicMock() for name in ("edp_shard", "edp_replicate", ("edp_replicate", "edp_shard"))}
+        axes["edp_shard"].size.return_value = 1
+        axes["edp_replicate"].size.return_value = 2
+        expert.__getitem__.side_effect = axes.__getitem__
+        context = MeshContext(
+            dp_size=4, dp_replicate_size=4, dp_shard_size=1, ep_size=2, edp_shard_size=1,
+            fsdp_non_moe_mesh=dense, fsdp_moe_mesh=expert,
+        )
+        model = nn.Sequential(_make_model(), _make_model())
+        model[1].local_expert_count = 1
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(fsdp_enabled=False), device=torch.device("cpu"), mesh_context=context,
+        )
+        x, y = _fixed_batch()
+        with (
+            patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
+            patch("hyper_parallel.compile.compiler._register_process_group"),
+            patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=lambda graph, **kwargs: graph) as run,
+        ):
+            compiler.compile(x=x, y=y)
+
+        self.assertTrue(compiler.pass_config.fsdp_enabled)
+        self.assertEqual(compiler.pass_config.dp_mode, "ddp")
+        self.assertEqual(compiler.pass_config.dp_replicate_degree, 4)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["dp_replicate_group_name"], "dp_replicate")
+        spec = kwargs["fsdp_plan"].spec("1.weight")
+        self.assertEqual((spec.mode, spec.degree), ("replicate", 1))
+        self.assertEqual((spec.replicate_group_name, spec.replicate_degree), ("fsdp_expert_replicate", 2))
+
+    def test_build_fsdp_plan_hsdp_carries_replicate_axis(self):
+        """HSDP shard-unit specs must also all-reduce on ``dp_replicate``."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2, dp_replicate_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {"weight": ("fsdp_unit_0", 2)}
+        spec = comp._build_fsdp_plan().spec("weight")
+        self.assertEqual((spec.group_name, spec.degree), ("fsdp_unit_0", 2))
+        self.assertEqual(
+            (spec.replicate_group_name, spec.replicate_degree), ("dp_replicate", 2)
+        )
+        self.assertEqual(spec.mode, "shard")
+
+    def test_build_fsdp_plan_ddp_replicates_on_dp_replicate(self):
+        """DDP must reduce the full gradient on ``dp_replicate``, not shard."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=4
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {"weight": ("fsdp_unit_0", 1)}
+        spec = comp._build_fsdp_plan().spec("weight")
+        self.assertEqual(
+            (spec.group_name, spec.degree, spec.mode),
+            ("dp_replicate", 4, "replicate"),
+        )
+        self.assertIsNone(spec.replicate_group_name)
+
+    def test_build_fsdp_plan_ddp_keeps_expert_edp_axes(self):
+        """DDP must not collapse expert params onto the dense replicate group."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=4
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {
+            "dense": ("fsdp_unit_0", 1),
+            "expert": ("fsdp_unit_1", 2),
+        }
+        comp._expert_param_names = {"expert"}
+        comp._expert_fsdp_mesh = MagicMock()
+        comp._expert_shard_degree = 2
+        comp._expert_replicate_group_name = "fsdp_expert_replicate"
+        comp._expert_replicate_degree = 2
+        plan = comp._build_fsdp_plan()
+        dense = plan.spec("dense")
+        self.assertEqual((dense.group_name, dense.degree, dense.mode), ("dp_replicate", 4, "replicate"))
+        expert = plan.spec("expert")
+        self.assertEqual((expert.group_name, expert.degree), ("fsdp_unit_1", 2))
+        self.assertEqual(
+            (expert.replicate_group_name, expert.replicate_degree),
+            ("fsdp_expert_replicate", 2),
+        )
+
     def test_build_pass_kwargs_hands_gradient_policy_to_fsdp_pass(self):
         """Forward the DP loss domain independently of the expert group size."""
-        context = MagicMock(dp_size=8, cp_size=1, tp_size=1, loss_parallel=False, ep_size=4, edp_shard_size=2)
+        context = MagicMock(dp_size=8, cp_size=1, tp_size=1, loss_parallel=False, ep_size=4,
+                            edp_shard_size=2, vp_size=1, vdp_shard_size=2)
         comp = GraphCompiler(
             model=_make_model(), train_fn=_mse_train_fn,
             pass_config=PassConfig(fsdp_degree=4), device=torch.device("cpu"), mesh_context=context,
@@ -969,7 +2109,7 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         tp.__getitem__.return_value = tp
         tp.flatten.return_value = tp
         source = {"weight": ((shard,), tp), "bias": ((replica,), tp)}
-        context = MagicMock(dp_size=4, cp_size=1, tp_size=2, loss_parallel=False)
+        context = MagicMock(dp_size=4, cp_size=1, tp_size=2, loss_parallel=False, vp_size=1)
         comp = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_degree=4),
                              mesh_context=context, source_shard_info=source)
         with patch.object(comp, "_register_mesh_group") as register:
@@ -981,9 +2121,40 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         register.assert_called_once_with("fsdp_source_0", tp)
         self.assertIs(comp.source_layout_for_parameter("alias"), source["weight"])
 
+    def test_tp_source_policies_without_fsdp_are_forwarded(self):
+        """PP+TP with DP disabled still forwards source scaling and TP all-reduce."""
+        model = _make_model()
+        replica, shard = MagicMock(), MagicMock()
+        replica.is_replicate.return_value = True
+        shard.is_replicate.return_value = False
+        tp = MagicMock(mesh_dim_names=("tp",), rank_list=(0, 1))
+        tp.size.return_value = 2
+        tp.__getitem__.return_value = tp
+        tp.flatten.return_value = tp
+        source = {"weight": ((shard,), tp), "bias": ((replica,), tp)}
+        context = MagicMock(
+            dp_size=1, cp_size=1, tp_size=2, pp_size=2, loss_parallel=False, vp_size=1
+        )
+        comp = GraphCompiler(
+            model,
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2),
+            mesh_context=context,
+            source_shard_info=source,
+        )
+        with patch.object(comp, "_register_mesh_group") as register:
+            kwargs = comp._build_pass_kwargs()
+        self.assertEqual(set(kwargs["gradient_reductions"]), {"weight", "bias"})
+        self.assertTrue(all(
+            policy.reduce_op == "sum" and policy.divisor == 2
+            for policy in kwargs["gradient_reductions"].values()
+        ))
+        self.assertEqual(kwargs["source_gradient_groups"], {"bias": "fsdp_source_0"})
+        register.assert_called_once_with("fsdp_source_0", tp)
+
     def test_tp_requires_source_layout_before_capture(self):
         """Localized TP parameters cannot silently lose their gradient-sync semantics."""
-        context = MagicMock(tp_size=2, ep_size=1)
+        context = MagicMock(tp_size=2, ep_size=1, vp_size=1)
         for source in (None, {}):
             comp = GraphCompiler(_make_model(), _mse_train_fn, mesh_context=context, source_shard_info=source)
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "Graph TP requires source_shard_info"):
@@ -1055,6 +2226,30 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         self.assertEqual(registered, {"dp_replicate": "REPL_PG", "fsdp": "SHARD_PG"})
         self.assertEqual(comp.pass_config.fsdp_degree, 2)
         self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+
+    def test_world_mesh_replica_axis_drives_registration_and_parameter_plan(self):
+        """Use the actual world mesh when the legacy replica count is unset."""
+        mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
+                                rank_list=tuple(range(8)), init_backend=False)
+        context = MeshContext(device_mesh=mesh, dp_size=4, dp_shard_size=2, cp_size=2)
+        config = FSDP2Config(dp_shard_size=2, wrapper_class=["Linear"])
+        compiler = GraphCompiler(
+            nn.Sequential(_make_model()), _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"),
+            trainer_config=SimpleNamespace(fsdp_config=config), mesh_context=context,
+        )
+
+        with patch.object(compiler, "_register_mesh_group") as register:
+            compiler._init_device_mesh(context)
+            compiler._bind_parameter_meshes()
+            spec = compiler._build_fsdp_plan().spec("0.weight")
+
+        registered = {call.args[0]: call.args[1] for call in register.call_args_list}
+        self.assertEqual(compiler.pass_config.dp_mode, "hsdp")
+        self.assertEqual(spec.degree, 4)
+        self.assertEqual(spec.replicate_degree, 2)
+        self.assertEqual(spec.replicate_group_name, "dp_replicate")
+        self.assertEqual(registered[spec.replicate_group_name].rank_list, mesh["dp_replicate"].rank_list)
+        self.assertEqual(registered[spec.group_name].rank_list, mesh[("dp_shard", "cp")].rank_list)
 
     def test_init_device_mesh_context_downgrades_hsdp_to_fsdp(self):
         """Test a 1-wide replicate axis downgrades ``'hsdp'`` to ``'fsdp'``."""
@@ -1236,6 +2431,509 @@ class TestParameterLayoutMeshFallback(unittest.TestCase):
                 compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace())
                 layout_names = expected if world_only else (*expected, "tp")
                 self.assertEqual(compiler.parameter_layouts[model.weight].mesh.mesh_dim_names, layout_names)
+
+
+class TestGraphCompilerMicroBatches(unittest.TestCase):
+    """Whole-step entry point used by Trainer-driven graph PP."""
+
+    def test_whole_step_registers_pytree_before_validation(self) -> None:
+        """Register custom leaves once across invalid input, lazy compilation and replay."""
+        class Features(list):
+            """A container registered only by the compiler's preparation hook."""
+
+        def register_features():
+            torch.utils._pytree.register_pytree_node(
+                Features, lambda values: (list(values), None), lambda values, _: Features(values)
+            )
+            self.addCleanup(torch.utils._pytree._deregister_pytree_node, Features)
+
+        compiler = GraphCompiler(
+            _make_model(), lambda model, x: model(x[0]).sum(), PassConfig(pp_enabled=True, pp_degree=2)
+        )
+        compiler.set_pytree_pre_hook(register_features)
+        schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        compiler.add_post_compile_hook(lambda: setattr(compiler._joint_graph.graph_module, "pp_schedule", schedule))
+        batches = [{"x": Features([torch.randn(2, 4)])} for _ in range(2)]
+        with self.assertRaisesRegex(ValueError, "dtype/device"):
+            compiler.forward_backward_micro_batches([batches[0], {"x": Features([torch.ones(2, 4).double()])}])
+
+        grads = [torch.zeros_like(param) for param in compiler.model.parameters()]
+        outputs = [(torch.zeros(()), grads.copy(), {}) for _ in range(2)]
+        with patch.object(compiler, "_run_graph", side_effect=outputs) as run:
+            for _ in range(2):
+                compiler.forward_backward_micro_batches(batches)
+                grouped = run.call_args.kwargs["x"][0]
+                for index, batch in enumerate(batches):
+                    self.assertIs(grouped[index], batch["x"][0])
+
+    def test_whole_step_checks_traced_aliases_and_metadata(self) -> None:
+        """Reject mismatched later microbatches before running any pipeline stage."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x, y: (model(x) + model(y)).sum())
+        x = torch.ones(2, 4)
+        first = {"x": x, "y": x}
+        compiler.compile(**first)
+        compiler.pass_config.pp_enabled = True
+        compiler._joint_graph.graph_module.pp_schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        transposed = x.T.contiguous().T
+        differentiable = x.clone().requires_grad_()
+        with patch.object(compiler, "_run_graph") as run:
+            for left, right, reason in (
+                (x, x * 3, "aliasing"),
+                (transposed, transposed, "stride"),
+                (differentiable, differentiable, "requires_grad"),
+            ):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"micro-batch 1.*{reason}"):
+                    compiler.forward_backward_micro_batches([first, {"x": left, "y": right}])
+            run.assert_not_called()
+
+    def test_whole_step_rejects_invalid_entry(self) -> None:
+        """Reject non-PP, empty, and post-compile-failed entries before running."""
+        with self.subTest(case="no pp"):
+            compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "requires graph pipeline"):
+                compiler.forward_backward_micro_batches([{"x": torch.zeros(2, 4)}])
+        with self.subTest(case="empty"):
+            compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "at least one micro-batch"):
+                compiler.forward_backward_micro_batches([])
+        with self.subTest(case="post-compile failed"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn,
+                PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                device=torch.device("cpu"),
+            )
+            compiler._post_compile_error = RuntimeError("boom")
+            with self.assertRaisesRegex(RuntimeError, "rebuild the trainer"):
+                compiler.forward_backward_micro_batches([{"x": torch.zeros(2, 4)}])
+
+    def test_whole_step_pp_passes_per_microbatch_lists_without_copy(self) -> None:
+        """Graph PP forwards each microbatch value verbatim, field-major."""
+        model = _make_model()
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        batches = [
+            {"model_inputs": {"x": torch.zeros(2, 4)}, "labels": torch.zeros(1), "count": torch.tensor(4)},
+            {"model_inputs": {"x": torch.ones(2, 4)}, "labels": torch.ones(1), "count": torch.tensor(6)},
+        ]
+
+        schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        with patch.object(compiler, "compile", side_effect=lambda **inputs: setattr(
+            compiler,
+            "_joint_graph",
+            SimpleNamespace(graph_module=SimpleNamespace(pp_schedule=schedule)),
+        )) as compile_mock:
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ) as run_mock:
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(batches)
+
+        self.assertEqual(compile_mock.call_args.kwargs["model_inputs"]["x"].shape[0], 2)
+        self.assertEqual(compiler._pp_num_microbatches, 2)
+        run_inputs = run_mock.call_args.kwargs
+        # Each leaf is a list over microbatches holding the original tensors.
+        self.assertIs(run_inputs["model_inputs"]["x"][0], batches[0]["model_inputs"]["x"])
+        self.assertIs(run_inputs["model_inputs"]["x"][1], batches[1]["model_inputs"]["x"])
+        self.assertEqual(run_inputs["count"][1].item(), 6)
+        self.assertIs(run_inputs["validate_inputs"], False)
+
+    def test_micro_batch_list_inputs_field_major_and_structure(self) -> None:
+        """Re-flattening yields (field, microbatch) order; structure must match."""
+        batches = [
+            {"model_inputs": {"x": torch.zeros(2, 3)}, "count": torch.tensor(4)},
+            {"model_inputs": {"x": torch.ones(2, 3)}, "count": torch.tensor(6)},
+        ]
+        inputs = GraphCompiler._micro_batch_list_inputs(batches)
+        flat, _ = torch.utils._pytree.tree_flatten(inputs)
+        self.assertEqual(len(flat), 4)
+        self.assertIs(flat[0], batches[0]["model_inputs"]["x"])
+        self.assertIs(flat[1], batches[1]["model_inputs"]["x"])
+        self.assertEqual([leaf.item() for leaf in flat[2:]], [4, 6])
+        with self.assertRaisesRegex(ValueError, "different pytree structures"):
+            GraphCompiler._micro_batch_list_inputs([
+                {"x": torch.zeros(2, 3)},
+                {"y": torch.zeros(2, 3)},
+            ])
+
+    def test_micro_batch_list_inputs_does_not_run_custom_unflatten(self) -> None:
+        """Feature: Graph PP packed-sequence inputs.
+
+        Description: Group two micro-batches whose leaves live inside a custom
+            pytree node whose unflatten reads tensor shapes.
+        Expectation: Grouping emits the same field-major flat leaf order without
+            invoking the node's tensor-only unflatten.
+        """
+        device = torch.device("cpu")
+
+        def packed(ends: list[int]) -> GraphPackedSequence:
+            """Build one prepared graph packing input."""
+            value = GraphPackedSequence(
+                torch.tensor(ends, dtype=torch.int32), 0, 8, 8,
+            ).prepare(device, (2,))
+            value.prepare_graph_packing_geometry(device)
+            return value
+
+        batches = [
+            {"packed": packed([0, 4, 8]), "x": torch.zeros(2, 3), "count": torch.tensor(4)},
+            {"packed": packed([0, 2, 8]), "x": torch.ones(2, 3), "count": torch.tensor(6)},
+        ]
+        per_microbatch = [torch.utils._pytree.tree_flatten(batch)[0] for batch in batches]
+        expected = [
+            value
+            for leaf_index in range(len(per_microbatch[0]))
+            for value in (per_microbatch[0][leaf_index], per_microbatch[1][leaf_index])
+        ]
+
+        inputs = GraphCompiler._micro_batch_list_inputs(batches)
+        flat, _ = torch.utils._pytree.tree_flatten(inputs)
+
+        # The custom node stays opaque: grouping must not call its tensor-only
+        # unflatten or rebuild a GraphPackedSequence from list-valued leaves.
+        self.assertIsInstance(inputs["packed"], list)
+        self.assertEqual(len(flat), len(expected))
+        for got, want in zip(flat, expected):
+            self.assertIs(got, want)
+
+    def test_whole_step_rejects_stale_compiled_graph(self) -> None:
+        """Reject a compiled graph built for a different contract or count."""
+        cases = {
+            "mean": (
+                SimpleNamespace(grad_reduction="mean"),
+                [{"x": torch.zeros(2, 4)}],
+                "mean microbatch reduction",
+            ),
+            "count": (
+                SimpleNamespace(grad_reduction="sum", num_microbatches=2),
+                [{"x": torch.zeros(2, 4)}] * 3,
+                "different microbatch",
+            ),
+            "no schedule": (None, [{"x": torch.zeros(2, 4)}], "without a PP schedule"),
+        }
+        for name, (schedule, batches, message) in cases.items():
+            with self.subTest(case=name):
+                compiler = GraphCompiler(
+                    _make_model(), _mse_train_fn,
+                    PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                    device=torch.device("cpu"),
+                )
+                compiler._joint_graph = SimpleNamespace(
+                    graph_module=SimpleNamespace(pp_schedule=schedule)
+                )
+                with patch.object(compiler, "_run_graph") as run_mock:
+                    with self.assertRaisesRegex(ValueError, message):
+                        compiler.forward_backward_micro_batches(batches)
+                run_mock.assert_not_called()
+
+    def test_whole_step_first_compile_requires_pp_schedule(self) -> None:
+        """A first compile that skipped PpPass fails clearly, not on pytree shape."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+
+        def _skip_pp_compile(**inputs):
+            del inputs
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace()
+            )
+
+        with patch.object(compiler, "compile", side_effect=_skip_pp_compile):
+            with patch.object(compiler, "_run_graph") as run_mock:
+                with self.assertRaisesRegex(ValueError, "without a PP schedule"):
+                    compiler.forward_backward_micro_batches(
+                        [{"x": torch.zeros(2, 4)}]
+                    )
+        run_mock.assert_not_called()
+
+    def test_whole_step_shape_contract(self) -> None:
+        """Static traces reject shape changes; dynamic traces allow them."""
+        config = PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        batches = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(3, 4)}]
+        with self.subTest(case="static"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn, config, device=torch.device("cpu")
+            )
+            with patch.object(compiler, "_run_graph") as run_mock:
+                with self.assertRaisesRegex(ValueError, "share shapes"):
+                    compiler.forward_backward_micro_batches(batches)
+            run_mock.assert_not_called()
+        with self.subTest(case="dynamic"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn, config,
+                device=torch.device("cpu"), dynamic=True,
+            )
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace(
+                    pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+                )
+            )
+            with patch.object(compiler, "_run_graph", return_value=(torch.zeros(()), [], {})) as run_mock:
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(batches)
+            run_mock.assert_called_once()
+            # Dynamic traces accept the varying shapes and forward them verbatim.
+            self.assertEqual(tuple(run_mock.call_args.kwargs["x"][1].shape), (3, 4))
+
+    def test_whole_step_realigns_reordered_keys_to_traced_spec(self) -> None:
+        """A later step's dict key order must not reorder positional stub inputs."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [
+            {"input_ids": torch.zeros(1, 2), "labels": torch.ones(1, 2)},
+            {"input_ids": torch.full((1, 2), 2.0), "labels": torch.full((1, 2), 3.0)},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        reordered = [
+            {"labels": first[0]["labels"], "input_ids": first[0]["input_ids"]},
+            {"labels": first[1]["labels"], "input_ids": first[1]["input_ids"]},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ) as run_mock:
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(reordered)
+
+        run_inputs = run_mock.call_args.kwargs
+        # Canonical traced order is pinned by the first compile, regardless of
+        # the reordered dict this step supplied.
+        self.assertEqual(
+            [key for key in run_inputs if key != "validate_inputs"],
+            ["input_ids", "labels"],
+        )
+        self.assertIs(run_inputs["input_ids"][0], first[0]["input_ids"])
+        self.assertIs(run_inputs["labels"][1], first[1]["labels"])
+
+    def test_whole_step_rejects_shape_change_across_steps(self) -> None:
+        """A later step must keep the shapes baked into the first compile."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(2, 4)}]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [{"x": torch.zeros(2, 3)}, {"x": torch.zeros(2, 3)}]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "share shapes"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_dtype_change_across_steps(self) -> None:
+        """Whole-step guards disabled for shape still reject dtype/device drift."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(2, 4)}]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [
+            {"x": torch.zeros(2, 4, dtype=torch.float64)},
+            {"x": torch.zeros(2, 4, dtype=torch.float64)},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "dtype/device"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_control_value_change_across_steps(self) -> None:
+        """A same-type Python control value change must fail, not replay.
+
+        The traced graph bakes ``if shift_tokens:`` from the first step, so a
+        later ``False`` -> ``True`` change of the same bool type would silently
+        keep training the first branch. Whole-step validation must reject it.
+        """
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "changed from"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+        # A change inside the same step's micro-batches is just as unsafe.
+        mixed = [
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "changed from"):
+                compiler.forward_backward_micro_batches(mixed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_non_tensor_value_drift(self) -> None:
+        """A same-type int/tuple leaf change must fail, matching runtime scalars.
+
+        Regression for the ``loss * 1`` vs ``loss * 2`` case: an ``int`` weight
+        (or a Python-int ``cu_seq_lens`` tuple of equal length/total) changes
+        its baked constant between micro-batches and must be rejected. Equal
+        values supplied as new objects must still pass.
+        """
+
+        def _run(first: list[dict], second: list[dict], *, expect_error: bool) -> None:
+            """Pin ``first`` then feed ``second`` through whole-step validation."""
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn,
+                PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                device=torch.device("cpu"),
+            )
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace(
+                    pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+                )
+            )
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ):
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(first)
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ) as run_mock:
+                if expect_error:
+                    with self.assertRaisesRegex(ValueError, "changed from"):
+                        compiler.forward_backward_micro_batches(second)
+                    run_mock.assert_not_called()
+                else:
+                    with patch.object(compiler, "_accumulate_grads"):
+                        compiler.forward_backward_micro_batches(second)
+                    run_mock.assert_called_once()
+
+        with self.subTest(case="int weight"):
+            _run(
+                [{"x": torch.zeros(2, 4), "loss_scale": 1}, {"x": torch.zeros(2, 4), "loss_scale": 1}],
+                [{"x": torch.zeros(2, 4), "loss_scale": 2}, {"x": torch.zeros(2, 4), "loss_scale": 2}],
+                expect_error=True,
+            )
+        with self.subTest(case="tuple boundaries"):
+            _run(
+                [{"x": torch.zeros(2, 4), "cu_seq_lens_q": (0, 2, 4)}] * 2,
+                [{"x": torch.zeros(2, 4), "cu_seq_lens_q": (0, 1, 4)}] * 2,
+                expect_error=True,
+            )
+        with self.subTest(case="equal new-object values"):
+            # Fresh equal values (not the cached small-int singletons) must pass.
+            _run(
+                [{"x": torch.zeros(2, 4), "loss_scale": 1000}] * 2,
+                [{"x": torch.zeros(2, 4), "loss_scale": int("1000")}] * 2,
+                expect_error=False,
+            )
+
+    def test_whole_step_selects_sum_reduction_pass_kwargs(self) -> None:
+        """The whole-step compile asks PpPass for sum reduction and the count.
+
+        The single-call entry keeps the legacy mean and must not pass a
+        microbatch count. This pins the ``_whole_step_call`` wiring into
+        ``_build_pass_kwargs`` (otherwise graph PP would silently use mean).
+        """
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        single = compiler._build_pass_kwargs()
+        self.assertEqual(single["pp_grad_reduction"], "mean")
+        self.assertNotIn("pp_num_microbatches", single)
+
+        compiler._whole_step_call = True
+        compiler._pp_num_microbatches = 3
+        whole = compiler._build_pass_kwargs()
+        self.assertEqual(whole["pp_grad_reduction"], "sum")
+        self.assertEqual(whole["pp_num_microbatches"], 3)
+
+    def test_published_metrics_mapping(self) -> None:
+        """Rows map to per-microbatch keyed metrics; no rows means no metrics."""
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+        rows = torch.tensor([[1.0, 10.0, 100.0], [2.0, 20.0, 200.0]])
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(last_microbatch_rows=rows)
+            )
+        )
+        mappings = compiler._published_microbatch_metrics({"a": None, "b": None})
+        self.assertEqual(len(mappings), 2)
+        self.assertEqual(mappings[0]["a"].item(), 10.0)
+        self.assertEqual(mappings[0]["b"].item(), 100.0)
+        self.assertEqual(mappings[1]["a"].item(), 20.0)
+        self.assertEqual(mappings[1]["b"].item(), 200.0)
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(last_microbatch_rows=None)
+            )
+        )
+        self.assertEqual(compiler._published_microbatch_metrics({"a": None}), [])
+
+    def test_run_traced_graph_skips_input_guards_when_disabled(self) -> None:
+        """The whole-step entry opts out of the traced input guards."""
+        joint = SimpleNamespace(
+            state_fqns=[],
+            param_names=[],
+            unused_params=set(),
+            input_guards=MagicMock(),
+            graph_module=lambda *args: torch.zeros(()),
+        )
+        run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)}, validate_inputs=False)
+        joint.input_guards.validate.assert_not_called()
+        run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)})
+        joint.input_guards.validate.assert_called_once()
 
 
 if __name__ == "__main__":

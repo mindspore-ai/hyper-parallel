@@ -28,7 +28,10 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 import torch
+from torch import nn
 from torch.utils._pytree import tree_flatten
+
+from hyper_parallel.core.fully_shard.api import HSDPModule
 
 
 logger = logging.getLogger(__name__)
@@ -376,16 +379,34 @@ def model_reshard(
     num_micro_steps: int,
 ) -> None:
     """Reshard model after backward pass."""
-    if (
-            fsdp_config.reshard_after_backward is False
-            and num_micro_steps > 1
-    ):
-        if micro_step == 0:
+    if fsdp_config.reshard_after_backward is False:
+        if micro_step in (0, num_micro_steps - 1):
+            reshard = micro_step == num_micro_steps - 1
             for model_part in hsdp_model_parts:
-                model_part.set_reshard_after_backward(False)
-        elif micro_step == num_micro_steps - 1:
-            for model_part in hsdp_model_parts:
-                model_part.set_reshard_after_backward(True)
+                model_part.set_reshard_after_backward(reshard)
+
+
+def _uses_explicit_eager_schedule(fsdp_config: Any) -> bool:
+    """Identify configurations that opt into the new eager scheduling options."""
+    return bool(
+        getattr(fsdp_config, "comm_fusion_modules", ())
+        or getattr(fsdp_config, "reduce_comm_interval", None) is not None
+    )
+
+
+def _set_unit_replica_sync(model_part: nn.Module, sync: bool) -> bool:
+    """Use each unit's replica domain, including units on expert meshes."""
+    seen = set()
+    configured = False
+    for module in model_part.modules():
+        if not isinstance(module, HSDPModule) or module.hsdp_scheduler in seen:
+            continue
+        scheduler = module.hsdp_scheduler
+        seen.add(scheduler)
+        if any(param.replicate_world_size > 1 for param in scheduler.hsdp_state.hsdp_params):
+            module.set_requires_all_reduce(sync, recurse=False)
+            configured = True
+    return configured
 
 
 def configure_fsdp_gradient_sync(
@@ -394,23 +415,28 @@ def configure_fsdp_gradient_sync(
     dp_replicate_size: int,
     micro_step: int,
     num_micro_steps: int,
-) -> None:
-    """Configure FSDP gradient synchronization for one micro step."""
-    if (
-            fsdp_config.dp_shard_size > 1
-            and num_micro_steps > 1
-    ):
-        is_last_micro_batch = micro_step == num_micro_steps - 1
-        requires_gradient_sync = (
-            fsdp_config.requires_grad_sync
-            or is_last_micro_batch
-        )
-        is_hsdp = dp_replicate_size > 1
-        for model_part in hsdp_model_parts:
-            model_part.set_requires_gradient_sync(requires_gradient_sync)
-            model_part.set_is_last_backward(is_last_micro_batch)
-            if is_hsdp:
-                model_part.set_requires_all_reduce(is_last_micro_batch)
+) -> Optional[bool]:
+    """Configure eager gradient sync and return the replica sync flag for this microstep.
+
+    Returns:
+        None if replica sync is not configured, otherwise whether to reduce replicas now.
+    """
+    explicit_schedule = _uses_explicit_eager_schedule(fsdp_config)
+    if not explicit_schedule and (fsdp_config.dp_shard_size <= 1 or num_micro_steps <= 1):
+        return None
+
+    is_last_micro_batch = micro_step == num_micro_steps - 1
+    requires_gradient_sync = fsdp_config.requires_grad_sync or is_last_micro_batch
+    replica_sync = is_last_micro_batch if not explicit_schedule and dp_replicate_size > 1 else None
+    for model_part in hsdp_model_parts:
+        model_part.set_requires_gradient_sync(requires_gradient_sync)
+        model_part.set_is_last_backward(is_last_micro_batch)
+        if explicit_schedule:
+            if _set_unit_replica_sync(model_part, is_last_micro_batch):
+                replica_sync = is_last_micro_batch
+        elif replica_sync is not None:
+            model_part.set_requires_all_reduce(replica_sync)
+    return replica_sync
 
 
 __all__ = [

@@ -42,6 +42,7 @@ from hyper_parallel.components.quantization.ops.npu_w4a8 import validate_w4a8_gm
 from hyper_parallel.components.quantization.ops.npu_fake_w4a8 import (
     validate_fake_w4a8_gmm_runtime,
 )
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 
 
 def build_low_precision_strategy(
@@ -88,7 +89,8 @@ def build_low_precision_strategy(
             )
         if weight_format == "mxfp8" and act_format == "mxfp8":
             validate_npu_gmm_runtime()
-            strategy = MXFP8GroupedLinear()
+            enabled = config is not None and config.enable_2d_quantization
+            strategy = MXFP8GroupedLinear(MXFP8Quantizer(enable_2d_quantization=enabled))
             _validate_tile_alignment("w8a8", MX_BLOCK_SIZE_32, tile_shapes)
         elif weight_format == "mxfp4" and act_format == "mxfp8":
             tile_size = config.block_size if config is not None else MX_BLOCK_SIZE_32

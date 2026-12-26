@@ -16,11 +16,14 @@
 
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from hyper_parallel.components.ops import ops
-from tests.common.op_precision import assert_precision, check_case
+from tests.common.op_attention_precision import attention_module_cases, packed_dsa_case
+from tests.common.op_module_precision import _module_limits
+from tests.common.op_precision import Tolerance, assert_precision, check_case
 from tests.common.op_precision_suite import (
     FAMILY_BUILDERS, backend_precision_dtypes, precision_cases, registered_backends,
 )
@@ -66,6 +69,136 @@ class TestPrecisionChecks(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "relative_l2=.*limit="):
             assert_precision(actual, reference, dtype=torch.float32)
 
+    def test_bf16_reference_reductions_preserve_rounding_boundaries(self) -> None:
+        """Wide expert and bias VJPs must avoid extra oracle-side BF16 rounding."""
+        for family in ("grouped_swiglu", "causal_conv1d"):
+            for case in precision_cases(family, torch.bfloat16, hardware=True):
+                with self.subTest(family=family, case=case.name):
+                    check_case(case)
+
+    def test_backend_reduction_budget_is_scoped_to_the_affected_vjp(self) -> None:
+        """A measured fused value-gradient difference must not relax queries or native."""
+        case = next(case for case in precision_cases("attention", torch.bfloat16)
+                    if case.variant == "gqa" and case.name == "causal")
+        expected = torch.ones(4096, dtype=torch.bfloat16)
+        expected[0] = -0.3203125
+        actual = expected.clone()
+        actual[0] = -0.296875
+        for backend, path, accepted in (("torch_npu", "args.3", True),
+                                        ("torch_npu", "args.1", False),
+                                        ("native", "args.3", False)):
+            with self.subTest(backend=backend, gradient=path):
+                evaluations = [([], {path: expected}), ([], {path: actual})]
+                with patch("tests.common.op_precision._evaluate", side_effect=evaluations), \
+                        patch.object(ops, "used_backends", return_value=(("attention", "gqa", backend),)):
+                    if accepted:
+                        check_case(case, backend=backend)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "gradient"):
+                            check_case(case, backend=backend)
+
+    def test_small_situ_rounding_only_affects_the_fused_product_and_up_gradient(self) -> None:
+        """Preserve the default split gate and native checks and bound absolute error near zero."""
+        cases = {(c.variant, c.name): c for c in precision_cases("situ", torch.float32)}
+        target = torch.full((8,), 1e-4)
+        for variant, name, backend, path, accepted in (
+            ("standard", "small", "ascendc", "args.1", True),
+            ("packed", "small", "ascendc", "args.0", True),
+            ("standard", "small", "ascendc", "args.0", False),
+            ("standard", "small", "native", "args.1", False),
+            ("standard", "saturation", "ascendc", "args.1", False),
+        ):
+            case = cases[variant, name]
+            evaluations = [([], {path: target}), ([], {path: target * 1.00015})]
+            with self.subTest(variant=variant, case=name, backend=backend, path=path), \
+                    patch("tests.common.op_precision._evaluate", side_effect=evaluations), \
+                    patch.object(ops, "used_backends", return_value=(("situ", variant, backend),)):
+                if accepted:
+                    check_case(case, backend=backend, device="npu:0")
+                else:
+                    with self.assertRaisesRegex(AssertionError, "gradient"):
+                        check_case(case, backend=backend, device="npu:0")
+
+    def test_small_situ_still_rejects_local_and_systematic_drift(self) -> None:
+        """A near-zero outlier and accumulated relative error must each fail independently."""
+        case = next(c for c in precision_cases("situ", torch.float32) if c.name == "small")
+        target = torch.full((1024,), 1e-8)
+        target[0] = 0
+        local = target.clone()
+        local[0] = 2e-11
+        for value in (local, target * 1.0003):
+            with patch("tests.common.op_precision._evaluate", side_effect=[([target], {}), ([value], {})]), \
+                    patch.object(ops, "used_backends", return_value=(("situ", case.variant, "ascendc"),)):
+                with self.assertRaisesRegex(AssertionError, "output"):
+                    check_case(case, backend="ascendc", device="npu:0")
+
+    def test_packed_dsa_limits_follow_the_fused_family(self) -> None:
+        """Only fused KL affects the bias update and only sparse attention affects the three VJPs."""
+        sparse = {"deepseek_sparse_attention": "cann"}
+        kl = {"dsa_indexer_kl": "cann"}
+        update = "update.layer.indexer.k_norm.bias"
+        gradients = {"grad.layer.linear_qkv.weight", "grad.layer.o_proj.weight", "grad.input.0"}
+        for warmup in (True, False):
+            case = packed_dsa_case(warmup)
+            with self.subTest(warmup=warmup):
+                self.assertEqual(set(_module_limits(case, "npu", kl)), {update})
+                self.assertEqual(set(_module_limits(case, "npu", sparse)), set() if warmup else gradients)
+                self.assertFalse(_module_limits(case, "npu", {name: "native" for name, _ in case.variants}))
+                self.assertFalse(_module_limits(case, "cpu", kl | sparse))
+                self.assertFalse(_module_limits(replace(case, dtype=torch.float32), "npu", kl | sparse))
+                self.assertFalse(_module_limits(replace(case, variants=()), "npu", kl | sparse))
+
+    def test_packed_dsa_bias_update_still_rejects_drift(self) -> None:
+        """A tiny bias must pass both the tighter absolute check and the relative L2 check."""
+        case = packed_dsa_case(True)
+        limits = _module_limits(case, "npu", {"dsa_indexer_kl": "cann"})
+        tolerance = limits["update.layer.indexer.k_norm.bias"]
+        ref = torch.full((128,), 3e-7, dtype=case.dtype)
+        actual = ref.clone()
+        actual[0] = 3.1e-7
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, tolerance=tolerance)
+        with self.assertRaisesRegex(AssertionError, "relative_l2"):
+            assert_precision(ref * 1.015625, ref, dtype=case.dtype, tolerance=tolerance)
+
+    def test_ascendc_rounding_limits_are_local_to_the_bf16_core(self) -> None:
+        """Only the AscendC core with native or AscendC convolution gets the measured budgets."""
+        cases = {case.name: case for case in attention_module_cases(hardware=True)}
+        for family, keys in (("gdn", {"grad.layer.A_log", "grad.layer.dt_bias"}),
+                             ("kda", {"output.0", "grad.layer.k_proj.weight", "grad.layer.o_proj.weight"})):
+            with self.subTest(family=family):
+                case = cases[family]
+                selections = {family: "ascendc", "causal_conv1d": "native"}
+                self.assertEqual(set(_module_limits(case, "npu:0", selections)), keys)
+                both = {family: "ascendc", "causal_conv1d": "ascendc"}
+                extra = {"grad.layer.q_proj.weight", "grad.layer.v_proj.weight", "grad.layer.v_conv1d.weight"}
+                self.assertEqual(set(_module_limits(case, "npu:0", both)), keys | extra if family == "kda" else keys)
+                self.assertFalse(_module_limits(case, "npu", {**selections, "causal_conv1d": "triton_ascend"}))
+                self.assertFalse(_module_limits(case, "cpu", selections))
+                self.assertFalse(_module_limits(replace(case, dtype=torch.float32), "npu", selections))
+                self.assertFalse(_module_limits(replace(case, variants=((family, "state"),)), "npu", selections))
+                self.assertFalse(_module_limits(case, "npu", {family: "native", "causal_conv1d": "ascendc"}))
+                for backend in ("native", "triton_ascend"):
+                    self.assertFalse(_module_limits(case, "npu", {**selections, family: backend}))
+
+    def test_ascendc_projection_rounding_still_rejects_drift(self) -> None:
+        """Isolated BF16 projection errors get extra absolute headroom, never a larger L2 budget."""
+        case = next(case for case in attention_module_cases(hardware=True) if case.name == "kda")
+        limits = _module_limits(case, "npu", {"kda": "ascendc", "causal_conv1d": "native"})
+        tolerance = limits["grad.layer.k_proj.weight"]
+        ref = torch.ones(256, dtype=torch.bfloat16)
+        ref[0] = 0
+        actual = ref.clone()
+        actual[0] = 0.012
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, backward=True)
+        assert_precision(actual, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
+        actual[0] = 0.02
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
+        with self.assertRaisesRegex(AssertionError, "relative_l2"):
+            assert_precision(ref * 1.015625, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
+
     def test_relative_l2_success_does_not_bypass_pointwise(self) -> None:
         """A large tensor must not conceal one incorrect near-zero element."""
         reference = torch.ones(2048)
@@ -74,6 +207,20 @@ class TestPrecisionChecks(unittest.TestCase):
         actual[0] = 1e-4
         with self.assertRaisesRegex(AssertionError, "worst_flat_index=0"):
             assert_precision(actual, reference, dtype=torch.float32)
+        tolerance = Tolerance(2e-4, 1e-4, 1e-5)
+        assert_precision(actual, reference, dtype=torch.float32, tolerance=tolerance)
+        with self.assertRaisesRegex(AssertionError, "relative_l2=.*limit="):
+            assert_precision(reference + 1e-4, reference, dtype=torch.float32, tolerance=tolerance)
+
+    def test_bf16_rejects_local_drift_near_zero(self) -> None:
+        """Reject a local error that the whole-tensor BF16 budget would miss."""
+        reference = torch.ones(128, dtype=torch.bfloat16)
+        reference[0] = 1e-3
+        for backward, perturbed in ((False, 6e-3), (True, 12e-3)):
+            actual = reference.clone()
+            actual[0] = perturbed
+            with self.subTest(backward=backward), self.assertRaisesRegex(AssertionError, "worst_flat_index=0"):
+                assert_precision(actual, reference, dtype=torch.bfloat16, backward=backward)
 
     def test_zero_reference_requires_exact_zero(self) -> None:
         """Masked rows and empty-expert gradients cannot pass using absolute tolerance."""
@@ -115,9 +262,26 @@ class TestPrecisionChecks(unittest.TestCase):
         case = precision_cases("rms_norm", torch.float32)[0]
 
         def scaled_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+            """Perturb the independent oracle to exercise all failure diagnostics."""
             return case.reference(x, weight, eps) * 2.0
 
         with self.assertRaises(AssertionError) as raised:
             check_case(replace(case, reference=scaled_reference))
         for label in ("output[0]", "gradient[args.0]", "gradient[args.1]"):
             self.assertIn(label, str(raised.exception))
+
+
+    def test_bf16_relative_and_near_zero_diagnostics(self) -> None:
+        """Report the relative population separately from cancellation and small gradients."""
+        expected = torch.tensor([1.0, 2.0, 0.0, 1e-4], dtype=torch.bfloat16)
+        actual = expected.clone()
+        actual[-1] = 2e-4
+        with self.assertLogs("tests.common.op_precision", level="INFO") as captured:
+            assert_precision(actual, expected, dtype=torch.bfloat16)
+        diagnostic = "\n".join(captured.output)
+        for metric in ("bf16_relative_lt_1e-3=100.000000%", "relative_count=2",
+                       "relative_passed=2", "near_zero_count=2", "near_zero_max_abs="):
+            self.assertIn(metric, diagnostic)
+        with self.assertLogs("tests.common.op_precision", level="INFO") as captured:
+            assert_precision(torch.zeros(4), torch.zeros(4), dtype=torch.bfloat16, backward=True)
+        self.assertIn("bf16_relative_lt_1e-3=n/a", "\n".join(captured.output))

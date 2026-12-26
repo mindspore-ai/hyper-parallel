@@ -15,6 +15,7 @@
 """Regression tests for codegen parallel-strategy combination boundaries."""
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from torch import nn
@@ -23,11 +24,11 @@ from hyper_parallel.codegen.planner_overlay import (
     CodegenShardingPlanner,
     use_codegen_planner_overlay,
 )
+from hyper_parallel.components.modules import AttentionResidual
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed._builder.planner import _LEAF_SEGMENT_GUARD, ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
-from hyper_parallel.models.kimi_k3.adapter.policies.sharding import (
-    build_parameter_sharding_rules as kimi_rules,
-)
 from hyper_parallel.models._transformers import auto_model, model_builder
 
 
@@ -114,38 +115,27 @@ class TestPlannerCombinationBoundaries(unittest.TestCase):
 class TestModelShardingRules(unittest.TestCase):
     """Model-owned policies cover multimodal and Kimi-specific parameters."""
 
-    def test_kimi_special_parameters_are_replicated(self):
-        """Cover Kimi special parameters in its model adapter.
-
-        Feature: model-owned sharding policy
-        Description: Collect the replicated patterns declared by the Kimi adapter.
-        Expectation: Delta-attention special parameters are present in that policy.
-        """
-        rules = kimi_rules()
-        replicated = {
-            pattern
-            for patterns, role in rules
-            if role == ParamRole.REPLICATED
-            for pattern in ([patterns] if isinstance(patterns, str) else patterns)
-        }
-        self.assertTrue({
-            "A_log", "dt_bias", "q_a_proj", "output_attn_res_proj",
-        }.issubset(replicated))
-
-    def test_kimi_sparse_gate_classifies_as_router(self):
-        """Assign Kimi sparse gates their codegen-only router role.
-
-        Feature: codegen parameter classification
-        Description: Classify a minimal block_sparse_moe gate with the overlay planner.
-        Expectation: Its weight is classified as ``MOE_GATE``.
-        """
+    def test_kimi_attn_res_family_placements(self):
+        """All 17 residuals own replicated parameters and share the sequence layout of their inputs."""
+        config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-5)
+        context = {"tp_size": 2, "cp_size": 2, "sequence_parallel": True}
         model = nn.Module()
-        model.block_sparse_moe = nn.Module()
-        model.block_sparse_moe.gate = nn.Linear(4, 4, bias=False)
-        roles = CodegenShardingPlanner()._classify_all_params(model, "kimi_k3")
-        self.assertEqual(
-            roles["block_sparse_moe.gate.weight"], ParamRole.MOE_GATE,
-        )
+        model.layers = nn.ModuleList([
+            nn.ModuleDict({name: AttentionResidual(config=config, context=context)
+                           for name in ("self_attention_res", "mlp_res")})
+            for _ in range(8)
+        ])
+        model.output_attn_res = AttentionResidual(config=config, context=context)
+        mesh = LogicalDeviceMesh(("dp", "cp", "tp"), (1, 2, 2))
+        specs = CodegenShardingPlanner().plan(model, mesh, **context).modules
+        self.assertEqual(len(specs), 17)
+        for spec in specs.values():
+            self.assertEqual(set(spec.params), {"projection", "norm_weight"})
+            for axis in ("cp", "tp"):
+                self.assertEqual(spec.params["projection"][axis], Replicate())
+                self.assertEqual(spec.params["norm_weight"][axis], Replicate())
+                self.assertEqual(spec.in_src["history"][axis], Shard(1))
+                self.assertEqual(spec.out_dst["output"][axis], Shard(1))
 
 
 if __name__ == "__main__":

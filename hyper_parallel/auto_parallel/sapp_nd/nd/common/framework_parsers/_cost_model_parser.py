@@ -61,8 +61,8 @@ class _CostModelParser(ABC):
         A config that states no optimizer is priced as AdamW, and the parser
         says so: the HyperParallel parser named one silently and charged its
         two states, which a Muon run described without its optimizer does
-        not keep, and the MindFormers parser failed on the missing section
-. The name is what the state count is read from.
+        not keep, and the MindFormers parser failed on the missing section.
+        The name is what the state count is read from.
 
         Returns:
             The optimizer's name and the states it keeps a parameter.

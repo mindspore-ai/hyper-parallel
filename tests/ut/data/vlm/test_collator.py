@@ -53,6 +53,19 @@ class TestOmniCollator(unittest.TestCase):
             torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
         )
 
+    def test_aligned_targets_keep_ignored_padding(self):
+        """Pad pre-shifted supervision with ignored targets rather than valid token IDs."""
+        batch = OmniCollator(pad_to_length=4)([
+            {"input_ids": torch.tensor([1, 2, 3]), "labels": torch.tensor([1, 2, 3]),
+             "shift_labels": torch.tensor([2, 3, -100])},
+            {"input_ids": torch.tensor([4, 5]), "labels": torch.tensor([4, 5]),
+             "shift_labels": torch.tensor([5, -100])},
+        ])
+        torch.testing.assert_close(
+            batch["shift_labels"], torch.tensor([[2, 3, -100, -100], [5, -100, -100, -100]]),
+            rtol=0, atol=0,
+        )
+
     def test_batch_runtime_forwards_unknown_model_fields(self):
         """Forward model-specific fields without a framework allowlist.
 

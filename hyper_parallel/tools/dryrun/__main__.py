@@ -12,29 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CLI entry point for running FakeTensor memory dry-run under ``torchrun``."""
+"""CLI entry point: ``python -m hyper_parallel.tools.dryrun <recipe.yaml>``.
 
-import logging
-
-from hyper_parallel.tools.dryrun import HyperModelsDryRunRunner
-from hyper_parallel.tools.dryrun.config import resolve_dryrun_config
-from hyper_parallel.tools.dryrun.runtime import DryRunRuntime
-from hyper_parallel.trainer.config.parser import parse_training_args
-
-logger = logging.getLogger(__name__)
+Both simulation levels use the same plain python launch and the same
+``dry_run`` block (``level``, ``rank_id``, ``world_size``). The recipe's
+``dry_run`` block is the switch; there is no separate torchrun flow.
+"""
 
 
 def main() -> None:
-    """Run dry-run from a resolved training YAML and optional CLI overrides."""
+    """Run the simulation selected by the recipe's ``dry_run`` block.
+
+    Raises:
+        ValueError: The recipe has no ``dry_run`` block, so there is nothing
+            to simulate.
+    """
+    # pylint: disable=import-outside-toplevel
+    from hyper_parallel.tools.dryrun import run_dry_run
+    from hyper_parallel.trainer.config.parser import parse_training_args
+
     config = parse_training_args()
-    dry_run = resolve_dryrun_config(config.dry_run)
-    config.dry_run = dry_run
-    runtime = DryRunRuntime.from_torchrun_env()
-    dry_run.validate(world_size=runtime.world_size)
-    if runtime.rank not in dry_run.ranks:
-        logger.info("Skipping dry-run rank %s; dry_run.ranks=%s", runtime.rank, dry_run.ranks)
-        return
-    HyperModelsDryRunRunner(config, runtime).run()
+    if getattr(config, "dry_run", None) is None:
+        raise ValueError(
+            "recipe has no dry_run block: add dry_run: {} (level 1, rank 0, "
+            "world size 8 by default) to simulate, or run the real training "
+            "entry point"
+        )
+    run_dry_run(config)
 
 
 if __name__ == "__main__":

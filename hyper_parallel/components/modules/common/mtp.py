@@ -17,22 +17,93 @@
 Fusion uses the released-weight convention [normalized embedding, normalized
 hidden], as in Transformers MtpLayer. The training loop uses ground-truth future
 tokens, not the candidate-token generation loop in Transformers MtpModel.
-Model adapters own decoder construction, attention/position metadata, distributed
-layouts and checkpoint key mapping. No model-specific routing policy lives here.
+The fusion projection family owns its parameter and token layouts. Model adapters
+own decoder construction, attention/position metadata and checkpoint key mapping.
+No model-specific routing policy lives here.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
 import torch
 from torch import nn
 
-__all__ = ["MTPLayer", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily, build_family, register_module_family,
+)
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
+from hyper_parallel.distributed.module_binding import ParallelModuleSpec
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.models.replacement import module_replacement
+
+
+__all__ = ["MTPLayer", "MTPProjection", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
+
+
+def mtp_projection_sharding(*, module: nn.Module, module_fqn: str, member: Any,
+                            context: Any) -> ModuleShardingSpec:
+    """Keep the complete fusion matrix and preserve local BSH token ownership."""
+    del module_fqn, member
+    replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
+    tokens = dict(replicated)
+    if context.axis_sizes.get("cp", 1) > 1:
+        tokens["cp"] = Shard(1)
+    if context.axis_sizes.get("tp", 1) > 1 and context.sequence_parallel:
+        tokens["tp"] = Shard(1)
+    params = {}
+    for name, _ in module.named_parameters():
+        if name not in ("weight", "bias"):
+            raise ValueError(f"MTP projection parameter {name!r} has no declared sharding role")
+        params[name] = dict(replicated)
+    return ModuleShardingSpec(
+        params=params, in_src={"input": dict(tokens)}, in_dst={"input": dict(tokens)},
+        out_src={"output": dict(tokens)}, out_dst={"output": dict(tokens)},
+        out_names=("output",), is_boundary=True,
+    )
+
+
+def validate_mtp_projection_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context: Any) -> None:
+    """Reject fusion feature sharding while supporting external TP token redistribution."""
+    expected = mtp_projection_sharding(module=module, module_fqn="", member=None, context=context)
+    normalized = []
+    for layout in (sharding, expected):
+        inputs = {}
+        for field in ("in_src", "in_dst"):
+            ports = getattr(layout, field)
+            if ports is None or set(ports) != {"input"}:
+                raise ValueError(f"MTP projection requires the declared {field} token port")
+            inputs[field] = {"hidden_states": ports["input"]}
+        normalized.append(replace(layout, **inputs))
+    if sharding.out_names != expected.out_names:
+        raise ValueError("MTP projection requires its declared output name")
+    validate_tp_boundary(normalized[0], normalized[1], name="MTP projection")
+
+
+def _projection_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Keep layout validation outside the ordinary Linear implementation."""
+    del module, member
+    return ParallelModuleSpec("mtp.projection.local", validate=validate_mtp_projection_layout)
+
+
+@module_replacement
+def MTPProjection(  # pylint: disable=invalid-name
+    *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None,
+) -> nn.Module:
+    """Build an MTP projection family using the shared Linear replacement."""
+    return build_family(MTPProjection, module=module, module_fqn=module_fqn, context=context, mesh=mesh)
+
+
+register_module_family(ModuleFamily(
+    name="mtp_projection", baseline=MTPProjection,
+    variants={"local": "hyper_parallel.components.modules.linear.linear.Linear"}, default_variant="local",
+    sharding=mtp_projection_sharding, parallel_spec=_projection_parallel_spec,
+))
 
 
 class _MTPRMSNorm(nn.Module):
@@ -80,7 +151,7 @@ class MTPLayer(nn.Module):
         factory = norm_factory or partial(_MTPRMSNorm, eps=rms_norm_eps)
         self.enorm = factory(hidden_size)
         self.hnorm = factory(hidden_size)
-        self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        self.eh_proj = MTPProjection(module=nn.Linear(2 * hidden_size, hidden_size, bias=False))
         self.mtp_block = decoder
         self.post_norm = factory(hidden_size)
 

@@ -18,13 +18,15 @@ from types import SimpleNamespace
 import unittest
 
 import torch
-from torch import nn
 
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderWorkItem
 from hyper_parallel.distributed.encoder_parallel.planning import build_segments
 from hyper_parallel.distributed.encoder_parallel.projector_dispatch import build_projector_plan
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41VisionBridge
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAligner, _vision_packed_attention
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
+    DeepseekV41VisionBridge,
+    _vision_packed_attention,
+)
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41VisionAligner
 
 
 class TestPackedProjector(unittest.TestCase):
@@ -60,10 +62,10 @@ class TestPackedProjector(unittest.TestCase):
         """
         torch.manual_seed(7)
         query, key, value = (torch.randn(7, 2, 8, requires_grad=True) for _ in range(3))
-        output = _vision_packed_attention(nn.Identity(), query, key, value, (3, 4))
+        output = _vision_packed_attention(query, key, value, (3, 4))
         perturbed = value.detach().clone()
         perturbed[3:] += 100
-        changed = _vision_packed_attention(nn.Identity(), query, key, perturbed, (3, 4))
+        changed = _vision_packed_attention(query, key, perturbed, (3, 4))
         torch.testing.assert_close(output[:3], changed[:3], rtol=0, atol=0)
         output[:3].sum().backward()
         for tensor in (query, key, value):

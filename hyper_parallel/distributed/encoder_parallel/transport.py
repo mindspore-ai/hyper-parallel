@@ -65,8 +65,10 @@ class EncoderParallelBatchTransport:
             pixels = batch.get(bridge.payload_field)
             if pixels is not None:
                 dtype = pixels.dtype
-        except (ValueError, TypeError, KeyError) as exc:
-            error = str(exc)
+        except (ValueError, TypeError, KeyError, NotImplementedError) as exc:
+            # Only broadcast the error metadata. Malformed fields may themselves fail serialization.
+            prepared.clear()
+            error = str(exc) or type(exc).__name__
         prepared[_METADATA_FIELD] = (items, dtype, error)
         return prepared
 

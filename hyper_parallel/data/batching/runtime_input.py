@@ -20,9 +20,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from hyper_parallel.models.build_options import CompileConfig
 
 
 class OnlineBoundaryResolver:
@@ -54,11 +57,24 @@ class IndexedBoundaryResolver:
             )
             return cu_seq_lens
 
-        token_indices = torch.arange(seq_len, dtype=input_ids.dtype, device=input_ids.device)
+        # A CPU mask already encodes the EOD positions. Keep the original indexing
+        # path for subclasses with custom dispatch and for accelerator inputs.
+        input_type = type(input_ids)
+        use_mask_positions = (
+            self.eod_token_id is not None
+            and input_type is torch.Tensor
+            and input_ids.dtype == torch.int64
+            and input_ids.device.type == "cpu"
+        )
+        token_indices = None if use_mask_positions else torch.arange(
+            seq_len, dtype=input_ids.dtype, device=input_ids.device
+        )
         seq_ends = []
 
         for batch_idx in range(batch_size):
-            if self.eod_token_id is None:
+            if token_indices is None:
+                eod_indices = torch.nonzero(input_ids[batch_idx] == self.eod_token_id, as_tuple=True)[0]
+            elif self.eod_token_id is None:
                 eod_indices = token_indices[:0]
             else:
                 eod_indices = token_indices[input_ids[batch_idx] == self.eod_token_id]
@@ -179,7 +195,28 @@ class RuntimeInputContext:
 
 
 class RuntimeInputAdapter(ABC):
-    """Extend a generic batch with model-owned forward inputs."""
+    """Extend a generic batch with model-owned forward inputs.
+
+    Runtimes requesting ``requires_flattened_packed_batch`` receive one
+    contiguous token stream per CP rank. Logical batch size and sampling stay
+    unchanged; document boundaries remain global offsets over the batch.
+    """
+
+    requires_flattened_packed_batch: bool = False
+
+    def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Map model-owned media coordinates before the framework flattens tokens.
+
+        Args:
+            batch: Global batch on the data owner, before CP slicing and transport.
+                Token fields still have their original ``[B, S]`` shape.
+
+        Returns:
+            A new mapping preserving token fields and media order. Adapters may
+            translate media coordinates into the flattened token stream, without
+            changing sample selection, document boundaries or image payloads.
+        """
+        return dict(batch)
 
     def build(
             self,
@@ -204,6 +241,19 @@ class RuntimeInputAdapter(ABC):
                 f"got {type(runtime_inputs).__name__}"
             )
         return dict(runtime_inputs)
+
+    def configure_graph_inputs(
+            self,
+            compile_config: CompileConfig,
+            *,
+            model: torch.nn.Module | None = None,
+            batch_runtime: Any = None,
+    ) -> None:
+        """Set up model-owned graph inputs once. Treat the trainer configuration as read-only.
+
+        Adapters can mark dynamic dimensions on the final tensors in prepare_graph_inputs.
+        """
+        del compile_config, model, batch_runtime
 
     def prepare_graph_inputs(self, model_inputs: dict[str, Any]) -> dict[str, Any]:
         """Return inputs unchanged unless the model needs graph-only metadata.
@@ -355,7 +405,7 @@ class AttentionRuntime(RuntimeInputAdapter):
             (attention_batch_size, seq_length, seq_length),
             dtype=torch.bool,
             device=device,
-        ).tril()
+        ).tril_()
         attention_mask = attention_mask.view(attention_batch_size, 1, seq_length, seq_length)
 
         if self.reset_mask:
@@ -365,9 +415,7 @@ class AttentionRuntime(RuntimeInputAdapter):
 
         sliding_window_mask = None
         if self.sliding_window is not None:
-            positions = torch.arange(seq_length, dtype=torch.int64, device=device)
-            outside_window = positions.unsqueeze(1) - positions.unsqueeze(0) > self.sliding_window
-            sliding_window_mask = attention_mask & ~outside_window.unsqueeze(0).unsqueeze(0)
+            sliding_window_mask = attention_mask.clone().triu_(diagonal=-self.sliding_window)
 
         return attention_mask, sliding_window_mask
 

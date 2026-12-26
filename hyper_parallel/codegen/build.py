@@ -103,6 +103,9 @@ def create_offline_distributed_setup(config: Any) -> DistributedSetup:
             mesh_dim_names=("edp", "ep"),
             mesh_shape=(topology.size() // topology_spec.ep_size, topology_spec.ep_size),
         )
+    vocab_names, vocab_shape = mesh_context.vocab_mesh_dimensions()
+    if vocab_names:
+        mesh_context.fsdp_vocab_mesh = LogicalDeviceMesh(mesh_dim_names=vocab_names, mesh_shape=vocab_shape)
     return DistributedSetup.from_config(
         config,
         mesh_context=mesh_context,

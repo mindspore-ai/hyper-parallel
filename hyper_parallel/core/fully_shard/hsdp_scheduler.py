@@ -24,6 +24,7 @@ from torch import nn
 from torch.autograd import Variable
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.fully_shard.hook_function import PostBackwardFunction
 from hyper_parallel.core.fully_shard.hsdp_utils import (
@@ -89,9 +90,11 @@ class HSDPSchedulerContext:
         self.all_hsdp_schedulers = []
         # Parameter FQNs are initialized once after all schedulers share this context.
         self._param_fqn_initialized = False
-        # Each queue entry normally belongs to one non-fused unit, including empty units.
-        # Configuration and queues are shared by the entire module tree.
+        # Each queue entry belongs to one synchronizing unit, including empty units.
         self.reduce_interval: int = 1
+        self.reduce_interval_explicit = False
+        # Keep unsubmitted replica reductions visible to the root finalizer.
+        self.deferred_all_reduces = {}
         self.pre_reduce_scatter_params = deque()
         self.pre_all_reduce_params = []
         self.pre_direct_all_reduce_grads = []
@@ -284,34 +287,43 @@ class HSDPSchedulerV2:
             raise ValueError("Deferred gradient finalization requires reduce_interval=1")
         if self.scheduler_ctx.lazy_init_done:
             return
-        # HSDPModule imports the scheduler to implement its public API.
-        from hyper_parallel.core.fully_shard.api import HSDPModule  # pylint: disable=import-outside-toplevel
-        # Share the root context and register each unit's module name once.
         if self.scheduler_ctx.root_module is None:
-            tree_ctx = self.scheduler_ctx
-            tree_ctx.root_module = self.cell
-            registered_schedulers = set()
-            for module_name, module in tree_ctx.root_module.named_modules():
-                if not isinstance(module, HSDPModule):
-                    continue
-                submod_scheduler = module.hsdp_scheduler
-                if submod_scheduler is None or submod_scheduler in registered_schedulers:
-                    continue
-                registered_schedulers.add(submod_scheduler)
-                if submod_scheduler.scheduler_ctx is not tree_ctx:
-                    if submod_scheduler.scheduler_ctx.root_module is not None:
-                        raise ValueError("HSDP scheduler already belongs to another initialized module tree")
-                    submod_scheduler.scheduler_ctx = tree_ctx
-                    submod_scheduler.hsdp_state.scheduler_ctx = tree_ctx
-                    if submod_scheduler.hsdp_state.param_group is not None:
-                        submod_scheduler.hsdp_state.param_group.comm_ctx = tree_ctx.param_group_comm_ctx
-                submod_scheduler._is_root = submod_scheduler is self  # pylint: disable=protected-access
-                submod_scheduler.hsdp_state.module_name = module_name
-                tree_ctx.all_hsdp_schedulers.append(submod_scheduler)
+            self._register_tree_schedulers()
         # Initialize parameter names and reset sharded state.
         self._init_params_fqn()
         self._lazy_init_all_states()
         self.scheduler_ctx.lazy_init_done = True
+
+    def _register_tree_schedulers(self) -> None:
+        """Validate and attach each wrapping unit to the shared root context."""
+        # HSDPModule imports the scheduler to implement its public API.
+        from hyper_parallel.core.fully_shard.api import HSDPModule  # pylint: disable=import-outside-toplevel
+        tree_ctx = self.scheduler_ctx
+        registered_schedulers = {}
+        for module_name, module in self.cell.named_modules():
+            if not isinstance(module, HSDPModule):
+                continue
+            submod_scheduler = module.hsdp_scheduler
+            if submod_scheduler is None or submod_scheduler in registered_schedulers:
+                continue
+            child_ctx = submod_scheduler.scheduler_ctx
+            if child_ctx is not tree_ctx:
+                if child_ctx.root_module is not None:
+                    raise ValueError("HSDP scheduler already belongs to another initialized module tree")
+                if child_ctx.reduce_interval_explicit and child_ctx.reduce_interval != tree_ctx.reduce_interval:
+                    raise ValueError("A child FSDP wait depth must match the root's reduce communication interval")
+            if tree_ctx.defer_grad_finalize and submod_scheduler.comm_fusion_policy.enable_comm_fusion:
+                raise ValueError("Deferred gradient finalization does not support FSDP communication fusion")
+            registered_schedulers[submod_scheduler] = module_name
+        tree_ctx.root_module = self.cell
+        for submod_scheduler, module_name in registered_schedulers.items():
+            submod_scheduler.scheduler_ctx = tree_ctx
+            submod_scheduler.hsdp_state.scheduler_ctx = tree_ctx
+            if submod_scheduler.hsdp_state.param_group is not None:
+                submod_scheduler.hsdp_state.param_group.comm_ctx = tree_ctx.param_group_comm_ctx
+            submod_scheduler._is_root = submod_scheduler is self  # pylint: disable=protected-access
+            submod_scheduler.hsdp_state.module_name = module_name
+            tree_ctx.all_hsdp_schedulers.append(submod_scheduler)
 
     def _hsdp_forward_pre_hook(self, unused_cell, args, kwargs):
         """Forward pre hook to unsharded parameter for forward process."""
@@ -323,6 +335,11 @@ class HSDPSchedulerV2:
             self._disable_forward_prefetch_for_recompute()
         self.lazy_init()
         self.scheduler_state = FSDPSchedulerState.PRE_FORWARD
+        phase = "backward" if self.scheduler_ctx.root_bp_state or is_recomputing() else "forward"
+        if phase == "forward" and not self.scheduler_ctx.defer_grad_finalize:
+            # Checkpoint replay creates no additional backward contribution.
+            self.hsdp_state.remaining_backward_calls += 1
+        self.hsdp_state.set_all_gather_phase(phase, self.reshard_after_forward)
         if self.mp_policy.cast_forward_inputs and self.mp_policy.param_dtype:
             cast_fn = functools.partial(cast_fp_tensor, self.mp_policy.param_dtype)
             args = apply_to_tensors(cast_fn, args)
@@ -332,6 +349,7 @@ class HSDPSchedulerV2:
             self.hsdp_state.unshard()
         for prefetch_cell in self.forward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
+            prefetch_state.set_all_gather_phase(phase, prefetch_cell.hsdp_scheduler.reshard_after_forward)
             with profiler_record(f"pre_forward prefetch:"
                                  f"{prefetch_state.module_name}"):
                 logger.debug(
@@ -403,11 +421,15 @@ class HSDPSchedulerV2:
         """Backward pre hook to unsharded parameter for backward process."""
         logger.debug("hook=backward_pre enter module=%s", self.hsdp_state)
         self.scheduler_state = FSDPSchedulerState.PRE_BACKWARD
+        if not self.scheduler_ctx.defer_grad_finalize:
+            self.hsdp_state.finish_pending_reduce_scatter()
+        self.hsdp_state.set_all_gather_phase("backward", self.reshard_after_forward)
         with profiler_record(f"pre_backward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
         for prefetch_cell in self.backward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
+            prefetch_state.set_all_gather_phase("backward", prefetch_cell.hsdp_scheduler.reshard_after_forward)
             with profiler_record(f"pre_backward prefetch:"
                                  f"{prefetch_state.module_name}"):
                 logger.debug(
@@ -704,9 +726,14 @@ class HSDPSchedulerV2:
             comm_ctx.all_reduce_param_group = None
 
     def _finalize_per_param_reductions(self) -> None:
-        """Drain the module-tree-local comm_fusion=False RS/AR queues."""
-        # A fused root may own non-fused children, so always drain the tree queues.
+        """Drain the shared module-tree RS/AR queues."""
         self.flush_reduce_scatter()
+        # An unused forward output may never trigger its matching backward hook.
+        deferred = self.scheduler_ctx.deferred_all_reduces
+        for group in deferred.values():
+            group.issue_async_allreduce()
+            self.scheduler_ctx.pending_all_reduce_groups.append(group)
+        deferred.clear()
         self.wait_all_reduce()
 
     def flush_reduce_scatter(self) -> None:
@@ -758,23 +785,8 @@ class HSDPSchedulerV2:
             hsdp_state = hsdp_scheduler.hsdp_state
             if hsdp_state is None:
                 continue
-            fused = hsdp_state.comm_fusion_policy.enable_comm_fusion
-            need_synchronize = False
-            for hsdp_param in hsdp_state.hsdp_params:
-                all_reduce_output = hsdp_param.all_reduce_comm_ctx.all_reduce_output
-                reduced_grad = all_reduce_output
-                if reduced_grad is None and fused:
-                    # The fused wait publishes its ready shard here. The per-parameter
-                    # wait already consumes its shard directly or submits replica AR.
-                    reduced_grad = hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output
-                if reduced_grad is None:
-                    continue
-                need_synchronize = hsdp_param.apply_reduced_grad(reduced_grad) or need_synchronize
-                if all_reduce_output is not None:
-                    hsdp_param.clear_all_reduce_output()
-                else:
-                    hsdp_param.clear_reduce_scatter_output()
-            hsdp_state._sync_current_stream_if_needed(need_synchronize)
+            hsdp_state.apply_reduced_gradients()
+            hsdp_state.reset_backward_tracking()
 
     @_dynamo_disable
     def _backward_hook(self):

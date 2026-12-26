@@ -24,12 +24,10 @@ Execution Order:
    are ordinary forward ops when the FSDP collectives are inserted (their
    ``autograd_backward`` tag makes FSDPPass count them as backward
    consumers and re-gather parameters for them). Running AC after FSDP
-   would make recompute read sharded placeholders.
-2b. CPU offload: CpuOffloadPass (``activation_swap`` != none) moves saved
-   attention activations to host memory. It runs before FSDP so reload nodes
-   become ordinary backward consumers for parameter re-gathers. Attention swap
-   is incompatible with activation checkpointing (enforced in ``PassConfig``),
-   so it never runs alongside recompute.
+   would make recompute read sharded placeholders. The same pass also emits
+   the configured ``activation_checkpoint.*.swap`` host-offload chain, so swap
+   regions are decided together with recompute/save and no separate offload
+   pass is needed.
 3. Execution layer:
    - FSDPPass (FSDP)
    - FsdpBucketingPass (opt-in AG/RS fusion; supports FSDP with PP disabled).
@@ -59,22 +57,20 @@ Execution Order:
 
 __all__ = ["PassPipeline"]
 
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List
 
 from ..pass_config import PassConfig
 from .activation_checkpoint import ActivationCheckpointPass
 from .base import GraphPass
 from .aclgraph_pass import ACLGraphPass
 from .bucketing.bucketing_pass import FsdpBucketingPass
-from .cpu_offload import CpuOffloadPass
 from .inductor_pass import InductorPass
 from .overlap.schedule import AutoOverlapPass, FsdpOverlapPass
-from .parallel.fsdp_pass import FSDPPass
+from .parallel.fsdp_pass import FSDPPass, SourceGradientReductionPass
 from .parallel.pp_pass import PpPass
 
 if TYPE_CHECKING:
     from torch import fx
-    from ..graph_parallel_plan import GraphParallelPlan
 
 
 class PassPipeline:
@@ -83,20 +79,13 @@ class PassPipeline:
     Automatically builds Pass execution order based on parallel configuration.
     """
 
-    def __init__(
-        self,
-        pass_config: PassConfig,
-        parallel_plan: Optional["GraphParallelPlan"] = None,
-    ) -> None:
-        """Initialize the pipeline with a parallel config and optional plan.
+    def __init__(self, pass_config: PassConfig) -> None:
+        """Initialize the pipeline with a parallel config.
 
         Args:
             pass_config: Parallel configuration driving pass selection.
-            parallel_plan: Optional sharding plan forwarded to partitioning
-                passes (e.g. ``FSDPPass``).
         """
         self.config: PassConfig = pass_config
-        self.parallel_plan = parallel_plan
         self.passes: List[GraphPass] = []
 
     def build(self) -> "PassPipeline":
@@ -112,18 +101,15 @@ class PassPipeline:
         if self.config.ac_mode != "off":
             self.passes.append(ActivationCheckpointPass())
 
-        # 2b. CPU offload: saved attention activations move to host memory.
-        # Runs before FSDP so reload nodes are ordinary backward consumers when
-        # parameter re-gathers are inserted. Attention swap is incompatible with
-        # activation checkpointing, so AC never runs alongside this pass.
-        if self.config.activation_swap != "none":
-            self.passes.append(CpuOffloadPass())
-
         # 3. Execution layer: Parallel dimension partitioning
         if getattr(self.config, "fsdp_enabled", False):
-            self.passes.append(FSDPPass(parallel_plan=self.parallel_plan))
-        if self.config.fsdp_bucketing:
+            self.passes.append(FSDPPass())
+            # Bound FSDP units select eager communication fusion at run time.
             self.passes.append(FsdpBucketingPass())
+        else:
+            # Without dense DP, TP/CP source layouts still need scaling and
+            # replicated-axis gradient all-reduce before the PP split.
+            self.passes.append(SourceGradientReductionPass())
 
         # 4. Communication-compute overlap optimization
         if getattr(self.config, "enable_overlap", False):
@@ -136,7 +122,7 @@ class PassPipeline:
         # submodules. Every graph-level pass (notably FsdpOverlapPass) must
         # therefore see the collectives before the split.
         if getattr(self.config, "pp_enabled", False):
-            self.passes.append(PpPass(parallel_plan=self.parallel_plan))
+            self.passes.append(PpPass())
 
         # 6. Terminal backend compilation: after this the FX graph wraps the
         # compiled callable and no further FX-graph-level pass may run.
@@ -164,40 +150,27 @@ class PassPipeline:
         Args:
             graph_module: The FX GraphModule to transform.
             **kwargs: Extra keyword arguments forwarded to every pass
-                (e.g. ``model`` / ``fsdp_group_name``). ``parallel_plan``
-                is auto-filled from the pipeline's plan when omitted.
+                (e.g. ``model`` / ``fsdp_group_name``).
 
         Returns:
             The transformed graph module.
         """
-        # Ensure the parallel_plan is always available to passes that need
-        # it (FSDPPass reads it from kwargs), even if the caller did not
-        # pass it explicitly.
-        if "parallel_plan" not in kwargs and self.parallel_plan is not None:
-            kwargs["parallel_plan"] = self.parallel_plan
-
         config = self.config
         for graph_pass in self.passes:
             graph_module = graph_pass.run(graph_module, config, **kwargs)
         return graph_module
 
     @classmethod
-    def from_config(
-        cls,
-        config: PassConfig,
-        parallel_plan: Optional["GraphParallelPlan"] = None,
-    ) -> "PassPipeline":
+    def from_config(cls, config: PassConfig) -> "PassPipeline":
         """Create Pipeline from configuration.
 
         Args:
             config: Parallel configuration driving pass selection.
-            parallel_plan: Optional sharding plan forwarded to partitioning
-                passes.
 
         Returns:
             The built pipeline, ready to ``run``.
         """
-        return cls(config, parallel_plan).build()
+        return cls(config).build()
 
 
 class DeadCodeEliminationPass(GraphPass):

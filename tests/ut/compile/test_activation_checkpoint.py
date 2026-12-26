@@ -31,7 +31,7 @@ from torch import nn
 from torch.utils.checkpoint import CheckpointPolicy, DefaultDeviceType
 
 from hyper_parallel.compile import GraphCompiler
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
+from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import (
     PassConfig,
     build_pass_config_from_trainer_config,
@@ -49,12 +49,14 @@ from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass,
     _free_tensor_storage,
 )
+from hyper_parallel.compile.passes.parallel.pp_pass import PpPass
 from hyper_parallel.compile.passes.pipeline import PassPipeline
 from hyper_parallel.compile.tracer.graph_tracer import (
     extract_module_state,
     trace_model_graph,
     run_traced_graph,
 )
+from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed.activation_checkpoint import (
     _apply_activation_checkpointing,
 )
@@ -164,6 +166,13 @@ class _DropBlock(nn.Module):
 def _train_fn(model: nn.Module, *, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """MSE loss of ``model(x)`` against ``y``."""
     return ((model(x) - y) ** 2).mean()
+
+
+def _output_consuming_train_fn(
+    model: nn.Module, *, x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """Loss whose backward reads ``model(x)`` so the output could be replayed."""
+    return ((model(x) ** 2) * y).mean()
 
 
 def _trace(model: nn.Module, x: torch.Tensor, y: torch.Tensor):
@@ -339,6 +348,7 @@ class TestTagging(unittest.TestCase):
             scope.region_fqns,
             frozenset({"layers.0.fc1", "layers.1.fc1", "head"}),
         )
+        self.assertEqual(scope.selective_fqns, scope.region_fqns)
 
     def test_rng_op_is_saved_and_not_duplicated(self):
         """Dropout (seeded RNG) stays saved, so remat never replays it."""
@@ -473,9 +483,7 @@ class TestTagging(unittest.TestCase):
         producer = graph.call_function(torch.ops.aten.neg.default, args=(placeholder,))
         view = graph.call_function(torch.ops.aten.view.default, args=(producer, [-1]))
         before = graph.call_function(torch.ops.aten.relu.default, args=(view,))
-        sibling = graph.call_function(
-            torch.ops.aten.transpose.int, args=(view, 0, 1)
-        )
+        sibling = graph.call_function(torch.ops.aten.transpose.int, args=(view, 0, 1))
         mul_ = graph.call_function(
             torch.ops.aten.mul_.Tensor, args=(sibling, placeholder)
         )
@@ -514,9 +522,7 @@ class TestTagging(unittest.TestCase):
         producer = graph.call_function(torch.ops.aten.neg.default, args=(placeholder,))
         view = graph.call_function(torch.ops.aten.view.default, args=(producer, [-1]))
         before = graph.call_function(torch.ops.aten.relu.default, args=(view,))
-        mutation = graph.call_function(
-            torch.ops.aten.add_.Tensor, args=(producer, 1.0)
-        )
+        mutation = graph.call_function(torch.ops.aten.add_.Tensor, args=(producer, 1.0))
         graph.output((before, mutation))
         stack = {
             "": ("root", type(nn.Module)),
@@ -614,9 +620,7 @@ class TestRemat(unittest.TestCase):
                 model = _AliasModel()
                 ref_loss, ref_grads = _eager_reference(model, x, y)
                 joint = _trace(model, x, y)
-                ActivationCheckpointPass().run(
-                    joint.graph_module, config, model=model
-                )
+                ActivationCheckpointPass().run(joint.graph_module, config, model=model)
                 loss, grads, _ = run_traced_graph(joint, model, {"x": x, "y": y})
 
                 self.assertTrue(torch.allclose(loss, ref_loss, atol=1e-10))
@@ -716,6 +720,181 @@ class TestLayerSelection(unittest.TestCase):
             ActivationCheckpointPass().run(torch.fx.symbolic_trace(_Model()), config)
 
 
+class TestHybrid(unittest.TestCase):
+    """``hybrid`` composes full layers, selective targets, and save exclusions."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Fix the three-block model shared by the hybrid tests."""
+        torch.manual_seed(7)
+        cls.model = _Model(num_blocks=3)
+
+    def _hybrid_config(self, **overrides: Any) -> PassConfig:
+        """Build a hybrid config with full layer 0, selective block 2, and fc2 saved."""
+        kwargs = {
+            "ac_mode": "hybrid",
+            "ac_layer_indices": [0],
+            "ac_selective_recompute_modules": ["layers.2"],
+            "ac_save_regions": [("fc2", [0])],
+            "enable_overlap": False,
+            "fsdp_enabled": False,
+        }
+        kwargs.update(overrides)
+        return PassConfig(**kwargs)
+
+    def test_scope_unions_full_selective_and_save(self):
+        """Scope keeps full blocks and selective targets, excluding saved modules."""
+        config = PassConfig(
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_selective_recompute_regions=[("fc1", [2])],
+            ac_save_regions=[("fc2", [0])],
+            enable_overlap=False,
+            fsdp_enabled=False,
+        )
+        scope = prepare_activation_checkpoint(self.model, config)
+
+        self.assertEqual(scope.region_fqns, frozenset({"layers.0", "layers.2.fc1"}))
+        self.assertEqual(scope.exclude_fqns, frozenset({"layers.0.fc2"}))
+        self.assertEqual(scope.unit_fqns, frozenset({"layers.0", "layers.2.fc1"}))
+        self.assertEqual(scope.selective_fqns, frozenset({"layers.2.fc1"}))
+
+    def test_full_block_recomputes_but_save_exclusion_stays_saved(self):
+        """The full block recomputes except the save-excluded module."""
+        joint, _ = _run_ac(self.model, self._hybrid_config())
+        gm = joint.graph_module
+
+        fc1 = _forward_policies_under(gm, "layers.0.fc1")
+        self.assertTrue(fc1, "the full block fc1 must contribute forward nodes")
+        self.assertTrue(
+            all(policy == CheckpointPolicy.MUST_RECOMPUTE for policy in fc1),
+            "non-excluded full-block nodes must recompute",
+        )
+        fc2 = _forward_policies_under(gm, "layers.0.fc2")
+        self.assertTrue(fc2, "the save-excluded module must contribute forward nodes")
+        self.assertTrue(
+            all(policy is None for policy in fc2),
+            "save-excluded modules must not carry a recompute policy",
+        )
+        selective = _forward_policies_under(gm, "layers.2")
+        self.assertTrue(selective)
+        self.assertTrue(
+            any(policy == CheckpointPolicy.MUST_RECOMPUTE for policy in selective),
+            "the selective target block must contribute recompute candidates",
+        )
+        outside = _forward_policies_under(gm, "layers.1")
+        self.assertTrue(outside)
+        self.assertTrue(
+            all(policy is None for policy in outside),
+            "non-selected blocks must stay saved",
+        )
+
+    def test_hybrid_numerics_match_eager(self):
+        """Hybrid recompute keeps loss/gradients bitwise-equal to eager."""
+        x = torch.randn(4, 8)
+        y = torch.randn(4, 8)
+        joint, model = _run_ac(self.model, self._hybrid_config())
+        loss, grads, _ = run_traced_graph(joint, model, {"x": x, "y": y})
+        ref_loss, ref_grads = _eager_reference(self.model, x, y)
+
+        self.assertTrue(torch.allclose(loss, ref_loss, atol=1e-10))
+        for grad, ref_grad in zip(grads, ref_grads):
+            self.assertTrue(torch.allclose(grad, ref_grad, atol=1e-10))
+
+    def test_save_exclusion_outside_full_scope_raises(self):
+        """A save region on a non-full layer is rejected."""
+        with self.assertRaisesRegex(ValueError, "outside the full recompute"):
+            self._hybrid_config(ac_save_regions=[("fc2", [1])])
+
+
+class TestSelectiveOutputRecompute(unittest.TestCase):
+    """Selective target outputs recompute in backward like eager module wraps."""
+
+    def test_leaf_output_recomputes_instead_of_being_saved(self):
+        """The ``head`` output is duplicated in backward, not forced saved."""
+        torch.manual_seed(11)
+        model = _Model(num_blocks=1)
+        x = torch.randn(4, 8)
+        y = torch.randn(4, 8)
+        joint = trace_model_graph(model, _output_consuming_train_fn, {"x": x, "y": y})
+        config = PassConfig(
+            ac_mode="selective",
+            ac_selective_recompute_modules=["head"],
+            enable_overlap=False,
+            fsdp_enabled=False,
+        )
+        ActivationCheckpointPass().run(joint.graph_module, config, model=model)
+
+        head_duplicates = [
+            node
+            for node in _duplicates(joint.graph_module)
+            if any(
+                value == "head" or value.startswith("head.")
+                for value in (
+                    fqn for fqn, _ in (node.meta.get("nn_module_stack") or {}).values()
+                )
+            )
+        ]
+        self.assertTrue(head_duplicates, "the selective output must be recomputed")
+        self.assertTrue(
+            any(str(node.target).startswith("aten.addmm") for node in head_duplicates),
+            "the output-producing matmul must replay, not just its weight view",
+        )
+
+        loss, grads, _ = run_traced_graph(joint, model, {"x": x, "y": y})
+        reference = copy.deepcopy(model)
+        ref_loss = _output_consuming_train_fn(reference, x=x, y=y)
+        ref_grads = torch.autograd.grad(ref_loss, list(reference.parameters()))
+        self.assertTrue(torch.allclose(loss, ref_loss, atol=1e-10))
+        for grad, ref_grad in zip(grads, ref_grads):
+            self.assertTrue(torch.allclose(grad, ref_grad, atol=1e-10))
+
+    def test_hybrid_selective_output_recomputes_while_full_boundary_saved(self):
+        """Hybrid replays the selective block output but keeps save exclusions."""
+        torch.manual_seed(12)
+        model = _Model(num_blocks=3)
+        x = torch.randn(4, 8)
+        y = torch.randn(4, 8)
+        joint = trace_model_graph(model, _output_consuming_train_fn, {"x": x, "y": y})
+        config = PassConfig(
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_selective_recompute_modules=["layers.2"],
+            ac_save_regions=[("fc2", [0])],
+            enable_overlap=False,
+            fsdp_enabled=False,
+        )
+        ActivationCheckpointPass().run(joint.graph_module, config, model=model)
+
+        def _under(node: torch.fx.Node, prefix: str) -> bool:
+            """Whether ``node``'s module stack lives at or under ``prefix``."""
+            return any(
+                value == prefix or value.startswith(f"{prefix}.")
+                for value in (
+                    fqn for fqn, _ in (node.meta.get("nn_module_stack") or {}).values()
+                )
+            )
+
+        duplicates = _duplicates(joint.graph_module)
+        selective = [node for node in duplicates if _under(node, "layers.2")]
+        self.assertTrue(
+            any(str(node.target).startswith("aten.addmm") for node in selective),
+            "the hybrid selective block output must replay",
+        )
+        self.assertFalse(
+            [node for node in duplicates if _under(node, "layers.0.fc2")],
+            "the save-excluded module must never be recomputed",
+        )
+
+        loss, grads, _ = run_traced_graph(joint, model, {"x": x, "y": y})
+        reference = copy.deepcopy(model)
+        ref_loss = _output_consuming_train_fn(reference, x=x, y=y)
+        ref_grads = torch.autograd.grad(ref_loss, list(reference.parameters()))
+        self.assertTrue(torch.allclose(loss, ref_loss, atol=1e-10))
+        for grad, ref_grad in zip(grads, ref_grads):
+            self.assertTrue(torch.allclose(grad, ref_grad, atol=1e-10))
+
+
 class TestEdgeCases(unittest.TestCase):
     """Boundary behaviours found in review: zero layers, rerun, no targets."""
 
@@ -799,8 +978,7 @@ class TestFsdpComposition(unittest.TestCase):
             fsdp_reshard_after_forward=True,
             ac_mode="full",
         )
-        plan = GraphParallelPlan().fsdp_mark_pattern("*")
-        fsdp_pass = FSDPPass(parallel_plan=plan)
+        fsdp_pass = FSDPPass()
         with _patch_dist(world_size=_DEGREE, rank=0):
             fsdp_pass.run(graph, fsdp_config, model=live, fsdp_group_name="fsdp")
         graph.graph.lint()
@@ -841,6 +1019,17 @@ class TestPassConfigValidation(unittest.TestCase):
                 "ac_mode": "selective",
                 "ac_layer_count": 1,
                 "ac_selective_recompute_modules": ["head"],
+            },
+            {"ac_mode": "hybrid", "ac_layer_indices": [0]},
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_modules": ["head"],
+                "ac_save_regions": [("fc1", [0])],
+            },
+            {
+                "ac_mode": "full",
+                "ac_layer_indices": [0],
+                "ac_save_regions": [("fc1", [1])],
             },
         )
         for kwargs in invalid:
@@ -963,13 +1152,61 @@ class TestTrainerConfigProjection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recompute_layers is normalized"):
             build_pass_config_from_trainer_config(self._trainer_config(config))
 
-    def test_hybrid_mode_is_rejected(self):
-        """Graph mode has no ``hybrid`` equivalent and fails loudly."""
+    def test_hybrid_projects_full_selective_and_save(self):
+        """Hybrid projects the full layers, selective targets, and save regions."""
+        exclude_region = FullExcludeRegionConfig(save={"fc2": [0]})
         trainer_config = self._trainer_config(
+            self._ac_config(
+                mode="hybrid",
+                recompute_layer=[0],
+                exclude_region=exclude_region,
+                selective=SelectiveCheckpointConfig(recompute={"fc1": [1]}),
+            )
+        )
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertEqual(config.ac_mode, "hybrid")
+        self.assertEqual(config.ac_layer_indices, [0])
+        self.assertEqual(config.ac_selective_recompute_regions, [("fc1", [1])])
+        self.assertIsNone(config.ac_selective_recompute_modules)
+        self.assertEqual(config.ac_save_regions, [("fc2", [0])])
+
+    def test_hybrid_requires_full_and_selective_sections(self):
+        """Hybrid rejects a missing full or selective section."""
+        missing_full = self._trainer_config(
+            SimpleNamespace(
+                mode="hybrid",
+                full=None,
+                selective=SelectiveCheckpointConfig(recompute={"fc1": [1]}),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "requires.*full"):
+            build_pass_config_from_trainer_config(missing_full)
+        missing_selective = self._trainer_config(
             self._ac_config(mode="hybrid", recompute_layer=[0])
         )
-        with self.assertRaisesRegex(ValueError, "hybrid.*not supported"):
-            build_pass_config_from_trainer_config(trainer_config)
+        with self.assertRaisesRegex(ValueError, "requires.*selective"):
+            build_pass_config_from_trainer_config(missing_selective)
+
+    def test_real_hybrid_config_projects(self):
+        """A normalized hybrid config projects full, selective, and save parts."""
+        activation_checkpoint = ActivationCheckpointConfig(
+            mode="hybrid",
+            full=FullCheckpointConfig(
+                recompute_layer=["0-1"],
+                exclude_region=FullExcludeRegionConfig(save={"self_attn": [0]}),
+            ),
+            selective=SelectiveCheckpointConfig(
+                recompute=[{"mlp.gate": [2]}, "lm_head"],
+            ),
+        )
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(activation_checkpoint)
+        )
+        self.assertEqual(config.ac_mode, "hybrid")
+        self.assertEqual(config.ac_layer_indices, [0, 1])
+        self.assertEqual(config.ac_save_regions, [("self_attn", [0])])
+        self.assertEqual(config.ac_selective_recompute_regions, [("mlp.gate", [2])])
+        self.assertEqual(config.ac_selective_recompute_modules, ["lm_head"])
 
     def test_selective_model_targets_project(self):
         """Model-root selective recompute targets project as module paths."""
@@ -984,8 +1221,8 @@ class TestTrainerConfigProjection(unittest.TestCase):
         self.assertEqual(config.ac_selective_recompute_regions, None)
         self.assertEqual(config.ac_selective_recompute_modules, ["head"])
 
-    def test_selective_swap_warns_when_ignored(self):
-        """Selective swap targets are not supported in graph mode yet."""
+    def test_selective_swap_projects(self):
+        """Selective swap targets project onto graph-mode offload fields."""
         selective = SelectiveCheckpointConfig(
             recompute={"fc1": [0]},
             swap={"fc2": [0]},
@@ -993,23 +1230,64 @@ class TestTrainerConfigProjection(unittest.TestCase):
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual(config.ac_selective_recompute_regions, [("fc1", [0])])
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [0])])
+        self.assertIs(config.ac_config, trainer_config.activation_checkpoint)
 
-    def test_selective_swap_only_is_rejected(self):
-        """Graph mode cannot express a swap-only selective config yet."""
+    def test_selective_swap_only_projects(self):
+        """A swap-only selective config is expressible in graph mode."""
         selective = SelectiveCheckpointConfig(swap={"fc2": [0]})
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertRaisesRegex(ValueError, "requires at least one recompute"):
-            build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertEqual(config.ac_mode, "selective")
+        self.assertIsNone(config.ac_selective_recompute_regions)
+        self.assertIsNone(config.ac_selective_recompute_modules)
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [0])])
 
-    def test_full_exclusions_warn_when_ignored(self):
-        """Full-mode exclusion regions are reported, not applied."""
+    def test_default_group_swap_only_carried_with_swap_targets(self):
+        """The eager ``group_swap`` default must not leak without swap regions.
+
+        ``FullExcludeRegionConfig`` / ``SelectiveCheckpointConfig`` default
+        ``group_swap`` to True; projecting that bare option would reject plain
+        recompute under pipeline parallelism. It is only carried when a swap
+        region actually exists (and then downgraded with a warning at runtime).
+        """
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(self._ac_config(mode="full", recompute_layer=[0, 1]))
+        )
+        self.assertIsNone(config.ac_swap_regions)
+        self.assertFalse(config.ac_full_group_swap)
+
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(
+                self._ac_config(
+                    mode="selective",
+                    selective=SelectiveCheckpointConfig(recompute={"fc1": [0]}),
+                )
+            )
+        )
+        self.assertIsNone(config.ac_selective_swap_regions)
+        self.assertFalse(config.ac_selective_group_swap)
+
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(
+                self._ac_config(
+                    mode="full",
+                    recompute_layer=[0, 1],
+                    exclude_region=FullExcludeRegionConfig(swap={"fc2": [0]}),
+                )
+            )
+        )
+        self.assertEqual(config.ac_swap_regions, [("fc2", [0])])
+        self.assertTrue(config.ac_full_group_swap)
+
+    def test_full_save_regions_project(self):
+        """``full.exclude_region.save`` projects to graph save exclusions."""
         exclude_region = FullExcludeRegionConfig(
-            save={"layers.0.fc1": [0]},
+            save={"fc1": [0]},
         )
         trainer_config = self._trainer_config(
             self._ac_config(
@@ -1018,9 +1296,9 @@ class TestTrainerConfigProjection(unittest.TestCase):
                 exclude_region=exclude_region,
             )
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual((config.ac_mode, config.ac_layer_indices), ("full", [0, 1]))
+        self.assertEqual(config.ac_save_regions, [("fc1", [0])])
 
     def test_swap_inputs_is_ignored_with_warning(self):
         """``swap_inputs`` has no graph-mode counterpart and warns."""
@@ -1030,11 +1308,61 @@ class TestTrainerConfigProjection(unittest.TestCase):
         with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING") as logs:
             config = build_pass_config_from_trainer_config(trainer_config)
         self.assertIn("activation_checkpoint.full.swap_inputs", "\n".join(logs.output))
+
+    def test_swap_inputs_is_ignored(self):
+        """``swap_inputs`` is not consumed by the eager AC plan or graph mode."""
+        trainer_config = self._trainer_config(
+            self._ac_config(mode="full", swap_inputs=True)
+        )
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual(config.ac_mode, "full")
 
 
 class TestPipelineIntegration(unittest.TestCase):
     """The pipeline selects the AC pass between cleanup and FSDP."""
+
+    def test_mixed_pp_recompute_reduces_retained_storage(self) -> None:
+        """Count unique forward output storage held until backward, excluding live inputs and state."""
+        base = _Model(dim=64, num_blocks=4)
+        x, y = torch.randn(128, 64), torch.randn(128, 64)
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        retained = {}
+        for mode in ("off", "full"):
+            config = PassConfig(ac_mode=mode, pp_enabled=True, pp_degree=2, fsdp_enabled=False, enable_overlap=False)
+            boundary = ()
+            for rank in range(2):
+                model = copy.deepcopy(base)
+                precision = GraphMixedPrecision(model, policy, (model,))
+                gm = trace_model_graph(model, _train_fn, {"x": x, "y": y}, mixed_precision=precision).graph_module
+                if mode == "full":
+                    ActivationCheckpointPass().run(gm, config, model=model)
+                with patch("hyper_parallel.compile.passes.parallel.pp_pass.dist") as dist:
+                    dist.is_initialized.return_value = True
+                    dist.get_world_size.return_value = 2
+                    dist.get_rank.return_value = rank
+                    PpPass().run(gm, config, model=model)
+                schedule = gm.pp_schedule
+                if mode == "full":
+                    replay_layers = {
+                        fqn
+                        for node in _duplicates(schedule.bwd_gm)
+                        for fqn, _ in node.meta.get("nn_module_stack", {}).values()
+                        if fqn.startswith("layers.") and fqn.count(".") == 1
+                    }
+                    self.assertEqual(replay_layers, {f"layers.{2 * rank}", f"layers.{2 * rank + 1}"})
+                state = [model.get_parameter(name).detach() for name in gm.state_fqns]
+                outputs = schedule.fwd_gm(*state, *boundary, x if rank == 0 else y)
+                boundary = outputs[:schedule.num_send]
+                retained[mode, rank] = self._retained_bytes(outputs, (*state, x, y))
+        for rank in range(2):
+            self.assertLess(retained["full", rank], retained["off", rank])
+
+    @staticmethod
+    def _retained_bytes(outputs, inputs) -> int:
+        """Count each output storage once, excluding aliases of live inputs."""
+        live = {tensor.untyped_storage() for tensor in inputs}
+        saved = {tensor.untyped_storage() for tensor in outputs if isinstance(tensor, torch.Tensor)}
+        return sum(storage.nbytes() for storage in saved - live)
 
     def test_pipeline_selection(self):
         """AC sits between canonicalize and FSDP; off keeps it out."""

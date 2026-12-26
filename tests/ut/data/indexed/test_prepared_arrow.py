@@ -352,6 +352,36 @@ dataloader:
         dataset = self._build(self._write("single.arrow", [row]), count=1, max_seq_len=2, low_level_dataset=spec)
         self.assertEqual(dataset[0]["cu_seq_lens"].tolist(), [0, 2])
 
+    def test_boundary_aliases_preserve_packed_documents(self) -> None:
+        """Resolve both Arrow spellings through the compressed attention input path."""
+        cases = [("cu_seq_lens", {"boundaries_key": "cu_seqlens"}),
+                 ("cu_seqlens", {"boundaries_key": "cu_seq_lens"}),
+                 ("cu_seqlens", {})]
+        for index, (column, options) in enumerate(cases):
+            with self.subTest(column=column, options=options):
+                row = dict(self.rows[0])
+                expected_boundaries = row.pop("cu_seq_lens")
+                row[column] = expected_boundaries
+                spec = {**self.options["low_level_dataset"], **options}
+
+                dataset = self._build(self._write(f"alias-{index}.arrow", [row]), count=1, low_level_dataset=spec)
+                collate = build_sft_collate_fn()
+                runtime = self._runtime(attention_mode="compressed", runtime_input_adapter=_BoundaryAdapter())
+                model, _ = runtime(iter([collate([dataset[0]])]))
+
+                self.assertEqual(model["cu_seq_lens"].tolist(), expected_boundaries)
+
+    def test_configured_boundary_column_takes_precedence(self) -> None:
+        """Select the requested column when multiple boundary columns are present."""
+        row = {**self.rows[0], "cu_seqlens": [0, 2, 5], "document_offsets": [0, 1, 5]}
+        path = self._write("boundary-columns.arrow", [row])
+        for column in ("cu_seq_lens", "cu_seqlens", "document_offsets"):
+            with self.subTest(column=column):
+                spec = {**self.options["low_level_dataset"], "boundaries_key": column}
+                dataset = self._build(path, count=1, low_level_dataset=spec)
+
+                self.assertEqual(dataset[0]["cu_seq_lens"].tolist(), row[column])
+
     def test_invalid_records_fail_before_distribution(self):
         """Do not silently accept damaged boundaries, masks or label alignment."""
         changes = [{"cu_seq_lens": [0, 2, 2, 5]}, {"cu_seq_lens": [0, 4]}, {"labels": [1]},

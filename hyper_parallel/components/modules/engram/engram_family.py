@@ -16,12 +16,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from itertools import product
 from typing import Any
 
 from torch import nn
 
-from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
-from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
+)
 from hyper_parallel.models.replacement import module_replacement
 
 from .engram import engram_sharding
@@ -44,5 +46,14 @@ register_module_family(ModuleFamily(
               "host": "hyper_parallel.components.modules.engram.host_engram.HostEngramModule"},
     selector_specs={"engram_storage_backend": SelectorSpec(str, "device")},
     default_variant="local", sharding=engram_sharding,
-    variant_rules=(VariantRule({"engram_storage_backend": "host", "parallel": False}, "host"),),
+    topology_axes=("vp", "cp", "tp"),
+    variant_rules=tuple(
+        VariantRule(
+            {"engram_storage_backend": backend, "parallel": False, "vp": vp, "cp": cp, "tp": tp},
+            variant,
+        )
+        for backend, variant in (("device", "local"), ("host", "host"))
+        for vp, cp, tp in product((False, True), repeat=3)
+        if backend == "host" or vp or cp or tp
+    ),
 ))

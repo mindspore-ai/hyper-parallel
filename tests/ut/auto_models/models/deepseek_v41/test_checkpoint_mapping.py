@@ -26,11 +26,8 @@ from torch import nn
 from transformers.utils.hub import get_checkpoint_shard_files
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
-from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
-    build_deepseek_v41_checkpoint_mapping,
-)
-
-from hyper_parallel.models.deepseek_v41.adapter.validation import cropped_model
+from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
+from hyper_parallel.models.deepseek_v41 import checkpoint_mapping as checkpoint
 
 
 class _RouterModel(nn.Module):
@@ -67,7 +64,7 @@ class TestCheckpointMapping(unittest.TestCase):
                 with self.subTest(loader=loader):
                     model = _RouterModel()
                     report = HuggingFaceCheckpointer(
-                        loader=loader, weights_mapping=build_deepseek_v41_checkpoint_mapping(),
+                        loader=loader, weights_mapping=checkpoint.build_deepseek_v41_checkpoint_mapping(),
                     ).load(directory, {"model": model}, strict_model=True)["load_report"]
                     self.assertEqual(report.missing_keys, (), f"missing={report.missing_keys}, expected=()")
                     self.assertEqual(report.unexpected_keys, (), f"unexpected={report.unexpected_keys}, expected=()")
@@ -112,8 +109,8 @@ class TestCheckpointMapping(unittest.TestCase):
             config.v41_vision_enabled = True
             config.v41_vision_num_hidden_layers = 2
             config.num_hidden_layers = 1
-            with patch.object(cropped_model, "_validate_pretrained_dimensions"), patch.object(
-                    cropped_model.HyperAutoModelForCausalLM, "from_pretrained", side_effect=load):
-                result = cropped_model._load_validation_hf_weights(config, str(source))
+            with patch.object(checkpoint, "_validate_pretrained_dimensions"), patch.object(
+                    HyperAutoModelForCausalLM, "from_pretrained", side_effect=load):
+                result = checkpoint.load_hf_weights(config, str(source))
             self.assertEqual(result, "loaded", f"result={result}, expected=loaded")
             self.assertFalse(observed_views[0].exists(), f"temporary view remains: {observed_views[0]}")

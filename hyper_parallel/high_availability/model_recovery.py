@@ -28,7 +28,7 @@ from hyper_parallel.models.external_state import get_model_external_state
 
 
 class ModelRecoveryAdapter:
-    """Bind persistent local state for TP/EP, CP and optional HSDP modules.
+    """Bind persistent local state for TP/EP and optional HSDP modules.
 
     TP/EP collective work is owned by the interrupted autograd execution and
     released when the SDK unwinds that body. HSDP additionally retains work,
@@ -48,13 +48,8 @@ class ModelRecoveryAdapter:
         self._schedulers: list[Any] = []
         self._swap_modules = []
         self._has_cpu_offload = False
-        self._cp_async_states = {}
-        self._model_modules = tuple(model.modules())
         seen = set()
-        for module in self._model_modules:
-            cp_state = vars(module).get("_context_parallel_async_state")
-            if cp_state is not None:
-                self._cp_async_states[id(cp_state)] = cp_state
+        for module in model.modules():
             if "_swap_group_name" in vars(module):
                 self._swap_modules.append(module)
             scheduler = getattr(module, "hsdp_scheduler", None)
@@ -73,20 +68,15 @@ class ModelRecoveryAdapter:
             self._external_state.reset_after_recovery()
 
     def reset_after_device_restart(self, synchronize: Callable[[], None]) -> None:
-        """Drop swap and CP state after the device becomes usable.
+        """Reset swap state after the device becomes usable.
 
         Args:
-            synchronize: Device fence for CPU-offload transfers and asynchronous
-                CP buffers when activation swap has not already fenced the device.
+            synchronize: Device fence for CPU-offload transfers when activation
+                swap has not already fenced the device.
         """
-        # Swap reset already synchronizes the device, covering concurrent CP
-        # and CPU-offload transfers too. The elif avoids a duplicate fence
-        # when these features are enabled together.
+        # Swap reset already synchronizes the device, covering CPU-offload
+        # transfers too. The elif avoids a duplicate fence.
         if self._swap_modules:
             SwapManager().reset_after_device_restart(self._swap_modules)
-        elif self._cp_async_states or self._has_cpu_offload:
+        elif self._has_cpu_offload:
             synchronize()
-        for state in self._cp_async_states.values():
-            state.reset_after_device_restart()
-        for module in self._model_modules:
-            vars(module).pop("_context_parallel_output_layout_stack", None)

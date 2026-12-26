@@ -33,7 +33,6 @@ Running under stock torch (no ``torch.compiler._patch_engine_backward``) still
 captures the joint graph; the patcher warning is suppressed during the trace.
 """
 
-import os
 import unittest
 import warnings
 from copy import deepcopy
@@ -151,10 +150,11 @@ class TestTraceModelGraph(unittest.TestCase):
         reference["trainable"].to(torch.float16)
         expected_loss = train_fn(reference, **inputs)
         expected_grad, = torch.autograd.grad(expected_loss, tuple(reference["trainable"].parameters()))
-        for dynamic_dims in (None, {"x": [0]}):
-            with self.subTest(dynamic_dims=dynamic_dims):
-                joint = trace_model_graph(model, train_fn, inputs, dynamic_arg_dims=dynamic_dims,
-                                          mixed_precision=precision)
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                if dynamic:
+                    torch._dynamo.mark_dynamic(inputs["x"], 0)
+                joint = trace_model_graph(model, train_fn, inputs, dynamic=dynamic, mixed_precision=precision)
                 placeholders = joint.graph_module.graph.find_nodes(op="placeholder")
                 self.assertEqual(joint.state_fqns, ["frozen.weight", "trainable.weight", "buf"])
                 self.assertEqual([node.meta.get("fsdp_compute_dtype") for node in placeholders],
@@ -212,7 +212,8 @@ class TestRunTracedGraph(unittest.TestCase):
 
         def _train_fn(m, x, y):
             local = ((m(x) - y) ** 2).mean()
-            return local, {"foundation_loss": local.detach(), "scaled": local.detach() * 2}
+            metric = torch.stack([local.detach(), local.detach()]).sum()
+            return local, {"foundation_loss": local.detach(), "scaled": metric}
 
         joint, loss, grads, loss_dict = _trace_and_run(model, _train_fn, x, y)
 
@@ -231,6 +232,11 @@ class TestRunTracedGraph(unittest.TestCase):
         self.assertEqual(
             joint.graph_module.loss_dict_keys, ["foundation_loss", "scaled"]
         )
+        # A stack-less metric reduction must not trigger backward rematerialization.
+        outputs = next(n for n in joint.graph_module.graph.nodes if n.op == "output").args[0]
+        self.assertFalse(outputs[-1].meta.get("autograd_backward"))
+        self.assertFalse(outputs[-1].args[0].meta.get("autograd_backward"))
+        self.assertTrue(outputs[1].meta.get("autograd_backward"))
         # Grads still flow only through the scalar loss.
         ref_grads = torch.autograd.grad(ref_loss, [model.lin.weight, model.lin.bias])
         self.assertEqual(len(grads), len(ref_grads))

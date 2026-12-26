@@ -35,7 +35,11 @@ from hyper_parallel.auto_parallel._hf_model_spec import (
 )
 from hyper_parallel.auto_parallel._layer_census import replacement_specs
 from hyper_parallel.auto_parallel.config_adapter._normalized_config import NormalizedConfig
-from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import read_activation_checkpoint_mode
+from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
+    HYPER_SEARCH_MODES,
+    SELECTIVE_UNPRICED,
+    read_activation_checkpoint_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -292,8 +296,8 @@ def _stated_recompute_modes(raw: Dict[str, Any]) -> Dict[str, Tuple[str, ...]]:
     """Return the trainer modes ``recompute_modes`` lets a search choose among, as the estimator's entry.
 
     Under ``recompute: auto`` or ``per_layer`` the search chooses among the
-    trainer's activation checkpoint modes: off and full, and its selective
-    policy where a census prices it. ``recompute_modes`` narrows them. YAML
+    trainer's activation checkpoint modes that ND prices: off and full
+    (:data:`HYPER_SEARCH_MODES`). ``recompute_modes`` narrows them. YAML
     reads an unquoted ``off`` as False.
 
     Returns:
@@ -301,16 +305,20 @@ def _stated_recompute_modes(raw: Dict[str, Any]) -> Dict[str, Tuple[str, ...]]:
         config states none.
 
     Raises:
-        ValueError: For an empty list, or a mode the trainer does not run.
+        ValueError: For an empty list, a mode the trainer does not run, or
+            selective, which this search neither chooses nor prices
+            (:data:`SELECTIVE_UNPRICED`).
     """
     stated = raw.get("recompute_modes")
     if stated is None:
         return {}
     listed = list(stated) if isinstance(stated, (list, tuple)) else [stated]
     modes = tuple("off" if mode is False else str(mode) for mode in listed)
-    unknown = sorted(set(modes) - {"off", "selective", "full"})
+    if "selective" in modes:
+        raise ValueError(f"recompute_modes {listed}: {SELECTIVE_UNPRICED}")
+    unknown = sorted(set(modes) - set(HYPER_SEARCH_MODES))
     if unknown or not modes:
-        raise ValueError(f"recompute_modes {listed}: expected some of off, selective and full")
+        raise ValueError(f"recompute_modes {listed}: expected some of {' and '.join(HYPER_SEARCH_MODES)}")
     return {"recompute_modes": modes}
 
 

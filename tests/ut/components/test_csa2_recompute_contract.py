@@ -42,7 +42,6 @@ from hyper_parallel.components.modules import CompressedSparseAttention2
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementRequest
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Attention
 
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     CompressedSparseAttention2Module, SharedCompressedAttentionState, _apply_v41_rope,
@@ -65,7 +64,7 @@ from hyper_parallel.core.activation_memory.api import (
 from hyper_parallel.core.activation_memory.wrapper import (
     CheckpointExcludeWrapper,
 )
-from hyper_parallel.models.deepseek_v41.adapter.policies.activation_checkpointing import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     configure_deepseek_v41_activation_checkpointing,
 )
 
@@ -96,9 +95,10 @@ class _CountingState(SharedCompressedAttentionState):
         self.topk_count += int(published)
         return published
 
-    def publish_index_key(self, source_layer: int, value: torch.Tensor) -> bool:
+    def publish_index_key(self, source_layer: int, value: torch.Tensor, plan: Any = None,
+                          owner_key: torch.Tensor | None = None) -> bool:
         """Count one indexer-K publication."""
-        published = super().publish_index_key(source_layer, value)
+        published = super().publish_index_key(source_layer, value, plan, owner_key)
         self.index_key_count += int(published)
         return published
 
@@ -220,7 +220,8 @@ class _GatherCounter:
 class _GatherCSA2(CPCompressedSparseAttention2):
     """Use the counting gather for raw KV without creating a process group in UT."""
 
-    def exchange_raw(self, tensor, sequence_dim, route):
+    def exchange_raw(self, tensor: torch.Tensor, sequence_dim: int, route: Any) -> Any:
+        """Use the counting gather in place of raw-halo communication."""
         del route
         return self.launch_bank(tensor, sequence_dim)
 
@@ -257,7 +258,7 @@ def _kv_source_layer(use_cp, state, *, local_implementation=CompressedSparseAtte
     torch.manual_seed(11)
     implementation = _GatherCSA2 if use_cp else local_implementation
     layer = implementation(
-        _Source(), replace_indexer=False, use_fused_ops=False
+        _Source(), replace_indexer=False
     )
     layer.compressor = _Compressor()
     state.publish_topk_indices(LAYER, torch.zeros(BATCH, SEQUENCE, 2, dtype=torch.int32))
@@ -271,7 +272,7 @@ def _index_source_layer(use_cp, state):
     source = _IndexSource()
     source.indexer = CSA2Indexer(_IndexerSource(), apply_rope=_apply_v41_rope)
     implementation = _GatherCSA2 if use_cp else CompressedSparseAttention2Module
-    layer = implementation(source, replace_indexer=False, use_fused_ops=False)
+    layer = implementation(source, replace_indexer=False)
     layer.indexer.enable_selection_exclude()
     state.publish_compressed_kv(LAYER, torch.zeros(BATCH, SEQUENCE // RATIO, HEAD_DIM))
     state.publish_index_key(LAYER, torch.zeros(BATCH, SEQUENCE // RATIO, HEAD_DIM))
@@ -582,10 +583,10 @@ class _CPSelectionReplayProbe(_CPIndexer):
 
     def _launch_selection(
             self, qr: torch.Tensor, weights: torch.Tensor,
-            embeddings: tuple[torch.Tensor, torch.Tensor], lengths: tuple,
+            embeddings: tuple[torch.Tensor, torch.Tensor], lengths: tuple, prepared_batch: Any = None,
     ) -> _WaitHandle:
         """Create one input-transfer receipt."""
-        del lengths
+        del lengths, prepared_batch
         self.launch_calls += 1
         self.wave = _WaitHandle((qr.detach(), weights, *embeddings))
         return self.wave
@@ -598,9 +599,9 @@ class _CPSelectionReplayProbe(_CPIndexer):
         del cos, sin, owner_query_length
         return query_residual
 
-    def _select_dispatched(self, prepared: tuple, key: torch.Tensor) -> _WaitHandle:
+    def _select_dispatched(self, prepared: tuple, key: torch.Tensor, key_plan: Any = None) -> _WaitHandle:
         """Create one result-transfer receipt from prepared worker inputs."""
-        del key
+        del key, key_plan
         self.selection_calls += 1
         query, _, _ = prepared
         self.result = _WaitHandle(query.round())
@@ -655,13 +656,13 @@ def test_attention_source_replacement_retains_norm_parameters() -> None:
         "v41_index_source_layer_ids": [0], "v41_candidate_source_layer_id": -1,
     })
     with torch.random.fork_rng(devices=[]):
-        model = nn.Sequential(DeepseekV41Attention(config, 0))
+        model = nn.Sequential(CompressedSparseAttention2Module(config=config, layer_idx=0))
     original = dict(model.named_parameters())
     context = {
         "cp_size": 1, "tp_size": 1,
         "module_replacement_requests": (ModuleReplacementRequest(
             match=("0",), target=CompressedSparseAttention2,
-            kwargs={"use_fused_ops": False},
+            kwargs={},
         ),),
     }
     converted, _ = prepare_model_components(model, context)

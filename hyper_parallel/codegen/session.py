@@ -101,6 +101,9 @@ class CodegenBuildSession:
             "cp_size": mesh.cp_size,
             "pp_size": getattr(mesh, "pp_size", 1),
             "ep_size": mesh.ep_size,
+            "vp_size": getattr(mesh, "vp_size", 1),
+            "vdp_shard_size": getattr(mesh, "vdp_shard_size", 1),
+            "vdp_replicate_size": getattr(mesh, "vdp_replicate_size", 1),
             "sequence_parallel": mesh.sequence_parallel,
             "loss_parallel": mesh.loss_parallel,
         }

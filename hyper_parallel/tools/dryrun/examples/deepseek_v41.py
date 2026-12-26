@@ -14,6 +14,7 @@
 # ============================================================================
 """DeepSeek V4.1 text-model recipe for logical memory simulation."""
 
+from collections.abc import Callable
 from types import MethodType
 from typing import Any, Optional
 
@@ -25,43 +26,30 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from hyper_parallel.components.modules.engram import EngramModule
 from hyper_parallel.tools.dryrun.patches.models.moe import install_moe_replay
 from hyper_parallel.tools.dryrun.patches.registry import register_model_patch
-from hyper_parallel.distributed.expert_parallel.collectives import (
-    _EPAllToAllPadded,
-    ep_all_to_all,
-)
-from hyper_parallel.models import HyperAutoModelForCausalLM
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_deepseek_v41_validation_config
+from hyper_parallel.distributed.ragged_collectives import _RaggedAllToAllPadded, ragged_all_to_all
+from hyper_parallel.distributed.vocab_parallel import VocabPartition
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import load_model
 
 
 def _balanced_sparse_lookup(
-        hash_ids: torch.Tensor,
-        embedding: torch.nn.Embedding,
-        *,
-        ep_group: Any,
-        ep_rank: int,
-        ep_size: int,
-        padded_num_embeddings: int,
+    ids: torch.Tensor,
+    local_lookup: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    partition: VocabPartition,
 ) -> torch.Tensor:
-    """Replay Engram routing with balanced, value-free EP traffic."""
-    num_local_rows = padded_num_embeddings // ep_size
-    row_start = ep_rank * num_local_rows
-    flat_ids = hash_ids.reshape(-1)
-    owner = torch.div(flat_ids, num_local_rows, rounding_mode="floor")
-    base, remainder = divmod(int(flat_ids.numel()), ep_size)
-    counts = [base + int(index < remainder) for index in range(ep_size)]
-    sort_indices = torch.argsort(owner.float(), stable=True)
-    sorted_ids = flat_ids.index_select(0, sort_indices)
-    received_ids = ep_all_to_all(sorted_ids, counts, counts, ep_group)
-    values = embedding(received_ids - row_start)
-    returned = ep_all_to_all(values, counts, counts, ep_group)
-    restored = torch.zeros_like(returned)
-    restored.scatter_add_(
-        0,
-        sort_indices.unsqueeze(1).expand(-1, returned.shape[1]),
-        returned,
-    )
-    return restored.view(*hash_ids.shape, embedding.embedding_dim)
-
+    """Replay Engram routing with balanced traffic inferred from the input shape."""
+    group = partition.vp_group
+    flat_ids = ids.reshape(-1)
+    owner = torch.div(flat_ids, partition.rows_per_owner, rounding_mode="floor")
+    base, remainder = divmod(flat_ids.numel(), partition.vp_size)
+    counts = [base + int(index < remainder) for index in range(partition.vp_size)]
+    permutation = torch.argsort(owner.float(), stable=True)
+    requests = flat_ids.index_select(0, permutation)
+    received_ids = ragged_all_to_all(requests, counts, counts, group)
+    values = local_lookup(received_ids - partition.global_row_start)
+    returned = ragged_all_to_all(values, counts, counts, group)
+    restored = torch.empty_like(returned).index_copy_(0, permutation, returned)
+    return restored.reshape(*ids.shape, values.shape[-1])
 
 def _fake_padded_all_to_all(
         ctx: Any,
@@ -75,9 +63,9 @@ def _fake_padded_all_to_all(
     ctx.recv_counts = recv_counts
     ctx.group = group
     ctx.pad_to = pad_to = max([*send_counts, *recv_counts, 1])
-    recv = _EPAllToAllPadded._pad_and_exchange(
+    recv = _RaggedAllToAllPadded._pad_and_exchange(
         x, send_counts, pad_to, group)
-    return _EPAllToAllPadded._unpad(recv, recv_counts, pad_to)
+    return _RaggedAllToAllPadded._unpad(recv, recv_counts, pad_to)
 
 
 def install_deepseek_v41_replay() -> None:
@@ -89,7 +77,7 @@ def install_deepseek_v41_replay() -> None:
     restored, because dry-run owns the process it runs in.
     """
     EngramModule._sparse_lookup = staticmethod(_balanced_sparse_lookup)
-    _EPAllToAllPadded.forward = staticmethod(_fake_padded_all_to_all)
+    _RaggedAllToAllPadded.forward = staticmethod(_fake_padded_all_to_all)
 
 
 def _synthetic_document_boundaries(sequence: Any) -> tuple[int, ...]:
@@ -191,38 +179,23 @@ def _bind_chunk_loss(model: Any, chunks: int) -> None:
 
 
 def build_text_model(
-        config_path: str,
+        config: dict[str, Any],
         engram_assets_path: str,
         *,
-        num_hidden_layers: Optional[int] = None,
-        text_parameter_divisor: int = 1,
-        num_routed_experts: int = 384,
+        config_path: Optional[str] = None,
         loss_chunks: int = 8,
         **kwargs: Any,
 ) -> Any:
-    """Build a released-size (or explicitly cropped) text model with chunk loss.
+    """Build the explicit text layout with chunk loss and model-owned replay.
 
     Args:
-        config_path: Directory containing the released config.json.
-        engram_assets_path: Engram validation asset generated for that config.
-        num_hidden_layers: Optional decoder crop depth; ``None`` keeps all layers.
-        text_parameter_divisor: 1 retains released text widths.
-        num_routed_experts: 384 retains all released routed experts.
+        config: Final model fields in the dry-run recipe.
+        engram_assets_path: Engram metadata matching the configured layers.
+        config_path: Optional model source path for code generation.
         loss_chunks: Number of CP-local loss chunks.
-        **kwargs: Normal HyperAutoModel build settings supplied by Trainer.
-
-    Returns:
-        Config-only model parallelized through the usual AutoModel path.
+        **kwargs: HyperAutoModel settings supplied by Trainer.
     """
-    config = build_deepseek_v41_validation_config(
-        config_path, engram_assets_path,
-        num_hidden_layers=num_hidden_layers,
-        text_parameter_divisor=text_parameter_divisor,
-        num_routed_experts=num_routed_experts,
-        exercise_post_training_indexer=False,
-    )
-    config.v41_model_mode = "full"
-    model = HyperAutoModelForCausalLM.from_config(config, **kwargs)
+    model = load_model(config, engram_assets_path, config_path, **kwargs)
     _bind_chunk_loss(model, loss_chunks)
     # Model-owned instance replay: class-level patches (Engram, CSA2) are
     # registered via register_model_patch at import time; MoE routing binds to

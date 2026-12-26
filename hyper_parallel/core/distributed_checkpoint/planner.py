@@ -29,13 +29,13 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
 class WriteItemType(Enum):
     """Type of write item."""
     TENSOR = "tensor"
-    BYTE_IO = "byte_io"
+    BYTES = "bytes"
 
 
 class LoadItemType(Enum):
     """Type of load item."""
     TENSOR = "tensor"
-    BYTE_IO = "byte_io"
+    BYTES = "bytes"
 
 
 @dataclass(frozen=True)
@@ -47,9 +47,9 @@ class WriteItem:
 
     Attributes:
         index: Metadata index identifying this item.
-        type: Type of write item (TENSOR or BYTE_IO).
+        type: Type of write item (TENSOR or BYTES).
         tensor_data: Dictionary containing tensor data (for TENSOR type). Default None.
-        bytes_io_data: Bytes data (for BYTE_IO type). Default None.
+        bytes_io_data: Bytes data (for BYTES type). Default None.
     """
     index: MetadataIndex
     type: WriteItemType
@@ -114,7 +114,7 @@ class ReadItem:
     to destination state_dict location.
 
     Attributes:
-        type: Type of load item (TENSOR or BYTE_IO).
+        type: Type of load item (TENSOR or BYTES).
         dest_index: Metadata index identifying the destination in state_dict.
         dest_offsets: Offsets into the destination tensor (for TENSOR type).
         storage_index: Metadata index identifying the source in checkpoint.

@@ -10,6 +10,7 @@ ascend910b:
   context_parallel: 1920
   clip_grad: 960
   expert_parallel: 3600
+  vocab_parallel: 1920
   trainer: 960
   fully_shard: 4800
   init_weights: 950
@@ -20,6 +21,7 @@ ascend910b:
   multicore: 960
   auto_models: 1200
   ops: 1200
-  compile: 3600
+  compile: 7200
   tools: 960
   predict: 720
+  integration: 4000

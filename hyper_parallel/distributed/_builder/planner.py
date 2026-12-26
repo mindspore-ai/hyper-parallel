@@ -55,12 +55,14 @@ from hyper_parallel.core.dtensor.placement_types import (
     Replicate,
     Shard,
 )
+from hyper_parallel.distributed.mesh import validate_vocab_degree
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import (
     DP,
     EP,
     TP,
     ModuleShardingSpec,
+    resolve_placements,
 )
 from hyper_parallel.distributed.tensor_parallel.param_role import (
     ParameterClassifier,
@@ -362,6 +364,7 @@ class ShardingPlanner:
         tp_size: int = 1,
         cp_size: int = 1,
         ep_size: int = 1,
+        vp_size: int = 1,
         sequence_parallel: bool = True,
         loss_parallel: bool = False,
         explain: bool = False,
@@ -393,6 +396,7 @@ class ShardingPlanner:
                 - **Old-style EP** (when ``mesh_dim_names`` contains ``"ep"``):
                   *ep_size* must equal ``mesh[\"ep\"].size()``, validated
                   fail-first.
+            vp_size: Group size for explicitly declared vocabulary-parallel parameters.
             sequence_parallel: When ``True`` (default), sequence dimension is
                 sharded across TP (Shard(1) on the ``tp`` axis of activations).
             loss_parallel: When ``True``, lm_head output stays Shard(-1);
@@ -415,6 +419,7 @@ class ShardingPlanner:
                 single dp slice).
         """
         arch = _get_architecture(model)
+        validate_vocab_degree("vp_size", vp_size)
         self._check_overrides_no_dp()   # fail-first: the plan's coordinate system = a single dp slice
         mesh_dim_names = self._build_mesh_dim_names(mesh, tp_size, cp_size, ep_size)
         plan, param_roles, param_metadata = self._build_plan(
@@ -425,6 +430,7 @@ class ShardingPlanner:
             tp_size=tp_size,
             cp_size=cp_size,
             ep_size=ep_size,
+            vp_size=vp_size,
             sequence_parallel=sequence_parallel,
             loss_parallel=loss_parallel,
         )
@@ -454,6 +460,7 @@ class ShardingPlanner:
         tp_size: int,
         cp_size: int,
         ep_size: int,
+        vp_size: int,
         sequence_parallel: bool,
         loss_parallel: bool,
     ) -> Tuple[ShardingPlan, Dict[str, ParamRole], Tuple[Dict[str, int], Dict[str, Tuple[int, ...]]]]:
@@ -467,7 +474,7 @@ class ShardingPlanner:
         # are not subject to this constraint)
         # Phase 1: parameter role classification
         layout_context = FamilyShardingContext(
-            mesh_dim_names, {"tp": tp_size, "cp": cp_size, "ep": ep_size},
+            mesh_dim_names, {"tp": tp_size, "cp": cp_size, "ep": ep_size, "vp": vp_size},
             _family_parameter_shapes(model),
             sequence_parallel, loss_parallel,
         )
@@ -481,13 +488,14 @@ class ShardingPlanner:
         # F4a/F4b: full shapes + requires_grad for the plan-time lints
         # (meta tensors carry shapes too — the zero-memory path is unaffected)
         param_metadata = (
-            {name: p.ndim for name, p in model.named_parameters()},
+            {name: p.ndim for name, p in model.named_parameters(remove_duplicate=False)},
             dict(layout_context.parameter_shapes),
         )
         plan = ShardingPlan(
             mesh_dim_names=mesh_dim_names,
             sequence_parallel=sequence_parallel,
             loss_parallel=loss_parallel,
+            vp_size=vp_size,
         )
         self._derive_boundary_specs(
             plan,
@@ -568,7 +576,36 @@ class ShardingPlanner:
 
         # tied-weight detection (embed <-> lm_head sharing storage)
         plan.tied_pairs = list(dict.fromkeys([*plan.tied_pairs, *self._detect_tied_pairs(model)]))
+        self._retain_parameter_aliases(plan, model)
         return plan
+
+    @staticmethod
+    def _retain_parameter_aliases(plan: ShardingPlan, model: Any) -> None:
+        """Keep shared parameters shared after per-boundary sharding and unwrapping."""
+        parameters = dict(model.named_parameters(remove_duplicate=False))
+        placements = {
+            f"{fqn}.{name}" if fqn else name: tuple(resolve_placements(named, plan.mesh_dim_names))
+            for fqn, spec in plan.modules.items() for name, named in spec.params.items()
+        }
+        canonical_by_id = {id(parameters[canonical]): canonical for canonical, _ in plan.parameter_aliases}
+        # An undeclared alias must not replace the sibling that actually owns
+        # sharding. Preserve module-owned canonicals before considering derived layouts.
+        for name, parameter in parameters.items():
+            if name in placements:
+                canonical_by_id.setdefault(id(parameter), name)
+        aliases = []
+        for name, parameter in parameters.items():
+            canonical = canonical_by_id.setdefault(id(parameter), name)
+            if name != canonical:
+                aliases.append((canonical, name))
+        for canonical, alias in aliases:
+            canonical_layout, alias_layout = placements.get(canonical), placements.get(alias)
+            if canonical_layout is not None and alias_layout is not None and canonical_layout != alias_layout:
+                raise ValueError(
+                    f"Shared parameter aliases {canonical!r} and {alias!r} have conflicting placements: "
+                    f"{canonical_layout} versus {alias_layout}; their execution boundaries must use one layout"
+                )
+        plan.parameter_aliases = aliases
 
     # ── Architecture detection ──────────────────────────────────────────
 
@@ -1249,15 +1286,13 @@ class ShardingPlanner:
         owner = module.get_submodule(owner_path) if owner_path else module
         if isinstance(owner, nn.Linear):
             return True
-        logger.warning(
-            "boundary %s: rowwise Linear %r carries a bias and the boundary out_src is TP Partial — but "
-            "the owner type is %s (not nn.Linear), so the framework does not touch its forward semantics: "
-            "the bias will be counted multiple times by the Partial reduction (production output = correct "
-            "value + tp_size × bias). Move the bias after the boundary communication, switch to nn.Linear, "
-            "or take over the region with local_compute_fn",
-            module_fqn, owner_path, type(owner).__name__,
+        raise ValueError(
+            f"boundary {module_fqn!r}: rowwise bias {param_name!r} belongs to "
+            f"{type(owner).__name__}, not nn.Linear, and out_src is TP Partial. "
+            "The framework cannot safely defer this owner's bias; adding it before the reduction "
+            "produces an error of (tp_size - 1) * bias. Use nn.Linear, or handle reduction and bias "
+            "inside local_compute_fn and declare the resulting output TP Replicate."
         )
-        return False
 
     @staticmethod
     def _validate_colwise_bias(
@@ -1350,8 +1385,8 @@ class ShardingPlanner:
           (Partial) → the fused bias would be counted once per TP rank by the
           exit reduction → defer it (bias stays Replicate, added exactly once
           after the reduction). Fail-fast guards: a declared non-Replicate
-          bias placement is rejected; a non-nn.Linear owner gets a WARNING
-          and is skipped (its forward semantics are not touched); a
+          bias placement is rejected; a non-nn.Linear owner is rejected
+          because its bias semantics cannot be safely rewritten; a
           multi-output boundary cannot attribute the bias to one output →
           fail-fast (use local_compute_fn).
         - sibling ``X.weight`` TP placement is an output-dim ``Shard(d)``
@@ -1499,6 +1534,7 @@ class ShardingPlanner:
                 "tp": tp_size,
                 "cp": cp_size,
                 "ep": getattr(spec, "_ep_size", 0) or ep_size,
+                "vp": plan.vp_size,
             }
             for pname, placement in (spec.params or {}).items():
                 ShardingPlanner._check_param_shard_divisibility(

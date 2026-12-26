@@ -27,6 +27,8 @@ import time
 
 import numpy as np
 
+from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
+
 
 try:
     from hyper_parallel.data.offline._indexed_helpers_cpp import (
@@ -40,7 +42,8 @@ except ImportError as error:
     start_time = time.monotonic()
 
     # Config resolution imports this module before the process group is initialized.
-    if int(os.environ.get("LOCAL_RANK", "0")) == 0:
+    # Dry-run keeps only the selected rank alive, so under simulation the current rank builds the helper.
+    if int(os.environ.get("LOCAL_RANK", "0")) == 0 or is_device_runtime_simulated():
         print("> compiling dataset index builder ...", flush=True)
         subprocess.run(
             ["make", "-B", "-C", str(source_dir), f"PYTHON={sys.executable}", f"OUTPUT={library_path}.tmp"],

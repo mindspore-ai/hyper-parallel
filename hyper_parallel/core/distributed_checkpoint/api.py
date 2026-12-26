@@ -14,7 +14,6 @@
 # ============================================================================
 """Hyper Parallel Checkpoint API"""
 
-import itertools
 import os
 import threading
 import multiprocessing as mp
@@ -28,13 +27,16 @@ import torch.distributed as dist
 
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
-    FileType,
-    assemble_file_path,
     build_staged_state_dict,
     execute_async_persist_with_gloo,
     execute_async_persist,
     resolve_async_persist_result,
-    gather_all_results_from_storage,
+)
+from hyper_parallel.core.distributed_checkpoint.shared_storage_comm import (
+    FileType, assemble_file_path, gather_all_results_from_storage,
+)
+from hyper_parallel.core.distributed_checkpoint.consistency_check import (
+    _check_save_consistency, validate_checkpoint_metadata,
 )
 from hyper_parallel.core.distributed_checkpoint.filesystem_storage import (
     FileSystemReader,
@@ -46,6 +48,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
 from hyper_parallel.core.distributed_checkpoint.planner import (
     SavePlan,
     SavePlanner,
+    LoadPlan,
     LoadPlanner,
 )
 from hyper_parallel.core.distributed_checkpoint.standard_planner import (
@@ -66,9 +69,6 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
     logger,
 )
 
-# Names the gloo persist process of each async save, so several in one job stay apart.
-_async_save_counter = itertools.count()
-
 
 @dcp_timer_decorator
 def _save_impl(
@@ -80,6 +80,7 @@ def _save_impl(
     no_dist: bool = False,
     use_collectives: bool = True,
     use_storage_comm: bool = False,
+    enable_consistency_check: bool = False,
 ) -> Metadata:
     """Distributed checkpoint save implement(shared by :func:`save` and :func:`async_save`)."""
     # Convert checkpoint_id to Path if it's a string
@@ -161,6 +162,11 @@ def _save_impl(
             planner.cache_result(finalized_plan, global_metadata)
         return finalized_plan, global_metadata
 
+    if enable_consistency_check:
+        _check_save_consistency(
+            planner, checkpoint_id=checkpoint_id, rank=rank, world_size=world_size,
+            use_collectives=use_collectives, use_storage_comm=use_storage_comm,
+        )
     cached_res = planner.get_cached() if hasattr(planner, 'get_cached') else None
     if cached_res:
         # Get final plan and metadata from cache
@@ -195,6 +201,7 @@ def save(
     planner: Optional[SavePlanner] = None,
     no_dist: bool = False,
     use_collectives: bool = True,
+    enable_consistency_check: bool = False,
 ) -> Metadata:
     """
     Save a distributed checkpoint in SPMD style.
@@ -214,6 +221,8 @@ def save(
         use_collectives (bool): If True, use collective communication for coordination.
             If False, each rank saves its own shard data and rank-local metadata (.metadata_rank{rank}),
             with no cross-rank interaction. Default True.
+        enable_consistency_check (bool): Check fresh payload digests and global shard consistency on every save.
+            Default False. Independent of plan caching.
 
     Returns:
         Metadata: Metadata object for the saved checkpoint.
@@ -225,6 +234,7 @@ def save(
         planner=planner,
         no_dist=no_dist,
         use_collectives=use_collectives,
+        enable_consistency_check=enable_consistency_check,
     )
     dist.barrier()
     return metadata
@@ -239,6 +249,7 @@ def _create_persist_process(
     no_dist: bool,
     use_collectives: bool,
     use_gloo: bool,
+    enable_consistency_check: bool = False,
 ) -> mp.Process:
     """
     Build the child process persisting the staged state_dict for :func:`async_save`.
@@ -246,8 +257,8 @@ def _create_persist_process(
     Depending on the caller, the child either runs the plan and write result collectives on a
     dedicated gloo group it reinitialises itself, or exchanges those results through the
     storage, or runs without any cross-rank interaction at all.
-    Storage coordination clears old exchange files and synchronizes the callers
-    before constructing the child process.
+    Storage coordination clears this rank's old exchange files before constructing
+    the child process.
 
     Args:
         result_queue (mp.Queue): IPC queue the child returns its status and metadata on.
@@ -258,6 +269,7 @@ def _create_persist_process(
         no_dist (bool): Same as :func:`async_save`.
         use_collectives (bool): Same as :func:`async_save`.
         use_gloo (bool): Same as :func:`async_save`.
+        enable_consistency_check (bool): Same as :func:`async_save`.
 
     Returns:
         mp.Process: The persist process, not started yet.
@@ -270,7 +282,10 @@ def _create_persist_process(
     if not need_comm or not use_gloo:
         use_storage_comm = need_comm and not use_gloo
         if use_storage_comm:
-            logger.info("use storage communication for dcp async save.")
+            logger.info(
+                "Use storage communication for dcp async save. "
+                "Please ensure the checkpoint storage is shared storage."
+            )
             _cleanup_stale_communication_files(checkpoint_id, storage_writer)
         return mp.Process(
             target=execute_async_persist,
@@ -284,9 +299,9 @@ def _create_persist_process(
                 use_collectives,
                 use_storage_comm,
             ),
+            kwargs={"enable_consistency_check": enable_consistency_check},
             name="AsyncCheckpointPersist",
         )
-
     logger.info("use Gloo communication for dcp async save.")
     rank = dist.get_rank()
     master_addr = os.environ.get("MASTER_ADDR", None)
@@ -296,7 +311,9 @@ def _create_persist_process(
     if master_port is None:
         raise AssertionError("Async DCP needs MASTER_PORT to use prefix store")
     master_port = int(master_port)
-    save_index = next(_async_save_counter)
+    save_dir = checkpoint_id if checkpoint_id is not None else getattr(storage_writer, "checkpoint_dir", None)
+    if save_dir is None:
+        raise ValueError("Gloo async save requires checkpoint_id or storage_writer.checkpoint_dir")
     proc = mp.Process(
         target=execute_async_persist_with_gloo,
         args=(
@@ -310,7 +327,8 @@ def _create_persist_process(
             master_addr,
             master_port,
         ),
-        name=f"AsyncCheckpointPersistGloo_{save_index}",
+        kwargs={"enable_consistency_check": enable_consistency_check},
+        name=f"AsyncCheckpointPersistGloo_{str(save_dir)}",
     )
     return proc
 
@@ -319,16 +337,15 @@ def _cleanup_stale_communication_files(
     checkpoint_id: Optional[Union[Path, str]],
     storage_writer: Optional[StorageWriter],
 ) -> None:
-    """Remove possible stale communication files before any new persist child starts."""
+    """Remove stale communication files before ranks start a new save."""
     directory = checkpoint_id if checkpoint_id is not None else getattr(storage_writer, "checkpoint_dir", None)
     if directory is None:
-        raise ValueError("Storage-coordinated async save requires checkpoint_id or storage_writer.checkpoint_dir")
+        raise ValueError("Communication cleanup requires checkpoint_id or storage_writer.checkpoint_dir")
     rank = dist.get_rank()
     for file_type in FileType:
-        try:
-            os.remove(assemble_file_path(directory, file_type, rank))
-        except FileNotFoundError:
-            pass
+        path = assemble_file_path(directory, file_type, rank)
+        Path(path).unlink(missing_ok=True)
+        Path(f"{path}.tmp").unlink(missing_ok=True)
     # Complete files from a previous attempt are indistinguishable from new
     # results until every rank has removed its own files. Admit writers together.
     dist.barrier()
@@ -345,6 +362,7 @@ def async_save(
     use_collectives: bool = True,
     use_gloo: bool = False,
     callback: Optional[Callable[[], None]] = None,
+    enable_consistency_check: bool = False,
 ) -> AsyncSaveResponse:
     """
     Asynchronous version of :func:`save` using a **background child process** for persistence.
@@ -379,8 +397,12 @@ def async_save(
         planner (Optional[SavePlanner]): Same as :func:`save`.
         no_dist (bool): Same as :func:`save`.
         use_collectives (bool): Same as :func:`save`.
-        use_gloo(bool): Whether to use Gloo. Default False.
+        use_gloo (bool): Use Gloo to exchange plans and write results in the persist
+            subprocesses. False uses shared checkpoint storage instead. Only applies
+            when use_collectives=True, no_dist=False, and world size is greater than one.
+            Gloo requires MASTER_ADDR and MASTER_PORT. Default False.
         callback(Callable): Async save callback function.
+        enable_consistency_check (bool): Same as :func:`save`; checked in the persist child on staged tensors.
 
     Returns:
         AsyncSaveResponse: Contains ``persist_completion`` only; staging is synchronous.
@@ -399,6 +421,7 @@ def async_save(
         no_dist,
         use_collectives,
         use_gloo,
+        enable_consistency_check=enable_consistency_check,
     )
 
     # After the async save is completed, the user callback will be executed.
@@ -417,9 +440,13 @@ def async_save(
         name="AsyncCheckpointPersistJoin",
     )
     response.join_thread = join_thread
-    proc.start()
-    join_thread.start()
-    dist.barrier()
+    try:
+        proc.start()
+        join_thread.start()
+    except BaseException:
+        # The caller cannot own this response until we return it.
+        response.abort()
+        raise
     return response
 
 
@@ -457,6 +484,19 @@ def _open_checkpoint(
         return storage_reader, storage_reader.load_metadata(rank=rank), False
 
 
+def _build_load_plan(
+    planner: LoadPlanner, storage_reader: StorageReader, rank: int, world_size: int, use_collectives: bool,
+) -> LoadPlan:
+    """Coordinate local read identities and return this rank's finalized plan."""
+    local_plan = storage_reader.optimize_local_plan(planner.build_local_plan())
+    # Only read identities cross ranks; keep this rank's complete storage requests.
+    all_local_plans = all_gather_object(local_plan.identity(), world_size, use_collectives)
+    all_local_plans[rank if len(all_local_plans) > 1 else 0] = local_plan
+    central_plan = planner.build_global_plan(all_local_plans)
+    central_plan = storage_reader.optimize_global_plan(central_plan)
+    return planner.finalize_plan(central_plan)
+
+
 def load(
     state_dict: dict[str, Any],
     *,
@@ -468,6 +508,7 @@ def load(
     broadcast_replicated_tensors: bool = True,
     broadcast_groups: Optional[dict[tuple, Any]] = None,
     broadcast_batch_bytes: int = DEFAULT_BROADCAST_BATCH_BYTES,
+    enable_consistency_check: bool = False,
 ) -> None:
     """
     Load a distributed checkpoint into state_dict in SPMD style.
@@ -510,6 +551,8 @@ def load(
             Every rank must pass the same value: what a rank gathers together is worked
             out from this and from the plan, without asking anybody, so ranks that
             disagreed would broadcast in different shapes and wait on each other.
+        enable_consistency_check (bool): Validate persisted chunk bounds, overlap and shared-metadata coverage.
+            Default False. Key, shape and dtype checks remain active independently.
 
     Returns:
         None. The state_dict is modified in-place.
@@ -542,8 +585,10 @@ def load(
 
     # Open the checkpoint. One saved without collectives has no shared metadata to plan
     # against, so a load of it cannot exchange plans however it was asked to.
-    storage_reader, metadata, shared_metadata = _open_checkpoint(checkpoint_id, storage_reader, rank)
-    use_collectives = use_collectives and shared_metadata
+    storage_reader, metadata, is_global_metadata = _open_checkpoint(checkpoint_id, storage_reader, rank)
+    if enable_consistency_check:
+        validate_checkpoint_metadata(metadata, require_complete=is_global_metadata)
+    use_collectives = use_collectives and is_global_metadata
 
     # Configure planner
     planner.configure_planner(
@@ -562,23 +607,7 @@ def load(
         rank=rank,
     )
 
-    # Build local plan
-    local_plan = planner.build_local_plan()
-    local_plan = storage_reader.optimize_local_plan(local_plan)
-
-    # Gather all local plans and build global plan. Only the identity of each read is sent:
-    # the global plan matches reads across ranks on that alone, so where they come from in
-    # the checkpoint stays with the rank that will do them. This rank puts its own full plan
-    # back over what it just sent itself, since that is the one it goes on to execute.
-    all_local_plans = all_gather_object(local_plan.identity(), world_size, use_collectives)
-    all_local_plans[rank if len(all_local_plans) > 1 else 0] = local_plan
-    # build_global_plan returns this rank's plan only: every rank runs it over the same
-    # gathered plans and reads just its own shards.
-    central_plan = planner.build_global_plan(all_local_plans)
-    central_plan = storage_reader.optimize_global_plan(central_plan)
-
-    # Finalize plan
-    final_plan = planner.finalize_plan(central_plan)
+    final_plan = _build_load_plan(planner, storage_reader, rank, world_size, use_collectives)
 
     # Build the groups the broadcasts go through, and destroy them once the read is
     # done. Creating one is collective, so what decides whether to do it has to be

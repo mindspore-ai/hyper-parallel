@@ -36,9 +36,9 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
-  wrapper_class:
-    - Qwen3_5MoeDecoderLayer
-    - Embedding
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
   mix_precision:
     param_dtype: bfloat16
@@ -51,8 +51,6 @@ fsdp_config:
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -63,8 +61,7 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         ulysses_degree: 1
   - match: "*.mlp.experts"
     replace:
@@ -127,10 +124,10 @@ dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   collate_fn:
     # Align each contiguous CP shard to the fused GDN kernel chunk size.
-    _target_: hyper_parallel.models.qwen3_5.cp_batch.GDNCPDataCollator
+    _target_: hyper_parallel.models.qwen3_5.data.batch.GDNCPDataCollator
     chunk_size: 64
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5.cp_batch.GDNCPParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.data.batch.GDNCPParallelBatch
     source_type: online
     attention_mode: dense
   sampler_type: cyclic
@@ -171,10 +168,9 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
 
-debug:
-  log_first_rendered_template: true
-  check_nan_inf: false
-  check_dataset: null
+monitor:
+  datasets:
+    log_first_rendered_template: true
 
 profiler:
   enable: false
@@ -184,3 +180,6 @@ profiler:
   memory: false
   with_stack: false
   rank_ids: [0]
+
+ops:
+  causal_conv1d: native

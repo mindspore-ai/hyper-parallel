@@ -33,9 +33,8 @@ from hyper_parallel.components.modules import (
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components import functional
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
-from hyper_parallel.components.functional.npu_fusion_attention import (
-    _prepare_fusion_attention_context, resolve_packed_sequence_lengths,
-)
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops.impl._fusion_attention import _prepare_fusion_attention_context
 from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
     MLADimensions, MLACPPlan, _causal_partition, _kv_exchange_ranges,
 )
@@ -50,7 +49,6 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.cp_mla_b
 from hyper_parallel.components.modules.attention.gated_multi_latent_attention.cp_gated_mla_backward_overlap import (
     GatedMLAInputState, GatedMLAOutputProjectionState,
 )
-from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
@@ -362,7 +360,6 @@ class TestMLAContextParallel(unittest.TestCase):
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad, expected_grad)
 
-
     def test_selective_kv_routes_preserve_batch_and_sum_consumers(self) -> None:
         """Feature: Selective causal KV distribution with repeated consumers.
 
@@ -430,8 +427,7 @@ class TestMLAModel(unittest.TestCase):
         Expectation: Parameter identity, training state, initialization and NoPE remain correct.
         """
         template = make_deepseek_model()
-        for factory, gated in ((MultiLatentAttention, False), (GatedMultiLatentAttention, True),
-                               (KimiMultiLatentAttention, True)):
+        for factory, gated in ((MultiLatentAttention, False), (GatedMultiLatentAttention, True)):
             with self.subTest(gated=gated):
                 # Clone before family construction: build provenance is immutable metadata,
                 # while this test compares independent parameter owners.
@@ -447,7 +443,6 @@ class TestMLAModel(unittest.TestCase):
                 self.assertNotIn("cp_plan", vars(rebuilt))
                 self.assertNotIn("context", inspect.signature(type(rebuilt)).parameters)
                 self.assertNotIn("module_fqn", inspect.signature(type(rebuilt)).parameters)
-                self.assertNotIn("use_mome", vars(rebuilt))
                 for attribute in ("tp_degree", "tensor_parallel", "bind_parallel", "parallel_module_spec"):
                     self.assertFalse(hasattr(rebuilt, attribute), attribute)
                 self.assertNotIn("overlap", vars(rebuilt))
@@ -470,28 +465,24 @@ class TestMLAModel(unittest.TestCase):
                 if gated:
                     tensor = torch.randn(2, 3, 1, 4)
                     self.assertIs(rebuilt.apply_position(tensor, (tensor, tensor)), tensor)
-                if gated:
-                    with self.assertRaisesRegex(ValueError, "TP1"):
-                        factory(module=source, context={"tp_size": 2})
-                else:
-                    tp_module = factory(module=source, context={"tp_size": 2})
-                    self.assertEqual(get_family_build_info(tp_module).resolved.axis_sizes["tp"], 2)
+                tp_module = factory(module=source, context={"tp_size": 2})
+                self.assertEqual(get_family_build_info(tp_module).resolved.axis_sizes["tp"], 2)
 
     def test_local_family_layout_owns_parameters_without_binding_cp(self) -> None:
         """Feature: Local family construction through the real logical layout planner.
 
-        Description: Build both algorithms on meta with a DP axis and inactive CP/TP axes.
+        Description: Build the shared and Kimi variants on meta with logical parallel axes.
         Expectation: All parameters have one owner; CP selection creates concrete classes without runtime groups.
         """
         config = make_deepseek_model().config
         mesh = MeshContext(device_mesh=LogicalDeviceMesh(("dp", "cp", "tp"), (2, 1, 1)), dp_size=2)
         with patch("torch.distributed.new_group", side_effect=AssertionError("unexpected process group")):
-            for factory in (MultiLatentAttention, GatedMultiLatentAttention, KimiMultiLatentAttention):
+            for factory in (MultiLatentAttention, GatedMultiLatentAttention):
                 with torch.device("meta"):
                     module = factory(config=config, mesh=mesh)
                 layout = get_family_build_info(module).layout
                 self.assertFalse(layout.applied)
-                outputs = ("output",) if factory is KimiMultiLatentAttention else ("output", "attention_weights")
+                outputs = ("output", "attention_weights")
                 self.assertEqual(layout.sharding.out_names, outputs)
                 self.assertEqual(set(layout.sharding.params), dict(module.named_parameters()).keys())
                 self.assertTrue(all(parameter.is_meta for parameter in module.parameters()))
@@ -501,6 +492,7 @@ class TestMLAModel(unittest.TestCase):
                 with torch.device("meta"):
                     parallel = factory(config=config, mesh=cp_mesh, strategy="latent_kv_head", overlap=True)
                 self.assertEqual(get_family_build_info(parallel).resolved.variant, "cp")
+                self.assertEqual(get_family_build_info(parallel).layout.sharding.out_names, outputs)
                 self.assertEqual(parallel.cp_plan.cp_degree, 2)
                 self.assertIsNone(parallel.cp_context)
                 self.assertNotIn("forward", vars(parallel))

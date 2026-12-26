@@ -12,7 +12,9 @@ TND 将多个独立文档的 token 连续拼接。文档边界必须同时约束
 | KDA Ulysses + P2P / AllGather / 分组 AllGather + P2P / RD | 支持；保持原有并行配置入口 |
 | GDN 本地层、纯 Ulysses | 支持 eager 参考与 Triton-Ascend；状态 P2P 使用 Triton-Ascend |
 | KDA / GDN 本地算子、纯 Ulysses | 可选 Ascend C；各后端的算子能力与限制见下文及 KDA 指南 |
-| GDN 状态 P2P、AllGather 及其 Ulysses 混合 | 支持 Ascend C，保留紧凑 GVA 和真实文档 reset |
+| GDN 状态 P2P、AllGather 及其 Ulysses 混合 | 支持 Triton-Ascend 与 Ascend C，保留紧凑 GVA 和真实文档 reset |
+| GDN RD、分组 AG＋P2P 及其 Ulysses 混合 | 支持 FLA Triton |
+| GDN 稀疏 AllToAllV 及其 Ulysses 组合 | 支持 FLA Triton/Ascend C；使用真实文档依赖，dense 输入使用 AG |
 | KDA P2P、AllGather、分组 AllGather + P2P 及其 Ulysses 混合 | 另支持 Ascend C；原生摘要和独立反向接口要求见 [KDA 指南](kda_context_parallel.md#ascend-c-state-p2p-allgather-rd-and-hybrids) |
 
 层入口接受 `[T, hidden_size]` 或 `[1, T, hidden_size]`，输出保持输入维数。
@@ -47,7 +49,8 @@ output = layer(local_hidden, cu_seq_lens=(0, 6145, 12288, 16383, 16384))
 设备上的累计长度。对象保存不可变的全局边界和本地位置，按设备、chunk 大小缓存只读内核索引。
 不要在调用后改写其设备索引张量。
 
-直接调用 `chunk_kda` / `chunk_gated_delta_rule` 时，`cu_seqlens` 则是**传入算子这一段 token**的局部累计长度；
+公共算子 `components.ops.kda` 和 `components.ops.gdn` 通过 `info` 接收 `PackedSequenceInfo`。
+底层内核的 `cu_seqlens` 表示**传入算子这一段 token** 的局部累计长度。
 不要将这个底层契约与模型级全局边界混用。Ulysses 后的局部边界由原始全局区间重新推导，不能直接拼接
 各 rank 的局部累计长度，否则会把人工 CP 切口误当成文档开始。
 
@@ -62,14 +65,16 @@ KDA 沿用 [KDA 上下文并行](kda_context_parallel.md) 的模块族、`state_
 例如 CP8 的 U2 + 组内 AG2 + 组间 P2P：
 
 ```yaml
+ops:
+  kda: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "model.layers.0.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         state_cp_method: grouped_allgather_p2p
         ulysses_degree: 2
         allgather_group_size: 2
@@ -88,61 +93,63 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.kimi_k3.adapter.data.runtime.KimiK3PackedRuntime
+      _target_: hyper_parallel.models.kimi_k3.data.packed_runtime.KimiK3PackedRuntime
 ```
 
 这里展示的是配置增量，token packing、并行大小和 full-attention 后端仍使用模型自己的训练配置。
 `attention_mode: compressed` 保留紧凑累计长度而不创建平方大小的 dense mask，并不选择或实现 full attention。
-Qwen3.5 使用 `hyper_parallel.models.qwen3_5.adapter.data.runtime.Qwen35PackedRuntime`。
+Qwen3.5 使用 `hyper_parallel.models.qwen3_5.data.packed_runtime.Qwen35PackedRuntime`。
 这两个 adapter 从全局 `cu_seq_lens` 和当前 CP 坐标构造元数据，并保留供 full-attention 层消费的全局长度别名。
 
 Qwen3.5 来源 decoder 若未向 mixer 转发文档元数据，需要下面的显式转发规则；
 已原生转发 `**kwargs` 的新版 decoder 可省略该规则。mixer 选择完整 GDN 模块族，decoder wrapper 只转发元数据：
 
 ```yaml
+ops:
+  gdn: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "model.layers.0.linear_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         ulysses_degree: 1
   - match: "model.layers.0.forward"
     params: {}  # decoder 无直接参数；声明仅转发元数据的边界
     replace:
       kind: method
       implementation:
-        _target_: hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_linear_attention_decoder_wrapper
+        _target_: hyper_parallel.models.qwen3_5.modeling_qwen3_5.qwen3_5_linear_attention_decoder_wrapper
 ```
 
-纯 Ulysses 将 mixer 的 `ulysses_degree` 设为 `null`，卷积通过 `conv_backend` 显式选择。
+纯 Ulysses 将 mixer 的 `ulysses_degree` 设为 `null`，卷积通过 `ops.causal_conv1d` 显式选择。
 CP1 自动选择普通 GDN 成员，无需 packed-local wrapper。decoder wrapper 只能匹配线性 decoder；
 不能无区别覆盖 full-attention 层。flat `[T,H]` 的模块布局需要 `input_layout: TH`。
 更多构造和迁移说明见 [模块族说明](linear_attention_module_families.md)。
 
 ## 纯 Ulysses 的后端选择
 
-KDA 与 GDN 通过同一个模块族选择本地/CP 成员；`backend` 选择 attention core，
-独立的 `conv_backend` 选择卷积。定长 dense 与 packed 共用配置：
+KDA 与 GDN 分别通过 `ops.kda` 和 `ops.gdn` 选择本地零状态计算，
+独立的 `ops.causal_conv1d` 选择卷积。定长 dense 与 packed 共用配置：
 
 ```python
 from hyper_parallel.components.modules import KimiDeltaAttention, GatedDeltaNet
 
-# mesh_context is the training job MeshContext with a built device_mesh.
+from hyper_parallel.components.ops import ops
+
+ops.set_backends({"kda": "triton_ascend", "gdn": "triton_ascend", "causal_conv1d": "triton_ascend"})
 
 kda_layer = KimiDeltaAttention(
-    module=original_kda_layer, mesh=mesh_context, backend="triton",
-    conv_backend="triton", ulysses_degree=None,
+    module=original_kda_layer, mesh=mesh_context, ulysses_degree=None,
 )
 gdn_layer = GatedDeltaNet(
-    module=original_gdn_layer, mesh=mesh_context, backend="triton",
-    conv_backend="triton", ulysses_degree=None,
+    module=original_gdn_layer, mesh=mesh_context, ulysses_degree=None,
 )
 ```
 
-`eager` 使用 Torch 参考实现；`triton` 使用 FLA 的注意力与卷积算子，需要兼容的
+`native` 使用 Torch 参考实现。`triton_ascend` 使用 FLA 的注意力与卷积算子，需要兼容的
 FLA / Triton-Ascend 环境。`ascendc` 使用 fla-npu 的注意力与卷积入口。
 显式选择的后端不做静默回退。
 融合卷积要求 stride=1、dilation=1、depthwise 因果零填充和 SiLU。
@@ -157,12 +164,14 @@ Dense 卷积保留 `[B,S,C]` 的 batch 隔离；packed 由同一公共适配传�
 
 - Triton P2P：真实文档边界恰好落在 rank 切口时，两侧成对跳过状态收发；内部 reset 允许先发送独立的 S/G，
   再在本地实际需要入口状态的消费者处等待。仍使用初始化时创建的 CP 通信组。
-- Triton AllGather / 分组 AllGather：用显式零转移表示 reset，保留原有正向、逆向有序扫描。每个在途调用仅保存
+- KDA Triton AllGather / 分组 AllGather：用显式零转移表示 reset，保留原有正向、逆向有序扫描。每个在途调用仅保存
   本地 M；收集的 S/M 不跨前反向保留。反向重新收集本地 G/M。
-- Recursive Doubling：根据真实文档边界构造不可变的逐调用计划，只执行有消费者的倍增收发与合成，
+- KDA Triton Recursive Doubling：根据真实文档边界构造不可变的逐调用计划，只执行有消费者的倍增收发与合成，
   backward 沿同一计划的反向边消费必要转移缓存。Ulysses 后先重建文档区间，再沿 state 子域规划。
   尾文档不延续到下一状态 rank 时不生产 S；只有入口会影响该出口时才生产 M。头文档延续时仍需 G，
   所以 rank 内部 reset 不等于整张卡都无需通信。没有活跃倍增轮的 rank 跳过 S/M 打包；计划不创建新通信组。
+- GDN Triton：默认复用符合条件的同一文档本地 M，反向产生 G 并使用 Mᵀ，
+  不跨 reset 复用末片段转移。详见 [本地 M 与入口缓存](linear_attention_module_families.md#gdn-triton-的本地-m-复用)。
 - Ascend C KDA/GDN：前向生成 S/M、反向重新生成 G/N，不跨前反向缓存 M。普通 P2P 跳过真实文档边界，
   分组路径用零转移隔离 reset；具体接口精度、布局和生命周期见 KDA 指南。
 - ShortConv：保留既有 halo 交换，按全局文档边界屏蔽越界 tap；该 mask 同时阻断越界的反向梯度。
@@ -183,35 +192,34 @@ FP64 / eager 对照用于检查分段、halo 和通信语义；NPU 对照还需�
 RD 可通过既有 `state_cp_method: recursive_doubling` 选择，`allgather_group_size` 必须为 1。
 当前限制为 Triton-Ascend、固定 K=V128、等长连续分片；不扩展 GDN 的协议范围。
 此组合沿用 dense RD 的有限精度合成顺序，不承诺不同协议逐位一致。RD 需显式选择；
-多文档 reset 用例与单篇跨域长文档须分别验收，当前不据此启用自动协议选择或宣称完整模型训练收敛。
+分别验证多文档状态重置和单篇跨域长文档的递推。
 
 KDA 状态摘要沿用已有的有限精度数值契约；GDN 的 G 将每个 chunk 的有符号更新先相减、再加到状态，
 与同库原生 dhu 的舍入位置配对。此处实数公式不变，定长 GDN 也使用这一配对顺序。带 BF16 舍入的原生状态反馈不是严格仿射程序，因此换 CP 切分或
-比较仿射摘要与整文档原生递推时，不承诺逐位一致。本文档不把历史小模型多步实验等同于完整模型训练收敛验收。
+比较仿射摘要与整文档原生递推时，不承诺逐位一致。
 
 ## 底层 GDN 状态算子的可选输入
 
-GDN 前向状态算子同时包含 key-gate 的布局和地址修复：`gk` 在入口转成与 kernel 一致的 head-major
-布局，packed 分支使用全局 token 长度和文档起点寻址；`g=None`、`save_new_value=False` 不再操作空对象。
-这项修复不改变本文常规 scalar-gate GDN 的递推算术，也不扩大公开训练接口：仅 key-gate 的完整 backward
-尚未在本特性中获得支持，不能根据前向可用推断整条训练路径可用。
+GDN 前向状态算子将 `gk` 转成 head-major 布局。packed 分支使用全局 token 长度和文档起点寻址。
+前向支持 `g=None` 和 `save_new_value=False`。仅使用 key-gate 的路径不支持完整反向传播。
 
 ## GDN 的 Ascend C 后端
 
-Qwen3.5 本地、纯 Ulysses、状态 P2P / AllGather 及 Ulysses＋状态混合可选择 `backend: ascendc`；
-ShortConv 通过独立的 `conv_backend` 选择。
+Qwen3.5 本地和纯 Ulysses 可选择 `ops.gdn: ascendc`，状态 P2P / AllGather 及混合路径配置 `state_backend: ascendc`。
+ShortConv 通过独立的 `ops.causal_conv1d` 选择。
 TND 的 decoder metadata wrapper 不变，CP1 由普通模块族成员执行。
 依赖与公开算子接口见 [functional 说明](../../hyper_parallel/components/functional/README.md#linear-attention-backends)。
 
 ```yaml
+ops:
+  gdn: ascendc
+  causal_conv1d: ascendc
 plan_overrides:
   - match: "model.layers.0.linear_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: ascendc
-        conv_backend: ascendc
         ulysses_degree: null
 ```
 
@@ -226,10 +234,12 @@ plan_overrides:
 配置增量如下，`ulysses_degree: 1` 表示使用整个 CP 轴做状态并行：
 
 ```yaml
+ops:
+  gdn: ascendc
+  causal_conv1d: native
 implementation:
   _target_: hyper_parallel.components.modules.GatedDeltaNet
-  backend: ascendc
-  conv_backend: eager
+  state_backend: ascendc
   ulysses_degree: 1
   state_cp_method: allgather  # 或 p2p
 ```
@@ -243,14 +253,21 @@ Ulysses 组包含相邻的序列 rank，外层状态组包含持有相同 head �
 卷积先在原始 token 分片上处理 halo，再交换 Q/K/V 和 gate/beta；状态计算后逆向 AllToAll 恢复 token 布局。
 交换后的真实文档区间重新推导，不将原 rank 切口当成 reset。GVA 比例不变且不复制 Q/K；
 TP×U 必须分别整除 Q/K 和 V heads。通信组在绑定阶段创建，逐 batch 不重建。
-GDN 当前不开放 RD 或分组 AG；混合 U＋state 当前限于 Ascend C。
+Ascend C GDN 可选择 P2P/AG/`alltoallv`。使用 `state_backend: triton` 时，GDN 还可选择
+`recursive_doubling`、`grouped_allgather_p2p`，同样可组合 Ulysses。
+分组方案通过 `allgather_group_size` 指定组宽；`alltoallv` 在 TND 中只交换相关文档的摘要，
+dense 输入按普通 AllGather 执行。上述 Triton GDN 协议均支持普通外层 checkpoint，
+也可启用 `reuse_cp_state_on_recompute`，跳过重放时的前向摘要和状态通信；正常反向不变。
 状态 CP 的 dense 输入支持 `[B,T,H,128]`，packed TND 的物理 B 仍为1；Q/K/V 为 BF16，
 gate/beta 为有效标量，Hv 必须是 Hq 的正整数倍。dense batch 在 Prepare 前按 token 打包，
 通过局部 `cu_seqlens` 分隔样本；通信状态保留样本轴，输出和 token 梯度恢复原 batch 形状。
-状态及摘要 apply 保持 FP32，仅原生 Dhu 的 dHT 输入按公开 ABI 转为 BF16。
+状态及摘要 apply 保持 FP32；Ascend C Dhu 的 dHT 输入按其公开 ABI 转为 BF16，
+Triton 则保持 FLA 的状态梯度输入合同。
 
-状态 CP 保存本地 h/v_new 供反向使用，释放无后续消费者的 U。
-不同调用独立持有元数据和发送缓冲区。外层 checkpoint 仍可能重放前向状态通信。
+Ascend C 状态 CP 保存本地 h/v_new 供反向使用，释放无后续消费者的 U。
+FLA Triton 从保存的输入、A 与真实入口状态在正常反向中重建 W/U、h/v_new；这一步不重放状态通信。
+不同调用独立持有元数据和发送缓冲区。外层 checkpoint 默认重放前向状态协议，
+显式开启入口缓存后省去该重放；halo、Ulysses 和 TP 通信仍按原调度执行。
 
 当前不对外提供任意初态/最终态梯度 API，也不支持 double backward。
 显式后端不做静默回退。融合卷积要求宽度 2/3/4、通道数被 16 整除，输入、权重和 bias 同为 BF16
@@ -271,7 +288,7 @@ plan_overrides:
     replace:
       kind: method
       implementation:
-        _target_: hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_packed_model_wrapper
+        _target_: hyper_parallel.models.qwen3_5.modeling_qwen3_5.qwen3_5_packed_model_wrapper
 ```
 
 该适配只在显式收到 `packed_sequence_info` 时让 HF 使用两类 attention 的空 mask 映射，

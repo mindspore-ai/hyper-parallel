@@ -14,23 +14,79 @@
 # ============================================================================
 """Trainer YAML to source-ID-keyed FSDP precision policies, without distributed setup."""
 
+import gc
 import tempfile
 import unittest
 import weakref
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache, init_device_mesh
-from hyper_parallel.core.dtensor.placement_types import Replicate
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Replicate
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.model_builder import _refresh_hsdp_precision_state
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.trainer.config.parser import parse_training_args
+
+
+class TestQuantizedShardPlacement(unittest.TestCase):
+    """Translate scale alignment without retaining floating parameter storage."""
+
+    @staticmethod
+    def _model(rows: int) -> nn.Module:
+        """Declare a matrix recipe without invoking the NPU quantizer."""
+        model = nn.Linear(128, rows)
+        quantizer = MXFP8Quantizer()
+        model.quantized_parameter_specs = lambda: (("weight", quantizer, "row"),)
+        return model
+
+    def test_aligned_partitions_and_default_parameters(self) -> None:
+        """Keep scale tiles intact and leave ordinary parameters on the default path."""
+        for rows, sizes in ((1600, (448, 448, 448, 256)), (640, (128, 128, 128, 128, 128, 0)),
+                            (64, (64, 0, 0, 0))):
+            with self.subTest(rows=rows):
+                model = self._model(rows)
+                placement_fn = build_quantized_shard_placement(model, len(sizes))
+                placement = placement_fn(model.weight)
+                self.assertEqual(placement, RaggedShard((rows, 128), len(sizes), block_size=64))
+                self.assertEqual(tuple(placement.local_shape(rank)[0] for rank in range(len(sizes))), sizes)
+                self.assertIsNone(placement_fn(model.bias))
+
+    def test_matrix_alignment_is_checked_before_sharding(self) -> None:
+        """Reject incomplete tiles only when FSDP splits the matrix axis."""
+        model = self._model(1630)
+        with self.assertRaisesRegex(ValueError, "1630 must be divisible by 64"):
+            build_quantized_shard_placement(model, 4)
+        self.assertIsNone(build_quantized_shard_placement(model, 1)(model.weight))
+        model.weight = nn.Parameter(model.weight.new_empty(3, 96, 128))
+        self.assertIsNone(build_quantized_shard_placement(model, 4)(model.weight))
+
+    def test_callback_does_not_retain_full_weights(self) -> None:
+        """Keep recompute metadata across replacement without retaining full weights."""
+        for world_size in (1, 2):
+            for recompute in (False, True, None):
+                with self.subTest(world_size=world_size, recompute=recompute):
+                    model = self._model(320)
+                    if recompute is not None:
+                        model.weight.fsdp_full_recompute = recompute
+                    weight_ref = weakref.ref(model.weight)
+                    placement_fn = build_quantized_shard_placement(model, world_size)
+                    if world_size == 2:
+                        self.assertEqual(placement_fn(model.weight).local_shape(1), (128, 128))
+                    model.weight = nn.Parameter(torch.empty(128, 128))
+                    build_quantized_shard_placement(model, world_size)
+                    self.assertIs(model.__dict__["_quantized_recompute_flags"]["weight"], recompute)
+                    gc.collect()
+                    self.assertIsNone(weight_ref())
 
 
 class _DecoderModel(nn.Module):
@@ -99,6 +155,96 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
                 ):
                     manager.parallelize(model)
                 wrap.assert_not_called()
+
+    def test_selective_fusion_preserves_units_and_resolves_zero_copy_per_unit(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Build an FSDP tree with global and selective fusion settings.
+        Expectation: Each owner keeps its wrapping boundary and resolves its own zero-copy policy.
+        """
+        for global_fusion, zero_copy in ((False, None), (False, False), (False, True), (True, None)):
+            with self.subTest(global_fusion=global_fusion, zero_copy=zero_copy):
+                model = _DecoderModel()
+                config = FSDP2Config(
+                    comm_fusion=global_fusion, comm_fusion_modules=["root", "fqn:layers.0"],
+                    comm_fusion_zero_copy=zero_copy, reduce_comm_interval=0,
+                )
+                with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                        patch.object(DeviceMesh, "get_group", return_value=None), \
+                        patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                              return_value=torch.device("cpu")):
+                    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+                    FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+                self.assertEqual(model.hsdp_scheduler.scheduler_ctx.reduce_interval, 0)
+                units = (model, model.layers[0], model.layers[1])
+                for unit, enabled in zip(units, (True, True, global_fusion)):
+                    policy = unit.hsdp_scheduler.comm_fusion_policy
+                    self.assertEqual(policy.enable_comm_fusion, enabled)
+                    self.assertEqual(policy.comm_fusion_zero_copy, enabled if zero_copy is None else zero_copy)
+
+    def test_vit_plan_fuses_only_vision_and_explicit_selections(self):
+        """Feature: ViT communication fusion in multimodal FSDP plans.
+
+        Description: Wrap a mixed vision, audio and text tree with global fusion disabled.
+        Expectation: All ViT units fuse, and the recipe may add a text unit independently.
+        """
+        for selectors in ([], ["fqn:layers.0"]):
+            with self.subTest(selectors=selectors):
+                model = _DecoderModel()
+                model.config = SimpleNamespace(model_type="qwen3_omni_moe")
+                model.visual = nn.Module()
+                model.visual.patch_embed = nn.Linear(4, 4)
+                model.visual.blocks = nn.ModuleList([checkpoint_wrapper(nn.Linear(4, 4)), nn.Linear(4, 4)])
+                model.visual.merger = nn.Linear(4, 4)
+                model.audio_tower = nn.Module()
+                model.audio_tower.layers = nn.ModuleList([nn.Linear(4, 4)])
+                config = FSDP2Config(comm_fusion=False, comm_fusion_modules=selectors)
+                with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                        patch.object(DeviceMesh, "get_group", return_value=None), \
+                        patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                              return_value=torch.device("cpu")):
+                    mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+                    FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+                for unit in (model.visual.patch_embed, *model.visual.blocks, model.visual.merger):
+                    self.assertTrue(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                for unit in (model, model.audio_tower.layers[0], model.layers[1]):
+                    self.assertFalse(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+                self.assertEqual(model.layers[0].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion, bool(selectors))
+
+    def test_class_selector_matches_checkpointed_inner_class(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Resolve an exact class selector against a checkpoint wrapper.
+        Expectation: The selected wrapper uses the fusion policy of the matched inner class.
+        """
+        model = _DecoderModel()
+        wrapper = checkpoint_wrapper(model.layers[0])
+        model.layers[0] = wrapper
+        config = FSDP2Config(comm_fusion_modules=["Linear"])
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh",
+                      return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+        self.assertIs(model.layers[0], wrapper)
+        self.assertTrue(wrapper.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+        self.assertTrue(model.layers[1].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+        self.assertFalse(model.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
+
+    def test_unmatched_fusion_selector_fails_before_wrapping(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Build with a selector that matches none of the existing wrapping units.
+        Expectation: The builder raises an error before applying any wrapper.
+        """
+        model = _DecoderModel()
+        config = FSDP2Config(comm_fusion=True, comm_fusion_modules=["Attention"])
+        with self.assertRaisesRegex(ValueError, "Attention.*fqn:layers.0"):
+            FSDP2Manager(config, MeshContext()).parallelize(model)
+        self.assertIs(type(model), _DecoderModel)
+        self.assertIs(type(model.layers[0]), nn.Linear)
+        self.assertFalse(any(getattr(param, "_hsdp_param_initialized", False) for param in model.parameters()))
 
     def test_graph_unit_bindings_follow_actual_inner_parameter_claims(self):
         """Dry unit binding excludes inner/ignored identities without installing hooks."""
@@ -234,6 +380,35 @@ fsdp_config:
         self.assertTrue(all(parameter_ref() is None for parameter_ref in parameter_refs))
         self.assertTrue(all(storage_ref.expired() for storage_ref in storage_refs))
         self.assertEqual(len(root_state.mp_policy.custom_params), 2)
+
+    def test_quantized_partition_callback_reaches_child_and_root(self) -> None:
+        """Use quantizer-selected lengths without retaining the original full parameters."""
+        model = _DecoderModel()
+        model.layers = nn.ModuleList([nn.Linear(128, 320)])
+        model.head = nn.Linear(128, 320)
+        quantizer = MXFP8Quantizer()
+        for module in (model.layers[0], model.head):
+            module.quantized_parameter_specs = lambda: (("weight", quantizer, "row"),)
+        parameter_refs = [weakref.ref(model.layers[0].weight), weakref.ref(model.head.weight)]
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            manager = FSDP2Manager(FSDP2Config(), MeshContext(fsdp_non_moe_mesh=mesh))
+            manager.parallelize(model, placement_factory=build_quantized_shard_placement)
+            ordinary = _DecoderModel()
+            ordinary.quantized_parameter_specs = Mock(side_effect=AssertionError("No factory configured"))
+            manager.parallelize(ordinary)
+            ordinary.quantized_parameter_specs.assert_not_called()
+            for module in (ordinary.layers[0], ordinary.layers[1], ordinary):
+                state = module.hsdp_scheduler.hsdp_state
+                self.assertTrue(all(not isinstance(param.hsdp_placement, RaggedShard) for param in state.hsdp_params))
+        for module in (model.layers[0], model):
+            state = module.hsdp_scheduler.hsdp_state
+            weight = next(param for param in state.hsdp_params if param._orig_size == (320, 128))
+            self.assertEqual(weight.hsdp_placement.local_shape(1), (128, 128))
+            self.assertEqual(weight.sharded_size, (192, 128))
+        self.assertTrue(all(reference() is None for reference in parameter_refs))
 
     def test_reusing_manager_rebuilds_policy_for_each_model(self) -> None:
         """Feature: Shared precision policy lifetime.

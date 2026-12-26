@@ -17,13 +17,43 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
-from .parallel_engram import ParallelHostTable, host_lookup
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo, ChunkStorageMetadata
+from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.distributed.vocab_parallel import VocabPartition
+from .parallel_engram import host_lookup
 
 
-class HostEngramTable(ParallelHostTable, nn.Module):
-    """Keep one EP owner's rows on CPU and stage only touched rows on device."""
+def row_shard(param: torch.Tensor, shape: tuple[int, ...], start: int) -> torch.Tensor:
+    """Return a detached row view clipped to the checkpoint's global shape.
+
+    Args:
+        param: Live owner-local CPU storage, possibly containing padding rows.
+        shape: Global tensor shape in the checkpoint.
+        start: First global row held by this owner.
+
+    Returns:
+        A view sharing storage with the input, annotated for DCP planning.
+    """
+    rows = max(0, min(param.shape[0], shape[0] - start))
+    view = param[:rows].detach()
+    start = min(start, shape[0])
+    setattr(view, CHUNK_INFO,
+            ChunkInfo(
+                chunk=ChunkStorageMetadata(
+                    offsets=(start,) + (0,) * (param.ndim - 1),
+                    sizes=tuple(view.shape)
+                ),
+                global_shape=shape
+            )
+    )
+    return view
+
+
+class HostEngramTable(nn.Module):
+    """Keep one VP owner's rows on CPU and stage only touched rows on device."""
 
     def __init__(self, *, source_weight: nn.Parameter, logical_rows: int,
                  max_pending_entries: int = 1000000,
@@ -40,12 +70,13 @@ class HostEngramTable(ParallelHostTable, nn.Module):
         if max_pending_entries <= 0 or max_sparse_rows_per_step <= 0:
             raise ValueError("Host Engram sparse budgets must be positive")
         self.weight = source_weight
+        self.assets_digest = ""
         self.logical_rows = logical_rows
         self.physical_rows = physical_rows
         self.width = width
         self.max_pending_entries = max_pending_entries
         self.max_sparse_rows_per_step = max_sparse_rows_per_step
-        self._init_parallel_state()
+        self.partition: VocabPartition | None = None
         self.lookup_compute_dtype = torch.float32
         self.pending_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.pending: torch.Tensor | None = None
@@ -57,6 +88,84 @@ class HostEngramTable(ParallelHostTable, nn.Module):
         self.max_synced_nnz = 0
         self.coalesce_seconds = 0.0
 
+    @property
+    def rows_per_owner(self) -> int | None:
+        """Return this owner's physical row count after layout binding."""
+        return self.partition.rows_per_owner if self.partition is not None else None
+
+    @property
+    def global_row_start(self) -> int | None:
+        """Return this owner's first global row after layout binding."""
+        return self.partition.global_row_start if self.partition is not None else None
+
+    @property
+    def vp_rank(self) -> int:
+        """Return the table owner's local VP coordinate."""
+        return self.partition.vp_rank if self.partition is not None else 0
+
+    @property
+    def vp_size(self) -> int:
+        """Return the number of table owners in one VP group."""
+        return self.partition.vp_size if self.partition is not None else 1
+
+    @property
+    def vp_group(self) -> dist.ProcessGroup | None:
+        """Return the borrowed group for the bound row partition."""
+        return self.partition.vp_group if self.partition is not None else None
+
+    def bind_planned_shard(
+        self, *, vp_rank: int, vp_size: int, vp_group: dist.ProcessGroup | None = None,
+        compute_dtype: torch.dtype = torch.float32, mesh_context: MeshContext | None = None,
+    ) -> None:
+        """Bind the planner's meta FP32 weight to its owner-local row interval."""
+        partition = VocabPartition(self.logical_rows, self.physical_rows, vp_size, vp_rank, vp_group, mesh_context)
+        if not self.weight.is_meta or self.weight.dtype != torch.float32:
+            raise ValueError("Planner must leave a meta FP32 Host table")
+        if tuple(self.weight.shape) != (partition.rows_per_owner, self.width):
+            raise ValueError("Planner did not produce one VP row shard")
+        self.partition = partition
+        self.lookup_compute_dtype = compute_dtype
+
+    def get_extra_state(self) -> dict[str, str]:
+        """Persist asset identity through the ordinary module state dictionary."""
+        return {"assets_digest": self.assets_digest}
+
+    def set_extra_state(self, state: dict[str, str]) -> None:
+        """Validate asset identity after loading."""
+        if state.get("assets_digest") != self.assets_digest:
+            raise ValueError("Host checkpoint asset digest mismatch")
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """Expose the owner interval without annotating the live parameter."""
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.partition is None:
+            # Model replacement must preserve source keys before Host layout binding.
+            destination.pop(prefix + "_extra_state", None)
+            return
+        destination[prefix + "weight"] = row_shard(
+            destination[prefix + "weight"],
+            (self.logical_rows, self.width),
+            self.global_row_start,
+        )
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """Restore into the existing CPU parameter and discard pending gradients."""
+        if local_metadata.get("assign_to_params_buffers", False):
+            raise ValueError("Host Engram loading requires assign=False to preserve optimizer references")
+        if self.rows_per_owner is not None:
+            rows = max(0, min(self.rows_per_owner, self.logical_rows - self.global_row_start))
+            value = state_dict.get(prefix + "weight")
+            if isinstance(value, torch.Tensor) and tuple(value.shape) == (rows, self.width):
+                target = self.weight.detach()
+                target[:rows].copy_(value.detach())
+                target[rows:].zero_()
+                state_dict = dict(state_dict)
+                state_dict[prefix + "weight"] = target
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
+        )
+        self.clear_step()
 
     def _apply(self, fn, recurse=True):
         """Keep the CPU parameter outside model-wide device and dtype changes."""
@@ -85,7 +194,7 @@ class HostEngramTable(ParallelHostTable, nn.Module):
             raise IndexError("Host Engram pending row is outside the owner shard")
         entries = sum(ids.numel() for ids, _ in self.pending_chunks) + local_ids.numel()
         if entries > self.max_pending_entries:
-            # Autograd backward may run before other EP ranks have finished their
+            # Autograd backward may run before other VP ranks have finished their
             # collectives. Report the failure at the aligned optimizer-step gate.
             self.pending_error = "Host Engram pending entry budget exceeded"
             return
@@ -113,7 +222,8 @@ class HostEngramTable(ParallelHostTable, nn.Module):
         """Expose only the prepared sparse gradient to SparseAdam."""
         if self.pending is None:
             raise RuntimeError("Host Engram sparse gradient has not been prepared")
-        self.weight.grad = self.pending if self.pending._nnz() else None  # pylint: disable=protected-access
+        # An empty sparse gradient advances the shared bias-correction step without touching any row.
+        self.weight.grad = self.pending
 
     def clear_step(self) -> None:
         """Release sparse gradients after the optimizer step."""

@@ -17,6 +17,7 @@
 from typing import Any, Optional
 
 import torch
+import torch.distributed as dist
 
 from hyper_parallel.components.quantization.config import (
     GROUPED_NDIM,
@@ -28,7 +29,7 @@ from hyper_parallel.components.quantization.ops.npu_hifloat8 import (
     HiFloat8NpuOps,
     _get_hifloat8_npu_ops,
 )
-from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.quantizers.base import Quantizer, WeightQuantizationContext, empty_parameter
 from hyper_parallel.components.quantization.tensor.hifloat8_tensor import (
     HiFloat8Tensor,
 )
@@ -139,6 +140,13 @@ class HiFloat8Quantizer(Quantizer):
         Two-dimensional activation/gradient operands use one tensorwise scale.
         GMM callers expand that scalar to one identical entry per expert.
         Three-dimensional expert weights use one scale per leading expert.
+
+        Args:
+            tensor: Floating input to quantize.
+            group_list: Per-expert token counts or cumulative boundaries.
+            group_list_type: Encoding used by group_list.
+            rowwise: Include the row-wise computation representation.
+            colwise: Include the column-wise computation representation.
         """
 
         self._validate_input(
@@ -167,6 +175,7 @@ class HiFloat8Quantizer(Quantizer):
             scale,
             torch.ones_like(scale),
         )
+        scale = scale.reshape(-1)
         if group_list is not None and scale.numel() == 1:
             scale = scale.reshape(1).expand(group_list.numel()).contiguous()
         return HiFloat8Tensor(
@@ -179,6 +188,43 @@ class HiFloat8Quantizer(Quantizer):
             col_scale=scale if colwise else None,
             device=tensor.device,
         )
+
+    def validate_parameter_layout(self, context: WeightQuantizationContext) -> None:
+        """Accept matrices or expert batches without MX block alignment.
+
+        Args:
+            context: FSDP weight shape, shard geometry and process group.
+        """
+        if len(context.shape) not in (MATRIX_NDIM, GROUPED_NDIM):
+            raise ValueError("HiFloat8 weights must be matrices or expert batches")
+
+    def quantize_parameter(
+        self, tensor: torch.Tensor, *, context: Optional[WeightQuantizationContext] = None,
+    ) -> HiFloat8Tensor:
+        """Quantize optimizer shards while preserving the full weight scale.
+
+        Args:
+            tensor: Valid BF16 shard in model orientation.
+            context: FSDP geometry and group used by tensorwise Dense scaling.
+        """
+        if tensor.ndim == MATRIX_NDIM and context is not None and context.world_size > 1:
+            maximum = tensor.abs().amax().float() if tensor.numel() else tensor.new_zeros((), dtype=torch.float32)
+            dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=context.process_group)
+            if tensor.numel() == 0:
+                return empty_parameter(HiFloat8Tensor, tensor, self, data_dtype=torch.int8, scale_dtype=torch.float32)
+            # A shared maximum sentinel makes the existing dynamic operator use
+            # the full matrix's scale without gathering floating weight shards.
+            augmented = torch.cat((tensor.reshape(-1), maximum.to(tensor.dtype).reshape(1))).view(1, -1)
+            data, scale = self.npu_ops.dynamic_quant(augmented, dst_type_max=self.fp8_max, quant_mode="pertensor")
+            data = data.reshape(-1)[:-1].view(tensor.shape)
+            scale = torch.where(torch.isfinite(scale) & (scale > 0), scale, torch.ones_like(scale))
+            return HiFloat8Tensor(
+                tensor.shape, tensor.dtype, quantizer=self,
+                row_data=data, col_data=data, row_scale=scale.reshape(1), col_scale=scale.reshape(1),
+            )
+        if tensor.numel() == 0:
+            return empty_parameter(HiFloat8Tensor, tensor, self, data_dtype=torch.int8, scale_dtype=torch.float32)
+        return self.quantize(tensor, rowwise=True, colwise=True)
 
 
 __all__ = [

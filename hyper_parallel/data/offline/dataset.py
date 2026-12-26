@@ -35,6 +35,11 @@ from hyper_parallel.data.offline.data_reader import ArrowDataReader, IndexedData
 
 logger = get_dataset_logger(__name__)
 
+_SFT_BOUNDARY_ALIASES = {
+    "cu_seq_lens": "cu_seqlens",
+    "cu_seqlens": "cu_seq_lens",
+}
+
 
 def _build_document_index(
     documents: np.ndarray,
@@ -799,8 +804,10 @@ class SFTFromMRDataset:
 
     Each row is kept intact, without tokenization, shifting, EOS insertion or
     truncation. Field names can be mapped inside ``low_level_dataset`` using
-    input_ids_key, labels_key, boundaries_key and loss_mask_key. Missing boundaries
-    mean one document. Optional binary loss_mask is folded into owned labels.
+    input_ids_key, labels_key, boundaries_key and loss_mask_key. The default
+    boundary column is ``cu_seq_lens``. The reader tries the other standard spelling
+    (``cu_seq_lens`` or ``cu_seqlens``) when the selected standard column is missing.
+    Missing boundaries mean one document. Optional binary loss_mask is folded into owned labels.
     """
 
     def __init__(
@@ -848,7 +855,10 @@ class SFTFromMRDataset:
         fields = self.config.dataset_options
         tokens = np.asarray(sample[fields.get("input_ids_key", "input_ids")])
         labels = np.asarray(sample[fields.get("labels_key", "labels")])
-        boundaries = np.asarray(sample.get(fields.get("boundaries_key", "cu_seq_lens"), [0, tokens.size]))
+        boundaries_key = fields.get("boundaries_key", "cu_seq_lens")
+        if boundaries_key not in sample:
+            boundaries_key = _SFT_BOUNDARY_ALIASES.get(boundaries_key, boundaries_key)
+        boundaries = np.asarray(sample.get(boundaries_key, [0, tokens.size]))
         boundaries = self._validate_record_layout(tokens, labels, boundaries, int(self.indices[index]))
         if (np.any(tokens < 0) or np.any(tokens >= self.config.tokenizer.vocab_size)
                 or np.any((labels < 0) & (labels != IGNORE_INDEX))

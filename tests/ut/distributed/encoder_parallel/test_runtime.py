@@ -18,38 +18,25 @@ from types import SimpleNamespace
 import unittest
 
 import torch
-import yaml
 from torch import nn
 
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
+from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     get_deepseek_v41_encoder_parallel_spec,
 )
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionAligner,
     DeepseekV41VisionTower,
 )
-from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
-from hyper_parallel.trainer.config import entries_to_module_replacements
-from hyper_parallel.trainer.config.parallelism import PlanOverride
-from hyper_parallel.trainer.config.resolver import resolve_component
-
-_VISUAL_RECIPE_RULE = """
-match: "model.vision.blocks.*.attn"
-replace:
-  kind: module
-  source_type: hyper_parallel.models.deepseek_v41.vision.DeepseekV41VisionAttention
-  implementation:
-    _target_: >-
-      hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.replace_vision_attention
-"""
 
 
-def _make_model(*, apply_recipe: bool = True, vision_depth: int = 2):
+def _make_model(*, vision_depth: int = 2):
     """Build a minimal DeepSeek-V4.1 facade with a real vision tower."""
     config = SimpleNamespace(v41_vision_hidden_size=8, v41_vision_patch_size=2,
                              v41_vision_num_attention_heads=2, v41_vision_rope_theta=10000.0,
@@ -63,16 +50,6 @@ def _make_model(*, apply_recipe: bool = True, vision_depth: int = 2):
     facade.model.image_start = nn.Parameter(torch.zeros(8))
     facade.model.image_end = nn.Parameter(torch.zeros(8))
     facade.model.image_newline = nn.Parameter(torch.zeros(8))
-    if not apply_recipe:
-        return facade
-    entry = resolve_component(yaml.safe_load(_VISUAL_RECIPE_RULE), annotation=PlanOverride,
-                              path="$.plan_overrides[0]")
-    rules = entries_to_module_replacements([entry])
-    visual_rules = tuple(rule for rule in rules if rule.match == ("model.vision.blocks.*.attn",))
-    if len(visual_rules) != 1:
-        raise AssertionError("The VLM recipe must declare exactly one visual attention replacement")
-    plan = compile_module_replacements(facade, visual_rules)
-    apply_module_replacements(facade, plan, weights_mapping=[])
     return facade
 
 
@@ -80,7 +57,7 @@ class TestEncoderRuntime(unittest.TestCase):
     """Check a complete local encode/route path and its inactive mode."""
 
     def setUp(self) -> None:
-        """Build an unsharded local runtime with replaced attention blocks."""
+        """Build an unsharded local runtime with directly constructed attention blocks."""
         self.model = _make_model()
         mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
                                 rank_list=(0,), init_backend=False)
@@ -98,33 +75,12 @@ class TestEncoderRuntime(unittest.TestCase):
         """Evict backend-less cached sub-meshes so later suites rebuild real groups."""
         _DEVICE_MESH_MAP.clear()
 
-    def test_recipe_wrapper_keeps_native_forward_and_backward(self):
-        """Feature: recipe-selected ViT wrapper preserves the native path.
-
-        Description: Compare the real recipe replacement with no recipe action.
-        Expectation: Inactive-context outputs and patch gradients match exactly.
-        """
-        native = _make_model(apply_recipe=False)
-        native.load_state_dict(self.model.state_dict())
-        pixels = torch.randn(4, 3, 2, 2, requires_grad=True)
-        native_output = native.model.vision(pixels, 2, 2)
-        native_output.sum().backward()
-        candidate_pixels = pixels.detach().clone().requires_grad_()
-        candidate_output = self.model.model.vision(candidate_pixels, 2, 2)
-        candidate_output.sum().backward()
-        self.assertTrue(torch.equal(native_output, candidate_output))
-        self.assertTrue(torch.equal(pixels.grad, candidate_pixels.grad))
-
-    def test_recipe_matches_all_vision_attention_blocks(self):
-        """Feature: one recipe glob covers the released vision block depth.
-
-        Description: Apply the actual VLM recipe to a 32-block vision tower.
-        Expectation: Every attention block is replaced exactly once.
-        """
+    def test_vision_attention_family_owns_all_blocks(self):
+        """Build the released tower depth directly with one family member per block."""
         model = _make_model(vision_depth=32)
-        matched = set(model._hp_replaced_module_fqns)  # pylint: disable=protected-access
-        expected = {f"model.vision.blocks.{index}.attn" for index in range(32)}
-        self.assertEqual(matched, expected)
+        for index, block in enumerate(model.model.vision.blocks):
+            self.assertEqual(get_family_build_info(block.attn).origin, "direct")
+            self.assertEqual(block.attn.module_fqn, f"model.vision.blocks.{index}.attn")
 
     def test_local_image_features_match_native_vision(self):
         """Feature: one-rank active visual encoding.
@@ -180,7 +136,7 @@ class TestEncoderRuntime(unittest.TestCase):
         batch = {
             "input_ids": torch.zeros(1, 8, dtype=torch.long),
             "cu_seq_lens": torch.tensor([0, 8], dtype=torch.int32),
-            "token_types": torch.zeros(1, 8, dtype=torch.long),
+            "token_types": image_token_types(2, 2).unsqueeze(0),
             "pixel_values": torch.randn(4, 3, 2, 2),
             "image_patch_offsets": torch.tensor([0, 4]),
             "image_vit_grid_hw": torch.tensor([[2, 2]]),
@@ -211,16 +167,15 @@ class TestEncoderRuntime(unittest.TestCase):
     def test_static_guards_fail_before_group_derivation(self):
         """Feature: static Encoder Parallel fail-fast checks.
 
-        Description: Configure invalid microbatch, loss layout, and QKV geometry.
+        Description: Accept logical microbatches and reject invalid loss layout and QKV geometry.
         Expectation: Each case raises its specific diagnostic before mesh setup.
         """
         spec = get_deepseek_v41_encoder_parallel_spec()
         options = {"micro_batch_size": 1, "compile_enabled": False, "validate_placement": False}
-        invalid_options = dict(options, micro_batch_size=2)
-        with self.assertRaisesRegex(ValueError, "does not support the requested micro batch"):
-            EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
-                                   mesh_context=self.context, model=self.model, spec=spec,
-                                   execution_options=invalid_options)
+        runtime = EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
+                                         mesh_context=self.context, model=self.model, spec=spec,
+                                         execution_options=dict(options, micro_batch_size=3))
+        self.assertIsNotNone(runtime)
         invalid_context = SimpleNamespace(**{**vars(self.context), "loss_parallel": True})
         with self.assertRaisesRegex(NotImplementedError, "unsupported encoder loss layout"):
             EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
@@ -231,21 +186,6 @@ class TestEncoderRuntime(unittest.TestCase):
             EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True, encoder_cp_size=4),
                                    mesh_context=wide_context, model=self.model, spec=spec,
                                    execution_options=options)
-
-    def test_missing_attention_replacement_is_rejected(self):
-        """Feature: structural visual attention replacement audit.
-
-        Description: Clear the replacement record after installing ViT blocks.
-        Expectation: Runtime initialization identifies the missing block FQN.
-        """
-        self.model._hp_replaced_module_fqns = ()  # pylint: disable=protected-access
-        with self.assertRaisesRegex(RuntimeError, "incomplete vision attention replacement.*blocks.0.attn"):
-            EncoderParallelRuntime(
-                config=EncoderParallelConfig(enabled=True), mesh_context=self.context,
-                model=self.model, spec=get_deepseek_v41_encoder_parallel_spec(),
-                execution_options={"micro_batch_size": 1, "compile_enabled": False,
-                                   "validate_placement": False},
-            )
 
     def test_partial_image_bundle_fails_preflight(self):
         """Feature: native image bundle validation.

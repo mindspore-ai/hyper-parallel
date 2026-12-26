@@ -17,6 +17,7 @@
 import os
 
 
+import pickle
 import unittest
 from unittest.mock import patch, MagicMock, Mock
 
@@ -24,7 +25,8 @@ import torch
 import numpy as np
 
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
-from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, Partial, StridedShard
+from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Shard, Replicate, Partial, StridedShard
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -85,6 +87,48 @@ class _MockedLayoutTestCase(unittest.TestCase):
         """ make layout."""
         from hyper_parallel.core.dtensor.layout import Layout
         return Layout(mesh_shape, alias_name, rank_list=rank_list, init_backend=False)
+
+
+class TestFSDPRaggedShardLayout(_MockedLayoutTestCase):
+    """Block partitions must survive layout conversion and checkpoint serialization."""
+
+    def test_offsets_roundtrip_and_cache_identity(self):
+        """Keep exact global offsets, even when row count divides the world size."""
+        layout = self._make_layout((4,), ("fsdp",))
+        layout.set_placements([RaggedShard((1600, 128), 4, block_size=64)])
+        layout.placement_to_tensor_map(2)
+        expected = ((0, 448), (448, 896), (896, 1344), (1344, 1600))
+        for rank, rows in enumerate(expected):
+            self.assertEqual(infer_slice_area_by_layout(layout, rank, (1600, 128)), (rows, (0, 128)))
+        layout.tensor_map_to_placement()
+        self.assertEqual(tuple(layout.placements), (RaggedShard((1600, 128), 4, block_size=64),))
+        restored = pickle.loads(pickle.dumps(layout.placements[0]))
+        self.assertEqual(restored, RaggedShard((1600, 128), 4, block_size=64))
+        plain = self._make_layout((4,), ("fsdp",))
+        plain.set_placements([Shard(0, uneven_shard=True)])
+        plain.placement_to_tensor_map(2)
+        self.assertNotEqual(layout, plain)
+        self.assertNotEqual(layout.compact_str, plain.compact_str)
+
+
+    def test_block_geometry_and_physical_splits(self) -> None:
+        """Keep complete blocks and map their boundaries to physical scale storage."""
+        placement = RaggedShard((1600, 128), 4, block_size=64, shard_dim=-2)
+        self.assertEqual(placement.dim, 0)
+        self.assertEqual(placement.local_range(3), (1344, 1600))
+        self.assertEqual(placement.local_shape(3), (256, 128))
+        self.assertEqual(placement.split_numels((25, 128, 2)), (1792, 1792, 1792, 1024))
+        weight = torch.arange(1600 * 128).reshape(1600, 128)
+        torch.testing.assert_close(placement._split_tensor(weight, rank=3), weight[1344:])
+        scales = torch.arange(25 * 128 * 2)
+        torch.testing.assert_close(placement._split_tensor(scales, rank=3), scales[5376:])
+        empty = RaggedShard((64, 128), 4, block_size=64)
+        self.assertEqual(empty.local_range(3), (64, 64))
+        self.assertEqual(empty.local_shape(3), (0, 128))
+        with self.assertRaisesRegex(ValueError, "complete logical blocks"):
+            RaggedShard((1630, 128), 4, block_size=64)
+        with self.assertRaisesRegex(ValueError, "align with physical storage"):
+            placement.local_range(0, physical_size=26)
 
 
 class TestPlacementToTensorMap(_MockedLayoutTestCase):

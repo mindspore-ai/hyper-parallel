@@ -13,7 +13,6 @@
 # limitations under the License.
 # ============================================================================
 """hybrid shard data parallel interface"""
-import warnings
 from collections import namedtuple
 from typing import Any, List, Mapping, cast, Optional, Union
 
@@ -27,6 +26,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
     load_into_param,
     parameters_dict,
+    validate_reduce_comm_interval,
     wait_grad_handle,
 )
 from hyper_parallel.core.utils.communication import get_device_handle
@@ -40,6 +40,7 @@ from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     get_managed_modules_parameters,
 )
+from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 
 origin_class_to_extend_class = {}
 
@@ -101,6 +102,35 @@ def _resolve_local_tensor(
         f"matches neither local shard {local_shape} "
         f"nor global {global_shape}."
     )
+
+
+def _has_extension_params(module: nn.Module) -> bool:
+    """Check whether model-local tensors provide the FSDP extension protocol."""
+    return any(is_fsdp_local_tensor_extension(param.to_local() if isinstance(param, DTensor) else param)
+               for param in module.parameters())
+
+
+def _load_module_state(module: nn.Module, state_dict: Mapping[str, Any], assign: bool) -> dict[str, Any]:
+    """Let overridden module loaders own their tensors before copying remaining parameters."""
+    loaded = set()
+    metadata = getattr(state_dict, "_metadata", {})
+    for name, child in module.named_modules():
+        if type(child)._load_from_state_dict is nn.Module._load_from_state_dict:
+            continue
+        prefix = name + "." if name else ""
+        tensors = dict(child.named_parameters(recurse=False))
+        tensors.update((key, value) for key, value in child.named_buffers(recurse=False)
+                       if key not in child._non_persistent_buffers_set)  # pylint: disable=protected-access
+        local_metadata = dict(metadata.get(name, {}))
+        local_metadata["assign_to_params_buffers"] = assign
+        errors = []
+        child._load_from_state_dict(  # pylint: disable=protected-access
+            state_dict, prefix, local_metadata, False, [], [], errors,
+        )
+        if errors:
+            raise RuntimeError("Error(s) in loading state_dict:\n\t" + "\n\t".join(errors))
+        loaded.update(prefix + key for key in tensors)
+    return {key: value for key, value in state_dict.items() if key not in loaded}
 
 
 class _UnshardHandle:
@@ -233,6 +263,7 @@ class HSDPModule:
             raise ValueError("hsdp_scheduler is None")
         hsdp_state = self.hsdp_scheduler.hsdp_state
         if hsdp_state:
+            hsdp_state.set_all_gather_phase("forward", self.hsdp_scheduler.reshard_after_forward)
             hsdp_state.unshard(async_op)  # pylint: disable=too-many-function-args
             if async_op:
                 return _UnshardHandle(hsdp_state=hsdp_state)
@@ -243,11 +274,11 @@ class HSDPModule:
         state_dict: Mapping[str, Any],
         strict: bool = True,
         assign: bool = False,
-    ):
+    ) -> Any:
         """
         Load state dict by copying directly into local shards.
 
-        Bypasses ``super().load_state_dict()`` because the standard PyTorch
+        Bypasses ``super().load_state_dict()`` because the standard Module
         implementation triggers ``copy_`` through the DTensor dispatcher, which
         is not registered in the hyper-parallel layout system.
 
@@ -279,11 +310,13 @@ class HSDPModule:
             ValueError: When a plain tensor shape matches neither the local
                 shard shape nor the global shape of the target DTensor.
         """
+        self_module = cast(nn.Module, self)
+        if assign and _has_extension_params(self_module):
+            raise ValueError("Load weights before installing FSDP tensor extensions, or use assign=False")
         if assign and state_dict and all(
             isinstance(val, DTensor) for val in state_dict.values()
         ):
             return super().load_state_dict(state_dict, strict=strict, assign=True)
-        self_module = cast(nn.Module, self)
 
         target_map: dict[str, Tensor] = {}
         for name, p in parameters_dict(self_module):
@@ -295,11 +328,11 @@ class HSDPModule:
             _check_strict_keys(self_module, state_dict)
 
         with torch.no_grad():
-            for key, val in state_dict.items():
+            remaining = _load_module_state(self_module, state_dict, assign)
+            for key, val in remaining.items():
                 target = target_map.get(key)
                 if target is None:
                     continue
-
                 if isinstance(target, DTensor):
                     val = _resolve_local_tensor(key, val, target)
                 load_into_param(target, val)
@@ -320,40 +353,29 @@ class HSDPModule:
         self.hsdp_scheduler.scheduler_ctx.is_last_backward = is_last_backward
 
     def set_reduce_comm_interval(self, interval: int = 1) -> None:
-        """Set the non-fused reduction interval for the entire FSDP module tree.
+        """Set how many subsequent units overlap each reduce-scatter.
 
-        Call on the root module before its first forward. A unit's reduce-scatter
-        is waited after the next ``interval`` non-fused units finish backward;
-        units without gradients still count. Larger intervals retain more
-        communication buffers. Root backward always drains the remaining work.
+        Call before the root's first forward. Fused and per-parameter units use
+        the same queue, and empty synchronizing units count towards the depth.
+        Root backward drains any remaining work.
 
         Args:
-            interval: Positive number of subsequent non-fused units to overlap.
+            interval: Non-negative unit count. Zero waits for reduce-scatter
+                immediately after submission, while replica reductions remain
+                asynchronous.
 
         Raises:
-            ValueError: If the interval is invalid, fully_shard has not initialized
-                the module, or the root has already started its first forward.
-
-        Note:
-            Communication fusion supports only interval=1. Configuring a larger
-            interval on a fused root warns and falls back to one for the tree.
+            ValueError: If the interval is invalid, the module has not been
+                wrapped, or the root has started its first forward.
         """
-        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
-            raise ValueError(f"interval must be a positive int, but got {interval!r}.")
+        validate_reduce_comm_interval(interval)
         if self.hsdp_scheduler is None:
             raise ValueError("call fully_shard before setting reduce communication interval")
         ctx = self.hsdp_scheduler.scheduler_ctx
         if ctx.lazy_init_done:
             raise ValueError("set reduce communication interval before the root module's first forward")
-        if self.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion and interval > 1:
-            warnings.warn(
-                "reduce communication intervals greater than one are not supported when "
-                "comm_fusion=True; using interval=1.",
-                UserWarning,
-                stacklevel=2,
-            )
-            interval = 1
         ctx.reduce_interval = interval
+        ctx.reduce_interval_explicit = True
 
     def reset_iter_state(self, recursive: bool = True) -> None:
         """Reset fully_shard iteration bookkeeping without clearing optimizer gradients.

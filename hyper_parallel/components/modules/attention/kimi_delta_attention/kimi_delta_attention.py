@@ -21,9 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.kimi_delta_attention import (
-    chunk_kda,
-)
+from hyper_parallel.components.ops import kda
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo,
 )
@@ -31,7 +29,6 @@ from hyper_parallel.components.functional.linear_attention_convolution import (
     validate_causal_convolution,
     run_causal_short_conv,
 )
-from hyper_parallel.components.functional.linear_attention_convolution import validate_conv_backend
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import (
     adopt_source_parameters, copy_unbound_linear_attention, prepare_linear_attention_input,
 )
@@ -79,15 +76,12 @@ class KimiDeltaAttentionModule(nn.Module):
     """KDA projections, convolution, gated recurrence and output in one local algorithm."""
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 backend: str = "eager", conv_backend: str | None = None,
                  chunk_size: int = 64, input_layout: str = "BSH") -> None:
         """Construct local parameters or adopt source weights without renaming them."""
         super().__init__()
         if (config is None) == (module is None):
             raise ValueError("KDA requires exactly one of config or module")
         self.config = config if module is None else getattr(module, "config", None)
-        self.backend = backend
-        self.conv_backend = validate_conv_backend(backend if conv_backend is None else conv_backend)
         self.chunk_size = chunk_size
         self.input_layout = input_layout
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
@@ -103,10 +97,6 @@ class KimiDeltaAttentionModule(nn.Module):
         if self.use_short_conv:
             for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
                 validate_causal_convolution(getattr(self, name), require_activation=True)
-        if self.backend not in ("eager", "triton", "ascendc"):
-            raise ValueError("KDA backend must be eager, triton or ascendc")
-        if self.backend != "eager" and (self.head_k_dim != 128 or self.head_v_dim != 128 or self.chunk_size != 64):
-            raise ValueError("Fused KDA requires K=V=128 and chunk_size=64")
         if getattr(self, "allow_neg_eigval", False):
             raise NotImplementedError("KDA family does not support allow_neg_eigval=True")
         if not self.safe_gate or self.lower_bound is None or self.lower_bound >= 0:
@@ -176,7 +166,6 @@ class KimiDeltaAttentionModule(nn.Module):
             self.g_b_proj = nn.Linear(self.head_v_dim, self.value_dim, bias=False)
         self.o_norm = KimiRMSNormGated(self.head_v_dim, eps=rms_norm_eps)
         self.o_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
-
 
     def _adopt_source(self, module: nn.Module) -> None:
         """Adopt source parameters and dimensions without changing checkpoint keys."""
@@ -267,7 +256,7 @@ class KimiDeltaAttentionModule(nn.Module):
         """
         query, key, value = operands
         if self.use_short_conv:
-            query, key, value = (run_causal_short_conv(tensor, conv, sequence_info=info, backend=self.conv_backend)
+            query, key, value = (run_causal_short_conv(tensor, conv, sequence_info=info)
                                  for tensor, conv in zip((query, key, value),
                                                          (self.q_conv1d, self.k_conv1d, self.v_conv1d)))
         else:
@@ -299,16 +288,11 @@ class KimiDeltaAttentionModule(nn.Module):
             a_log: Log decay-rate parameter.
             dt_bias: Per-key time-step bias.
         """
-        offsets = None
-        if info is not None:
-            offsets = (info.local_offsets if self.backend in ("eager", "ascendc") else
-                       info.materialize(operands[0].device, self.chunk_size).cu_seqlens)
-        return chunk_kda(*operands, a_log=self.A_log if a_log is None else a_log,
-                         dt_bias=self.dt_bias if dt_bias is None else dt_bias,
-                         initial_state=None, output_final_state=False, chunk_size=self.chunk_size,
-                         use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
-                         use_beta_sigmoid_in_kernel=True, lower_bound=self.lower_bound,
-                         backend=self.backend, cu_seqlens=offsets)[0]
+        return kda(
+            *operands, a_log=self.A_log if a_log is None else a_log,
+            dt_bias=self.dt_bias if dt_bias is None else dt_bias,
+            lower_bound=self.lower_bound, chunk_size=self.chunk_size, info=info,
+        )
 
     def execute_attention_pipeline(self, hidden_states: torch.Tensor,
                                    info: PackedSequenceInfo | None) -> tuple:

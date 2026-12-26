@@ -19,6 +19,10 @@ model:
     _target_: hyper_parallel.models._transformers.packed_attention.register_npu_packed_attention
   force_hf: true
 
+# Operator backends are resolved by each worker. For native precision diagnosis,
+# set rms_norm, swiglu, grouped_matmul, moe_token_permute and moe_token_unpermute to native here.
+ops: {}
+
 training:
   epochs: 1
   max_steps: 3
@@ -41,13 +45,14 @@ accelerator:
   loss_parallel: false
 
 fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  reduce_comm_interval: 3
   dp_shard_size: 8
   replicate_params: []
   reshard_after_forward: true
   reshard_after_backward: true
   requires_grad_sync: true
-  forward_prefetch_depth: 1
-  backward_prefetch_depth: 1
   comm_fusion: false
 
 plan_overrides:
@@ -166,9 +171,6 @@ checkpoint:
   restore_optimizer: true
   restore_train_state: true
 
-debug:
-  check_nan_inf: false
-  check_dataset: null
 
 profiler:
   enable: false

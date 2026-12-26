@@ -18,9 +18,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import hashlib
+import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -34,27 +36,16 @@ from hyper_parallel.core.utils.clip_grad import (
     dense_grad_norm_sq_and_refs,
     scale_grad_refs_,
 )
-from hyper_parallel.components.modules.engram.parallel_engram import (
-    sparse_sum_same_ep,
-    stage_check,
-    stage_reduce_scalar,
-)
+from hyper_parallel.components.modules.engram.parallel_engram import sparse_sum_same_vp
+from hyper_parallel.distributed.vocab_parallel.validation import stage_check, stage_reduce_scalar
 from hyper_parallel.models.external_state import (
-    CheckpointRuntime,
     CheckpointTensorShard,
     ExternalBuildContext,
     ExternalLoadContext,
     ExternalMaterializationResult,
     GradientPreparation,
 )
-from hyper_parallel.components.modules.engram.host_checkpoint import (
-    HostSidecarLoadPlan,
-    after_checkpoint_load,
-    after_weights_only_load,
-    before_checkpoint_load,
-    before_checkpoint_save,
-)
-from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
+from hyper_parallel.components.modules.engram.host_source import allocate_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import (
     HostSparseOptimizerCoordinator,
@@ -64,6 +55,24 @@ logger = logging.getLogger(__name__)
 
 _BYTES_PER_GIB = 1 << 30
 _HOST_WEIGHT_WARNING_GIB = 500
+
+
+def _asset_path(state) -> Path | None:
+    config = getattr(state.model, "config", None)
+    path = getattr(config, "engram_assets_path", getattr(config, "v41_engram_assets_path", None))
+    return Path(path) if path else None
+
+
+def _asset_digest(state) -> str:
+    """Fingerprint asset semantics independently of physical padding and JSON formatting."""
+    path = _asset_path(state)
+    if path is None:
+        return ""
+    assets = json.loads(path.read_text(encoding="utf-8"))
+    assets.pop("padded_num_embeddings", None)
+    assets.pop("table_pad_multiple", None)
+    encoded = json.dumps(assets, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class HostEngramState:
@@ -77,8 +86,9 @@ class HostEngramState:
         self.tables = dict(sorted(tables.items()))
         self.mesh_context = mesh_context
         self.global_sharding = False
+        digest = _asset_digest(self) if self.tables else ""
         for table in self.tables.values():
-            table.mesh_context = mesh_context
+            table.assets_digest = digest
         self.parameters = {f"{fqn}.weight": table.weight for fqn, table in self.tables.items()}
         self.optimizer = None
         self.sparse_optimizer = None
@@ -133,9 +143,9 @@ class HostEngramState:
                     "(warning threshold %d GiB). These large tables may cause a host OOM and crash the node.",
                     estimated_bytes, local_workers, _HOST_WEIGHT_WARNING_GIB,
                 )
-        source_keys = materialize_owner_rows(self.model, self.tables, context)
+        allocate_owner_rows(self.model, self.tables, context)
         self.check_identities()
-        return ExternalMaterializationResult(frozenset(self.parameters), source_keys)
+        return ExternalMaterializationResult(frozenset(self.parameters), frozenset())
 
     def materialize_for_recovery(self) -> None:
         """Allocate owner-local CPU receive storage without reading or initializing weights."""
@@ -152,22 +162,22 @@ class HostEngramState:
         mesh = self.mesh_context
         if mesh is None or mesh.device_mesh is None:
             return {rank}
-        moe = mesh.fsdp_moe_mesh
-        if moe is None:
+        vocab = mesh.fsdp_vocab_mesh
+        if vocab is None:
             return set(mesh.device_mesh.rank_list)
-        ranks = tuple(moe.rank_list)
-        own = np.unravel_index(ranks.index(rank), moe.mesh_shape)
+        ranks = tuple(vocab.rank_list)
+        own = np.unravel_index(ranks.index(rank), vocab.mesh_shape)
         return {
-            peer for peer, coordinate in zip(ranks, np.ndindex(moe.mesh_shape))
-            if all(name in ("edp_shard", "edp_replicate") or coordinate[axis] == own[axis]
-                   for axis, name in enumerate(moe.mesh_dim_names))
+            peer for peer, coordinate in zip(ranks, np.ndindex(vocab.mesh_shape))
+            if all(name in ("vdp_shard", "vdp_replicate") or coordinate[axis] == own[axis]
+                   for axis, name in enumerate(vocab.mesh_dim_names))
         }
 
     def recovery_schema(self) -> tuple:
         """Describe CPU table row ownership without copying table or moment values."""
         return tuple(
             (fqn, table.global_row_start, table.rows_per_owner, table.logical_rows,
-             table.physical_rows, table.width, table.ep_size)
+             table.physical_rows, table.width, table.vp_size)
             for fqn, table in self.tables.items()
         )
 
@@ -202,51 +212,18 @@ class HostEngramState:
         self.sparse_optimizer = sparse
         return self.optimizer
 
-    def optimizer_for_dcp(self) -> Any:
-        """Return the dense optimizer that owns the DCP state."""
-        return self.optimizer.optimizer_for_dcp()
-
-    def before_checkpoint_save(self, runtime: CheckpointRuntime) -> None:
-        """Write and verify CPU owner sidecars before dense DCP save.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-        """
-        before_checkpoint_save(self, runtime)
-
-    def before_checkpoint_load(self, runtime: CheckpointRuntime) -> HostSidecarLoadPlan:
-        """Validate all Host files before dense DCP state is read.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-        """
-        return before_checkpoint_load(self, runtime)
-
-    def after_checkpoint_load(self, runtime: CheckpointRuntime, load_plan: HostSidecarLoadPlan) -> None:
-        """Restore this rank's owner rows and optional sparse moments.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-            load_plan: Validated sidecar schema from this restore attempt.
-        """
-        after_checkpoint_load(self, runtime, load_plan)
-
-    def after_weights_only_load(self) -> None:
-        """Reset sparse moments after a weights-only restore."""
-        after_weights_only_load(self)
-
     def is_sparse_norm_representative(self) -> bool:
-        """Count each owner's synchronized row gradient on one edp replica."""
+        """Count each owner's synchronized row gradient on one VDP replica."""
         if self.global_sharding:
             return True
         mesh = self.mesh_context
         if mesh is None or mesh.device_mesh is None or not dist.is_initialized():
             return True
-        moe = mesh.fsdp_moe_mesh
-        if moe is None:
+        vocab = mesh.fsdp_vocab_mesh
+        if vocab is None:
             return dist.get_rank() == min(mesh.device_mesh.rank_list)
-        return all(moe.get_local_rank(name) == 0 for name in
-                   ("edp_shard", "edp_replicate") if name in (moe.mesh_dim_names or ()))
+        return all(vocab.get_local_rank(name) == 0 for name in
+                   ("vdp_shard", "vdp_replicate") if name in (vocab.mesh_dim_names or ()))
 
     def _prepare_sparse_rows(self, gradient_divisor: float = 1.0) -> None:
         """Coalesce and synchronize each table before the shared failure gate."""
@@ -269,7 +246,7 @@ class HostEngramState:
                 failed = True
                 break
             # World routing has already delivered every contribution to its sole owner.
-            synced = local.coalesce() if self.global_sharding else sparse_sum_same_ep(local, mesh, table.width)
+            synced = local.coalesce() if self.global_sharding else sparse_sum_same_vp(local, mesh, table.width)
             synced_nnz = synced._nnz()  # pylint: disable=protected-access
             table.max_synced_nnz = max(table.max_synced_nnz, synced_nnz)
             if stage_check(synced_nnz > table.max_sparse_rows_per_step or
@@ -340,22 +317,18 @@ class HostEngramState:
         return GradientPreparation(norm, coefficient, norm * coefficient)
 
 
-def _validate_host_source_layout(target: str, layout: Any, ep_size: int) -> None:
-    """Require the planner's sole EP row shard and reject any second shard."""
-    if ep_size == 1:
+def _validate_host_source_layout(target: str, layout: Any, vp_size: int) -> None:
+    """Require the planner's sole VP row shard and reject any second shard."""
+    if vp_size == 1:
         if layout is not None and any(isinstance(place, Shard) for place in layout[0]):
-            raise ValueError(f"EP1 Host Engram cannot be sharded: {target}")
+            raise ValueError(f"VP1 Host Engram cannot be sharded: {target}")
         return
     if layout is None:
-        raise ValueError(f"Missing EP source layout for {target}")
+        raise ValueError(f"Missing VP source layout for {target}")
     placements, source_mesh = layout
     dim_names = source_mesh.mesh_dim_names or ()
-    if len(placements) != len(dim_names) or sum(
-            name == "ep" and isinstance(place, Shard) and place.dim == 0
-            for name, place in zip(dim_names, placements)) != 1:
-        raise ValueError(f"Host Engram requires exactly one EP Shard(0): {target}")
-    if any(isinstance(place, Shard) and name != "ep" for name, place in zip(dim_names, placements)):
-        raise ValueError(f"Host Engram has an unexpected second shard: {target}")
+    if tuple(dim_names) != ("vp",) or tuple(placements) != (Shard(0),):
+        raise ValueError(f"Host Engram requires exactly one VP Shard(0): {target}")
 
 
 def _validate_host_model_mode(model: nn.Module, tables: Mapping[str, HostEngramTable],
@@ -379,7 +352,7 @@ def _validate_host_model_mode(model: nn.Module, tables: Mapping[str, HostEngramT
     return True
 
 
-def _bind_global_tables(model, tables, context, ep_size: int) -> None:
+def _bind_global_tables(model, tables, context, vp_size: int) -> None:
     """Repartition meta rows before materialization, preserving planner parameter identities."""
     mesh = context.mesh_context
     if mesh is None or not dist.is_initialized():
@@ -390,8 +363,8 @@ def _bind_global_tables(model, tables, context, ep_size: int) -> None:
     for fqn, table in tables.items():
         weight = table.weight
         if (not weight.is_meta or weight.dtype != torch.float32 or weight.ndim != 2
-                or weight.size(0) * ep_size != table.physical_rows or weight.size(1) != table.width):
-            raise ValueError(f"Expected an EP-sharded FP32 meta table for {fqn}")
+                or weight.size(0) * vp_size != table.physical_rows or weight.size(1) != table.width):
+            raise ValueError(f"Expected a VP-sharded FP32 meta table for {fqn}")
     for fqn, table in tables.items():
         rows = (table.logical_rows + world - 1) // world
         shard = nn.Parameter(table.weight.new_empty((rows, table.width)), requires_grad=table.weight.requires_grad)
@@ -400,13 +373,14 @@ def _bind_global_tables(model, tables, context, ep_size: int) -> None:
         parent = model.get_submodule(fqn.rpartition(".")[0])
         if hasattr(parent, "padded_num_embeddings"):
             parent.padded_num_embeddings = table.physical_rows
-        table.bind_planned_shard(ep_rank=dist.get_rank(), ep_size=world, ep_group=dist.group.WORLD,
+        # This table has a single owner per row across WORLD. The job VP mesh may be smaller.
+        table.bind_planned_shard(vp_rank=dist.get_rank(), vp_size=world, vp_group=dist.group.WORLD,
                                  compute_dtype=context.model_init_dtype)
 
 
 def build_engram_external_state(model: nn.Module,
                                      context: ExternalBuildContext) -> HostEngramState | None:
-    """Bind every Host table to the EP row interval selected by the planner.
+    """Bind every Host table to the VP row interval selected by the planner.
 
     Args:
         model: Model being built or inspected.
@@ -424,24 +398,27 @@ def build_engram_external_state(model: nn.Module,
             raise ValueError("Global Host Engram requires engram_storage_backend='host'")
         return None
     mesh = context.mesh_context
-    ep_size = mesh.ep_size if mesh is not None else 1
-    for fqn in tables:
-        target = f"{fqn}.weight"
-        layout = (context.source_shard_info or {}).get(target)
-        _validate_host_source_layout(target, layout, ep_size)
+    vp_size = getattr(mesh, "vp_size", 1)
+    vp_mesh = getattr(mesh, "vp_mesh", None)
+    if vp_size > 1 and vp_mesh is None:
+        raise ValueError("Host Engram requires a prebuilt VP mesh")
+    vp_rank = vp_mesh.get_local_rank() if vp_size > 1 else 0
     if global_sharding:
-        _bind_global_tables(model, tables, context, ep_size)
+        for fqn in tables:
+            target = f"{fqn}.weight"
+            layout = (context.source_shard_info or {}).get(target)
+            _validate_host_source_layout(target, layout, vp_size)
+        _bind_global_tables(model, tables, context, vp_size)
         state = HostEngramState(model, tables, mesh)
         state.global_sharding = True
         return state
-    ep_rank = mesh.ep_rank if mesh is not None else 0
-    ep_mesh = mesh.fsdp_moe_mesh["ep"] if ep_size > 1 else None
-    if ep_mesh is not None:
-        ep_rank = ep_mesh.get_local_rank()
-    for table in tables.values():
+    for fqn, table in tables.items():
+        target = f"{fqn}.weight"
+        layout = (context.source_shard_info or {}).get(target)
+        _validate_host_source_layout(target, layout, vp_size)
         table.bind_planned_shard(
-            ep_rank=ep_rank, ep_size=ep_size,
-            ep_group=ep_mesh.get_group() if ep_mesh is not None else None,
-            compute_dtype=context.model_init_dtype,
+            vp_rank=vp_rank, vp_size=vp_size,
+            vp_group=vp_mesh.get_group() if vp_size > 1 else None,
+            compute_dtype=context.model_init_dtype, mesh_context=mesh,
         )
     return HostEngramState(model, tables, mesh)

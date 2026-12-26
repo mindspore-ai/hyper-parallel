@@ -15,53 +15,36 @@
 """Dry-run configuration for logical LLM memory analysis."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal, Optional
-
-
-@dataclass
-class DryRunSnapshotConfig:
-    """Logical memory snapshot output settings.
-
-    Args:
-        path: Output root directory where ``rank_{rank}/memory.pickle`` is
-            written, or ``None`` to keep the snapshot in memory only.
-        stack_depth: Maximum Python call-stack depth recorded per allocation.
-            Set to ``0`` to disable stack capture.
-    """
-
-    path: Optional[str] = "outputs/dry_run"
-    stack_depth: int = 64
-
-    def validate(self) -> None:
-        """Validate snapshot output path and stack-depth bounds."""
-        if self.path is not None and (not isinstance(self.path, str) or not self.path.strip()):
-            raise ValueError("dry_run.snapshot.path must be a non-empty string or null")
-        if (
-                isinstance(self.stack_depth, bool)
-                or not isinstance(self.stack_depth, int)
-                or not 0 <= self.stack_depth <= 256
-        ):
-            raise ValueError("dry_run.snapshot.stack_depth must be an integer in [0, 256]")
 
 
 @dataclass
 class DryRunConfig:
     """Configuration for logical LLM memory analysis.
 
+    One execution simulates exactly one rank. The launcher supplies the worker
+    identity and ``WORLD_SIZE`` exactly as it does for a real run; the device
+    ordinal is not configured here, and ``DryRunRuntime.torch_device()`` takes it
+    from the accelerator backend's ``current_device()`` on the device path. Only
+    the rank to simulate has to be named; covering several ranks means launching
+    once per rank.
+
+    Snapshot persistence is controlled by the trainer-wide ``memory`` section
+    (``memory.enable``, ``memory.save_path``, and ``memory.dump_ranks``), so a
+    recipe configures real and dry-run memory snapshots the same way.
+
     Args:
         target_device: Target accelerator type to simulate (``"npu"`` or ``"cuda"``).
-        ranks: Global ranks to execute under ``torchrun``; defaults to ``[0]``.
-        snapshot: Snapshot persistence and stack-capture settings.
+        rank_id: Global rank this execution simulates.
     """
 
     target_device: Literal["npu", "cuda"] = "npu"
-    ranks: list[int] = field(default_factory=lambda: [0])
-    snapshot: DryRunSnapshotConfig = field(default_factory=DryRunSnapshotConfig)
+    rank_id: int = 0
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "DryRunConfig":
-        """Build a config while normalizing nested snapshot and rank fields.
+        """Build a config from a raw mapping, rejecting the removed snapshot section.
 
         Args:
             value: Raw mapping parsed from the recipe.
@@ -70,40 +53,27 @@ class DryRunConfig:
             Resolved :class:`DryRunConfig` instance.
         """
         raw_fields = dict(value)
-        snapshot = raw_fields.get("snapshot")
-        if snapshot is None and "snapshot" in raw_fields:
-            raw_fields["snapshot"] = DryRunSnapshotConfig(path=None)
-        elif isinstance(snapshot, Mapping):
-            raw_fields["snapshot"] = DryRunSnapshotConfig(**dict(snapshot))
-        if raw_fields.get("ranks") is None:
-            raw_fields.pop("ranks", None)
+        if "snapshot" in raw_fields:
+            raise ValueError(
+                "dry_run.snapshot has been removed; control snapshot persistence "
+                "with memory.enable, memory.save_path, and memory.dump_ranks"
+            )
         return cls(**raw_fields)
 
     def validate(self, world_size: Optional[int] = None) -> None:
-        """Validate ranks and snapshot settings.
+        """Validate the simulated rank identity.
 
         Args:
-            world_size: Optional launched world size to check rank upper bounds.
+            world_size: Launched world size, used to check the rank upper bound.
         """
-        if not isinstance(self.snapshot, DryRunSnapshotConfig):
-            raise TypeError("dry_run.snapshot must resolve to DryRunSnapshotConfig")
-        self.snapshot.validate()
-        if (
-                not isinstance(self.ranks, list)
-                or not self.ranks
-                or any(
-                    isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
-                    for rank in self.ranks
-                )
-                or len(set(self.ranks)) != len(self.ranks)
-        ):
-            raise ValueError("dry_run.ranks must be a non-empty list of unique non-negative integers")
+        if isinstance(self.rank_id, bool) or not isinstance(self.rank_id, int) or self.rank_id < 0:
+            raise ValueError("dry_run.rank_id must be a non-negative integer")
         if world_size is not None:
             if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
                 raise ValueError("WORLD_SIZE must be a positive integer")
-            if any(rank >= world_size for rank in self.ranks):
+            if self.rank_id >= world_size:
                 raise ValueError(
-                    f"dry_run.ranks must be smaller than virtual world size {world_size}"
+                    f"dry_run.rank_id must be smaller than launcher world size {world_size}"
                 )
 
 
@@ -130,6 +100,5 @@ def resolve_dryrun_config(value: object) -> DryRunConfig:
 
 __all__ = [
     "DryRunConfig",
-    "DryRunSnapshotConfig",
     "resolve_dryrun_config",
 ]

@@ -1,4 +1,4 @@
-# Qwen3-0.6B with online WikiText packing and symbolic sequence lengths.
+# Qwen3-0.6B with online WikiText packing and optional variable-length padding.
 # Graph FSDP shards on first capture; use fp32 parameters without separate optimizer master copies.
 model_init_dtype: float32
 model:
@@ -70,6 +70,8 @@ dataloader:
   min_buffered_samples: 8
   collate_fn:
     _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    # Set to false to vary the padded sequence length between microbatches.
+    pad_to_length: true
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch
     source_type: online

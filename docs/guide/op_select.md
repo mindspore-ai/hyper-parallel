@@ -4,7 +4,7 @@
 
 OpSelect gives high-performance modules a common operator interface across hardware backends. During training, you can let OpSelect select fused implementations for the target device or switch one operator family to its PyTorch reference implementation to diagnose numerical differences.
 
-This stage provides backend selection, Ops implementations, YAML/CLI configuration, and first-step reporting. Migration of existing functional and module call sites, parallel wrappers, and model recipes follows in a separate PR. Settings apply to code that already calls the public Ops interfaces.
+Backend selection now covers basic functionals, standard/offset RMSNorm, SwiGLU MLP, mHC Post, pipelined mHC Sinkhorn, and the shared GQA/MLA RoPE adapter. DeepSeek V4.1 vision RMSNorm and local RMSNorm/RoPE in Qwen3-VL-MoE async Ulysses use the same configuration. Expert computation, vision and text attention, DeepSeek DSA and local linear attention also use OpSelect.
 
 ## Quick start
 
@@ -24,7 +24,7 @@ ops:
 
 NPU and GPU training recipes can share the same `ops` settings when they use `auto`. To pin a backend, set the implementation in each device's YAML. For example, use `attention: torch_npu` in the NPU recipe and `attention: sdpa` in the CUDA recipe.
 
-Use `--ops.<family>=<implementation>` to add or override a selection, for example `--ops.deepseek_sparse_attention=native`. Model replacements and recipe migration follow in the integration PR. The Python examples below exercise the standalone public interfaces.
+Use `--ops.<family>=<implementation>` to add or override a selection, for example `--ops.deepseek_sparse_attention=native`. Migrated modules and standalone PyTorch calls read this configuration.
 
 ## How backend selection works
 
@@ -63,12 +63,19 @@ Configuration remains family-scoped. The public function determines the variant,
 |  | `fp32_affine` | FP32 normalization and affine scaling | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard` | SwiGLU with packed gate/up inputs | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | Separate gate/up inputs with FP32 clamping | `torch_npu` | `native` | `native` |
+| `situ` | `standard` | SiTU with separate gate and up projections | `ascendc`, `native` | `native` | `native` |
+|  | `packed` | SiTU with a gate-first packed projection | `ascendc`, `native` | `native` | `native` |
+| `block_attention_residuals` | `standard` | Depth attention over block residuals | `ascendc`, `native` | `native` | `native` |
+| `gated_residual` | `standard` | Gated residual mixing and optional injection | `ascendc`, `native` | `native` | `native` |
 | `rope` | `half` | Split-half rotation with partial head dimensions | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | Adjacent-pair rotation with partial head dimensions | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | Single-tensor adjacent-pair rotation without an unused branch | `torch_npu`, `native` | `native` | `native` |
+| `pooled_indexer` | `standard` | Pooled block scores, TopK and token routing | `native` | `native` | `native` |
+| `block_sparse_attention` | `standard` | QSA block attention with separate Q, K and V | `native` | `native` | `native` |
+| `block_sparse_mla` | `standard` | GLM block attention with shared latent KV | `native` | `native` | `native` |
+| `pooled_indexer_kl` | `standard` | Student KL sum with an external block teacher | `native` | `native` | `native` |
 | `mhc_post` | `standard` | Mix transformed output and residual streams | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | Normalize mHC mixing matrices | `omni`, `native` | `native` | `native` |
-| `aggregate_hidden` | `standard` | Causal depthwise convolution of `[S,B,H]` states with an output mask, no bias/residual; Omni requires BF16 | `omni`, `native` | `native` | `native` |
 | `grouped_matmul` | `standard` | One bias-free grouped matmul with expert-major inputs | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
 | `grouped_swiglu` | `standard` | Gate, up and down projections for non-quantized experts | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
 | `moe_router` | `deepseek_v41` | V4.1 top-k routing | `megagate`, `native` | `native` | `native` |
@@ -78,9 +85,9 @@ Configuration remains family-scoped. The public function determines the variant,
 |  | `gqa` | Grouped-query attention | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla` | Multi-latent attention over projected states | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
 |  | `mla_with_stats` | Packed causal MLA with optional teacher softmax statistics | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
-| `gdn` | `zero_state` | Local zero-state Gated DeltaNet | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `kda` | `zero_state` | Local zero-state Kimi Delta Attention | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `causal_conv1d` | `standard` | Local short causal convolution and SiLU for GDN/KDA | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `gdn` | `zero_state` | Local zero-state Gated DeltaNet | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `kda` | `zero_state` | Local zero-state Kimi Delta Attention | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
+| `causal_conv1d` | `standard` | Local short causal convolution and SiLU for GDN/KDA | `ascendc`, `triton_ascend`, `native` | `native` | `native` |
 | `dsa_indexer` | `compressed_causal_topk` | V4.1 compressed indexing | `cann`, `native` | `native` | `native` |
 |  | `packed_causal_topk` | V3.2 packed document-local indexing | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 sparse attention with compressed KV banks | `cann`, `native` | `native` | `native` |
@@ -90,7 +97,28 @@ Configuration remains family-scoped. The public function determines the variant,
 |  | `packed_sparse_teacher` | Indexer KL with a V3.2 packed sparse teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_dense_teacher` | Indexer KL with a V3.2 packed dense warm-up teacher | `cann`, `native` | `native` | `native` |
 
+On NPU, `pooled_indexer`, `block_sparse_attention`, `block_sparse_mla` and `pooled_indexer_kl` also support an explicit `cann` selection. Their `auto` setting always uses `native`.
+
 `moe_token_permute` and `moe_token_unpermute` are independent families, each with a `standard` variant and its own backend setting. Split the former `ops.moe_token_reorder` setting into these two keys, and replace the public `moe_token_reorder` / `moe_token_restore` calls with `moe_token_permute` / `moe_token_unpermute`. Their shared slot mapping permits mixing native and torch_npu backends.
+
+## Migrating operator configuration
+
+GQA, MLA, V3.2 dense warm-up and V4.1 vision use `ops.attention`. Packed vision batches make a separate call per image to isolate their tokens. Packed text uses cumulative document ends. Callers retain control of explicitly supplied attention callbacks.
+
+V3.2 and V4.1 share the following three keys. Remove `use_fused_ops` from CSA2. For the former `true` setting use the example below. For `false` set all three to `native`. Omitted keys use `auto`. V4.1 candidate selection stays in the module. Use `native` for TP, candidate pools and unsupported compression ratios.
+
+```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+```
+
+Import `situ`, `situ_packed`, `block_attention_residuals` and `gated_residual` from `hyper_parallel.components.ops` and remove the per-call `backend` argument. Both SiTU layouts share `ops.situ`. Move `attention_residual_backend` (`attn_res_backend`) and `gated_residual_backend` (`gated_res_backend`) to `ops.block_attention_residuals` and `ops.gated_residual` respectively. Map `eager` or `torch` to `native` and `ascendc` or `cann` to `ascendc`. Omitted settings prefer AscendC on NPU.
+
+SiTU uses ops-nn and both residual operators use ops-transformer. Install the forward and backward kernels for training. The AscendC backward kernel for block attention residuals requires `T >= 64` and `H >= 2048`. The gated residual mixer requires FP16 or BF16. For FP32 residual streams only the mixer runs in the autocast or down-projection dtype, returning FP32 outputs. Select `native` for full FP32 computation. See [dependencies and interfaces](../../hyper_parallel/components/functional/README.md#cann-dependencies-and-errors).
+
+Move module `backend` and `conv_backend` settings to top-level `ops.gdn` or `ops.kda` and `ops.causal_conv1d`. Map `eager` to `native`, `triton` to `triton_ascend` and keep `ascendc`. Cross-rank state updates also require `state_backend: triton` or `state_backend: ascendc` on the module. Omit it for local and pure Ulysses execution. CP exchanges convolution history, trims the prefix at document boundaries and propagates its gradients. Qwen4 Exp builds the GDN module directly.
 
 Attention entry points use the same full names as the module directories: `grouped_query_attention`, `multi_latent_attention` (including `multi_latent_attention_with_stats`), and `deepseek_sparse_attention_*`. The sparse attention configuration key is `deepseek_sparse_attention`, implemented in [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py). Migrate configurations and entry points using `dsa_sparse_attention`, and entry points using `gqa_attention` or `mla_attention*`, to the corresponding new names.
 
@@ -98,16 +126,16 @@ Attention entry points use the same full names as the module directories: `group
 
 - `torch_grouped_mm` requires BF16 inputs, CUDA compute capability 8.0 or later, and PyTorch grouped matmul support. `sdpa` uses PyTorch's `scaled_dot_product_attention`. [Grouped matmul implementation](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention implementations](../../hyper_parallel/components/ops/impl/attention.py)
 - On NPU, `torch_npu`, `cann`, and `omni` require their corresponding extensions and operator symbols. Depending on the variant, `cann` uses `cann_ops_transformer`, `torch_npu`, or both. CANN/Omni mHC post uses FP16 or BF16 sublayer outputs and residuals, with FP32 mixing coefficients. Configure `mhc_post: native` explicitly for FP32 states: `auto` does not skip fused implementations based on dtype. `megagate` requires the standalone HyperMulticore native component, nonempty batched inputs, and `sqrtsoftplus` routing scores. [Installation guide](../installation.md) · [mHC post implementation](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE routing implementation](../../hyper_parallel/components/ops/impl/moe_router.py)
-- Omni requires both the `omni_training_custom_ops` Python extension and a matching training operator library. Source the training vendor environment before starting Python; importing the Python package alone does not verify the ACLNN library. Omni aggregate_hidden requires nonempty BF16 inputs with hidden width at least 384. mHC post requires per-stream hidden width in `[384, 24576]`. [Omni build and installation](../../hyper_parallel/components/modules/README.md#install-custom-operators)
-- `triton_ascend` requires Triton-Ascend. Short convolution also needs FLA's `causal_conv1d`; KDA needs FLA's public and staged KDA APIs; GDN uses the repository's Triton implementation. `ascendc` requires the separate `fla_npu.ops.ascendc` extension, which installing FLA does not provide. [KDA dependencies](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
+- Omni requires both the `omni_training_custom_ops` Python extension and a matching training operator library. Source the training vendor environment before starting Python; importing the Python package alone does not verify the ACLNN library. mHC post requires per-stream hidden width in `[384, 24576]`. [Omni build and installation](../../hyper_parallel/components/modules/README.md#install-custom-operators)
+- `triton_ascend` requires Triton-Ascend. Install FLA 0.6.0 and Triton-Ascend 3.6.0 or later. Short convolution uses FLA's `causal_conv1d`. GDN and KDA use FLA kernels for both local execution and distributed state updates. For these three families, `ascendc` requires the separate `fla_npu.ops.ascendc` extension, which installing FLA does not provide. [KDA dependencies](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - Fused GDN requires chunk size 64, Q/K/V head dimension 128, BF16 Q/K/V/beta, and FP32 gate. Fused KDA requires chunk size 64, head dimension 128, BF16 Q/K/V, and `-5 <= lower_bound < 0`; Triton additionally requires BF16 gate/beta, while AscendC requires equal Q/K/V head counts. Fused short convolution requires nonempty inputs and dilation 1; AscendC additionally requires kernel width 2/3/4, channels divisible by 16, and matching FP16/BF16 input, weight, and optional bias dtypes. [GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [Short convolution](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
-- The public GDN, KDA, and short-convolution interfaces provide local zero-state computation. Existing CP wrappers continue to own recurrent state and convolution halos; their OpSelect integration follows in the migration PR. [KDA context parallelism](kda_context_parallel.md) · [TND paths for GDN and KDA](linear_attention_tnd_cp.md)
+- The public GDN, KDA, and short-convolution interfaces provide local zero-state computation. Existing CP wrappers continue to own recurrent state and convolution halos. [KDA context parallelism](kda_context_parallel.md) · [TND paths for GDN and KDA](linear_attention_tnd_cp.md)
 - DeepSeek fused limits differ by variant. `compressed_banks/cann` requires BF16, D512, window 128, and TopK shapes accepted by the backend. A2/A3 requires compression ratio 4 with compressed TopK and does not support ratio 2 in this path. `absorbed_with_stats/cann` prefers torch-npu's `npu_sparse_flash_attention_grad`; older versions require the extension backward API. The two packed teacher KL variants retain fused CANN gradients and compute the scalar loss with chunked FP32 log-softmax to avoid probability clipping, at additional computational cost. [Sparse attention](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL implementation](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
 - `moe_token_unpermute` preserves the caller's route-weight precision. Native weighting and accumulation follow Torch dtype promotion and return the expert-state dtype; NPU receives the original weights. Cast explicitly with `weights.to(states.dtype)` before calling if weight rounding is required.
 
 ## Integrate OpSelect into a module
 
-Import the operator from `hyper_parallel.components.ops` and call it directly in `forward`. The module continues to own its weights, projections, and checkpoint conversions. This snippet illustrates the convention for the subsequent module migration:
+Import the operator from `hyper_parallel.components.ops` and call it directly in `forward`. The module continues to own its weights, projections, and checkpoint conversions. This snippet illustrates the migrated SwiGLU call:
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -117,6 +145,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+Legacy `functional.sinkhorn_knopps` and single-tensor RoPE helpers also read the process configuration. `use_fused_rotary_pos_emb` is accepted as a historical argument. Legacy interleaved RoPE keeps adjacent output pairs; the GQA/MLA BSND adapter returns half-bands. Standard RMSNorm restores the input dtype after normalization and affine scaling; offset and vision RMSNorm use `fp32_affine`, preserving parameter and checkpoint representations. Replace `functional.mhc_post(..., backend=...)` with `ops.set_backends({"mhc_post": ...})`.
 
 ## Set and inspect backends
 
@@ -165,7 +195,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-A third-party step-end callback can query `ops.used_backends()`. Migration of existing high-performance modules, concrete model call sites, and recipes follows in the second PR, together with full Trainer examples and integration validation.
+A third-party step-end callback can query `ops.used_backends()`. Check the actual implementations after the first backward and validate training separately.
 
 ## Register an operator family or backend
 
@@ -225,3 +255,17 @@ Protocols express backend type contracts; there is currently no mandatory static
 Public functions call `factory._select_for_call(spec, device=execution_device)`. The operator chooses its execution device explicitly, for example from states or queries, regardless of the first argument's position or type. The cache key contains only family, variant, configured selection and the complete device. No tensor, dtype, shape or blocked-candidate signature is cached. Input validation remains active inside implementations on every invocation, including cache hits. `registry.py` owns the shared registry and `catalog.py` assembles it; the selector does not import the catalog.
 
 IDE completion, parameter hints, navigation and documentation come directly from public function source and explicit imports in `ops/__init__.py`. When adding or removing an interface, update the family file, package imports and `__all__`, then run public API and affected operator tests. The package retains its `py.typed` marker. There is no generated `.pyi` or interface generation step in builds or CI.
+
+### Migrated MoE call sites
+
+Local, EP and MoonEP GroupedExperts stages use public ops for grouped matrix multiplication and token routing.
+SharedExpert SwiGLU and MegaGate's `deepseek_v41` router also read the process configuration while retaining
+parameter ownership and checkpoint keys. Replace the removed functional grouped matmul, NPU grouped SwiGLU
+and token routing wrappers with `components.ops`. Permutation returns `(states, order, slot_positions)`
+with int64 maps; restoration requires `[tokens, top_k]` probabilities. Maps can cross backend boundaries.
+The public grouped matmul contract is bias-free and uses cumulative group ends. The specialized NPU bridge
+for bias, `main_grad` and other grouping modes remains internal to ops. The legacy EP executor retains
+`use_grouped_gemm` as an algorithm choice between per-expert and whole-group computation; its fused routing
+switch has been removed. For MegaGate modules with non-sqrtsoftplus scores or empty inputs, select
+`moe_router: native` explicitly. Execution errors do not trigger fallback. Quantized experts and MegaMoE
+retain their own implementations.

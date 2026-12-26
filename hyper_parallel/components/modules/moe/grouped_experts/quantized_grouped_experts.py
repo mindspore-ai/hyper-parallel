@@ -51,6 +51,7 @@ from hyper_parallel.components.quantization.ops.npu_mxfp8 import (
     validate_npu_swiglu_runtime,
 )
 from hyper_parallel.components.quantization.ops.npu_w4a8 import W4A8CapabilityError
+from hyper_parallel.components.quantization.quantizers.base import Quantizer
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.dtensor import DTensor
 
@@ -63,6 +64,8 @@ def _scheme_for_mode(low_precision_mode: str, context: Mapping[str, Any]) -> Low
     configured = context.get("low_precision")
     block_size = getattr(configured, "block_size", MX_BLOCK_SIZE_32)
     if low_precision_mode == "w8a8":
+        if isinstance(configured, LowPrecisionDtypeScheme):
+            return configured
         return LowPrecisionDtypeScheme(weight_format="mxfp8", act_format="mxfp8", block_size=block_size)
     if low_precision_mode == "w4a8":
         return LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8", block_size=block_size)
@@ -189,6 +192,7 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
         owner: _QuantizedExpertsMixin,
         *,
         prefix: str,
+        context: Mapping[str, Any],
         tile_shapes: tuple[tuple[int, ...], tuple[int, ...]],
         block_size: int,
         **_: Any,
@@ -206,7 +210,8 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
             validate_npu_swiglu_runtime(clamp_limit=owner.clamp_limit)
         except RuntimeError as exc:
             raise RuntimeError(f"{prefix}: {exc}") from exc
-        owner._quantizer = MXFP8Quantizer()  # pylint: disable=protected-access
+        scheme = _scheme_for_mode("w8a8", context)
+        owner.quantizer = MXFP8Quantizer(enable_2d_quantization=scheme.enable_2d_quantization)
 
     def execute(
         self,
@@ -259,6 +264,15 @@ class _QuantizedExpertsMixin:
     executor: _ExpertExecutor
     clamp_limit: float | None
     fqn: str = ""
+
+    def quantized_parameter_specs(self) -> tuple[tuple[str, Quantizer, str], ...]:
+        """Declare persistent weights in canonical expert orientation."""
+        quantizer = getattr(self, "quantizer", None)
+        if quantizer is None:
+            quantizer = self.grouped_linear.weight_quantizer
+        if isinstance(self, MoonEPGroupedExperts):
+            raise ValueError("Persistent quantized weights do not yet support MoonEP replica migration")
+        return (("gate_up_proj", quantizer, "row"), ("down_proj", quantizer, "row"))
 
     @property
     def quantizer(self) -> Any:

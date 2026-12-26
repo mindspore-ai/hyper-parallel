@@ -119,13 +119,16 @@ def validate_low_precision_state(model: torch.nn.Module) -> None:
 
 
 def validate_recovery_state_providers(loader: Any, replica_providers: Mapping[str, Any]) -> None:
-    """Check that the loader and replica providers expose state save and restore.
+    """Check that a local loader and replica providers expose state save and restore.
 
     Args:
-        loader: Training loader bound to the recovery session.
+        loader: Training loader, or None on ranks receiving input from peers.
         replica_providers: Named objects with equivalent state across replicas.
     """
-    for provider in (loader, *replica_providers.values()):
+    providers = tuple(replica_providers.values())
+    if loader is not None:
+        providers = (loader, *providers)
+    for provider in providers:
         if (not callable(getattr(provider, "state_dict", None))
                 or not callable(getattr(provider, "load_state_dict", None))):
             raise ValueError("recovery requires state_dict/load_state_dict for every training state provider")

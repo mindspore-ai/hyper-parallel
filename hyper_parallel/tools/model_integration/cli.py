@@ -649,6 +649,8 @@ def _trainer_launch_argv(
         "accelerator.tp_size": topology.get("tp", 1),
         "accelerator.cp_size": topology.get("cp", 1),
         "accelerator.ep_size": topology.get("ep", 1),
+        "accelerator.vp_size": topology.get("vp", 1),
+        "fsdp_config.vdp_shard_size": topology.get("vfsdp", 1),
         "accelerator.sequence_parallel": topology.get("sequence_parallel", False),
         "fsdp_config.dp_shard_size": topology.get("fsdp", 1),
         "activation_checkpoint": activation_checkpoint,

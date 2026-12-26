@@ -30,7 +30,7 @@ from hyper_parallel.components.quantization.ops.npu_w4a8 import (
     W4A8NpuOps,
     _get_w4a8_npu_ops,
 )
-from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.quantizers.base import Quantizer, WeightQuantizationContext, empty_parameter
 from hyper_parallel.components.quantization.tensor import (
     QuantizedTensor,
     W4A8Tensor,
@@ -245,20 +245,33 @@ class W4A8Quantizer(Quantizer):
             role="activation",
         )
 
-    def quantize_weight(
-        self,
-        tensor: torch.Tensor,
-        *,
-        rowwise: bool = False,
-        colwise: bool = False,
-    ) -> W4A8Tensor:
-        """Quantize an expert weight into native Packed MXFP4 views."""
+    def validate_parameter_layout(self, context: WeightQuantizationContext) -> None:
+        """Require expert-axis sharding with complete packed matrices.
 
-        return self.quantize(
-            tensor,
-            rowwise=rowwise,
-            colwise=colwise,
-            role="weight",
+        Args:
+            context: FSDP weight shape, shard geometry and process group.
+        """
+        super().validate_parameter_layout(context)
+        if len(context.shape) != GROUPED_NDIM:
+            raise ValueError("Native W4A8 persistent weights require 3D expert matrices")
+
+    def quantize_parameter(
+        self, tensor: torch.Tensor, *, context: Optional[WeightQuantizationContext] = None,
+    ) -> W4A8Tensor:
+        """Prepare packed ND payloads for FSDP after updating floating weights.
+
+        Args:
+            tensor: Valid BF16 [E,O,K] optimizer shard.
+            context: Validated FSDP geometry.
+        """
+        del context
+        if tensor.numel() == 0:
+            return empty_parameter(W4A8Tensor, tensor, self, data_dtype=torch.int8)
+        row_data, row_scale = self.npu_ops.pack_mxfp4_weight(tensor, to_nz=False)
+        col_data, col_scale = self.npu_ops.pack_mxfp4_weight(tensor.transpose(-2, -1).contiguous(), to_nz=False)
+        return W4A8Tensor(
+            tensor.shape, tensor.dtype, quantizer=self,
+            row_data=row_data, row_scale=row_scale, col_data=col_data, col_scale=col_scale,
         )
 
 

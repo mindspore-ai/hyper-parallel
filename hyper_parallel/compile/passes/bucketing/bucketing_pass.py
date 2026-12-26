@@ -26,12 +26,12 @@ from torch import fx
 from torch.ops import _c10d_functional as c10d
 from torch.distributed.distributed_c10d import _resolve_process_group
 
-from ...pass_config import PassConfig
+from ...pass_config import PassConfig, normalize_dp_mode
 from ..base import GraphPass
 from ..overlap.utils import is_view, rs_layout_preparation
 from .planner import (
     Bucket, BucketPlan, Candidate, build_module_bucket_plans, graph_signature, plan_fsdp_buckets,
-    validate_group_plans,
+    plan_unit_reduce_scatters, validate_group_plans,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -60,10 +60,26 @@ def _prepare_rs_layouts(members: tuple, bucket: Bucket) -> None:
                                fsdp_bucket_id=bucket.bucket_id, fsdp_reduce_scatter_prepare=member.launch.name)
 
 
+def _move_rs_preparation(member: Candidate, launch: fx.Node, order: dict) -> None:
+    """Only move the private scale/pad/contiguous chain emitted by FSDPPass."""
+    before, source = launch, member.source
+    while order[source] > order[launch]:
+        if source.meta.get("fsdp_reduce_scatter_prepare") != member.launch.name or len(source.users) != 1:
+            raise ValueError(f"Cannot move shared input of {member.param_name} before a shard consumer")
+        before.prepend(source)
+        before, source = source, source.args[0]
+
+
 def _bucket_anchor(order: dict, members: tuple) -> tuple:
     """Return (insertion anchor, first launch) placing the bucket after all inputs."""
     first_launch = min((member.launch for member in members), key=order.get)
     latest_input = max((member.launch.args[0] for member in members), key=order.get)
+    if max(member.ready for member in members) >= min(member.first_use for member in members):
+        # A TP source AllReduce can consume an early shard. Keep its position
+        # and prepare the rest of the unit before the first ReduceScatter.
+        for member in members:
+            _move_rs_preparation(member, first_launch, order)
+        return first_launch, first_launch
     anchor = first_launch if order[latest_input] < order[first_launch] else latest_input.next
     return anchor, first_launch
 
@@ -97,6 +113,10 @@ def _launch_packed_collective(create, packed, first: Candidate, members: tuple, 
                                          "dtype": first.dtype, "device": first.device})
     wait = create(c10d.wait_tensor.default, (launch,))
     wait.meta["wait_for"] = launch.name
+    if not gather:
+        # The fused reduce_scatter is a gradient reduction; tag its wait so
+        # PpPass pins the chain even after bucketing rewrote the launch.
+        wait.meta["fsdp_grad_reduction_wait"] = True
     return launch, wait
 
 
@@ -252,10 +272,46 @@ def apply_rs_buckets(graph_module: fx.GraphModule, plan: BucketPlan) -> fx.Graph
     return _apply_buckets(graph_module, plan, gather=False)
 
 
+def _validate_groups(plan: BucketPlan, groups: dict) -> None:
+    """Check the same collective layout on every participant before rewriting."""
+    for name, group in groups.items():
+        ranks = plan.group_ranks[name]
+        report = {"group_ranks": {name: ranks}, "group_digests": {name: plan.group_digest(name)}}
+        reports = [None] * len(ranks)
+        dist.all_gather_object(reports, report, group=group)
+        validate_group_plans(dict(zip(ranks, reports)), name)
+
+
 class FsdpBucketingPass(GraphPass):
     """Plan and fuse FSDP communication after partitioning and before overlap."""
 
     name = "fsdp_bucketing"
+
+    @staticmethod
+    def _bucket_group_names(kwargs: dict, pass_config: PassConfig) -> list:
+        """Collect the process-group names referenced by the plan and mode."""
+        names = set()
+        fsdp_plan = kwargs.get("fsdp_plan")
+        if fsdp_plan is not None:
+            names.update(spec.group_name for spec in fsdp_plan.params.values())
+        if normalize_dp_mode(getattr(pass_config, "dp_mode", "fsdp")) != "ddp":
+            names.add(kwargs.get("fsdp_group_name", "fsdp"))
+        return sorted(names)
+
+    @staticmethod
+    def _module_bucket_plans(pass_config: PassConfig, optimize: bool, kwargs: dict):
+        """Resolve the optional module bucket scopes from the live model."""
+        modules = pass_config.fsdp_bucket_modules if optimize else None
+        if modules is None:
+            return None
+        return build_module_bucket_plans(kwargs["model"], module_bucket_plans=modules)
+
+    @staticmethod
+    def _build_bucket_plan(graph_module: fx.GraphModule, ranks: dict, modules, plan_kwargs: dict):
+        """Run the FSDP bucket planner against the current graph."""
+        return plan_fsdp_buckets(
+            graph_module, group_ranks=ranks, module_bucket_plans=modules, **plan_kwargs
+        )
 
     def run(self, graph_module: fx.GraphModule, pass_config: PassConfig, **kwargs: Any) -> fx.GraphModule:
         """Apply Python-configured module buckets with compile-time rank validation.
@@ -268,29 +324,27 @@ class FsdpBucketingPass(GraphPass):
         Returns:
             Graph with fused AG/RS, or unchanged graph when disabled/unsupported.
         """
-        if not pass_config.fsdp_bucketing or not pass_config.fsdp_enabled or not dist.is_initialized():
+        unit_order = kwargs.get("fsdp_unit_order")
+        optimize = pass_config.fsdp_bucketing and pass_config.dp_mode == "fsdp"
+        if not pass_config.fsdp_enabled or not (optimize or unit_order):
             return graph_module
-        if dist.get_world_size() == 1:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
             return graph_module
-        if pass_config.dp_mode != "fsdp":
-            _LOG.info("Skipped FSDP bucketing: requires dp_mode=fsdp")
-            return graph_module
-        modules = pass_config.fsdp_bucket_modules
-        if modules is not None:
-            modules = build_module_bucket_plans(kwargs["model"], module_bucket_plans=modules)
-        names = {kwargs.get("fsdp_group_name", "fsdp")}
-        fsdp_plan = kwargs.get("fsdp_plan")
-        if fsdp_plan is not None:
-            names.update(spec.group_name for spec in fsdp_plan.params.values())
-        names = sorted(names)
+        modules = self._module_bucket_plans(pass_config, optimize, kwargs)
+        names = self._bucket_group_names(kwargs, pass_config)
         groups = {name: _resolve_process_group(name) for name in names}
         ranks = {name: tuple(dist.get_process_group_ranks(group)) for name, group in groups.items()}
-        for apply in (apply_ag_buckets, apply_rs_buckets):
-            plan = plan_fsdp_buckets(graph_module, group_ranks=ranks, module_bucket_plans=modules)
-            for name, group in groups.items():
-                report = {"group_ranks": {name: ranks[name]}, "group_digests": {name: plan.group_digest(name)}}
-                reports = [None] * len(ranks[name])
-                dist.all_gather_object(reports, report, group=group)
-                validate_group_plans(dict(zip(ranks[name], reports)), name)
-            apply(graph_module, plan)
+        # Keep FSDP bucketing out of the PP graph: the planner skips (empty plan)
+        # whenever pp_degree > 1 or the mode is not pure FSDP.
+        plan_kwargs = {"pp_degree": pass_config.pp_degree or 1, "dp_mode": pass_config.dp_mode}
+        if optimize:
+            plan = self._build_bucket_plan(graph_module, ranks, modules, plan_kwargs)
+            _validate_groups(plan, groups)
+            apply_ag_buckets(graph_module, plan)
+        if unit_order:
+            plan = plan_unit_reduce_scatters(graph_module, ranks, unit_order)
+        else:
+            plan = self._build_bucket_plan(graph_module, ranks, modules, plan_kwargs)
+        _validate_groups(plan, groups)
+        apply_rs_buckets(graph_module, plan)
         return graph_module

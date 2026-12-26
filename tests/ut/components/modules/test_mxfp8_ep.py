@@ -31,9 +31,9 @@ from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
 from hyper_parallel.distributed.expert_parallel.moonep_context import MoonEPContext
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
 from hyper_parallel.trainer.config.resolver import resolve_config
+from hyper_parallel.components.ops import moe_token_permute
 from tests.common.grouped_experts_family import (
     TinyMoE,
-    cpu_token_permute,
     cpu_token_unpermute,
     replace_experts,
 )
@@ -167,7 +167,7 @@ class TestNativeModuleFamilyLowPrecisionEP(unittest.TestCase):
                 ref_down = expert.down_proj.detach().clone().requires_grad_()
 
                 with (
-                    patch(_GE_MODULE + "moe_token_permute", side_effect=cpu_token_permute),
+                    patch(_GE_MODULE + "moe_token_permute", wraps=moe_token_permute),
                     patch(_GE_MODULE + "moe_token_unpermute", side_effect=cpu_token_unpermute),
                     patch(_LOW_PRECISION_MODULE + "fused_grouped_swiglu", side_effect=_cpu_fused_swiglu),
                     patch(_LOW_PRECISION_MODULE + "_GroupedLinearFunction.apply", side_effect=_cpu_grouped_linear),
@@ -226,7 +226,7 @@ class TestNativeModuleFamilyLowPrecisionEP(unittest.TestCase):
         topk_ids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int64)
         topk_weights = torch.full((2, 2), 0.5, dtype=torch.float64)
         with (
-            patch(_GE_MODULE + "moe_token_permute", side_effect=cpu_token_permute),
+            patch(_GE_MODULE + "moe_token_permute", wraps=moe_token_permute),
             patch(_GE_MODULE + "moe_token_unpermute", side_effect=cpu_token_unpermute),
             patch(_LOW_PRECISION_MODULE + "_GroupedLinearFunction.apply", side_effect=_cpu_grouped_linear),
         ):

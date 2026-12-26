@@ -53,6 +53,29 @@ class HSDPModule
 
 HSDPModule 封装了 HSDP 参数切分的核心逻辑，包括参数 unshard/reshard、梯度同步等。
 
+#### 模型包装与预取
+
+`ModelAdapterSpec.fsdp_plan` 声明子单元、执行顺序和跨层预取关系。详见[各模型的包装策略与预取映射](fsdp_plan.zh.md)。
+
+#### 选择性通信融合
+
+在 eager Trainer 配置中，`comm_fusion_modules` 为已有的 FSDP 包装单元开启通信融合。
+用 `root` 选择根单元，直接写类名（如 `SelfAttention`）精确匹配模块类型，用 `fqn:<path>` 匹配精确的模块路径。
+每个选择器都必须命中包装单元。全局设为 `comm_fusion: true` 时，所有单元都启用融合。
+内置多模态计划默认对独立包装的 ViT 单元开启融合，配方中的选择器可在此基础上追加其他单元。
+
+```yaml
+fsdp_config:
+  comm_fusion: false
+  comm_fusion_modules: [root, SelfAttention]
+  reduce_comm_interval: 2
+```
+
+此示例要求 `SelfAttention` 已单独包装。`reduce_comm_interval` 控制梯度 reduce-scatter 可与多少个后续 FSDP 单元重叠。
+省略时保留根单元默认值 1，设置为 0 时在提交 reduce-scatter 后立即等待。
+直接调用 `fully_shard` 时，可在首次前向之前用 `root.set_reduce_comm_interval(2)` 设置同一等待深度。
+该值按 FSDP 单元计数，融合和逐参数路径共用同一队列。它不控制 AG 预取，也不改变副本 AR 的等待时机。
+
 ---
 
 ### `hsdp_sync_stream`
@@ -527,43 +550,6 @@ class HookRole(enum.Enum):
 
 ---
 
-## CP 上下文并行
-
-### `ContextParallel`
-
-基础上下文并行。
-
-```python
-class ContextParallel(ParallelStyle)
-```
-
----
-
-### `AsyncContextParallel`
-
-异步上下文并行。
-
-```python
-class AsyncContextParallel(ParallelStyle)
-```
-
----
-
-### DSA 系列
-
-| 类 | 说明 |
-|----|------|
-| `DSAIndexerContextParallel` | DSA 索引器 CP |
-| `AsyncDSAIndexerContextParallel` | 异步 DSA 索引器 CP |
-| `DSAIndexerLossContextParallel` | DSA 索引器 + Loss CP |
-| `AsyncDSAIndexerLossContextParallel` | 异步 DSA 索引器 + Loss CP |
-| `DSASparseAttentionContextParallel` | DSA Sparse Attention CP |
-| `AsyncDSASparseAttentionContextParallel` | 异步 DSA Sparse Attention CP |
-
-所有 DSA 类均继承 `ParallelStyle`，支持 `apply(module, device_mesh)` 接口。
-
----
-
 ## EP 专家并行
 
 使用模型 recipe 选择路由专家计算入口。自定义执行可以从 `hyper_parallel.distributed.expert_parallel.ep_context` 导入 `EPContext`，在一维专家 mesh 上派发已选槽位，计算并加权后使用同一次 dispatch 的 receipt 合并。详见 [EP 指南](../guide/expert_parallel.zh.md)。
@@ -911,10 +897,6 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ScheduleMPipeTranspose",
            "init_process_group", "destroy_process_group", "get_process_group_ranks", "get_backend", "split_group",
            "get_group_local_rank", "mark_created_groups",
-           "ContextParallel", "AsyncContextParallel",
-           "AsyncDSAIndexerContextParallel", "AsyncDSAIndexerLossContextParallel",
-           "AsyncDSASparseAttentionContextParallel",
-           "DSAIndexerContextParallel", "DSAIndexerLossContextParallel", "DSASparseAttentionContextParallel",
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",

@@ -12,24 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""FX scope shared by dynamically routed expert and embedding exchanges."""
+"""FX annotation for dynamically routed expert exchanges."""
 
-from contextlib import contextmanager
-from typing import Iterator
+from contextlib import AbstractContextManager
 
-from torch.fx.traceback import get_current_meta
+from hyper_parallel.distributed.parallel_tracing import parallel_region
 
 
-@contextmanager
-def expert_parallel_region() -> Iterator[None]:
-    """Annotate dynamic EP work without requiring newer Torch annotation APIs."""
-    metadata = get_current_meta()
-    previous = metadata.get("custom")
-    metadata["custom"] = {**(previous or {}), "expert_parallel": True}
-    try:
-        yield
-    finally:
-        if previous is None:
-            metadata.pop("custom", None)
-        else:
-            metadata["custom"] = previous
+def expert_parallel_region() -> AbstractContextManager[None]:
+    """Annotate the dynamic expert exchange region."""
+    return parallel_region("expert_parallel")

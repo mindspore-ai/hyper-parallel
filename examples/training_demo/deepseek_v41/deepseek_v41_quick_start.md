@@ -160,7 +160,7 @@ cd "${HP_REPO_ROOT}"
 RUN_NAME=quick_start NPROC_PER_NODE=16 \
 bash examples/training_demo/deepseek_v41/run_deepseek_v41_vlm_online.sh \
   "${MODEL_DIR}" "${DATA_PATH}" \
-  --training.train_iters=1 --checkpoint.restore_from=null --debug.check_dataset=warn
+  --training.train_iters=1 --checkpoint.restore_from=null --monitor.datasets.log_level=warn
 ```
 
 按 YAML 默认步数运行时，去掉 `--training.train_iters=1` 即可。
@@ -201,6 +201,17 @@ bash examples/training_demo/deepseek_v41/run_deepseek_v41_online.sh \
 与 VLM 的 checkpoint 分开。
 
 ## 5. 常用配置调整
+
+### Engram 表并行
+
+`accelerator.vp_size` 控制 Engram 哈希表的行并行度，`fsdp_config.vdp_shard_size` 控制同一
+行 owner 内的设备存储分片度。两项默认都是 1。常规文本和 VLM 配方显式使用 VP8，128 die
+配方使用 VP128。调整专家并行时可以保持原 VP 配置。
+
+每个流水段的 rank 数须能被 VP 整除，所得同一 owner 的 rank 数须能被 VDP 分片度整除。
+每张表的物理行数也须能被 VP 整除。迁移旧配方时，将原先决定表布局的 EP 和 EDP 分片度分别显式
+填入这两项。Host 表在每个同 owner 的副本上保存完整 CPU 行块。当前 VP 和 VDP 分片支持 eager
+训练，联合图编译要求两项都为 1。
 
 ### 保存、恢复与 SFT
 
@@ -247,19 +258,14 @@ model:
 
 ### 关闭 CSA2 融合算子
 
-将已有注意力替换规则中的 `use_fused_ops` 改为 `false`：
+在顶层 `ops` 中修改下列三项，保留其他算子及模块配置。
 
 ```yaml
-plan_overrides:
-  - match: "model.layers.*.self_attn"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-        use_fused_ops: false
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
 ```
-
-此处只展示需修改的规则，其余 `plan_overrides` 保留。当前融合路径要求 TP1，并关闭 candidate pool。
 
 ### 关闭 MegaKernel 后使用普通 EP
 

@@ -14,24 +14,146 @@
 # ============================================================================
 """mHC family construction, state and portable execution regression."""
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 import torch
 
-from examples.torch.module_family.config import MHCPreConfig, MHCPostConfig, PipelinedMhcConfig
+from examples.torch.module_family.config import MHCPreConfig, MHCPostConfig, MegaMhcConfig, PipelinedMhcConfig
 from hyper_parallel.components.modules import (
-    MHCPre, MHCPost, PipelinedMhc, get_family_build_info,
+    MHCPre, MHCPost, MegaMhc, PipelinedMhc, get_family_build_info,
     MhcPreModule, MhcPostModule, PipelinedMhcModule,
 )
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.components.modules.module_family import FamilyShardingContext
-from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed import ShardingPlanner
 from hyper_parallel.distributed._builder.family_layout import collect_owned_layouts, validate_owned_layouts
 
 
 class TestMHCFamily(unittest.TestCase):
     """Verify the three distinct component contracts."""
+
+    @staticmethod
+    def _layout_cases(use_gamma: bool) -> tuple:
+        """Build each public boundary with explicit parameter and port expectations."""
+        pre_params = {"phi.weight", "branch_alpha", "branch_beta"}
+        pipe_params = {"fn", "base", "scale"}
+        if use_gamma:
+            pre_params.add("norm_gamma")
+            pipe_params.add("input_norm.weight")
+        return (
+            (MHCPre(config=MHCPreConfig(4, 16, use_gamma=use_gamma)), pre_params,
+             ("x",), ("h_in", "h_post", "h_res", "residual")),
+            (MHCPost(config=MHCPostConfig(4)), set(), ("x", "residual", "h_post", "h_res"), ("output",)),
+            (PipelinedMhc(config=SimpleNamespace(**vars(PipelinedMhcConfig(4, 16)), use_gamma=use_gamma)), pipe_params,
+             ("hidden_streams",), ("pre", "post", "residual")),
+            (MegaMhc(config=MegaMhcConfig(16)), {"phi", "alpha", "bias", "norm_weight"},
+             ("previous_output", "residual", "previous_pre_mix", "previous_post_mix", "previous_residual_mix"),
+             ("updated", "pre", "post", "mixing", "block_input")),
+        )
+
+    def test_all_families_own_parameters_and_token_ports(self) -> None:
+        """All boundaries retain complete features under CP, TP and sequence parallelism."""
+        for use_gamma in (False, True):
+            for member, params, inputs, outputs in self._layout_cases(use_gamma):
+                model = torch.nn.Sequential(member)
+                for tp, cp, sp in ((1, 1, False), (2, 1, False), (2, 1, True),
+                                   (1, 2, False), (2, 2, False), (2, 2, True)):
+                    with self.subTest(member=type(member).__name__, gamma=use_gamma, tp=tp, cp=cp, sp=sp):
+                        context = FamilyShardingContext(("tp", "cp"), {"tp": tp, "cp": cp}, {}, sp)
+                        owned = collect_owned_layouts(model, context)
+                        spec = owned.specs["0"]
+                        tokens = {"tp": Shard(1) if tp > 1 and sp else Replicate(),
+                                  "cp": Shard(1) if cp > 1 else Replicate()}
+                        self.assertEqual(set(spec.params), params)
+                        self.assertEqual(owned.owned_names, set(dict(model.named_parameters())))
+                        self.assertEqual(spec.params, dict.fromkeys(params, {"tp": Replicate(), "cp": Replicate()}))
+                        self.assertEqual(spec.in_src, dict.fromkeys(inputs, tokens))
+                        self.assertEqual(spec.in_dst, spec.in_src)
+                        self.assertEqual(spec.out_src, dict.fromkeys(outputs, tokens))
+                        self.assertEqual(spec.out_dst, spec.out_src)
+                        self.assertEqual(spec.out_names, outputs)
+                        self.assertEqual(owned.parallel["0"].binding_kind, "none")
+                        validate_owned_layouts(model, SimpleNamespace(modules=owned.specs), owned, context)
+
+    def test_all_families_validate_final_overrides(self) -> None:
+        """Unsupported feature shards and coefficient ownership fail before execution."""
+        context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 2}, {}, True)
+        for member, _, inputs, outputs in self._layout_cases(True):
+            model = torch.nn.Sequential(member)
+            owned = collect_owned_layouts(model, context)
+            changes = [("in_dst", inputs[0], "tp", Replicate()),
+                       ("in_src", inputs[-1], "tp", Shard(-1)),
+                       ("out_src", outputs[-1], "cp", Replicate()),
+                       ("out_dst", outputs[0], "cp", Partial())]
+            changes.extend(("params", name, "tp", Shard(0)) for name in owned.specs["0"].params)
+            for field, name, axis, placement in changes:
+                with self.subTest(member=type(member).__name__, field=field, name=name):
+                    layouts = deepcopy(owned.specs)
+                    getattr(layouts["0"], field)[name][axis] = placement
+                    if axis == "cp":
+                        other = "out_dst" if field == "out_src" else "out_src"
+                        getattr(layouts["0"], other)[name][axis] = placement
+                    with self.assertRaisesRegex(ValueError, "MHC"):
+                        validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+            for field, name in (("in_dst", inputs[0]), ("out_src", outputs[0])):
+                layouts = deepcopy(owned.specs)
+                del getattr(layouts["0"], field)[name]
+                with self.assertRaises(ValueError):
+                    validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+            layouts = deepcopy(owned.specs)
+            layouts["0"].out_names = tuple(reversed(outputs)) if len(outputs) > 1 else ("wrong",)
+            with self.assertRaisesRegex(ValueError, "MHC"):
+                validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+            if owned.specs["0"].params:
+                layouts = deepcopy(owned.specs)
+                layouts["0"].params.pop(next(iter(layouts["0"].params)))
+                with self.assertRaisesRegex(ValueError, "required parameter ownership"):
+                    validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+            member.register_parameter("extra", torch.nn.Parameter(torch.ones(1)))
+            with self.assertRaisesRegex(ValueError, "no declared sharding role"):
+                collect_owned_layouts(model, context)
+
+    def test_external_tp_ports_can_change_without_changing_computation(self) -> None:
+        """The existing boundary executor may redistribute external TP token ports."""
+        for sp in (False, True):
+            context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 2}, {}, sp)
+            for member, _, _, _ in self._layout_cases(True):
+                model = torch.nn.Sequential(member)
+                owned = collect_owned_layouts(model, context)
+                layouts = deepcopy(owned.specs)
+                for field in ("in_src", "out_dst"):
+                    for placements in getattr(layouts["0"], field).values():
+                        placements["tp"] = Replicate() if sp else Shard(1)
+                validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+
+    def test_shifted_tp_port_overrides_fail_during_planning(self) -> None:
+        """Torch and Mega advance reject token redistribution before any execution."""
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",), rank_list=(0, 1), init_backend=False)
+        config = SimpleNamespace(num_stream=4, hidden_size=8, sinkhorn_iters=20,
+                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
+        ports = (("in_src", "hidden_streams"), ("out_dst", "pre"),
+                 ("out_dst", "post"), ("out_dst", "residual"))
+        for sp in (False, True):
+            for mega in (False, True):
+                model = torch.nn.Sequential(PipelinedMhc(config=config, shifted=True, megakernel=mega))
+                plan = ShardingPlanner(derive=False).plan(model, mesh, tp_size=2, sequence_parallel=sp)
+                self.assertEqual(plan.modules["0"].in_src, plan.modules["0"].in_dst)
+                self.assertEqual(plan.modules["0"].out_src, plan.modules["0"].out_dst)
+                for field, port in ports:
+                    with self.subTest(sp=sp, mega=mega, field=field, port=port):
+                        placement = Replicate() if sp else Shard(1)
+                        override = deepcopy(plan.modules["0"])
+                        getattr(override, field)[port]["tp"] = placement
+                        with self.assertRaisesRegex(ValueError, "Shifted MHC.*unchanged TP"):
+                            ShardingPlanner({"0": override}, derive=False).plan(
+                                model, mesh, tp_size=2, sequence_parallel=sp,
+                            )
 
     def test_model_owned_config(self):
         """Independent model configs retain direct and source construction validation."""
@@ -176,6 +298,6 @@ class TestMHCFamily(unittest.TestCase):
                 self.assertEqual(resolved.variant, "shifted_npu")
                 self.assertEqual(resolved.axis_sizes["tp"], tp_size)
                 self.assertEqual(resolved.axis_sizes["cp"], cp_size)
-                self.assertEqual(type(member).__name__, "NativeShiftedPipelinedMhcModule")
+                self.assertEqual(type(member).__name__, "MegaShiftedPipelinedMhcModule")
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
             PipelinedMhc(config=config, shifted=False, megakernel=True)

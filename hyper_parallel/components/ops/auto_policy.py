@@ -14,16 +14,21 @@
 # ============================================================================
 """Default backend orders for the built-in operator catalog."""
 
-from .impl.aggregate_hidden import AGGREGATE_HIDDEN
 from .impl.attention import (
     GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS, VISION_ATTENTION,
 )
+from .impl.block_attention_residuals import BLOCK_ATTENTION_RESIDUALS
 from .impl.causal_conv1d import CAUSAL_CONV1D
 from .impl.clipped_swiglu import CLIPPED_SWIGLU
 from .impl.dsa.indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa.indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
 from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
+from .impl.gated_residual import GATED_RESIDUAL
 from .impl.gdn import GDN
+from .impl.block_sparse_attention import BLOCK_SPARSE_ATTENTION
+from .impl.block_sparse_mla import BLOCK_SPARSE_MLA
+from .impl.pooled_indexer import POOLED_INDEXER
+from .impl.pooled_indexer_kl import POOLED_INDEXER_KL
 from .impl.grouped_matmul import GROUPED_MATMUL
 from .impl.grouped_swiglu import GROUPED_SWIGLU
 from .impl.kda import KDA
@@ -34,12 +39,16 @@ from .impl.moe_token_unpermute import MOE_TOKEN_UNPERMUTE
 from .impl.rms_norm import RMS_NORM, RMS_NORM_FP32_AFFINE
 from .impl.rope import ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE, ROPE_TRAILING_INTERLEAVED
 from .impl.sinkhorn import SINKHORN
+from .impl.situ import SITU, SITU_PACKED
 from .impl.swiglu import SWIGLU, SWIGLU_CLAMPED
 from .registry import OpRegistry
 
 
 def apply_auto_policy(registry: OpRegistry) -> None:
     """Set device-specific priorities independently of implementation registration."""
+    for spec in (BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER):
+        for device in ("cpu", "cuda", "npu"):
+            registry.set_auto_order(spec, device=device, candidates=("native",))
     for spec in (RMS_NORM, RMS_NORM_FP32_AFFINE, SWIGLU, SWIGLU_CLAMPED):
         registry.set_auto_order(spec, device="npu", candidates=("torch_npu",))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))
@@ -56,7 +65,7 @@ def apply_auto_policy(registry: OpRegistry) -> None:
     registry.set_auto_order(GROUPED_SWIGLU, device="cuda", candidates=("torch_grouped_mm", "native"))
     registry.set_auto_order(GROUPED_SWIGLU, device="cpu", candidates=("native",))
     for spec in (CAUSAL_CONV1D, GDN, KDA):
-        registry.set_auto_order(spec, device="npu", candidates=("triton_ascend", "ascendc", "native"))
+        registry.set_auto_order(spec, device="npu", candidates=("ascendc", "triton_ascend", "native"))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))
         registry.set_auto_order(spec, device="cpu", candidates=("native",))
     for spec in (VISION_ATTENTION, GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS):
@@ -64,7 +73,8 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         for device in ("cuda", "cpu"):
             registry.set_auto_order(spec, device=device, candidates=("sdpa", "native"))
     for spec, fused in (
-        (AGGREGATE_HIDDEN, "omni"),
+        (SITU, "ascendc"), (SITU_PACKED, "ascendc"),
+        (BLOCK_ATTENTION_RESIDUALS, "ascendc"), (GATED_RESIDUAL, "ascendc"),
         (ROPE, "torch_npu"), (ROPE_INTERLEAVED, "torch_npu"), (ROPE_INTERLEAVED_SINGLE, "torch_npu"),
         (ROPE_TRAILING_INTERLEAVED, "torch_npu"),
         (SINKHORN, "omni"), (MOE_ROUTER, "megagate"),

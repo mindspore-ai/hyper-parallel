@@ -54,6 +54,7 @@ gpu = ["torch==2.9.1"]
 [dependency-groups]
 dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "build" }]
 test = [
+    "accelerate>=1.1.0",
     "pytest",
     "pytest-xdist",
     "coverage==7.13.1",
@@ -87,6 +88,10 @@ smoke-test-deps = [
     "flask-cors==4.0.0",
     "pytest-timeout==2.2.0",
 ]
+veomni-test-deps = [
+    { include-group = "test" },
+    "veomni",
+]
 
 [tool.uv]
 required-version = ">=0.11.16,<=0.13.10"
@@ -101,7 +106,21 @@ conflicts = [
     ],
 ]
 
+[tool.uv.dependency-groups]
+veomni-test-deps = { requires-python = ">=3.11,<3.13" }
+
+# Use HyperParallel's locked runtime and test dependencies for VeOmni's text tests.
+# Resolve only the additional dependency these tests exercise.
+[[tool.uv.dependency-metadata]]
+name = "veomni"
+version = "0.1.15"
+requires-python = ">=3.11, <3.13"
+requires-dist = ["wandb"]
+
 [tool.uv.sources]
+# VeOmni v0.1.15
+veomni = { git = "https://gitee.com/mirrors/veomni.git", rev = "202fcf33497dbafe58b01e4022d7cd75836d1a90" }
+
 # NPU uses CPU wheels for PyTorch and torchvision.
 torch = [
     { index = "pytorch-cu128", extra = "gpu", marker = "sys_platform == 'linux'" },

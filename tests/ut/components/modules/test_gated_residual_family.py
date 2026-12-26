@@ -20,6 +20,7 @@ import unittest
 import torch
 
 from hyper_parallel.components.modules import GatedResidual, GatedResidualModule
+from hyper_parallel.components.ops import ops
 
 
 class TestGatedResidualFamily(unittest.TestCase):
@@ -71,19 +72,17 @@ class TestGatedResidualFamily(unittest.TestCase):
         output = replacement(torch.randn(2, 3, 64))
         self.assertEqual(output.shape, (2, 3, 16))
 
-    def test_backend_is_selected_from_config(self) -> None:
-        """Feature: model configuration controls the functional backend."""
-        config = SimpleNamespace(
-            hidden_size=16,
-            hc_count=4,
-            hc_lowrank=8,
-            rms_norm_eps=1e-6,
-            gated_residual_backend="torch",
-        )
-        module = GatedResidual(config=config)
-        self.assertEqual(module.backend, "eager")
-
-        config.gated_residual_backend = None
-        config.gated_res_backend = "cann"
-        module = GatedResidual(config=config)
-        self.assertEqual(module.backend, "ascendc")
+    def test_process_selection_survives_replacement(self) -> None:
+        """Both the original member and its replacement honor subsequent configuration changes."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        module = GatedResidual(config=self.config)
+        replacement = GatedResidual(module=module)
+        self.assertIs(replacement.input_mix_weight_down, module.input_mix_weight_down)
+        x = torch.ones(2, 3, 64)
+        for member in (module, replacement):
+            ops.set_backends({"gated_residual": "ascendc"})
+            with self.assertRaisesRegex(RuntimeError, "ascendc"):
+                member(x)
+            ops.set_backends({})
+            member(x)
+            self.assertEqual(ops.used_backends(), (("gated_residual", "standard", "native"),))

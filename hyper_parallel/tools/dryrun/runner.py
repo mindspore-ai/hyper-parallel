@@ -14,7 +14,6 @@
 # ============================================================================
 """Standalone FakeTensor dry-run orchestrator for the HyperModels LLM Trainer."""
 
-import logging
 import re
 from pathlib import Path
 from typing import Any, Iterator, Optional, Tuple, Union
@@ -23,10 +22,16 @@ import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode, unset_fake_temporarily
 
-from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.distributed.mesh import (
+    DistributedSetup, MeshContext, ParallelTopologySpec, resolve_parallel_layout,
+)
 from hyper_parallel.tools.dryrun.config import DryRunConfig, resolve_dryrun_config
 from hyper_parallel.tools.dryrun.data_adapter import DryRunDataAdapter, collect_tensor_leaves
-from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
+from hyper_parallel.tools.dryrun.memory_tracker import (
+    LogicalMemoryTracker,
+    format_memory_summary,
+    write_memory_snapshot,
+)
 from hyper_parallel.tools.dryrun.ops import register_builtin_fake_ops, unsupported_operator_hint
 from hyper_parallel.tools.dryrun.patches import (
     FakeHostScalarShim,
@@ -46,10 +51,11 @@ from hyper_parallel.tools.dryrun.runtime import (
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import TrainerConfig, normalize_distributed_setup_overrides
 from hyper_parallel.trainer.runtime import memory_profiler as memory_profiler_module
+from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.random import set_seed
 from hyper_parallel.trainer.text_trainer import TextTrainer
 
-logger = logging.getLogger(__name__)
+logger = create_logger(__name__)
 
 
 class HyperModelsDryRunRunner:
@@ -93,6 +99,12 @@ class HyperModelsDryRunRunner:
         self.config.dry_run = dry_run
         runtime = self._get_runtime()
         dry_run.validate(world_size=runtime.world_size)
+        if dry_run.rank_id != runtime.rank:
+            raise ValueError(
+                f"dry_run.rank_id {dry_run.rank_id} is not the rank this worker plays "
+                f"({runtime.rank}); the CLI skips the other workers, so a mismatched pair "
+                "would simulate another rank's shards under this rank's snapshot directory"
+            )
         if self.config.training.micro_batch_size < 1:
             raise ValueError("training.micro_batch_size must be >= 1")
         self._validate_unsupported_features()
@@ -113,8 +125,8 @@ class HyperModelsDryRunRunner:
                 None,
         ) not in (False, None, "off", "none"):
             raise NotImplementedError("LLM Dry-run does not support FSDP activation checkpointing")
-        if getattr(getattr(self.config, "hyper_offload", None), "enable", False):
-            raise NotImplementedError("LLM Dry-run does not support hyper_offload")
+        if getattr(getattr(self.config, "auto_offload", None), "enable", False):
+            raise NotImplementedError("LLM Dry-run does not support auto_offload")
         if self.config.peft is not None:
             raise NotImplementedError("LLM Dry-run does not support PEFT model mutation")
         if self.config.compile.enabled:
@@ -130,6 +142,8 @@ class HyperModelsDryRunRunner:
             "cp_size": accelerator.cp_size,
             "ep_size": accelerator.ep_size,
             "pp_size": accelerator.pp_size,
+            "vp_size": getattr(accelerator, "vp_size", 1),
+            "vdp_shard_size": getattr(self.config.fsdp_config, "vdp_shard_size", 1),
             "dp_shard_size": self.config.fsdp_config.dp_shard_size,
             "edp_shard_size": self.config.fsdp_config.edp_shard_size,
         }
@@ -140,40 +154,23 @@ class HyperModelsDryRunRunner:
         }
         if invalid_sizes:
             raise ValueError(f"Dry-run parallel sizes must be positive integers, got {invalid_sizes}")
-        non_dp_size = accelerator.tp_size * accelerator.cp_size * accelerator.pp_size
-        if runtime.world_size % non_dp_size:
-            raise ValueError(
-                f"WORLD_SIZE {runtime.world_size} is not divisible by TP*CP*PP size {non_dp_size}"
-            )
-        dp_size = runtime.world_size // non_dp_size
-        fsdp_domain_size = dp_size * max(1, accelerator.cp_size)
-        if fsdp_domain_size % self.config.fsdp_config.dp_shard_size:
-            raise ValueError(
-                f"DP+CP size {fsdp_domain_size} is not divisible by "
-                f"dp_shard_size {self.config.fsdp_config.dp_shard_size}"
-            )
-        expert_domain_size = dp_size * accelerator.cp_size * accelerator.tp_size
-        if expert_domain_size % accelerator.ep_size:
-            raise ValueError(
-                f"expert domain size {expert_domain_size} is not divisible by ep_size {accelerator.ep_size}"
-            )
-        expert_dp_size = expert_domain_size // accelerator.ep_size
-        if expert_dp_size % self.config.fsdp_config.edp_shard_size:
-            raise ValueError(
-                f"expert DP size {expert_dp_size} is not divisible by "
-                f"edp_shard_size {self.config.fsdp_config.edp_shard_size}"
-            )
+        resolve_parallel_layout(ParallelTopologySpec.from_config(self.config), runtime.world_size)
 
-    @staticmethod
-    def _snapshot_path(dry_run: DryRunConfig, runtime: DryRunRuntime) -> Optional[str]:
-        """Resolve the rank-local snapshot output path, or ``None`` if unconfigured."""
-        if dry_run.snapshot.path is None:
+    def _snapshot_path(self, runtime: DryRunRuntime) -> Optional[str]:
+        """Resolve the rank-local snapshot path from the trainer ``memory`` config."""
+        memory = self.config.memory
+        if not isinstance(memory.enable, bool):
+            raise TypeError("memory.enable must be a bool")
+        if not isinstance(memory.save_path, str) or not memory.save_path.strip():
+            raise ValueError("memory.save_path must be a non-empty string")
+        if not isinstance(memory.dump_ranks, list) or any(
+                isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
+                for rank in memory.dump_ranks
+        ):
+            raise ValueError("memory.dump_ranks must be a list of non-negative integers")
+        if not memory.enable or runtime.rank not in memory.dump_ranks:
             return None
-        return str(
-            Path(dry_run.snapshot.path).expanduser()
-            / f"rank_{runtime.rank}"
-            / "memory.pickle"
-        )
+        return str(Path(memory.save_path).expanduser() / f"rank_{runtime.rank}" / "memory.pickle")
 
     @staticmethod
     def _prewarm_standard_meshes(mesh_context: MeshContext) -> None:
@@ -202,6 +199,8 @@ class HyperModelsDryRunRunner:
             if "edp_replicate" in mesh_context.fsdp_moe_mesh.mesh_dim_names:
                 expert_selector = ("edp_replicate", "edp_shard")
             meshes.append(mesh_context.fsdp_moe_mesh[expert_selector])
+        if mesh_context.fsdp_vocab_mesh is not None:
+            meshes.extend((mesh_context.fsdp_vocab_mesh, mesh_context.vp_mesh, mesh_context.vfsdp_mesh))
         for mesh in meshes:
             for mesh_dim in range(mesh.ndim):
                 mesh.get_group(mesh_dim)
@@ -212,24 +211,8 @@ class HyperModelsDryRunRunner:
             device_type: str,
     ) -> DistributedSetup:
         """Build the standard non-pipeline mesh and sharding setup."""
-        accelerator = self.config.accelerator
-        tp_size = accelerator.tp_size
-        cp_size = accelerator.cp_size
-        dp_size = runtime.world_size // (tp_size * cp_size)
-        dp_shard_size = self.config.fsdp_config.dp_shard_size
-        dp_replicate_size = dp_size * cp_size // dp_shard_size
-        mesh_context = MeshContext(
-            dp_size=dp_size,
-            dp_replicate_size=dp_replicate_size,
-            dp_shard_size=dp_shard_size,
-            edp_shard_size=self.config.fsdp_config.edp_shard_size,
-            tp_size=tp_size,
-            cp_size=cp_size,
-            pp_size=1,
-            ep_size=accelerator.ep_size,
-            sequence_parallel=bool(accelerator.sequence_parallel),
-            loss_parallel=bool(accelerator.loss_parallel),
-        )
+        layout = resolve_parallel_layout(ParallelTopologySpec.from_config(self.config), runtime.world_size)
+        mesh_context = MeshContext.from_layout(layout)
         mesh_context.build_meshs(device_type, runtime.world_size)
         mesh_context.dp_rank = mesh_context.device_mesh.get_local_rank("dp")
         mesh_context.tp_rank = mesh_context.device_mesh.get_local_rank("tp")
@@ -242,9 +225,10 @@ class HyperModelsDryRunRunner:
         mesh_context.pp_rank = 0
         self._prewarm_standard_meshes(mesh_context)
         fsdp_enabled = (
-            dp_shard_size > 1
-            or dp_replicate_size > 1
-            or self.config.fsdp_config.edp_shard_size > 1
+            layout.spec.dp_shard_size > 1
+            or layout.dp_replicate_size > 1
+            or layout.spec.edp_shard_size > 1
+            or layout.spec.vp_size > 1
         )
         return DistributedSetup(
             mesh_context=mesh_context,
@@ -334,8 +318,7 @@ class HyperModelsDryRunRunner:
             self.config.training.seed,
             self.config.training.enable_full_determinism,
         )
-        base.model = model
-        base._finalize_model_build()
+        base._finalize_model_build(build=lambda **_: model)
         base._build_loss()
 
         trainer = TextTrainer.__new__(TextTrainer)
@@ -381,8 +364,7 @@ class HyperModelsDryRunRunner:
         self._initialize_flat_buffers(base.model)
         tracker = LogicalMemoryTracker(
             self._simulation_device,
-            self._get_runtime().local_rank,
-            stack_depth=self.config.dry_run.snapshot.stack_depth,
+            self._get_runtime().torch_device(self._simulation_device).index or 0,
         )
         trainer = TextTrainer.__new__(TextTrainer)
         trainer.base = base
@@ -451,6 +433,9 @@ class HyperModelsDryRunRunner:
                 "tp": base.mesh.tp_size,
                 "cp": base.mesh.cp_size,
                 "ep": base.mesh.ep_size,
+                "vp": getattr(base.mesh, "vp_size", 1),
+                "vdp_shard": getattr(base.mesh, "vdp_shard_size", 1),
+                "vdp_replicate": getattr(base.mesh, "vdp_replicate_size", 1),
                 "pp": base.mesh.pp_size,
             },
             "reshard_after_forward": self.config.fsdp_config.reshard_after_forward,
@@ -487,8 +472,17 @@ class HyperModelsDryRunRunner:
                     self._stage = "fake_step"
                     snapshot = self._execute_step(base)
 
+            self._stage = "snapshot_generation"
+            logger.info(
+                format_memory_summary(
+                    snapshot["summary"],
+                    step=base.state.global_step,
+                    global_rank=runtime.rank,
+                    tp_rank=base.mesh.tp_rank,
+                    dp_rank=base.mesh.dp_rank,
+                )
+            )
             if snapshot_path is not None:
-                self._stage = "snapshot_generation"
                 write_memory_snapshot(snapshot, snapshot_path)
                 logger.info("HyperModels Dry-run memory snapshot: %s", snapshot_path)
             return snapshot
@@ -510,7 +504,7 @@ class HyperModelsDryRunRunner:
             None, global_rank=runtime.rank, tp_rank=0, dp_rank=0,
         )
         register_builtin_fake_ops()
-        snapshot_path = self._snapshot_path(dry_run, runtime)
+        snapshot_path = self._snapshot_path(runtime)
         self._target_device = resolve_target_device(dry_run.target_device)
         self._simulation_device = select_simulation_device(self._target_device)
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True)

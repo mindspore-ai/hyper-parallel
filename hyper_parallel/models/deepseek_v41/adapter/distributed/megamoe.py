@@ -26,6 +26,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 
 from hyper_parallel.components.checkpoint.weight_conversion import Reshape, Transpose, WeightConverter
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.models.deepseek_v41.adapter.distributed.chunk_moe import ChunkMoE
 from hyper_parallel.models.replacement import module_replacement
@@ -81,12 +82,21 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         if not isinstance(apply_probs_before_fc2, bool):
             raise TypeError("apply_probs_before_fc2 must be a bool")
         self.apply_probs_before_fc2 = apply_probs_before_fc2
-        source_limit = _swiglu_limit(module.limit)
-        if not isinstance(module.act_fn, (nn.SiLU, type(ACT2FN["silu"]))):
-            raise ValueError("MegaMoe Trainer replacement requires SiLU")
-        self.global_experts = self.num_experts = module.num_experts
-        self.hidden_size = module.hidden_dim
-        self.intermediate_size = module.intermediate_dim
+        if isinstance(module, GroupedExpertsModule):
+            config = module.config
+            if config.activation is not None:
+                raise ValueError("B77 MegaMoE expects the standard packed SwiGLU experts")
+            source_limit = _swiglu_limit(config.swiglu_limit)
+            self.global_experts = self.num_experts = config.num_experts
+            self.hidden_size = config.hidden_size
+            self.intermediate_size = config.intermediate_size
+        else:
+            source_limit = _swiglu_limit(module.limit)
+            if not isinstance(module.act_fn, (nn.SiLU, type(ACT2FN["silu"]))):
+                raise ValueError("MegaMoe Trainer replacement requires SiLU")
+            self.global_experts = self.num_experts = module.num_experts
+            self.hidden_size = module.hidden_dim
+            self.intermediate_size = module.intermediate_dim
         self.is_transposed = True
         self.initializer_range = initializer_range
         self.swiglu_limit = source_limit
@@ -103,6 +113,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             if self.expert_2d:
                 weight = weight.flatten(0, 1)
             self.register_parameter(name, nn.Parameter(weight, requires_grad=parameter.requires_grad))
+        self._runtime_key = None
         self._executor: MegaMoeExperts | ChunkMoE | None = None
         self.train(module.training)
 
@@ -137,6 +148,9 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             raise RuntimeError("Cannot reconfigure an active MegaMoe expert executor")
         if self.expert_2d and self.global_experts % dist.get_world_size(ep_group):
             raise ValueError("Flat MegaMoe weights require an equal number of complete experts per EP rank")
+        self._runtime_key = (type(self), ep_group, top_k, chunk_moe_pieces, self.global_experts,
+                             self.hidden_size, self.intermediate_size, self.swiglu_limit, self.dispatch_mode,
+                             self.initial_capacity_factor, self.capacity_growth_factor, self.apply_probs_before_fc2)
         if chunk_moe_pieces:
             if self.dispatch_mode != "push" or not self.expert_2d or not self.apply_probs_before_fc2:
                 raise ValueError("Chunk MoE requires push, expert_2d and apply_probs_before_fc2")
@@ -198,6 +212,12 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             return self._executor(hidden_states, top_k_weights, *weights)
         return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=tuple(weights))
 
+    def runtime_group_key(self) -> tuple:
+        """Group B77 experts with matching resources in the shared runtime lifecycle."""
+        if self._executor is None:
+            raise RuntimeError("Configure the B77 expert process group before preparing runtimes")
+        return self._runtime_key, self.gate_up_proj.device, self.gate_up_proj.dtype
+
     @staticmethod
     def prepare_runtime_group(experts: list[DeepseekV41MegaMoeExperts]) -> None:
         """Share transient storage across configured, serial decoder layers.
@@ -225,6 +245,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         if self._executor is not None:
             self._executor.close()
             self._executor = None
+            self._runtime_key = None
 
 
 __all__ = ["DeepseekV41MegaMoeExperts"]

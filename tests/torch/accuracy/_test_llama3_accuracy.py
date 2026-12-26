@@ -15,14 +15,8 @@
 """Llama3 accuracy comparison: parallel scenarios vs single-card baseline.
 
 The harness compares **every step's** training loss of a parallelized Llama3
-demo against an in-process single-card reference. Three cases are exercised:
-
-* :func:`test_single_card_baseline` runs a single-rank reference loss trajectory.
-* :func:`test_tp_fully_shard_matches_single_card` covers ``TP + FSDP`` on a
-  ``(dp=2, tp=2)`` mesh (4 ranks).
-* :func:`test_tp_cp_fully_shard_matches_single_card` covers ``TP + CP + FSDP``
-  on a ``(dp=2, cp=2, tp=2)`` mesh (8 ranks) with Colossal-style context
-  parallel attached to every BSHD SDPA core.
+demo against an in-process single-card reference. It exercises a single-card
+baseline and ``TP + FSDP`` on a ``(dp=2, tp=2)`` mesh (4 ranks).
 
 Strict per-step alignment relies on these properties:
 
@@ -31,8 +25,8 @@ Strict per-step alignment relies on these properties:
 2. **Identical global batch** — the ``(tokens, targets)`` mini-batch is built
    from the same seed and broadcast from rank 0.
 3. **``reduction="sum"`` cross-entropy** — the partial loss on each rank is a
-   sum over its own ``(B/dp, S/cp)`` token slice; summing across the ``(dp, cp)``
-   plane recovers the single-card sum-loss over the full ``(B, S)`` batch.
+   sum over its own ``(B/dp, S)`` batch slice; summing across the DP plane
+   recovers the single-card sum-loss over the full batch.
 4. **``set_reduce_op_type("sum")``** — FSDP gradient reduction is configured
    as SUM, matching how a sum-loss backward accumulates per-rank partial
    gradients into a single global gradient.
@@ -40,9 +34,6 @@ Strict per-step alignment relies on these properties:
    across the TP submesh, so backward through TP would otherwise count the
    same gradient ``tp_size`` times. We pass ``1.0 / tp_size`` as the gradient
    seed to ``loss.backward`` (mirroring ``_test_tp_fully_shard_e2e.py``).
-6. **CP+RoPE alignment** — each CP rank passes
-   ``rope_seq_start = cp_rank * (S / cp_size)`` to ``Llama3Model.forward`` so
-   RoPE positions match the global token positions of its sequence slice.
 """
 # pylint: disable=W0611,C0413,C0412,W0613,W0612
 from __future__ import annotations
@@ -60,7 +51,6 @@ import torch_npu
 from torch import optim
 
 from hyper_parallel import (
-    ContextParallel,
     SkipDTensorDispatch,
     fully_shard,
     init_device_mesh,
@@ -166,7 +156,7 @@ def _all_reduce_sum_scalar(
 
     Reducing on independent groups one after the other is equivalent to reducing on a single
     group whose ranks are the cartesian product of those axes (used to collapse partial losses
-    over both DP and CP).
+    over the DP axis).
     """
     out = scalar.detach().clone()
     for group in groups:
@@ -306,111 +296,5 @@ def test_tp_fully_shard_matches_single_card() -> None:
         print(
             f"[Rank {rank}] tp_fully_shard_matches_single_card ok "
             f"(dp={dp_size}, tp={tp_size}), losses="
-            f"{[round(loss_val, 6) for loss_val in distributed_losses]}"
-        )
-
-
-def test_tp_cp_fully_shard_matches_single_card() -> None:
-    """
-    Feature: ``TP + CP + fully_shard`` Llama3 accuracy vs single-card.
-    Description:
-        1. Build a 3-D ``(dp=2, cp=2, tp=2)`` mesh on 8 NPU ranks.
-        2. Apply ``parallelize_llama3`` on ``mesh["tp"]``, attach Colossal
-           ``ContextParallel`` (``ulysses_degree=1``) to every ``layer.attention.sdpa_core`` on
-           ``mesh["cp"]``, and ``fully_shard`` the model on ``mesh["dp"]``.
-        3. Each DP rank takes ``batch / dp_size`` rows; each CP rank then consumes the slice
-           ``tokens[:, cp_rank * S/cp : (cp_rank+1) * S/cp]`` and ``Llama3Model.forward(...,
-           rope_seq_start=cp_rank * S/cp)`` so RoPE matches the global window. With
-           ``reduction="sum"`` and ``set_reduce_op_type("sum")``, summing partial losses across
-           the ``(dp, cp)`` plane recovers the single-card sum-loss over the full ``(B, S)``
-           batch.
-        4. Backward is seeded with ``1.0 / tp_size`` to undo TP-replication of the scalar loss.
-    Expectation:
-        Every step's reconstructed global loss equals the single-card baseline within
-        ``rtol=1e-3``/``atol=1e-3``.
-    """
-    rank, device_id = init_dist()
-    world_size = dist.get_world_size()
-    if world_size != 8:
-        if rank == 0:
-            print(
-                f"Skip tp_cp_fully_shard_matches_single_card: requires world_size=8, "
-                f"got {world_size}."
-            )
-        return
-
-    device = torch.device("npu", device_id)
-    cfg = _build_config()
-    dp_size, cp_size, tp_size = 2, 2, 2
-
-    if _BATCH_SIZE % dp_size != 0:
-        raise AssertionError(
-            f"_BATCH_SIZE={_BATCH_SIZE} must be divisible by dp_size={dp_size}."
-        )
-    if _SEQ_LEN % cp_size != 0:
-        raise AssertionError(f"_SEQ_LEN={_SEQ_LEN} must be divisible by cp_size={cp_size}.")
-    seq_per_cp = _SEQ_LEN // cp_size
-    if seq_per_cp % tp_size != 0:
-        raise AssertionError(
-            f"(seq_len/cp)={seq_per_cp} must be divisible by tp_size={tp_size}."
-        )
-
-    mesh = init_device_mesh(
-        device_type="npu",
-        mesh_shape=(dp_size, cp_size, tp_size),
-        mesh_dim_names=("dp", "cp", "tp"),
-    )
-    dp_mesh = mesh["dp"]
-    cp_mesh = mesh["cp"]
-    tp_mesh = mesh["tp"]
-    dp_rank = mesh.get_local_rank("dp")
-    cp_rank = mesh.get_local_rank("cp")
-
-    tokens, targets = _build_global_batch(cfg, device)
-    _broadcast_batch(tokens, targets)
-
-    baseline_losses = _run_single_card_training(cfg, device, tokens, targets)
-
-    model = _build_distributed_model(cfg, device)
-    parallelize_llama3(model, tp_mesh)
-
-    cp_plan = ContextParallel(seq_dim=1, head_dim=2, ulysses_degree=1)
-    for layer in model.layers:
-        cp_plan.apply(layer.attention.sdpa_core, cp_mesh)
-
-    for layer in model.layers:
-        fully_shard(layer, mesh=dp_mesh)
-    fully_shard(model, mesh=dp_mesh)
-    model.set_reduce_op_type("sum")
-
-    rows_per_dp = _BATCH_SIZE // dp_size
-    tokens_dp = tokens[dp_rank * rows_per_dp : (dp_rank + 1) * rows_per_dp]
-    targets_dp = targets[dp_rank * rows_per_dp : (dp_rank + 1) * rows_per_dp]
-    tokens_dp_cp = tokens_dp[:, cp_rank * seq_per_cp : (cp_rank + 1) * seq_per_cp].contiguous()
-    targets_dp_cp = targets_dp[:, cp_rank * seq_per_cp : (cp_rank + 1) * seq_per_cp].contiguous()
-    rope_seq_start = cp_rank * seq_per_cp
-
-    optimizer = optim.SGD(model.parameters(), lr=_LR)
-    distributed_losses: List[float] = []
-    reduce_groups = [dp_mesh.get_group(), cp_mesh.get_group()]
-    backward_seed = torch.tensor(1.0 / tp_size, device=device)
-    for _ in range(_STEPS):
-        optimizer.zero_grad(set_to_none=True)
-        logits = model(tokens_dp_cp, rope_seq_start=rope_seq_start)
-        partial_loss = _sum_cross_entropy(logits, targets_dp_cp, cfg.vocab_size)
-        with SkipDTensorDispatch():
-            partial_loss.backward(backward_seed)
-            optimizer.step()
-        global_loss = _all_reduce_sum_scalar(partial_loss.detach(), reduce_groups)
-        distributed_losses.append(global_loss.float().cpu().item())
-
-    _assert_loss_trajectory_matches(
-        "tp_cp_fully_shard_matches_single_card", rank, distributed_losses, baseline_losses
-    )
-
-    if rank == 0:
-        print(
-            f"[Rank {rank}] tp_cp_fully_shard_matches_single_card ok "
-            f"(dp={dp_size}, cp={cp_size}, tp={tp_size}), losses="
             f"{[round(loss_val, 6) for loss_val in distributed_losses]}"
         )

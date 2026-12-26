@@ -23,28 +23,17 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.functional.attention_residuals import block_attention_residuals
-from hyper_parallel.components.modules.family import ModuleFamily
-from hyper_parallel.components.modules.module_family import build_family, register_module_family
+from hyper_parallel.components.ops import block_attention_residuals
+from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
-_BACKEND_ALIASES = {"eager": "eager", "ascendc": "ascendc", "torch": "eager", "cann": "ascendc"}
-
-
 def _config_value(config: Any, name: str, default: Any = None) -> Any:
     """Read an optional setting from a model config or source module."""
     return getattr(config, name, default) if config is not None else default
-
-
-def _resolve_backend(value: str) -> str:
-    """Normalize legacy backend names to the shared functional API."""
-    if not isinstance(value, str) or value not in _BACKEND_ALIASES:
-        raise ValueError("AttentionResidual backend must be eager or ascendc")
-    return _BACKEND_ALIASES[value]
 
 
 def _validate_dimensions(hidden_size: Any, eps: Any, initializer_range: Any) -> None:
@@ -72,10 +61,7 @@ class AttentionResidualModule(nn.Module):
         """Construct from model dimensions or adopt a compatible source module.
 
         Args:
-            config: Config with ``hidden_size`` and ``rms_norm_eps`` (or ``eps``), and optional
-                ``attention_residual_backend`` (``eager`` or ``ascendc``, alias
-                ``attn_res_backend``). Activation checkpointing is configured externally
-                through Trainer's ``activation_checkpoint`` policy.
+            config: Config with hidden_size and rms_norm_eps (or eps).
             module: Source module exposing ``projection`` and ``norm_weight`` Parameters.
             module_fqn: Replacement path supplied by the module replacement executor.
             context: Logical construction context supplied by the family builder.
@@ -96,15 +82,6 @@ class AttentionResidualModule(nn.Module):
             "initializer_range",
             _config_value(module, "initializer_range", 0.02),
         )
-        configured_backend = _config_value(
-            source_config,
-            "attention_residual_backend",
-            _config_value(source_config, "attn_res_backend", _config_value(module, "backend", "eager")),
-        )
-        if configured_backend is None:
-            configured_backend = _config_value(module, "backend", "eager")
-        self.backend = _resolve_backend(configured_backend)
-
         if module is not None:
             projection = getattr(module, "projection", None)
             norm_weight = getattr(module, "norm_weight", None)
@@ -158,7 +135,6 @@ class AttentionResidualModule(nn.Module):
             self.projection,
             self.norm_weight,
             norm_eps=self.eps,
-            backend=self.backend,
         )
         return result.reshape(shape)
 
@@ -237,8 +213,7 @@ def AttentionResidual(  # pylint: disable=invalid-name
 ) -> nn.Module:
     """Construct Attention Residual from config or a source module.
 
-    Backend selection is configured through the model config rather than constructor
-    overrides. Activation checkpointing is managed externally by Trainer.
+    OpSelect manages the block_attention_residuals backend. Trainer manages recomputation.
     """
     return build_family(
         AttentionResidual,

@@ -81,3 +81,13 @@ def test_packed_input_overlap():
     Expectation: Outputs and first-order input/parameter gradients agree.
     """
     torchrun_case(str(_HERE / "_test_ulysses.py"), "test_packed_input_overlap", num_proc=2)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_kimi_k3_vision_parallel():
+    """Feature: K3 temporal vision under Encoder-DP and Ulysses.
+
+    Description: Route local shards and cross-boundary visual tokens on two CPU ranks.
+    Expectation: The merged embedding and all visual gradients match unsharded execution.
+    """
+    torchrun_case(str(_HERE / "_test_kimi_k3.py"), "test_kimi_k3_vision_parallel", num_proc=2)

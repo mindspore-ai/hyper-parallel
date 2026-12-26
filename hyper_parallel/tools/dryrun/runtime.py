@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DryRunRuntime:
-    """Distributed worker identity supplied by ``torchrun`` for one dry-run rank."""
+    """Worker identity the launcher assigned to this dry-run process."""
 
     rank: int
     world_size: int
@@ -61,7 +61,7 @@ class DryRunRuntime:
         missing_names = [name for name in required_names if name not in os.environ]
         if missing_names:
             raise RuntimeError(
-                "Multi-rank HyperDryRun must be launched with torchrun; "
+                "HyperDryRun must be launched the way a real run is, with torchrun; "
                 f"missing environment variables: {missing_names}"
             )
         rank = int(os.environ["RANK"])
@@ -76,17 +76,41 @@ class DryRunRuntime:
         return cls(rank=rank, world_size=world_size, local_rank=local_rank)
 
     def torch_device(self, simulation_device: str) -> torch.device:
-        """Return the rank-local logical device used by FakeTensor execution.
+        """Return the device simulated tensors are created on.
+
+        The ordinal is the backend's answer, not ``local_rank``. Every library
+        component that places tensors (model construction through
+        ``get_device_id``, optimizer staging, code generation) asks the backend,
+        and a simulated process never binds a card, so the backend answers ``0``.
+        Taking the ordinal from ``local_rank`` here would split one process
+        across two cards: everything the model builds would sit on card 0 while
+        the model, the loss, and the memory tracker sit on card ``local_rank``.
 
         Args:
             simulation_device: Logical device type (``"cpu"``, ``"cuda"``, or ``"npu"``).
 
         Returns:
-            ``torch.device`` corresponding to this rank on ``simulation_device``.
+            ``torch.device`` every simulated tensor of this process is created on.
         """
         if simulation_device == "cpu":
             return torch.device("cpu")
-        return torch.device(simulation_device, self.local_rank)
+        return torch.device(simulation_device, getattr(torch, simulation_device).current_device())
+
+
+def resolve_level_zero_target_device() -> str:
+    """Return the target accelerator for a level-0 simulation on this host.
+
+    The unified ``dry_run`` block carries no ``target_device``. Accelerator
+    hosts keep their own type (``cuda`` or ``npu``) instead of the legacy
+    default ``npu`` falling back to CPU on CUDA; a host with neither keeps
+    ``npu`` so :func:`select_simulation_device` takes its CPU FakeTensor path.
+
+    Returns:
+        ``"cuda"``, ``"npu"``, or ``"npu"`` fallback when no accelerator is
+        detected.
+    """
+    device = get_device_type()
+    return device if device in ("cuda", "npu") else "npu"
 
 
 def resolve_target_device(configured_device: Optional[str]) -> str:
@@ -239,6 +263,7 @@ __all__ = [
     "fake_process_group",
     "init_fake_process_group",
     "neutralize_device_capability_probes",
+    "resolve_level_zero_target_device",
     "resolve_target_device",
     "select_simulation_device",
     "simulation_runtime_context",
