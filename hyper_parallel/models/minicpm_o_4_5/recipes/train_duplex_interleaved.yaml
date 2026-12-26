@@ -114,14 +114,14 @@ lr_scheduler:
     lr_warmup_steps: 1
     min_lr: 0.0
 
-memory:
-  enable: false
-  start_step: 1
-  end_step: 3
-  save_path: /disk0/output/minicpm_duplex/memory_snapshot
-  dump_ranks: [5]
-  stacks: python
-  mem_info: true
+# memory:
+#   enable: false
+#   start_step: 1
+#   end_step: 3
+#   save_path: /disk0/output/minicpm_duplex/memory_snapshot
+#   dump_ranks: [5]
+#   stacks: python
+#   mem_info: true
 
 checkpoint:
   save_ckpt: false

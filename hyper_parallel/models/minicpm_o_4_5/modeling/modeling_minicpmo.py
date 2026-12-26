@@ -129,6 +129,10 @@ from .utils import TTSStreamingGenerator
 
 logger = logging.getLogger(__name__)
 
+# Interleaved-backward allocator diagnostics are opt-in: the per-window curve
+# served the Task-4 OOM campaign and is noise for routine runs.
+_DUPLEX_LOG_MEM = os.environ.get("DUPLEX_LOG_MEM", "0").lower() in ("1", "true")
+
 
 def sdpa_gqa_attention_forward(
     module: nn.Module,
@@ -1229,8 +1233,12 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         del kwargs
         device = self.llm.model.embed_tokens.weight.device
         samples = self._build_duplex_sample_sequences(data, device)
+        # The Trainer counts the ``frame`` loss family from ``frame_labels``
+        # (``count_loss_token``); the interleaved path needs the same local
+        # count to amplify its in-forward backwards.
+        frame_tokens = int(torch.sum(data["frame_labels"] != -100).item()) if "frame_labels" in data else 0
         if bool(getattr(self.config, "duplex_streaming", True)):
-            return self._forward_duplex_stream(samples, device)
+            return self._forward_duplex_stream(samples, device, frame_tokens=frame_tokens)
         return self._forward_duplex_full(samples, device)
 
     def _duplex_final_loss(self, text_loss, yield_loss, extra_metrics=None, graph_anchor=None):
@@ -1336,7 +1344,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             yield_loss = hidden.sum() * 0.0
         return self._duplex_final_loss(text_loss, yield_loss)
 
-    def _forward_duplex_stream(self, samples, device):
+    def _forward_duplex_stream(self, samples, device, *, frame_tokens=0):
         """Chunked streaming forward with KV-cache snapshots and BPTT windows."""
         # lizard forgive
         chunk_size = int(getattr(self.config, "duplex_chunk_size", 128))
@@ -1354,7 +1362,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             root_reshard_flip = self._duplex_set_root_reshard_after_backward(False)
             try:
                 return self._forward_duplex_stream_interleaved(
-                    samples, device, chunk_size, bptt, pos_weight,
+                    samples, device, chunk_size, bptt, pos_weight, frame_tokens=frame_tokens,
                 )
             finally:
                 for scheduler, previous_value in root_reshard_flip:
@@ -1462,14 +1470,15 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
 
         No-op on non-NPU devices (CPU unit tests); on Ascend this surfaces the
         per-window allocated/reserved/peak curve of the interleaved backward
-        directly in the training log.
+        directly in the training log. Opt-in via ``DUPLEX_LOG_MEM=1`` — the
+        Task-4 OOM campaign is closed and the curve stays silent by default.
 
         Args:
             device: The device the duplex stream runs on.
             message: Log format string.
             *args: Positional format arguments.
         """
-        if device.type != "npu":
+        if not _DUPLEX_LOG_MEM or device.type != "npu":
             return
         logger.info(
             "duplex interleave %s: allocated=%.2f GiB reserved=%.2f GiB peak=%.2f GiB",
@@ -1519,7 +1528,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         )
         return flipped
 
-    def _forward_duplex_stream_interleaved(self, samples, device, chunk_size, bptt, pos_weight):
+    def _forward_duplex_stream_interleaved(self, samples, device, chunk_size, bptt, pos_weight, *, frame_tokens=0):
         """Streaming duplex forward that backwards each BPTT window as it closes.
 
         The single-graph path keeps every window's KV cat chain, checkpoint
@@ -1546,6 +1555,13 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         graph-connected only through a zero-valued leaf, so the Trainer's own
         ``loss.backward()`` contributes nothing: every gradient is already
         accumulated by the per-window and final encoder backwards above.
+
+        Because the Trainer amplifies a returned mean loss by ``tokens × dp``
+        for its own backward and divides the accumulated gradients by the
+        all-reduced token count once, each per-window backward here applies
+        the same local amplification (``frame_tokens × shard_world_size``)
+        so that division lands the gradients at the canonical token-weighted
+        scale instead of normalizing them twice.
         """
         # lizard forgive
         text_weight = float(getattr(self.config, "duplex_text_loss_weight", 1.0))
@@ -1567,6 +1583,16 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             weight_total += float(weights[1:][text_valid].sum().item())
             yield_valid = masks & targets.ge(0) & positions.ge(0) & positions.lt(total_len)
             yield_count_total += int(yield_valid.sum().item())
+        # The Trainer amplifies a returned mean loss by ``tokens × dp`` for its
+        # own backward and divides the accumulated gradients by the all-reduced
+        # token count once; the per-window backwards here must apply the same
+        # local amplification so that division lands them at the canonical
+        # token-weighted scale instead of normalizing them twice. Duplex
+        # recipes shard over data only (tp = pp = cp = 1), so the world size
+        # is both the HSDP reduce-scatter average factor and the Trainer's
+        # dp amplifier (the same group ``_align_num_chunks`` already relies on).
+        shard_world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        amplification = float(max(frame_tokens, 0)) * float(shard_world_size)
         run_text = None
         run_yield = None
         shared_graphs = []
@@ -1669,7 +1695,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
                     device, "pre-bwd window=%d chunks=%d-%d", window_idx,
                     start // chunk_size, max(end, start + 1) // chunk_size - 1,
                 )
-                contrib.backward()
+                (contrib * amplification).backward()
                 self._duplex_log_mem(device, "post-bwd window=%d", window_idx)
                 window_idx += 1
                 if use_leaves:
