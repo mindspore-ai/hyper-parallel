@@ -67,6 +67,6 @@ class TestRegistration(unittest.TestCase):
     def test_training_recipes(self) -> None:
         """Resolve the packaged recipes independently of the working directory."""
         recipes = files("hyper_parallel.models.qwen4_exp") / "recipe"
-        for name in ("qwen4_exp.yaml", "train_encoder_parallel.yaml"):
+        for name in ("qwen4_exp.yaml", "qwen4_exp_cropped.yaml", "qwen4_exp_text_sparse_offline.yaml"):
             with self.subTest(recipe=name):
                 self.assertTrue((recipes / name).is_file())

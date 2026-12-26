@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen4Exp image metadata, ViT bindings, and attention replacement.
+"""Qwen4Exp vision attention, encoder-parallel bindings and attention replacement.
 
-The bridge reuses the constructed Qwen tower, including its patch projection,
-learned position table, axial RoPE, transformer blocks and merger.
-
-Encoder-CP splits the packed patch rows before the connector, therefore
-``encode_local`` stops after the last vision block and ``project`` owns
-``merger``. Leader mode gathers rows before merging. Sharded dispatch sends
-complete spatial blocks to each projector rank.
+Upstream: https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/
+qwen4_exp/modeling_qwen4_exp.py
+Reference Transformers: 5.24.1 (checkpoint/precision); repository compatibility: 5.19.0.
 """
 
 from __future__ import annotations
@@ -31,13 +27,21 @@ from typing import Any, Mapping, Sequence
 import torch
 from torch import nn
 from torch.nn import functional
+from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 from transformers.vision_utils import (
     get_vision_interpolation_indices_and_weights,
     get_vision_position_ids,
 )
 
-from hyper_parallel.components.ops import vision_attention
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily,
+    build_family,
+    register_module_family,
+)
+from hyper_parallel.components.ops import rope, vision_attention
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
+from hyper_parallel.core.dtensor.placement_types import Replicate
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
@@ -53,8 +57,33 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
 )
 from hyper_parallel.models.replacement import module_replacement
 
-from .image_metadata import derive_image_token_starts
-from .vision import Qwen4ExpVisionAttention, vision_rope
+from ..data.image_metadata import derive_image_token_starts
+
+def vision_rope(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor,
+                sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep axial rotation in FP32, including the multiply before rounding."""
+    cosine, sine = (x.float()[None, :, None, :] for x in (cos, sin))
+    return (rope(query.float()[None], cosine, sine)[0].to(query.dtype),
+            rope(key.float()[None], cosine, sine)[0].to(key.dtype))
+
+
+class Qwen4ExpVisionAttention(hf.Qwen4ExpVisionAttention):
+    """Keep each image or video frame in its own attention segment."""
+
+    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
+                position_embeddings: tuple | None = None, max_seqlen: int | None = None,
+                **kwargs: object) -> torch.Tensor:
+        """Apply visual RoPE and attend without cross-frame keys."""
+        del max_seqlen, kwargs  # Frame lengths come from the packed boundaries.
+        if position_embeddings is None:
+            raise ValueError("Qwen4 Exp vision attention requires rotary positional embeddings")
+        length = hidden_states.shape[0]
+        query, key, value = self.qkv(hidden_states).reshape(length, 3, self.num_heads, -1).unbind(1)
+        query, key = vision_rope(query, key, *position_embeddings)
+        lengths = cu_seqlens.diff().tolist()
+        chunks = [x.transpose(0, 1).unsqueeze(0).split(lengths, dim=2) for x in (query, key, value)]
+        output = torch.cat([vision_attention(*frame) for frame in zip(*chunks)], dim=1)
+        return self.proj(output.reshape(length, -1))
 
 _IMAGE_FIELDS = ("pixel_values", "image_grid_thw", "image_token_starts")
 _SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "sdpa")
@@ -472,6 +501,11 @@ class Qwen4ExpVisionBridge:
 class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
     """Structure-preserving vision attention with a segmented Ulysses path."""
 
+    def __init__(self, config: hf.Qwen4ExpVisionConfig, *, module_fqn: str = "") -> None:
+        """Create the vision attention and retain its direct-build execution path."""
+        super().__init__(config)
+        self.module_fqn = module_fqn
+
     @classmethod
     def from_source(cls, source: Qwen4ExpVisionAttention, *,
                     module_fqn: str) -> "Qwen4ExpEncoderParallelAttention":
@@ -577,6 +611,39 @@ def _segmented_attention(query: torch.Tensor, key: torch.Tensor,
     return vision_attention(query, key, value).squeeze(0)
 
 
+def build_vision_attention(*, config: hf.Qwen4ExpVisionConfig, module_fqn: str = "",
+                           context: Any = None) -> Qwen4ExpVisionAttention:
+    """Build the encoder-parallel-capable vision attention with direct provenance."""
+    del context
+    return build_family(build_vision_attention, config=config, module_fqn=module_fqn)
+
+
+def vision_attention_sharding(*, module: nn.Module, module_fqn: str, member: Any,
+                              context: Any) -> ModuleShardingSpec:
+    """Keep direct-built vision attention parameters and activations replicated."""
+    del module_fqn, member
+    replicated = {axis: Replicate() for axis in context.axis_sizes if axis in ("tp", "cp")}
+    params = {name: dict(replicated) for name, _ in module.named_parameters()}
+    activations = {"hidden_states": dict(replicated)}
+    outputs = {"output": dict(replicated)}
+    return ModuleShardingSpec(
+        params=params,
+        in_src=activations,
+        in_dst=activations,
+        out_src=outputs,
+        out_dst=outputs,
+    )
+
+
+register_module_family(ModuleFamily(
+    name="qwen4_exp_vision_attention",
+    baseline=build_vision_attention,
+    variants={"encoder": f"{__name__}.Qwen4ExpEncoderParallelAttention"},
+    default_variant="encoder",
+    sharding=vision_attention_sharding,
+))
+
+
 @module_replacement
 def replace_vision_attention(*, module: Qwen4ExpVisionAttention,
                              module_fqn: str, context: Any) -> Qwen4ExpEncoderParallelAttention:
@@ -598,8 +665,11 @@ def get_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
 
 __all__ = [
     "Qwen4ExpEncoderParallelAttention",
+    "Qwen4ExpVisionAttention",
     "Qwen4ExpVisionBridge",
+    "build_vision_attention",
     "fuse_vision_features",
     "get_encoder_parallel_spec",
     "replace_vision_attention",
+    "vision_rope",
 ]

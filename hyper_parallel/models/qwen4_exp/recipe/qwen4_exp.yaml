@@ -1,13 +1,12 @@
 # Four Ascend ranks. Use a local Qwen4 Exp config, processor and unpacked conversations.
+# Set model.load_base_model=true and model.pretrained_model_name_or_path to a checkpoint
+# directory to load HF weights; the default config-only path initializes from config.
 model:
-  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_config
-  config:
-    _target_: transformers.AutoConfig.from_pretrained
-    pretrained_model_name_or_path: &assets /path/to/qwen4_exp
-    local_files_only: true
-    architectures: [Qwen4ExpForConditionalGeneration]
-    text_config:
-      use_cache: false
+  _target_: hyper_parallel.models.qwen4_exp.modeling_qwen4_exp.load_model
+  pretrained_model_name_or_path: &assets /path/to/qwen4_exp
+  force_hf: false
+  task: auto
+  load_base_model: false
   mtp_loss_weight: 0.1
   sparse_attention: true
   indexer_loss_coeff: 0.0  # HF has no indexer KL objective.
@@ -39,12 +38,19 @@ training:
   loss_aggregation: token_weighted
   max_grad_norm: 1.0
   seed: 42
+  enable_full_determinism: false
 
 accelerator:
   tp_size: 1
   pp_size: 1
   cp_size: 2
   ep_size: 2
+  encoder_parallel:
+    enabled: false
+    encoder_cp_size: 2
+    packed_attention: true
+    projector_mode: sharded_dispatch
+    balance_cost: encoder_flops
   sequence_parallel: false
   loss_parallel: false
 
@@ -79,7 +85,7 @@ dataloader:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
     pad_to_length: true
   get_batch:
-    _target_: hyper_parallel.models.qwen4_exp.components.batch.Qwen4ExpParallelBatch
+    _target_: hyper_parallel.models.qwen4_exp.data.batch.Qwen4ExpParallelBatch
   sampler_type: cyclic
 
 optimizer:
