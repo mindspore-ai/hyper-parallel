@@ -42,6 +42,7 @@ It owns three decisions a real run never makes:
   against the same recipe, do not write into one directory.
 """
 
+import importlib
 import logging
 import os
 from pathlib import Path
@@ -52,39 +53,80 @@ from hyper_parallel.trainer.config.dry_run import DryRunConfig
 
 logger = logging.getLogger(__name__)
 
+# Entry points own the real training flow, so they name its trainer; the module
+# and class are imported only after the identity and patches are in place.
+_TRAINER_SPECS = {
+    "text": ("hyper_parallel.trainer.text_trainer", "TextTrainer"),
+    "vlm": ("hyper_parallel.trainer.vlm_trainer", "VLMTrainer"),
+}
 
-def run_dry_run(config: Any) -> None:
+
+def run_dry_run(
+        config: Any,
+        *,
+        trainer: str = "text",
+        start_codegen_sidecar: bool = False,
+) -> None:
     """Run one simulated rank from the resolved ``dry_run`` block.
 
     Args:
         config: Resolved ``TrainerConfig`` whose ``dry_run`` block is set. The
             block already selected ``training.backend="fake"`` at configuration
             time.
+        trainer: Which trainer the real entry point builds, ``"text"`` or
+            ``"vlm"``. Level 1 imports and instantiates that trainer inside the
+            patch block; level 0 only implements ``"text"``.
+        start_codegen_sidecar: Whether the real entry point this dry run
+            mirrors starts the codegen sidecar. Entries whose real path starts
+            it pass ``True``; entries whose real path does not keep the default
+            ``False`` so a dry run never adds a side effect the real run lacks.
+            Level 0 keeps its existing behavior and never starts the sidecar.
 
     Raises:
-        ValueError: The config carries no unified ``dry_run`` block, or the
+        ValueError: The config carries no unified ``dry_run`` block, the
+            trainer is unknown, level 0 is asked for a non-text trainer, or the
             launch started more than one process.
     """
     dry_run = getattr(config, "dry_run", None)
     if not isinstance(dry_run, DryRunConfig):
         raise ValueError(
             "run_dry_run requires a resolved dry_run block (level, rank_id and world_size)")
+    if trainer not in _TRAINER_SPECS:
+        supported = ", ".join(sorted(_TRAINER_SPECS))
+        raise ValueError(
+            f"run_dry_run does not support trainer={trainer!r}; expected one of: {supported}")
     if dry_run.level == 0:
+        if trainer != "text":
+            raise ValueError(
+                f"dry_run.level=0 only supports trainer='text' (got {trainer!r}): "
+                "the level-0 FakeTensor runner only assembles TextTrainer")
         _run_level_zero(config, dry_run)
     elif dry_run.level == 1:
-        _run_level_one(config, dry_run)
+        _run_level_one(
+            config,
+            dry_run,
+            trainer=trainer,
+            start_codegen_sidecar=start_codegen_sidecar,
+        )
     else:
         raise ValueError(
             f"run_dry_run does not implement dry_run.level={dry_run.level}")
 
 
-def _run_level_one(config: Any, dry_run: DryRunConfig) -> None:
+def _run_level_one(
+        config: Any,
+        dry_run: DryRunConfig,
+        *,
+        trainer: str = "text",
+        start_codegen_sidecar: bool = False,
+) -> None:
     """Run one simulated rank with fake collectives and real compute."""
     rank_id = dry_run.rank_id
     _refuse_multi_process_launch()
     _adopt_identity(rank_id, dry_run.world_size)
     _scope_checkpoint_dir(config, rank_id)
-    _start_codegen_sidecar(config)
+    if start_codegen_sidecar:
+        _start_codegen_sidecar(config)
     logger.warning(
         "DRY RUN | level: 1 | collectives: local no-ops | compute: real | this "
         "process runs the code path of global rank %s of %s | "
@@ -94,12 +136,20 @@ def _run_level_one(config: Any, dry_run: DryRunConfig) -> None:
         dry_run.world_size,
     )
 
+    encoder_config = getattr(getattr(config, "accelerator", None), "encoder_parallel", None)
+    if getattr(encoder_config, "enabled", False):
+        logger.warning(
+            "Dry-run encoder activity and leader projector slots are derived from the "
+            "local decoder parent group's batch; different image counts in other "
+            "groups can change the real execution path and memory usage."
+        )
+
     # Imported late: the trainer pulls in the whole parallel stack. The
     # peer-dependent steps are patched only for the duration of the run.
     with dry_run_patches():
-        from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
-
-        TextTrainer(config).train()
+        module_name, class_name = _TRAINER_SPECS[trainer]
+        trainer_cls = getattr(importlib.import_module(module_name), class_name)
+        trainer_cls(config).train()
 
 
 def _run_level_zero(config: Any, dry_run: DryRunConfig) -> None:
@@ -221,7 +271,7 @@ def _scope_checkpoint_dir(config: Any, rank: int) -> None:
 
 
 def _start_codegen_sidecar(config: Any) -> None:
-    """Start the codegen sidecar exactly like ``scripts/train_lm.py``."""
+    """Start the codegen sidecar for entries whose real path starts it."""
     yaml_path = getattr(config, "_yaml_path", None)
     if not yaml_path:
         return

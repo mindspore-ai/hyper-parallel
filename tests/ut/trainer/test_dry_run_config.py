@@ -216,11 +216,13 @@ class TestDryRunBackendCoupling(unittest.TestCase):
 class TestDryRunRecipeRefusals(unittest.TestCase):
     """Settings needing peers a dry run does not have are refused by the recipe."""
 
-    def _config(self, *, is_async=False, load_balance=None, restore_from=None, pp_size=1, level=1):
+    def _config(self, *, is_async=False, load_balance=None, restore_from=None, pp_size=1,
+                encoder_parallel=False, level=1):
         """Build a config exercising one level-1 refusal gate."""
         from dataclasses import replace
 
         from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+        from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
         from hyper_parallel.trainer.config.data import DataLoaderConfig
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
         from hyper_parallel.trainer.config.parallelism import AcceleratorConfig
@@ -232,7 +234,10 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
             model=Target(lambda: None, target_path="test.model"),
             optimizer=OptimizerConfig(Target(lambda: None, target_path="test.optimizer")),
             training=TrainingConfig(backend="hccl"),
-            accelerator=AcceleratorConfig(pp_size=pp_size),
+            accelerator=AcceleratorConfig(
+                pp_size=pp_size,
+                encoder_parallel=EncoderParallelConfig(enabled=encoder_parallel),
+            ),
             dataloader=DataLoaderConfig(
                 target=Target(lambda: None, target_path="test.loader")
             ),
@@ -272,18 +277,27 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
             self._config(pp_size=2)
         self.assertIn("pp_size == 1", str(ctx.exception))
 
+    def test_encoder_parallelism_is_accepted_at_level_one(self):
+        # Level-1 encoder patches fill peer all-gather slots with zeros, pack
+        # each rank's own patches, and take the largest local bucket as the
+        # projector call count; the recipe is no longer refused at parse time.
+        config = self._config(encoder_parallel=True)
+        self.assertTrue(config.accelerator.encoder_parallel.enabled)
+        self.assertEqual(config.training.backend, "fake")
+
     def test_level_zero_keeps_its_original_config_validation(self):
         """Level 0 accepts settings that level 1 refuses at config time."""
         # These checks are new level-1 refusals; level 0 keeps the boundaries
         # its runner always had instead of rejecting them at parse time.
         config = self._config(
             is_async=True, load_balance={"balance_window_size": 8},
-            restore_from="LATEST", pp_size=2, level=0,
+            restore_from="LATEST", pp_size=2, encoder_parallel=True, level=0,
         )
         self.assertEqual(config.training.backend, "fake")
         self.assertTrue(config.checkpoint.is_async)
         self.assertEqual(config.checkpoint.restore_from, "LATEST")
         self.assertEqual(config.accelerator.pp_size, 2)
+        self.assertTrue(config.accelerator.encoder_parallel.enabled)
 
     def test_level_one_does_not_inherit_level_zero_refusals(self):
         """Level 1 does not inherit the level-0 compile and PEFT refusals."""

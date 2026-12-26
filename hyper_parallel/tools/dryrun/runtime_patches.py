@@ -198,6 +198,131 @@ def _dry_run_auto_deduce_replica_count(self) -> None:
     del self
 
 
+def _dry_run_variable_all_gather(input_tensor, output_splits, group):
+    """Fill this rank's shard slot locally and zero the peer slots.
+
+    The output keeps the real total row count (``sum(output_splits)``), so
+    downstream shapes and the ``ceil(sequence_length / encoder_cp_size)``
+    padding stay identical. Allocate each receive buffer (including the local
+    one) and a separate backward destination like the real path. Only this
+    rank's rows are real; peer rows are zeros, so values are not a real run's.
+    """
+    # Keep the level-1 patch module importable without torch.
+    import torch  # pylint: disable=C0415
+    import torch.distributed as dist  # pylint: disable=C0415
+
+    if input_tensor.ndim == 0:
+        raise ValueError("variable all-gather input must have at least one dimension")
+    splits = tuple(output_splits)
+    if not splits:
+        raise ValueError("output_splits must contain at least one group rank")
+    if any(not isinstance(rows, int) or isinstance(rows, bool) or rows < 0 for rows in splits):
+        raise ValueError(f"output_splits must contain non-negative integers, got {splits!r}")
+    group_rank = int(dist.get_rank(group=group))
+    if group_rank < 0 or group_rank >= len(splits):
+        raise ValueError(f"group rank must be in [0, {len(splits)}), got {group_rank}")
+    if input_tensor.shape[0] != splits[group_rank]:
+        raise ValueError(
+            "variable all-gather local rows must match output_splits at the group rank, "
+            f"got local_rows={input_tensor.shape[0]}, group_rank={group_rank}, "
+            f"output_splits={splits!r}"
+        )
+
+    class _DryRunVariableAllGather(torch.autograd.Function):
+        """Mirror the real destination allocations without peer communication."""
+
+        @staticmethod
+        def forward(ctx, tensor):  # pylint: disable=arguments-differ
+            """Allocate all receive slots, including the local slot, before concatenation."""
+            tensor = tensor.contiguous()
+            feature_shape = tuple(tensor.shape[1:])
+            ctx.output_splits = splits
+            ctx.group_rank = group_rank
+            if tensor.device.type == "npu":
+                gathered = [tensor.new_zeros((rows, *feature_shape)) for rows in splits]
+                gathered[group_rank].copy_(tensor)
+            else:
+                # The real non-NPU path gathers equal-size padded destinations.
+                max_rows = max(splits)
+                if max_rows == 0:
+                    gathered = [tensor.new_empty((0, *feature_shape)) for _ in splits]
+                else:
+                    padded = tensor.new_zeros((max_rows, *feature_shape))
+                    padded[:tensor.shape[0]].copy_(tensor)
+                    padded_outputs = [torch.zeros_like(padded) for _ in splits]
+                    padded_outputs[group_rank].copy_(padded)
+                    gathered = [output[:rows].contiguous()
+                                for output, rows in zip(padded_outputs, splits)]
+            return torch.cat(gathered, dim=0)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """Materialize the local gradient destination as real uneven reduce-scatter does."""
+            output_rows = ctx.output_splits[ctx.group_rank]
+            output = grad_output.new_empty((output_rows, *grad_output.shape[1:]))
+            if sum(ctx.output_splits) == 0:
+                return output
+            grad_output = grad_output.contiguous()
+            if grad_output.device.type != "npu":
+                # Real non-NPU backward also allocates the all-reduce input clone.
+                grad_output = grad_output.clone()
+            start = sum(ctx.output_splits[:ctx.group_rank])
+            output.copy_(grad_output.narrow(0, start, output_rows))
+            return output
+
+    return _DryRunVariableAllGather.apply(input_tensor)
+
+
+def _dry_run_transport_staging_elements(runtime, plan, context, local, chunk_bytes):
+    """Compute the real TP staging size from non-source targets."""
+    # Keep the level-1 patch module importable without torch.
+    from hyper_parallel.distributed.encoder_parallel.planning import build_segments  # pylint: disable=C0415
+
+    config = runtime.config
+    chunk_elements = max(1, chunk_bytes // local.element_size())
+    patch_elements = local[0].numel()
+    max_elements = 0
+    for target in range(1, context.tp_world_size):
+        parent_rank = context.cp_rank * context.tp_world_size + target
+        bucket, cp_rank = divmod(parent_rank, config.encoder_cp_size)
+        segments = build_segments(
+            plan.buckets[bucket], cp_rank, config.encoder_cp_size, packed=config.packed_attention)
+        max_elements = max(max_elements, sum(segment.local_padded_length for segment in segments) * patch_elements)
+    return min(chunk_elements, max_elements)
+
+
+def _dry_run_transport_patches(self, batch, plan, dtype, broadcaster):
+    """Pack local CPU patches while preserving the real TP staging allocation."""
+    if batch is None:
+        raise ValueError(
+            "dry-run encoder transport requires a local batch on every rank; "
+            "the data pipeline must read the batch on this rank"
+        )
+    # Keep the level-1 patch module importable without torch.
+    import torch  # pylint: disable=C0415
+
+    bridge = self.runtime.bridge
+    local_count = sum(segment.local_padded_length for segment in plan.local_segments)
+    local = torch.empty((local_count, *bridge.empty_payload_shape),
+                        dtype=dtype, device=broadcaster.device)
+    staging_elements = _dry_run_transport_staging_elements(
+        self.runtime, plan, broadcaster.parallel_context, local, self.chunk_bytes)
+    # Reserve the same bounded device staging buffer as the true TP transport,
+    # even though the fake backend never needs to broadcast it.
+    staging = torch.empty(staging_elements, dtype=dtype, device=broadcaster.device)
+    local.copy_(bridge.pack_payload(batch, plan.local_segments))
+    del staging
+    return local
+
+
+def _dry_run_projector_call_count(self, buckets, device):
+    """Approximate the global maximum with this decoder parent group's buckets."""
+    del device
+    if self.config.projector_mode != "leader":
+        return 1
+    return max(1, max((len(bucket) for bucket in buckets), default=0))
+
+
 class _Patcher:
     """Record and restore attribute replacements, including imported aliases."""
 
@@ -281,9 +406,14 @@ def _install(patcher: _Patcher) -> None:
     )
     from hyper_parallel.core.distributed_checkpoint import utils as dcp_utils  # pylint: disable=C0415
     from hyper_parallel.core.optimizer import optimizer  # pylint: disable=C0415
+    from hyper_parallel.core.utils import communication  # pylint: disable=C0415
     from hyper_parallel.data.offline import build_dataset  # pylint: disable=C0415
     from hyper_parallel.data.parallel import dataloader_parallel  # pylint: disable=C0415
     from hyper_parallel.data.tools import io  # pylint: disable=C0415
+    from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime  # pylint: disable=C0415
+    from hyper_parallel.distributed.encoder_parallel.transport import (  # pylint: disable=C0415
+        EncoderParallelBatchTransport,
+    )
     from hyper_parallel.distributed.expert_parallel import collectives, ep_context, experts  # pylint: disable=C0415
 
     # Patch the halo call site, leaving other variable-split collectives untouched.
@@ -313,6 +443,16 @@ def _install(patcher: _Patcher) -> None:
     patcher.patch(collectives, "ep_all_to_all_async", _make_dry_run_all_to_all(), aliases=True)
     patcher.patch(ep_context.EPContext, "_local_expert_ids", _dry_run_ep_local_expert_ids)
     patcher.patch(experts, "_local_expert_indices", _dry_run_local_expert_indices, aliases=True)
+    patcher.patch(
+        communication,
+        "differentiable_variable_all_gather",
+        _dry_run_variable_all_gather,
+        aliases=True,
+    )
+    patcher.patch(
+        EncoderParallelBatchTransport, "_transport_patches", _dry_run_transport_patches)
+    patcher.patch(
+        EncoderParallelRuntime, "_projector_call_count", _dry_run_projector_call_count)
 
 
 @contextmanager

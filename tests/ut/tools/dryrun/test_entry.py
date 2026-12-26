@@ -15,10 +15,12 @@
 """Tests for the unified dry-run entry point: both levels, one python process."""
 
 import contextlib
+import importlib.util
 import os
 import sys
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -74,6 +76,18 @@ class TestRunDryRunGuards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not implement dry_run.level=2"):
             entry.run_dry_run(config)
 
+    def test_unknown_trainer_is_refused(self):
+        config = SimpleNamespace(
+            dry_run=DryRunConfig(level=1, rank_id=0, world_size=8), checkpoint=None)
+        with self.assertRaisesRegex(ValueError, "does not support trainer='dit'"):
+            entry.run_dry_run(config, trainer="dit")
+
+    def test_level_zero_only_supports_the_text_trainer(self):
+        config = SimpleNamespace(
+            dry_run=DryRunConfig(level=0, rank_id=0, world_size=8), checkpoint=None)
+        with self.assertRaisesRegex(ValueError, "level=0 only supports trainer='text'"):
+            entry.run_dry_run(config, trainer="vlm")
+
 
 class TestRunDryRunLevelOne(unittest.TestCase):
     """Level 1 runs the real trainer under the runtime patches."""
@@ -118,6 +132,47 @@ class TestRunDryRunLevelOne(unittest.TestCase):
             [event for event, _ in events], ["enter", "train", "exit"])
         self.assertIs(events[1][1], config)
         self.assertEqual(config.checkpoint.checkpoint_dir, os.path.join("out/ckpt", "rank_3"))
+
+    def test_dispatches_the_vlm_trainer(self):
+        """The entry names its trainer; level 1 runs that trainer under the patches."""
+        events = []
+
+        class FakeVlmTrainer:
+            def __init__(self, config):
+                self.config = config
+
+            def train(self):
+                events.append(("train", self.config))
+
+        @contextlib.contextmanager
+        def fake_patches():
+            events.append(("enter", None))
+            try:
+                yield
+            finally:
+                events.append(("exit", None))
+
+        config = SimpleNamespace(
+            dry_run=DryRunConfig(level=1, rank_id=2, world_size=8),
+            checkpoint=SimpleNamespace(checkpoint_dir="out/ckpt"),
+            _yaml_path=None,
+        )
+        vlm_trainer = _module(
+            "hyper_parallel.trainer.vlm_trainer", VLMTrainer=FakeVlmTrainer)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.dict(sys.modules, {"hyper_parallel.trainer.vlm_trainer": vlm_trainer}),
+            patch.object(entry, "dry_run_patches", fake_patches),
+        ):
+            entry.run_dry_run(config, trainer="vlm")
+            self.assertEqual(os.environ["RANK"], "2")
+            self.assertEqual(os.environ["WORLD_SIZE"], "8")
+            self.assertEqual(os.environ["LOCAL_RANK"], "0")
+
+        self.assertEqual(
+            [event for event, _ in events], ["enter", "train", "exit"])
+        self.assertIs(events[1][1], config)
+        self.assertEqual(config.checkpoint.checkpoint_dir, os.path.join("out/ckpt", "rank_2"))
 
     def test_scope_checkpoint_dir_is_idempotent_and_tolerates_missing_values(self):
         config = SimpleNamespace(checkpoint=SimpleNamespace(checkpoint_dir="out/ckpt"))
@@ -176,6 +231,53 @@ class TestRunDryRunLevelOne(unittest.TestCase):
             ))
         ]
         self.assertEqual(level_zero_modules, [])
+
+    def test_codegen_sidecar_only_starts_when_the_entry_opts_in(self):
+        """The sidecar follows the real entry point; it is off by default."""
+        calls = []
+
+        class FakeTrainer:
+            def __init__(self, config):
+                self.config = config
+
+            def train(self):
+                pass
+
+        @contextlib.contextmanager
+        def fake_patches():
+            yield
+
+        def record_sidecar(path, overrides):
+            calls.append((os.environ.get("RANK"), path, list(overrides)))
+
+        sidecar = _module(
+            "hyper_parallel.codegen.train_sidecar",
+            start_codegen_sidecar=record_sidecar,
+        )
+        text_trainer = _module(
+            "hyper_parallel.trainer.text_trainer", TextTrainer=FakeTrainer)
+
+        def config_for():
+            return SimpleNamespace(
+                dry_run=DryRunConfig(level=1, rank_id=3, world_size=16),
+                checkpoint=None,
+                _yaml_path="/tmp/recipe.yaml",
+                _cli_overrides=["--a=1"],
+            )
+
+        with (
+            patch.dict(sys.modules, {
+                "hyper_parallel.trainer.text_trainer": text_trainer,
+                "hyper_parallel.codegen.train_sidecar": sidecar,
+            }),
+            patch.object(entry, "dry_run_patches", fake_patches),
+        ):
+            with patch.dict(os.environ, {}, clear=True):
+                entry.run_dry_run(config_for())
+            self.assertEqual(calls, [])
+            with patch.dict(os.environ, {}, clear=True):
+                entry.run_dry_run(config_for(), start_codegen_sidecar=True)
+        self.assertEqual(calls, [("3", "/tmp/recipe.yaml", ["--a=1"])])
 
     def test_codegen_sidecar_starts_only_with_a_recipe_path(self):
         """The sidecar launches only when the config carries a recipe path."""
@@ -309,6 +411,39 @@ class TestDryRunCliEntry(unittest.TestCase):
         ), patch.object(sys, "argv", ["dryrun", "recipe.yaml", "--memory.enable=false"]):
             dryrun_main.main()
         self.assertEqual(calls, [config])
+
+
+class TestTrainVlEntry(unittest.TestCase):
+    """``scripts/train_vl.py`` dispatches a dry_run block to the VLM trainer."""
+
+    def _load_entry(self):
+        path = Path(__file__).resolve().parents[4] / "scripts" / "train_vl.py"
+        if not path.exists():
+            self.skipTest("scripts/train_vl.py is unavailable in UT-only bundle")
+        spec = importlib.util.spec_from_file_location("_train_vl_entry_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_dry_run_block_dispatches_to_the_vlm_trainer(self):
+        """A dry_run block routes train_vl.py to run_dry_run with the VLM trainer."""
+        module = self._load_entry()
+        config = SimpleNamespace(
+            dry_run=DryRunConfig(level=1, rank_id=0, world_size=8),
+            _yaml_path="/tmp/vlm.yaml",
+        )
+        calls = []
+
+        def fake_run_dry_run(cfg, **kwargs):
+            calls.append((cfg, kwargs))
+
+        with (
+            patch.object(module, "parse_training_args", return_value=config),
+            patch("hyper_parallel.tools.dryrun.run_dry_run", fake_run_dry_run),
+        ):
+            module.main()
+        self.assertEqual(
+            calls, [(config, {"trainer": "vlm", "start_codegen_sidecar": True})])
 
 
 if __name__ == "__main__":
