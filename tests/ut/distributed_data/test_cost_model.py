@@ -19,7 +19,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from hyper_parallel.data.distributed import (
-    BackboneFlopsConfig, CausalAttentionCostModel, DefaultCostModel, SampleKey, SampleMetadata, WorkloadCost,
+    BackboneFlopsConfig, CausalAttentionCostModel, DefaultCostModel, SampleKey, SampleMetadata,
+    TransformerTextCostModel, WorkloadCost,
 )
 from hyper_parallel.data.distributed.cost_model import resolve_cost_model
 from hyper_parallel.data.distributed.planner import DynamicPackingPlanner
@@ -140,3 +141,58 @@ class TestCostModel(unittest.TestCase):
         for value in (True, False, 8.0, 0, -1):
             with self.subTest(hidden_size=value), self.assertRaisesRegex(ValueError, "hidden_size"):
                 replace(config, hidden_size=value)
+
+
+class TestTransformerTextCostModel(unittest.TestCase):
+    """Verify the two text estimation modes and planner integration."""
+
+    def test_hidden_size_proxy(self) -> None:
+        """Feature: Minimal model input.
+        Description: Supply only H, including an explicit override of model dimensions.
+        Expectation: H=4096 gives a linear coefficient of 24576 and PAD follows the execution mode.
+        """
+        sample = SampleMetadata(128)
+        proxy = TransformerTextCostModel({"hidden_size": 4096})
+        override = TransformerTextCostModel({"hidden_size": 16}, hidden_size=4096, compute_padding=False)
+        self.assertEqual(proxy(sample).llm, 24576 * 128 + 128 ** 2)
+        self.assertEqual(proxy.padding_cost(128), proxy(sample))
+        self.assertEqual(override(sample), proxy(sample))
+        self.assertEqual(override.padding_cost(128), WorkloadCost())
+
+    def test_mixed_dense_and_routed_layers(self) -> None:
+        """Feature: Automatic shape extraction.
+        Description: Use nested GQA with one dense layer, one routed layer and a vocabulary head.
+        Expectation: The estimator counts only active experts and charges the vocabulary once.
+        """
+        dims = dict(hidden_size=8, num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2,
+                    intermediate_size=16, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=6,
+                    mlp_only_layers=[0], vocab_size=32)
+        model = TransformerTextCostModel(SimpleNamespace(to_dict=lambda: {"text_config": dims}))
+        linear = 2 * 192 + 384 + 288 + 32 + 256
+        self.assertEqual(model(SampleMetadata(5)).llm, 5 * linear + 2 * 8 * 25)
+
+    def test_repack_gain_gate(self) -> None:
+        """Feature: Fixed-width padded text.
+        Description: Compare two identical placement problems using a nonzero acceptance threshold.
+        Expectation: The linear term reduces the gain without changing capacity.
+        """
+        samples = tuple(SampleMetadata(n, key=SampleKey(0, i)) for i, n in enumerate((6, 6, 2, 2, 2, 2)))
+        ref = tuple(tuple(s.key for s in group) for group in (samples[:2], samples[2:]))
+        for cost, accepted in ((CausalAttentionCostModel(), True), (TransformerTextCostModel(hidden_size=8), False)):
+            planner = DynamicPackingPlanner(data_parallel_size=2, local_batch_size=1, seq_len=12,
+                                            cost_model=cost, min_balance_gain=0.1)
+            planner.plan(samples, reference_bins=ref, step=0)
+            self.assertEqual(planner.last_balance_decision["accepted"], accepted)
+
+    def test_unsupported_inputs(self) -> None:
+        """Feature: Configuration checks.
+        Description: Pass invalid dimensions, hybrid attention and diffusion metadata.
+        Expectation: Unsupported inputs fail before being treated as dense causal documents.
+        """
+        for config in ({"hidden_size": False}, {"hidden_size": 8, "layer_types": ["linear_attention"]},
+                       {"hidden_size": 8, "num_attention_heads": 2, "num_key_value_heads": 3},
+                       {"hidden_size": 8, "num_attention_heads": 2, "num_experts": 1, "num_experts_per_tok": 2}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                TransformerTextCostModel(config)
+        with self.assertRaisesRegex(ValueError, "causal text"):
+            TransformerTextCostModel(hidden_size=8)(SampleMetadata(2, features={"D": 1}))
