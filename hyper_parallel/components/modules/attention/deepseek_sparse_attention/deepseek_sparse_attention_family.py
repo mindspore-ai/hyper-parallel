@@ -117,11 +117,13 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
                 "hidden_states", "attention_mask", "past_key_values", "position_ids",
                 "actual_seq_len", "kwargs", "use_dense",
             ),
-            "prepare_attention_inputs": ("hidden_states", "position_embeddings", "metadata", "use_dense"),
+            "prepare_attention_inputs": (
+                "hidden_states", "position_embeddings", "metadata", "use_dense", "project_index",
+            ),
             "exchange_attention": ("inputs",),
             "run_attention": (
                 "index_states", "attention_states", "sequence_lengths", "use_dense", "topk", "aux_loss_coefficient",
-                "host_lengths",
+                "host_lengths", "query_mask",
             ),
             "project_output": ("output",),
         },

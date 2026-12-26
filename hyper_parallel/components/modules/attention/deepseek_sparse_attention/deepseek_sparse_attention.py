@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import lru_cache
 import math
 from typing import Any
@@ -25,9 +25,10 @@ from typing import Any
 import torch
 import torch.distributed._functional_collectives as funcol
 from torch import nn
-from torch.utils._pytree import register_dataclass
+from torch.nn import functional as F
 
 from hyper_parallel.components import ops
+from hyper_parallel.components.modules.common.mtp_config import MTPConfig
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
@@ -36,9 +37,11 @@ from hyper_parallel.components.ops import (
     dsa_indexer_packed, multi_latent_attention_with_stats,
 )
 from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_bsnd
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
+from .index_share import IndexSharePlan, IndexShareRole, IndexShareState
 
 
 def cumulative_length_tensors(query_ends: tuple[int, ...], key_ends: tuple[int, ...],
@@ -110,90 +113,16 @@ class SparseAttentionSequenceMetadata:
         )
 
 
-def _config_option(config: Any, name: str) -> Any:
-    """Read a HyperParallel override before its model-config alias."""
-    override = getattr(config, f"dsa_{name}", None)
-    return getattr(config, name, None) if override is None else override
-
-
-def _periodic_roles(config: Any, count: int) -> tuple[str, ...] | None:
-    """Build a periodic role list when frequency or offset is supplied."""
-    frequency = _config_option(config, "index_topk_freq")
-    offset = _config_option(config, "index_skip_topk_offset")
-    if frequency is None and offset is None:
-        return None
-    frequency = 4 if frequency is None else frequency
-    offset = 0 if offset is None else offset
-    if (
-        not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1
-        or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0
-    ):
-        raise ValueError("DSA index frequency must be a positive integer and offset a nonnegative integer")
-    if not count and frequency > 1:
-        raise ValueError("Indexer sharing requires num_hidden_layers")
-    # Keep layer zero as the initial producer, including with an explicit zero offset.
-    schedule_offset = max(offset, 1)
-    return tuple("full" if max(index - schedule_offset + 1, 0) % frequency == 0 else "shared"
-                 for index in range(count))
-
-
-def _indexer_roles(config: Any, count: int) -> tuple[str, ...] | None:
-    """Validate the explicit list before considering the periodic schedule."""
-    roles = _config_option(config, "indexer_types")
-    if roles is None:
-        return _periodic_roles(config, count)
-    if not isinstance(roles, (tuple, list)) or len(roles) != count:
-        raise ValueError("dsa_indexer_types must have num_hidden_layers entries")
-    if roles and (roles[0] != "full" or any(role not in ("full", "shared") for role in roles)):
-        raise ValueError("dsa_indexer_types must start with 'full' and contain only 'full'/'shared'")
-    return tuple(roles)
-
-
-def _resolve_index_share_group(config: Any, layer_idx: int | None) -> tuple[int | None, int]:
-    """Find this layer's Full layer and actual group size from the model configuration."""
-    count = getattr(config, "num_hidden_layers", 0)
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise ValueError("num_hidden_layers must be a nonnegative integer")
-    roles = _indexer_roles(config, count)
-    if roles is None or "shared" not in roles:
-        return None, 1
-    if not isinstance(layer_idx, int) or isinstance(layer_idx, bool) or not 0 <= layer_idx < count:
-        raise ValueError("Indexer sharing requires a zero-based global layer_idx within num_hidden_layers")
-    if getattr(config, "dsa_index_share_topk_offload", False):
-        raise ValueError("Indexer sharing does not yet support Top-K offload")
-    leader = next(layer for layer in range(layer_idx, -1, -1) if roles[layer] == "full")
-    end = next((layer for layer in range(layer_idx + 1, count) if roles[layer] == "full"), count)
-    return leader, end - leader
-
-
-@dataclass(frozen=True)
-class IndexShareState:
-    """Selection and optional differentiable student projections of a Full layer."""
-
-    leader: int
-    topk: torch.Tensor | None
-    projections: tuple[torch.Tensor, ...]
-    query_shape: tuple[int, int]
-    index_topk: int
-    device: torch.device
-
-    def validate(
-        self, leader: int, query: torch.Tensor,
-        *, use_dense: bool, index_topk: int,
-    ) -> None:
-        """Check that the supplied state belongs to this layer's sharing group and stage."""
-        if self.leader != leader:
-            raise ValueError(f"Shared DSA requires state from Full layer {leader}")
-        if (
-            (self.topk is None) != use_dense or self.query_shape != query.shape[:2]
-            or self.device != query.device or index_topk != self.index_topk
-        ):
-            raise ValueError("Shared DSA requires matching stage, query shape, device and Top-K size")
-
-
-# Reentrant checkpoint must see the student tensors that carry KL gradients
-# from Shared layers back into the Full layer.
-register_dataclass(IndexShareState)
+def _project_latent_query(projection: nn.Linear, hidden_states: torch.Tensor, size: int) -> torch.Tensor:
+    """Slice ordinary fused weights inside the DSA boundary and respect replaced Linear execution."""
+    # A low-precision strategy owns its full weight shape. A leaf wrapped for
+    # sharding must also run its hooks. Both use the standard Linear contract.
+    native = type(projection) is nn.Linear  # pylint: disable=unidiomatic-typecheck
+    if (not native or getattr(projection, "_forward_pre_hooks", None)
+            or getattr(projection, "_forward_hooks", None) or getattr(projection, "hsdp_scheduler", None)):
+        return projection(hidden_states)[..., :size]
+    bias = None if projection.bias is None else projection.bias[:size]
+    return F.linear(hidden_states, projection.weight[:size], bias)  # pylint: disable=not-callable
 
 
 def _apply_attention_rope(
@@ -331,7 +260,7 @@ def _deepseek_v32_dense_attention(
     index_states: tuple[torch.Tensor, ...],
     attention_states: tuple[torch.Tensor, ...],
     sequence_lengths: tuple[torch.Tensor, torch.Tensor],
-    *, aux_loss_coefficient: float,
+    *, aux_loss_coefficient: float, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run MLA FA and dense Indexer KL with the pre-resolved loss coefficient."""
     query, compressed_kv, query_rope, key_rope = attention_states
@@ -356,10 +285,10 @@ def _deepseek_v32_dense_attention(
         loss = dsa_indexer_kl_dense(
             index_query, index_key, weights, teacher_query, teacher_key, maximum, total,
             teacher_qrope, teacher_krope, query_lengths, key_lengths,
-            scale=module.scaling, loss_coeff=aux_loss_coefficient,
+            scale=module.scaling, loss_coeff=aux_loss_coefficient, query_mask=query_mask,
             student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
         )
-        output = aux_loss_auto_scale(output, loss)
+        output = module.attach_indexer_loss(output, loss, query_mask)
     return output
 
 
@@ -561,7 +490,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             self.num_heads * self.v_head_dim, config.hidden_size, bias=bias, **factory_kwargs,
         )
         self.indexer = None
-        if self._index_share_leader is not None and self._index_share_leader != self.layer_idx:
+        if not self._share_plan.owns_indexer:
             return
         self.indexer = nn.Module()
         self.indexer.n_heads, self.indexer.head_dim = self.num_index_heads, self.index_head_dim
@@ -606,8 +535,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise ValueError("Absorbed KV projection requires a bias-free Linear")
         self.kv_b_proj = module.kv_b_proj
         self.o_proj = module.o_proj
-        leader = self._index_share_leader
-        self.indexer = module.indexer if leader is None or leader == self.layer_idx else None
+        self.indexer = module.indexer if self._share_plan.owns_indexer else None
 
     def _reuse_local_member(self, module: DeepseekSparseAttentionModule) -> None:
         """Promote a loaded unbound member without re-fusing or reinitializing values."""
@@ -618,7 +546,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim", "qk_head_dim", "index_head_dim",
             "num_index_heads", "index_topk", "scaling", "rotary_interleaved", "index_rotary_interleaved",
             "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up",
-            "_index_share_leader", "_retain_indexer_projections",
+            "_index_share_leader", "_share_plan",
             "_q_latent_output_size", "_kv_latent_output_size", "_tp_size", "_tp_group",
         )
         for name in fields:
@@ -627,19 +555,16 @@ class DeepseekSparseAttentionModule(nn.Module):
             setattr(self, name, getattr(module, name))
         self.indexer = module.indexer
 
+    @property
+    def mtp_config(self) -> MTPConfig | None:
+        """Declare the prediction stack required by this attention layer."""
+        return self._share_plan.mtp_config
+
     def _configure_indexer(self) -> None:
         """Resolve this layer's Indexer role and KL coefficient before allocating parameters."""
-        loss_mode = getattr(self.config, "dsa_index_share_loss", "served")
-        if loss_mode not in ("leader", "served"):
-            raise ValueError("dsa_index_share_loss must be 'leader' or 'served'")
-        leader, group_size = _resolve_index_share_group(self.config, self.layer_idx)
-        self._index_share_leader = leader
-        self._retain_indexer_projections = leader is not None and loss_mode == "served"
-        self.aux_loss_coefficient = self.dsa_loss_coeff
-        if self._retain_indexer_projections:
-            self.aux_loss_coefficient /= group_size
-        elif leader is not None and leader != self.layer_idx:
-            self.aux_loss_coefficient = 0.0
+        self._share_plan = IndexSharePlan.build(self.config, self.layer_idx)
+        self._index_share_leader = self._share_plan.initial.leader
+        self.aux_loss_coefficient = self._share_plan.initial.coefficient(self.dsa_loss_coeff)
 
     def _initialize_layers(self, config: Any, module: nn.Module | None, layer_idx: int | None) -> None:
         """Initialize a native layer or adopt its Transformer source parameters."""
@@ -818,24 +743,35 @@ class DeepseekSparseAttentionModule(nn.Module):
             self.linear_qkv(hidden_states),
             (self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim), dim=-1,
         )
+        q_resid, query, query_rope = self._project_query(q_latent, absorb=not use_dense)
+        latent_kv = self.kv_a_layernorm(latent_kv).view(batch_size, seq_length, 1, self.kv_lora_rank)
+        key_rope = key_rope.view(batch_size, seq_length, 1, self.qk_rope_head_dim)
+        return q_resid, (query, latent_kv, query_rope, key_rope)
+
+    def _project_query(
+        self, q_latent: torch.Tensor, *, absorb: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project the local query and absorb the per-layer key up-projection."""
+        batch_size, seq_length = q_latent.shape[:-1]
         q_resid = self.q_a_layernorm(q_latent)
         projected = self.q_b_proj(q_resid)
         heads = projected.shape[-1] // self.qk_head_dim
         query, query_rope = projected.view(
             batch_size, seq_length, heads, self.qk_head_dim,
         ).split((self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1)
-        if not use_dense:
-            weight = self.kv_b_proj.weight.view(
-                heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank,
-            )
-            query = _absorb_query_projection(
-                query, weight[:, :self.qk_nope_head_dim], num_heads=heads,
-                batch_size=batch_size, seq_length=seq_length,
-                input_dim=self.qk_nope_head_dim, output_dim=self.kv_lora_rank,
-            )
-        latent_kv = self.kv_a_layernorm(latent_kv).view(batch_size, seq_length, 1, self.kv_lora_rank)
-        key_rope = key_rope.view(batch_size, seq_length, 1, self.qk_rope_head_dim)
-        return q_resid, (query, latent_kv, query_rope, key_rope)
+        return q_resid, self._absorb_query(query) if absorb else query, query_rope
+
+    def _absorb_query(self, query: torch.Tensor) -> torch.Tensor:
+        """Fold this TP shard's key up-projection into the main query."""
+        batch_size, seq_length, heads = query.shape[:3]
+        weight = self.kv_b_proj.weight.view(
+            heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank,
+        )
+        return _absorb_query_projection(
+            query, weight[:, :self.qk_nope_head_dim], num_heads=heads,
+            batch_size=batch_size, seq_length=seq_length,
+            input_dim=self.qk_nope_head_dim, output_dim=self.kv_lora_rank,
+        )
 
     def _project_index_states(
         self,
@@ -871,6 +807,14 @@ class DeepseekSparseAttentionModule(nn.Module):
             )
         return index_query, index_key, merge_weight
 
+    def _indexer_loss_coefficient(self, role: IndexShareRole) -> float:
+        """Use the layer's configured weight unless a tied decoder is serving another role."""
+        if not self.training or self.freeze_dsa:
+            return 0.0
+        if role is self._share_plan.initial:
+            return self.aux_loss_coefficient
+        return role.coefficient(self.dsa_loss_coeff)
+
     def _apply_auxiliary_loss(
         self,
         attn_output: torch.Tensor,
@@ -880,7 +824,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         softmax_stats: tuple[torch.Tensor, torch.Tensor],
         actual_q_len: torch.Tensor,
         actual_kv_len: torch.Tensor,
-        *, aux_loss_coefficient: float,
+        *, aux_loss_coefficient: float, query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attach Indexer KL when the caller resolved a nonzero coefficient."""
         if not aux_loss_coefficient:
@@ -896,9 +840,38 @@ class DeepseekSparseAttentionModule(nn.Module):
         aux_loss = dsa_indexer_kl_packed(
             *index_states, query_tnd, key_tnd,
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
-            actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
+            actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient, query_mask=query_mask,
         )
-        return aux_loss_auto_scale(attn_output, aux_loss)
+        return self.attach_indexer_loss(attn_output, aux_loss, query_mask)
+
+    def _prepare_query_mask(
+        self, hidden_states: torch.Tensor, token_mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Match the local teacher's TND row order after any sequence-parallel gather."""
+        if token_mask is None:
+            return None
+        if (token_mask.dtype != torch.bool or token_mask.ndim != 2 or token_mask.device != hidden_states.device
+                or token_mask.shape[0] != hidden_states.shape[0]):
+            raise ValueError("token_mask must be a boolean [B, S] tensor on the hidden states device")
+        return self._align_tokens(token_mask, 1, hidden_states.shape[1]).flatten()
+
+    def _valid_query_scale(self, mask: torch.Tensor) -> torch.Tensor:
+        """Convert the kernel's per-physical-row loss to a valid-query mean."""
+        return mask.numel() / mask.sum(dtype=torch.float32).clamp_min(1)
+
+    def attach_indexer_loss(
+        self, output: torch.Tensor, loss: torch.Tensor, query_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Inject the current teacher's KL after accounting for its valid rows.
+
+        Args:
+            output: Local attention output.
+            loss: Masked KL divided by the local physical query count.
+            query_mask: Optional flattened validity of this prediction step.
+        """
+        if query_mask is not None:
+            loss = loss * self._valid_query_scale(query_mask)
+        return aux_loss_auto_scale(output, loss)
 
     def use_dense_attention(self) -> bool:
         """Read the current training stage unless an explicit override pins it."""
@@ -920,7 +893,7 @@ class DeepseekSparseAttentionModule(nn.Module):
 
     def _project_local_inputs(
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        *, use_dense: bool, defer_index_query: bool = False,
+        *, use_dense: bool, defer_index_query: bool = False, project_index: bool = True,
     ) -> tuple:
         """Retain qr for optional selection transport without re-running its projection."""
         q_resid, states = self._project_attention_states(hidden_states, use_dense=use_dense)
@@ -930,7 +903,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         )
         index_states = self._project_index_states(
             hidden_states, q_resid, position_embeddings, defer_query=defer_index_query,
-        ) if self.indexer is not None else ()
+        ) if project_index and self.indexer is not None else ()
         return q_resid, index_states, (query, latent_kv, query_rope, key_rope)
 
     def prepare_attention(
@@ -947,9 +920,14 @@ class DeepseekSparseAttentionModule(nn.Module):
         _, index_states, states = self._project_local_inputs(hidden_states, position_embeddings, use_dense=use_dense)
         return index_states, states
 
+    def _defer_index_query(self, metadata: SparseAttentionSequenceMetadata) -> bool:
+        """Local selection and KL use the same query projection."""
+        del metadata
+        return False
+
     def prepare_attention_inputs(
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        metadata: SparseAttentionSequenceMetadata, *, use_dense: bool,
+        metadata: SparseAttentionSequenceMetadata, *, use_dense: bool, project_index: bool = True,
     ) -> SparseAttentionInputs:
         """Prepare invocation-owned operands, including qr for no-grad selection.
 
@@ -958,8 +936,14 @@ class DeepseekSparseAttentionModule(nn.Module):
             position_embeddings: Cosine/sine tensors for local original-position RoPE.
             metadata: Prepared document and communication metadata for this invocation.
             use_dense: Whether this invocation uses dense warm-up instead of sparse attention.
+            project_index: Whether to compute this call's own Indexer operands.
         """
-        qr, index_states, states = self._project_local_inputs(hidden_states, position_embeddings, use_dense=use_dense)
+        project_index = project_index and self.indexer is not None
+        defer = project_index and not use_dense and self._defer_index_query(metadata)
+        qr, index_states, states = self._project_local_inputs(
+            hidden_states, position_embeddings, use_dense=use_dense,
+            project_index=project_index, defer_index_query=defer,
+        )
         return SparseAttentionInputs(index_states, states, metadata, use_dense, qr, position_embeddings)
 
     @torch.no_grad()
@@ -1018,37 +1002,52 @@ class DeepseekSparseAttentionModule(nn.Module):
             query, key, weights, query_lengths=query_lengths, key_lengths=key_lengths,
         )
 
-    def _select_indices(
-        self, inputs: SparseAttentionInputs, previous: IndexShareState | None,
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor | None, IndexShareState | None]:
-        """Resolve the local Indexer result or consume the preceding Full layer's state."""
-        leader = self._index_share_leader
-        projections = inputs.index_states
-        if leader is not None and leader != self.layer_idx:
-            if previous is None:
-                raise ValueError(f"Shared DSA requires state from Full layer {leader}")
-            previous.validate(
-                leader, inputs.attention_states[0],
-                use_dense=inputs.use_dense, index_topk=self.index_topk,
+    def _project_with_shared_kv(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        metadata: SparseAttentionSequenceMetadata, state: IndexShareState, *, use_dense: bool,
+    ) -> SparseAttentionInputs:
+        """Project the current query against the producer's already exchanged keys."""
+        q_latent = _project_latent_query(self.linear_qkv, hidden_states, self.q_lora_rank)
+        _, query, query_rope = self._project_query(q_latent, absorb=not use_dense)
+        query_rope = apply_rotary_pos_emb_bsnd(query_rope, position_embeddings, interleaved=self.rotary_interleaved)
+        latent_kv, key_rope = state.kv_bank
+        attention = (query, latent_kv, query_rope, key_rope)
+        return SparseAttentionInputs(state.projections, attention, metadata, use_dense, selected=state.topk)
+
+    def _route_attention(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        metadata: SparseAttentionSequenceMetadata, role: IndexShareRole, previous: IndexShareState | None,
+        *, use_dense: bool,
+    ) -> tuple[SparseAttentionInputs, IndexShareState | None]:
+        """Reuse a complete bank, reuse routes only, or select routes for a new group."""
+        if previous is not None and role.share_kv:
+            inputs = self._project_with_shared_kv(
+                hidden_states, position_embeddings, metadata, previous, use_dense=use_dense,
             )
-            return previous.projections, previous.topk, previous
+            return inputs, previous
+
+        local = self.prepare_attention_inputs(
+            hidden_states, position_embeddings, metadata, use_dense=use_dense, project_index=role.project_indexer,
+        )
+        inputs = self.exchange_attention(local)
+        if previous is not None:
+            student = inputs.index_states if role.project_indexer else previous.projections
+            return replace(inputs, index_states=student, selected=previous.topk), previous
+
+        # CP may have selected the routes while transferring the main KV bank.
         topk = inputs.selected
-        if not inputs.use_dense and topk is None:
-            topk = self._owner_topk(*projections, inputs.metadata, self.index_topk)
-        state = None
-        if leader is not None:
-            query = inputs.attention_states[0]
-            state = IndexShareState(
-                leader, None if topk is None else topk.detach(),
-                projections if self._retain_indexer_projections else (),
-                tuple(query.shape[:2]), self.index_topk, query.device,
-            )
-        return projections, topk, state
+        if not use_dense and topk is None:
+            topk = self._owner_topk(*inputs.index_states, metadata, self.index_topk)
+        _, latent_kv, _, key_rope = inputs.attention_states
+        state = role.publish(hidden_states, topk, self.index_topk, inputs.index_states,
+                             (latent_kv, key_rope), metadata.host_lengths)
+        return replace(inputs, selected=state.topk if state is not None else topk), state
 
     def run_attention(
         self, index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
         sequence_lengths: tuple[torch.Tensor, torch.Tensor], *, use_dense: bool,
         topk: torch.Tensor | None, aux_loss_coefficient: float, host_lengths: tuple | None = None,
+        query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute the shared dense/sparse kernel and restore local-head output.
 
@@ -1060,11 +1059,12 @@ class DeepseekSparseAttentionModule(nn.Module):
             topk: Precomputed document-local TopK returned to the owner or shared by its leader.
             aux_loss_coefficient: Coefficient for this layer's owner-side Indexer objective.
             host_lengths: Matching host cumulative ends, avoiding device synchronization.
+            query_mask: Optional flattened boolean validity for this teacher's Indexer objective.
         """
         if use_dense:
             return _deepseek_v32_dense_attention(
                 self, index_states, attention_states, host_lengths or sequence_lengths,
-                aux_loss_coefficient=aux_loss_coefficient,
+                aux_loss_coefficient=aux_loss_coefficient, query_mask=query_mask,
             ).flatten(2)
         # SFA forward, detached KL teacher and SFA backward share one layout.
         # Saving the original strided views would repeat these large copies.
@@ -1076,7 +1076,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         )
         output = self._apply_auxiliary_loss(
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),
-            aux_loss_coefficient=aux_loss_coefficient,
+            aux_loss_coefficient=aux_loss_coefficient, query_mask=query_mask,
         )
         heads = output.shape[2]
         weight = self.kv_b_proj.weight.view(
@@ -1098,26 +1098,45 @@ class DeepseekSparseAttentionModule(nn.Module):
         attention_mask: torch.Tensor | None = None, past_key_values: Any | None = None,
         position_ids: torch.Tensor | None = None,
         actual_seq_len: torch.Tensor | Sequence[int] | None = None,
-        index_state: IndexShareState | None = None,
+        index_state: IndexShareState | None = None, mtp_step: int | None = None,
+        token_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
-        """Run attention, returning state as a third value for configured sharing layers."""
+        """Run attention, returning state as a third value for configured sharing layers.
+
+        Args:
+            hidden_states: Local decoder activations in [batch, tokens, hidden] layout.
+            position_embeddings: Optional cosine and sine tables aligned with the input tokens.
+            attention_mask: Must be absent. Packed lengths define attention visibility.
+            past_key_values: Must be absent for training.
+            position_ids: Optional per-token positions, aligned across TP shards.
+            actual_seq_len: Cumulative packed document ends without the leading zero.
+            index_state: Current Full selection, student projections and optional KV bank.
+            mtp_step: Logical prediction index when a physical decoder is reused.
+            token_mask: Optional boolean [B, S] physical query validity, independent of CE supervision.
+            **kwargs: Additional packed sequence metadata and model call options.
+        """
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
         metadata = self.preflight_attention(
             hidden_states, attention_mask, past_key_values, position_ids, actual_seq_len, kwargs,
             use_dense=use_dense,
         )
-        position_embeddings = self.prepare_positions(hidden_states, position_embeddings)
-        coefficient = self.aux_loss_coefficient if self.training and not self.freeze_dsa else 0.0
-        inputs = self.exchange_attention(self.prepare_attention_inputs(
-            hidden_states, position_embeddings, metadata, use_dense=use_dense,
-        ))
-        index_states, topk, state = self._select_indices(inputs, index_state)
+        position_embeddings = self.prepare_positions(
+            hidden_states, position_embeddings,
+        ) if self.qk_rope_head_dim else None
+        role, previous = self._share_plan.resolve(
+            mtp_step, index_state, hidden_states, dense=use_dense, topk=self.index_topk, lengths=metadata.host_lengths,
+        )
+        inputs, state = self._route_attention(
+            hidden_states, position_embeddings, metadata, role, previous, use_dense=use_dense,
+        )
+        coefficient = self._indexer_loss_coefficient(role)
         output = self.run_attention(
-            index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
-            use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
-            host_lengths=inputs.metadata.host_lengths,
+            inputs.index_states, inputs.attention_states, metadata.sequence_lengths,
+            use_dense=use_dense, topk=inputs.selected, host_lengths=metadata.host_lengths,
+            aux_loss_coefficient=coefficient,
+            query_mask=self._prepare_query_mask(hidden_states, token_mask) if coefficient else None,
         )
         output = self.project_output(output)
         if state is not None:
