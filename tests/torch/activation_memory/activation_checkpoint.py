@@ -36,6 +36,14 @@ from hyper_parallel.core.activation_memory import (
     recompute_session_ctx,
     swap_wrapper,
 )
+from hyper_parallel.core.activation_memory.swap import SwapTensor
+from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
+from hyper_parallel.trainer.config.parallelism import (
+    ActivationCheckpointConfig,
+    FullCheckpointConfig,
+    FullExcludeRegionConfig,
+    SelectiveCheckpointConfig,
+)
 from tests.torch.common_net import SimpleTransformer
 from tests.torch.activation_memory.utils import prepare_data, seed_memory_time_context, set_seed, train_one_mode
 
@@ -581,6 +589,67 @@ class _OverlapTransformerNet(torch.nn.Module):
         x = self.root_activation(x)
         x = self.norm(x)
         return self.head(x)
+
+
+def test_trainer_sparse_activation_swap() -> None:
+    """Check real host transfers, successor prefetch and gradients across two training steps."""
+    set_seed()
+    baseline = _OverlapTransformerNet(dim=16, depth=5).npu()
+    baseline.gradient_checkpointing = False
+    config = ActivationCheckpointConfig(
+        mode="hybrid",
+        full=FullCheckpointConfig(
+            recompute_layer=[1, 4],
+            swap_inputs=True,
+            exclude_region=FullExcludeRegionConfig(swap={"qkv": [1, 4], "ffn1": [1, 4], "cpu_pool": 2}),
+        ),
+        selective=SelectiveCheckpointConfig(swap={"qkv": [3], "ffn1": [3], "group_swap": False, "cpu_pool": 2}),
+    )
+    model = _apply_activation_checkpointing(copy.deepcopy(baseline), config)
+    groups = {
+        index: SwapManager()._groups[block._swap_group_name]  # pylint: disable=protected-access
+        for index, block in enumerate(model.blocks) if index > 0
+    }
+    prefetched = []
+
+    def _observe_prefetch(module: torch.nn.Module, _grad_output: Any) -> None:
+        """Record transfer states after the manager's pre-hook and before successor backward."""
+        index = 1 if module is model.blocks[2] else 3
+        prefetched.append((index, [tensor.state for tensor in saved[index]]))
+
+    with model.blocks[2].register_full_backward_pre_hook(_observe_prefetch), \
+            model.blocks[4].register_full_backward_pre_hook(_observe_prefetch):
+        for _ in range(2):
+            baseline.zero_grad(set_to_none=True)
+            model.zero_grad(set_to_none=True)
+            inputs = torch.randn(16, 16, device="npu", requires_grad=True)
+            reference = inputs.detach().clone().requires_grad_()
+            expected = baseline(reference).square().mean()
+            expected.backward()
+            loss = model(inputs).square().mean()
+            saved = {
+                index: [tensor for storage in group._storages for tensor in storage.iter_swap_tensors()]
+                for index, group in groups.items()
+            }
+            counts = {index: len(tensors) for index, tensors in saved.items()}
+            assert counts == {1: 3, 2: 0, 3: 2, 4: 0}, f"Expected input and region counts 3, 0, 2, 0, got {counts}"
+            for tensor in saved[1] + saved[3]:
+                assert tensor.state == SwapTensor.STATE_HOST, f"Expected host, got {tensor.state}"
+                size = tensor.val.untyped_storage().size()
+                assert size == 0, f"Expected released device storage, got {size} bytes"
+
+            prefetched.clear()
+            loss.backward()
+            expected_events = [(3, [SwapTensor.STATE_H2D] * 2), (1, [SwapTensor.STATE_H2D] * 3)]
+            assert prefetched == expected_events, f"Expected {expected_events}, got {prefetched}"
+            for tensor in saved[1] + saved[3]:
+                assert tensor.state == SwapTensor.STATE_DEVICE, f"Expected device, got {tensor.state}"
+            remaining = sum(len(group._storages) for group in groups.values())
+            assert remaining == 0, f"Expected no retained swap storages, got {remaining}"
+            torch.testing.assert_close(loss, expected)
+            torch.testing.assert_close(inputs.grad, reference.grad)
+            for param, original in zip(model.parameters(), baseline.parameters(), strict=True):
+                torch.testing.assert_close(param.grad, original.grad)
 
 
 def _overlap_same_module_twice():

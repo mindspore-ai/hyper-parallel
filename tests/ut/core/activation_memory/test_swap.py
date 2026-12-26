@@ -19,6 +19,7 @@ import importlib
 import threading
 import unittest
 import warnings
+from typing import Optional
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
@@ -1157,6 +1158,62 @@ class TestSwapGroup(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sg.wait_load()
 
+    def test_mixed_input_and_pooled_region_lifetime(self) -> None:
+        """Feature: Mixed individual and packed transfers in one swap group.
+
+        Description: Offload and load an input and two pooled region tensors together.
+        Expectation: Values round-trip and buffers remain live until the shared load event.
+        """
+        # Exercise the storage state machine on CPU without accelerator streams.
+        self.mock_plat.empty_like = lambda value, **_: torch.empty_like(value)
+        self.mock_plat.alloc_tensor_buffer = lambda size, dtype, _: torch.empty(size, dtype=dtype)
+        pool = MagicMock(spec=PinnedMemoryPool)
+        pool.acquire.side_effect = lambda size: torch.empty(size, dtype=torch.uint8)
+        group = SwapGroup("mixed")
+        tensors = []
+
+        def add_device_tensor(
+            storage: Storage, index: int, *, cpu_pool: Optional[PinnedMemoryPool] = None, group_swap: bool = False
+        ) -> None:
+            """Treat a distinct CPU tensor as device storage for the mocked backend."""
+            tensor = torch.arange(8, dtype=torch.float32) + len(tensors)
+            swap_tensor = SwapTensor(tensor, "input", group_swap=group_swap, cpu_pool=cpu_pool)
+            swap_tensor._state = SwapTensor.STATE_DEVICE
+            swap_tensor.storage_size = tensor.untyped_storage().size()
+            swap_tensor.ver = tensor._version
+            storage[index].append(swap_tensor)
+            tensors.append(swap_tensor)
+
+        inputs = Storage()
+        add_device_tensor(inputs, 0)
+        group.add(inputs)
+        regions = Storage()
+        for index in range(2):
+            add_device_tensor(regions, index, group_swap=True, cpu_pool=pool)
+        group.add(regions)
+
+        group.launch_offload(sentinel.stream)
+        group.wait_offload()
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_HOST] * 3)
+        self.assertIsNotNone(tensors[0].val_cpu)
+        pool.acquire.assert_called_once_with(sum(tensor.storage_size for tensor in tensors[1:]))
+        group.launch_load(sentinel.stream)
+        event = group._load_event
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_H2D] * 3)
+        self.assertIsNotNone(tensors[0].val_cpu)
+        self.assertEqual(group._storages, [inputs, regions])
+        pool.release.assert_not_called()
+
+        group.wait_load()
+        pool.release.assert_called_once()
+        self.assertIs(pool.release.call_args.kwargs["event"], event)
+        self.assertIsNone(tensors[0].val_cpu)
+        self.assertEqual([tensor.state for tensor in tensors], [SwapTensor.STATE_DEVICE] * 3)
+        for index, tensor in enumerate(tensors):
+            torch.testing.assert_close(tensor.val, torch.arange(8, dtype=torch.float32) + index)
+        self.assertEqual(group._storages, [])
+        self.assertIsNone(group._group_cpu_buf)
+
     def test_launch_offload_and_wait_offload_full_cycle(self):
         """Test full offload cycle: launch → wait."""
         t1 = torch.empty(100, dtype=torch.float32, device="meta")
@@ -1630,6 +1687,46 @@ class TestSwapManager(unittest.TestCase):
         mgr.set_forward_prefetch_layer(layer1, layer2)
         self.assertTrue(hasattr(layer1, "_swap_group_name"))
         self.assertTrue(hasattr(layer2, "_swap_group_name"))
+
+    def test_standalone_terminal_group_stays_resident(self) -> None:
+        """Feature: Standalone terminal swap group.
+
+        Description: Register a terminal layer twice and run forward and backward.
+        Expectation: One group is created and removed without storage registration or copies.
+        """
+        manager = SwapManager()
+        layer = swap_wrapper(torch.nn.Linear(4, 4))
+        manager.set_terminal_prefetch_layer(layer)
+        manager.set_terminal_prefetch_layer(layer)
+        self.assertEqual(manager.active_group_count(), 1)
+        self.assertTrue(manager.is_last_group(layer._swap_group_name))
+        with patch.object(manager, "add_storage") as register:
+            layer(torch.ones(2, 4, requires_grad=True)).sum().backward()
+        register.assert_not_called()
+        self.mock_plat.new_stream.assert_not_called()
+        self.assertEqual(manager.get_current_group_name(), layer._swap_group_name)
+        self.assertEqual(manager.unregister_forward_prefetch_layer(layer), 4)
+        self.assertEqual(manager.active_group_count(), 0)
+        self.assertEqual(manager.get_current_group_name(), "")
+
+    def test_terminal_group_preserves_incoming_pair(self) -> None:
+        """Feature: Terminal group with an incoming pair.
+
+        Description: Mark a pair's successor as terminal before running a training step.
+        Expectation: The group is reused and its predecessor is prefetched exactly once.
+        """
+        manager = SwapManager()
+        first, last = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+        manager.set_forward_prefetch_layer(first, last)
+        group = manager._groups[last._swap_group_name]
+        manager.set_terminal_prefetch_layer(last)
+        self.assertIs(manager._groups[last._swap_group_name], group)
+        self.assertEqual(manager.active_group_count(), 2)
+        with patch.object(manager, "launch_load", wraps=manager.launch_load) as load:
+            last(first(torch.ones(2, 4, requires_grad=True))).sum().backward()
+        load.assert_called_once_with(first._swap_group_name)
+        with self.assertRaisesRegex(ValueError, "already has a successor"):
+            manager.set_terminal_prefetch_layer(first)
 
     def test_set_forward_prefetch_layer_idempotent(self):
         """Test set_forward_prefetch_layer is idempotent."""

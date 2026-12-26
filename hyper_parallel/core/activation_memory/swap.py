@@ -1132,6 +1132,8 @@ class SwapManager:
         group_name = getattr(module, "_swap_group_name", None)
         if group_name is not None:
             self.abort_group(group_name)
+            if self.get_current_group_name() == group_name:
+                self.set_current_group_name("")
             delattr(module, "_swap_group_name")
             if hasattr(module, "_swap_group_order"):
                 delattr(module, "_swap_group_order")
@@ -1142,7 +1144,29 @@ class SwapManager:
             delattr(module, "_swap_state")
         return removed_count
 
-    def set_forward_prefetch_layer(self, first_layer, second_layer):
+    def _ensure_prefetch_group(self, module: Any) -> str:
+        """Assign a single swap group to a layer shared by adjacent pairs."""
+        if not hasattr(module, "_swap_group_name"):
+            module._swap_group_name = f"swap_group_{self._layer_count}"
+            self._layer_count += 1
+            module._swap_group_order = {"prev": None, "next": None}
+        name = module._swap_group_name
+        self.ensure_group(name)
+        return name
+
+    def set_terminal_prefetch_layer(self, module: Any) -> None:
+        """Keep a final layer resident even when it has no incoming prefetch pair.
+
+        Args:
+            module: Physical last layer, possibly already a pair's successor.
+        """
+        name = self._ensure_prefetch_group(module)
+        if module._swap_group_order["next"] is not None:
+            raise ValueError(f"Cannot mark swap group {name} as terminal because it already has a successor")
+        self._groups[name].is_last_group = True
+        self._register_prefetch_hooks(module, name)
+
+    def set_forward_prefetch_layer(self, first_layer: Any, second_layer: Any) -> None:
         """
         Configure prefetching and offloading order between two consecutive layers.
 
@@ -1160,21 +1184,8 @@ class SwapManager:
                 stacklevel=2,
             )
 
-        def _ensure_group_name(module):
-            """Assign a unique swap group name to the module if not already assigned."""
-            if not hasattr(module, "_swap_group_name"):
-                name = f"swap_group_{self._layer_count}"
-                self._layer_count += 1
-                module._swap_group_name = name
-                module._swap_group_order = {"prev": None, "next": None}
-            return module._swap_group_name
-        first_name = _ensure_group_name(first_layer)
-        second_name = _ensure_group_name(second_layer)
-
-        if first_name not in self._groups:
-            self._groups[first_name] = SwapGroup(first_name)
-        if second_name not in self._groups:
-            self._groups[second_name] = SwapGroup(second_name)
+        first_name = self._ensure_prefetch_group(first_layer)
+        second_name = self._ensure_prefetch_group(second_layer)
 
         if first_layer._swap_group_order["next"] is None:
             first_layer._swap_group_order["next"] = second_name
@@ -1184,6 +1195,12 @@ class SwapManager:
         self._groups[first_name].is_last_group = first_layer._swap_group_order["next"] is None
         self._groups[second_name].is_last_group = second_layer._swap_group_order["next"] is None
 
+        self._register_prefetch_hooks(first_layer, first_name)
+        self._register_prefetch_hooks(second_layer, second_name)
+
+    @staticmethod
+    def _register_prefetch_hooks(anchor: Any, name: str) -> None:
+        """Install forward and backward hooks once per physical layer."""
         def _forward_pre_hook(group_name, module, _):  # pylint: disable=W0613
             if getattr(module, "_swap_state", None) == "pre_backward":
                 return
@@ -1282,32 +1299,28 @@ class SwapManager:
         def _backward_hook(group_name, module, grad_input, grad_output):  # pylint: disable=W0613
             module._swap_state = "backward"
 
-        def _register_hooks_once(module, group_name):
-            hooks = [
-                ("_swap_forward_pre_hook_handle",
-                 lambda h: _backend.register_forward_pre_hook(module, h, prepend=True),
-                 functools.partial(_forward_pre_hook, group_name)),
+        hooks = [
+            ("_swap_forward_pre_hook_handle",
+             lambda h: _backend.register_forward_pre_hook(anchor, h, prepend=True),
+             functools.partial(_forward_pre_hook, name)),
 
-                ("_swap_forward_hook_handle",
-                 module.register_forward_hook,
-                 functools.partial(_forward_hook, group_name)),
+            ("_swap_forward_hook_handle",
+             anchor.register_forward_hook,
+             functools.partial(_forward_hook, name)),
 
-                ("_swap_backward_pre_hook_handle",
-                 lambda h: _backend.register_full_backward_pre_hook(module, h, prepend=True),
-                 functools.partial(_backward_pre_hook, group_name)),
+            ("_swap_backward_pre_hook_handle",
+             lambda h: _backend.register_full_backward_pre_hook(anchor, h, prepend=True),
+             functools.partial(_backward_pre_hook, name)),
 
-                ("_swap_backward_hook_handle",
-                 lambda h: _backend.register_full_backward_hook(module, h),
-                 functools.partial(_backward_hook, group_name)),
-            ]
+            ("_swap_backward_hook_handle",
+             lambda h: _backend.register_full_backward_hook(anchor, h),
+             functools.partial(_backward_hook, name)),
+        ]
 
-            for attr_name, register_func, hook in hooks:
-                if not hasattr(module, attr_name):
-                    handle = register_func(hook)
-                    setattr(module, attr_name, handle)
-        # Register for both layers
-        _register_hooks_once(first_layer, first_name)
-        _register_hooks_once(second_layer, second_name)
+        for attr_name, register_func, hook in hooks:
+            if not hasattr(anchor, attr_name):
+                handle = register_func(hook)
+                setattr(anchor, attr_name, handle)
 
     def _get_copy_stream(self):
         """Return a singleton copy stream, created on first access."""
