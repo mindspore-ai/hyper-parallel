@@ -188,6 +188,28 @@ def _packed_dimensions(module, module_fqn, parameters, configs):
     return experts, hidden, width
 
 
+def _source_expert_config(
+    module: nn.Module, module_fqn: str, context: Mapping[str, Any], *,
+    activation: Callable[[Tensor, Tensor], Tensor] | None = None,
+    activation_dtype: str = GroupedExpertsConfig.activation_dtype, swiglu_limit: float | None = None,
+) -> GroupedExpertsConfig:
+    """Read canonical expert dimensions and activation policy from the source boundary."""
+    source_config = getattr(module, "config", None)
+    if isinstance(source_config, GroupedExpertsConfig):
+        return source_config
+    configs = tuple(context.get("module_configs", ())) or (source_config,)
+    parameters = _packed_parameters(module, module_fqn, configs, activation)
+    experts, hidden, intermediate = _packed_dimensions(module, module_fqn, parameters, configs)
+    if swiglu_limit is None and activation is None:
+        swiglu_limit = _match_expert_config_value((module, *configs), "swiglu_limit")
+    return GroupedExpertsConfig(
+        experts, hidden, intermediate, routing_weight_mode="output", activation=activation,
+        activation_dtype=activation_dtype, num_layers=context.get("num_layers"),
+        init_method_std=_match_expert_config_value(configs, "init_method_std", 0.02),
+        top_k=_match_expert_config_value((module, *configs), "top_k"), swiglu_limit=swiglu_limit,
+    )
+
+
 class GroupedExpertsModule(nn.Module):
     """Internal family member using the selectable grouped-GEMM operators.
 
@@ -198,7 +220,7 @@ class GroupedExpertsModule(nn.Module):
     shared_expert_overlap_supported = True
 
     def __init__(
-        self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
+        self, config: GroupedExpertsConfig | None = None, *, module: nn.Module | None = None,
         module_fqn: str = "", context: Mapping[str, Any] | None = None,
         activation: Callable[[Tensor, Tensor], Tensor] | None = None,
         activation_dtype: str = "input", swiglu_limit: float | None = None,
@@ -224,27 +246,10 @@ class GroupedExpertsModule(nn.Module):
         if (config is None) == (module is None):
             raise ValueError("provide exactly one of config or module")
         if module is not None:
-            source_config = getattr(module, "config", None)
-            if not isinstance(source_config, GroupedExpertsConfig):
-                configs = tuple((context or {}).get("module_configs", ())) or (source_config,)
-                parameters = _packed_parameters(module, module_fqn, configs, activation)
-                experts, hidden, intermediate = _packed_dimensions(module, module_fqn, parameters, configs)
-                if swiglu_limit is None and activation is None:
-                    swiglu_limit = _match_expert_config_value((module, *configs), "swiglu_limit")
-                source_config = GroupedExpertsConfig(
-                    experts, hidden, intermediate, routing_weight_mode="output", activation=activation,
-                    activation_dtype=activation_dtype,
-                    num_layers=(context or {}).get("num_layers"),
-                    init_method_std=_match_expert_config_value(configs, "init_method_std", 0.02),
-                    top_k=_match_expert_config_value((module, *configs), "top_k"),
-                    swiglu_limit=swiglu_limit,
-                )
-            self.config = source_config
-            self.gate_up_proj = module.gate_up_proj
-            self.down_proj = module.down_proj
-            self.training = module.training
-            for name, child in module.named_children():
-                self.add_module(name, child)
+            # Quantized subclasses still use the legacy source construction call.
+            self.config = _source_expert_config(module, module_fqn, context or {}, activation=activation,
+                                                activation_dtype=activation_dtype, swiglu_limit=swiglu_limit)
+            self._adopt_source(module)
         else:
             if not isinstance(config, GroupedExpertsConfig):
                 raise ValueError("config must be GroupedExpertsConfig")
@@ -256,6 +261,14 @@ class GroupedExpertsModule(nn.Module):
             self.reset_parameters()
         self.statistics_callback = None
         self.monitor_expert_count = self.config.num_experts
+
+    def _adopt_source(self, module: nn.Module) -> None:
+        """Install the original packed parameters and activation children."""
+        self.gate_up_proj = module.gate_up_proj
+        self.down_proj = module.down_proj
+        self.training = module.training
+        for name, child in module.named_children():
+            self.add_module(name, child)
 
     @property
     def limit(self) -> float:

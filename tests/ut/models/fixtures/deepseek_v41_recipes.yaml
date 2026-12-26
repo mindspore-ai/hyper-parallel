@@ -9,6 +9,9 @@ hyper_parallel/models/deepseek_v41/recipe/train_deepseek_v41_online.yaml:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    ep_config:
+      megakernel: true
+      dispatch_mode: push
     vp_size: 8
     pp_size: 1
     sequence_parallel: true
@@ -23,6 +26,9 @@ hyper_parallel/models/deepseek_v41/recipe/train_deepseek_v41_vlm_online.yaml:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    ep_config:
+      megakernel: true
+      dispatch_mode: push
     vp_size: 8
     pp_size: 1
     sequence_parallel: true

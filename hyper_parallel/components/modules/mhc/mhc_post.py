@@ -14,44 +14,22 @@
 # ============================================================================
 """Parameter-free mHC post computation."""
 from __future__ import annotations
-from collections.abc import Mapping
 from typing import Any
 import torch
 from torch import nn
 from hyper_parallel.components.ops import mhc_post
-from ._utils import _num_stream, _validate_settings
+from hyper_parallel.components.modules.mhc._utils import _validate_settings
 
 
 class MhcPostModule(nn.Module):
     """Combine transformed and residual streams after an MHC-wrapped block."""
 
-    def __init__(
-        self,
-        *,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-        config: Any = None,
-    ) -> None:
-        """Build the high-performance MHC post module from an existing module.
-
-        Args:
-            module: Source MHC post module.
-            module_fqn: Fully qualified source-module name supplied by replacement.
-            context: Replacement context supplied by Trainer.
-        """
+    def __init__(self, config: Any) -> None:
+        """Construct the residual mixer for the configured stream count."""
         super().__init__()
-        del module_fqn, context
-        if (module is None) == (config is None):
-            raise ValueError("provide exactly one of config or module")
-        if config is not None:
-            _validate_settings(config.num_stream)
-            self.config = config
-            self.num_stream = config.num_stream
-            return
-        self.config = getattr(module, "config", None)
-        self.num_stream = _num_stream(module)
-        self.train(module.training)
+        _validate_settings(config.num_stream)
+        self.config = config
+        self.num_stream = config.num_stream
 
     def forward(
         self,

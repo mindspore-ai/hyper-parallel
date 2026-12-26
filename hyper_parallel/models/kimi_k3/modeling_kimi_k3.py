@@ -217,7 +217,7 @@ class KimiLinearForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.model = KimiLinearModel(config, context=context)
-        self.lm_head = CausalLMHead(config=config, context=context)
+        self.lm_head = CausalLMHead(config.hidden_size, config.vocab_size, context=context)
         self.mtp = build_k3_mtp(config, KimiPredictionBlock, context)
 
     def forward(

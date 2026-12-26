@@ -17,6 +17,7 @@
 import ast
 from copy import deepcopy
 from importlib import import_module, util
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -44,10 +45,16 @@ from hyper_parallel.codegen.model_build_overlay import (
 )
 from hyper_parallel.codegen.session import CodegenBuildSession
 from hyper_parallel.components.modules import (
-    Engram, EngramModule, RMSNormModule, PipelinedMhc, PipelinedMhcModule,
+    Engram, EngramModule, RMSNormModule, PipelinedMhc, PipelinedMhcModule, SharedExpert,
     MLP, RMSNorm, SiTUMLPModule, SwiGLUMLPModule,
 )
+from hyper_parallel.components.modules.mhc.pipelined_mhc import ShiftedPipelinedMhcModule
 from hyper_parallel.components.modules.module_family import get_module_family
+from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsConfig, GroupedExpertsModule,
+)
 from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
 from hyper_parallel.models.module_build import build_module_context
 from hyper_parallel.models import replacement as replacement_api
@@ -64,6 +71,7 @@ from hyper_parallel.trainer.config import (
     Target,
     entries_to_module_replacements,
 )
+from hyper_parallel.trainer.config.parallelism import ExpertParallelConfig
 
 from tests.common.engram_family import small_config
 
@@ -401,7 +409,7 @@ class TestNativeStageSource(unittest.TestCase):
                 module=generated, sharding=SimpleNamespace(params={}), context=None)
 
     def test_expert_constructor_preserves_native_depth_and_nearest_config(self):
-        """Recorded native depth reaches the emitted expert constructor without config or mesh objects."""
+        """Recorded expert facts reach the emitted constructor without config or mesh objects."""
         hf = import_module("transformers.models.qwen3_moe.modeling_qwen3_moe")
         factory = import_module("hyper_parallel.components.modules").GroupedExperts
         source = ("from torch import nn\n"
@@ -422,6 +430,7 @@ class TestNativeStageSource(unittest.TestCase):
                 expert_config = deepcopy(config)
                 if nearest_depth is not None:
                     expert_config.num_hidden_layers = nearest_depth
+                    expert_config.initializer_range = 0.03
                 model.block.config = expert_config
                 model.block.experts = hf.Qwen3MoeExperts(expert_config)
                 spec = ModuleReplacementSpec(match=("block.experts",), factory=factory)
@@ -439,7 +448,8 @@ class TestNativeStageSource(unittest.TestCase):
                 records = replacement_records_from_snapshot(session.finish())
                 recorded = records[0]["target_config"]["context"]
                 self.assertEqual(recorded["num_layers"], nearest_depth or root_depth)
-                self.assertEqual(set(recorded), {"tp_size", "cp_size", "ep_size", "pp_size", "vp_size", "num_layers"})
+                self.assertEqual(set(recorded), {"tp_size", "cp_size", "ep_size", "pp_size", "vp_size",
+                                                 "num_layers", "module_configs"})
                 rules = collect_source_observations(SimpleNamespace(module_overrides=records))
                 rendered = apply_patch_set(source, build_replacement_patches(rules))
                 with TemporaryDirectory() as directory:
@@ -452,6 +462,7 @@ class TestNativeStageSource(unittest.TestCase):
                         generated = module.Model(expert_config).experts
                 self.assertEqual(generated.config.num_layers, model.block.experts.config.num_layers)
                 self.assertEqual(generated.config.init_method_std, model.block.experts.config.init_method_std)
+                self.assertEqual(generated.config.top_k, model.block.experts.config.top_k)
                 self.assertEqual(type(generated).__name__, "EPGroupedExperts")
 
     def test_cp_source_keeps_parent_forward_and_overridden_stages(self):
@@ -538,6 +549,86 @@ class TestNativeStageSource(unittest.TestCase):
 class TestPublicFamilySnapshot(unittest.TestCase):
     """Recorded module factories rebuild through their current canonical paths."""
 
+    @staticmethod
+    def _round_trip_layer(factory, source_type, config, context):
+        """Build the same replacement natively, from its snapshot, and in emitted code."""
+        source_code = (
+            "class Model(nn.Module):\n"
+            "    def __init__(self, config):\n"
+            "        super().__init__()\n"
+            f"        self.layer = {source_type.__name__}(config)\n"
+            "        self.original = [self.layer]\n"
+        )
+        model = nn.Module()
+        source = source_type(config)
+        model.layer = source
+        spec = ModuleReplacementSpec(match=("layer",), factory=factory)
+        plan = compile_module_replacements(model, (spec,))
+        with _observe_replacement_installations(plan.specs) as applications:
+            apply_module_replacements(model, plan, context=context, weights_mapping=[])
+        session = CodegenBuildSession()
+        session.record_source({"model_type": "test"})
+        session.record_replacements(
+            declarations=replacement_api.describe_replacement_declarations(plan.specs), applications=applications,
+        )
+        session.mark_not_required("constructor_contract")
+        payload = json.loads(json.dumps(session.finish().to_dict()))
+        records = replacement_records_from_snapshot(payload)
+        module_name, _, name = records[0]["factory"].rpartition(".")
+        replay = getattr(import_module(module_name), name)(module=source, **records[0]["target_config"])
+        rules = collect_source_observations(SimpleNamespace(module_overrides=records))
+        rendered = apply_patch_set(source_code, build_replacement_patches(rules))
+        scope = {"nn": nn, source_type.__name__: source_type}
+        exec(compile(rendered, "generated_family_model.py", "exec"), scope)  # pylint: disable=exec-used
+        return model.layer, replay, scope["Model"](config)
+
+    def test_grouped_experts_round_trip_preserves_ep_config(self) -> None:
+        """Rebuild experts with the EP backend and transport settings used during observation."""
+        factory = import_module("hyper_parallel.components.modules").GroupedExperts
+        config = GroupedExpertsConfig(4, 8, 8, top_k=2, num_layers=4)
+        cases = (
+            (EPMegaGroupedExperts, ExpertParallelConfig(megakernel=True, dispatch_mode="pull")),
+            (EPMegaGroupedExperts, ExpertParallelConfig(
+                megakernel=True, initial_capacity_factor=2.0, capacity_growth_factor=1.5,
+            )),
+            (MoonEPGroupedExperts, ExpertParallelConfig(
+                moonep=True, moonep_replica_capacity=3, overlap_shared_expert=False,
+            )),
+        )
+        for backend, policy in cases:
+            with self.subTest(policy=policy):
+                context = {"ep_size": 2, "num_layers": 4, "ep_config": policy}
+                native, replay, generated = self._round_trip_layer(factory, GroupedExpertsModule, config, context)
+                for rebuilt in (native, replay, generated.layer):
+                    self.assertIs(type(rebuilt), backend)
+                    if isinstance(rebuilt, EPMegaGroupedExperts):
+                        # pylint: disable=protected-access
+                        self.assertEqual(rebuilt._runtime.tuning, native._runtime.tuning)
+                    else:
+                        self.assertEqual(rebuilt.parallel_module_spec().options, native.parallel_module_spec().options)
+
+    def test_round_trip_preserves_options_moved_to_model_config(self) -> None:
+        """Replay a source without its owner's config using the selected layout and implementation."""
+        options = {"shared_expert": {"preserve_source_layout": True, "swiglu_limit": 0.5,
+                                     "activation_dtype": "float32"}}
+        native, replay, generated = self._round_trip_layer(
+            SharedExpert, SwiGLUMLPModule, SwiGLUMLPConfig(4, 8),
+            {"num_layers": 4, "module_configs": (SimpleNamespace(optimized_modules=options),)},
+        )
+        for member in (native, replay, generated.layer):
+            self.assertEqual((member.activation_dtype, member.swiglu_limit, member.num_layers), ("float32", 0.5, 4))
+        for name, weight in generated.original[0].named_parameters():
+            self.assertIs(generated.layer.get_parameter(name), weight)
+        config = SimpleNamespace(**vars(PipelinedMhcConfig(4, 8)), use_gamma=False)
+        options = {"pipelined_mhc": {"shifted": True, "token_tile": 64}}
+        native, replay, generated = self._round_trip_layer(
+            PipelinedMhc, PipelinedMhcModule, config,
+            {"module_configs": (SimpleNamespace(optimized_modules=options),)},
+        )
+        for member in (native, replay, generated.layer):
+            self.assertIs(type(member), ShiftedPipelinedMhcModule)
+            self.assertEqual(member.token_tile, 64)
+
     def test_owned_module_factories_round_trip_without_target_aliases(self) -> None:
         """Feature: Canonical family snapshot reconstruction.
         Description: Record native factories and MLP members selected from source configurations.
@@ -551,7 +642,7 @@ class TestPublicFamilySnapshot(unittest.TestCase):
                 mlp_state_layout="w1_w3_w2",
             )}),
             (PipelinedMhc, PipelinedMhcModule, {"config": PipelinedMhcConfig(2, 4)}),
-            (Engram, EngramModule, {"config": small_config()}),
+            (Engram, EngramModule, {"config": small_config(), "layer_idx": 0}),
         ):
             with self.subTest(factory=factory.__name__):
                 source = source_type(**arguments)
@@ -575,6 +666,8 @@ class TestPublicFamilySnapshot(unittest.TestCase):
                 module_name, _, name = record["factory"].rpartition(".")
                 resolved = getattr(import_module(module_name), name)
                 self.assertIs(resolved, get_module_family(factory).baseline)
+                if resolved is RMSNorm:
+                    self.assertNotIn("eps", record["target_config"])
                 if resolved is MLP:
                     self.assertNotIn("activation", record["target_config"])
                     self.assertNotIn("state_layout", record["target_config"])

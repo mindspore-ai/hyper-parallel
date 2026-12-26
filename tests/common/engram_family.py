@@ -17,7 +17,7 @@
 from types import SimpleNamespace
 
 
-def small_config(rows: int = 16) -> SimpleNamespace:
+def small_config(rows: int = 16, *, storage_backend: str = "device") -> SimpleNamespace:
     """Provide two hash columns and a padded table without external model assets."""
     return SimpleNamespace(
         assets={"layer_ids": [0], "max_ngram_size": 2, "num_heads": 2,
@@ -25,6 +25,7 @@ def small_config(rows: int = 16) -> SimpleNamespace:
                 "primes": [[[5, 7]]], "multipliers": [[1, 3]]},
         layer_id=0, hidden_size=4, hc_mult=2, embedding_dim=2,
         eps=1e-6, clamp_value=1e-6, padded_num_embeddings=rows,
+        engram_storage_backend=storage_backend,
     )
 
 

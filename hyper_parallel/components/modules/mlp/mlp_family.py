@@ -18,10 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
+import torch
 from torch import nn
 
+from hyper_parallel.components.modules.mlp.situ_mlp import SiTUMLPModule
+from hyper_parallel.components.modules.mlp.swiglu_mlp import SwiGLUMLPModule, _activation_settings
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
     SelectorSpec,
@@ -139,9 +143,83 @@ def _mlp_selectors(*, config: Any, module: nn.Module | None) -> dict[str, str]:
     return {"activation": "situ" if activation == "situ" else "swiglu"}
 
 
+def _build_mlp(
+    member: type[SwiGLUMLPModule] | type[SiTUMLPModule], *,
+    config: Any, module: nn.Module | None, context: Mapping[str, Any],
+) -> SwiGLUMLPModule | SiTUMLPModule:
+    """Construct the chosen MLP or reuse the source projections."""
+    del context
+    if module is None:
+        return member(config)
+    if member is SiTUMLPModule:
+        return _build_situ_mlp(member, module)
+
+    names = member.projection_names
+    missing = [name for name in names if not hasattr(module, name)]
+    if missing:
+        raise TypeError(f"SwiGLUMLPModule source module is missing: {missing}")
+    projections = tuple(getattr(module, name) for name in names)
+    if not all(isinstance(projection, nn.Linear) for projection in projections):
+        raise TypeError("SwiGLUMLPModule requires Gate, Up, and Down projections to be nn.Linear")
+    gate, up, down = projections
+    if ((gate.in_features, gate.out_features, down.in_features, down.out_features)
+            != (up.in_features, up.out_features, gate.out_features, gate.in_features)):
+        raise ValueError("SwiGLU projection shapes must describe one hidden/intermediate pair")
+    if len({(item.weight.device, item.weight.dtype) for item in projections}) != 1:
+        raise ValueError("SwiGLU projections must share device and dtype")
+
+    source_act = getattr(module, "act_fn", None)
+    act_fn = None
+    if isinstance(source_act, nn.Module):
+        activation_type = type(source_act)
+        hf_silu = (activation_type.__module__ == "transformers.activations"
+                   and activation_type.__name__ == "SiLUActivation")
+        if not isinstance(source_act, nn.SiLU) and not hf_silu:
+            raise ValueError("Registered SwiGLU activation must be a supported SiLU module")
+        act_fn = nn.SiLU()
+        act_fn.training = source_act.training
+    source_config = getattr(module, "config", None)
+    limit, activation_dtype = _activation_settings(module)
+    config = SimpleNamespace(
+        hidden_size=gate.in_features, intermediate_size=gate.out_features, bias=gate.bias is not None,
+        hidden_act=getattr(source_config, "hidden_act", getattr(source_config, "hidden_activation", None)),
+        swiglu_limit=limit, activation_dtype=activation_dtype,
+    )
+    # These temporary projections are immediately replaced by the loaded ones.
+    with torch.device("meta"):
+        result = member(config)
+    result.config = source_config
+    result.gate_proj, result.up_proj, result.down_proj = projections
+    if act_fn is not None:
+        result.act_fn = act_fn
+    result.training = module.training
+    return result
+
+
+def _build_situ_mlp(member: type[SiTUMLPModule], module: nn.Module) -> SiTUMLPModule:
+    """Construct with the source's matrix dimensions and install its original projections."""
+    source_config = module.config
+    uses_w_names = all(hasattr(module, name) for name in ("w1", "w3", "w2"))
+    gate = getattr(module, "w1" if uses_w_names else "gate_proj", None)
+    if type(gate) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
+        raise ValueError("SiTU source projections must be plain Linear modules")
+    config = SimpleNamespace(
+        hidden_size=gate.in_features, intermediate_size=gate.out_features,
+        mlp_state_layout="w1_w3_w2" if uses_w_names else "gate_up_down",
+        hidden_act=getattr(source_config, "hidden_act", "situ"),
+        activation_situ_beta=getattr(source_config, "activation_situ_beta", None),
+        activation_situ_linear_beta=getattr(source_config, "activation_situ_linear_beta", None),
+    )
+    with torch.device("meta"):
+        result = member(config)
+    result.config = source_config
+    result._adopt_source(module)  # pylint: disable=protected-access
+    return result
+
+
 @module_replacement
 def MLP(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None,
+    config: Any = None, *, module: nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> nn.Module:
     """Construct a gated MLP selected by the model's activation configuration.
@@ -172,7 +250,7 @@ register_module_family(ModuleFamily(
     default_variant="swiglu",
     validate=_validate_mlp,
     derive_selectors=_mlp_selectors,
-    sharding=mlp_sharding, parallel_spec=mlp_parallel_spec,
+    sharding=mlp_sharding, parallel_spec=mlp_parallel_spec, member_builder=_build_mlp,
 ))
 
 __all__ = ["MLP"]

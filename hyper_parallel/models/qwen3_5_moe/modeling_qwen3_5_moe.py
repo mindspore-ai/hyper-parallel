@@ -354,13 +354,13 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):  # pylint: disable=inv
             # and the checkpoint's ``weight`` parameter names.
             for name in ("q_norm", "k_norm"):
                 setattr(self.self_attn, name, OffsetRMSNorm(
-                    hidden_size=config.head_dim, eps=config.rms_norm_eps, context=context))
+                    dim=config.head_dim, eps=config.rms_norm_eps, context=context))
         else:
             raise ValueError(f"Unsupported Qwen3.5-MoE layer type: {self.block_type!r}")
 
         self.mlp = Qwen3_5MoeSparseMoeBlock(config, context=context)
         norm_options = {
-            "hidden_size": config.hidden_size, "eps": config.rms_norm_eps, "context": context,
+            "dim": config.hidden_size, "eps": config.rms_norm_eps, "context": context,
         }
         self.input_layernorm = OffsetRMSNorm(**norm_options)
         self.post_attention_layernorm = OffsetRMSNorm(**norm_options)
@@ -514,7 +514,7 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):  # pylint: disable=invalid
             for layer_idx in range(config.num_hidden_layers)
         )
         self.norm = OffsetRMSNorm(
-            hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
+            dim=config.hidden_size, eps=config.rms_norm_eps, context=context)
         # Follow the parameters' construction device, including offline Codegen's meta device.
         with torch.device(self.embed_tokens.weight.device):
             self.rotary_emb = RotaryEmbedding(config=_rotary_config(config), context=context)

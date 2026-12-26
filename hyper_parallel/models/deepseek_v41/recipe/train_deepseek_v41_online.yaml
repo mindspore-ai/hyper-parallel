@@ -81,11 +81,11 @@ model:
     # Keep the Engram embedding tables in host memory.
     engram_storage_backend: host
 
-  build_options:
-    use_mega_moe: true
-    expert_dispatch_mode: push  # Use pull for GET dispatch.
-    use_mega_mhc: true
-    use_mega_gate: true
+    optimized_modules:
+      pipelined_mhc:
+        megakernel: true
+      gate:
+        implementation: mega
   # Generic HyperAutoModel build options accepted by the builder.
   torch_dtype: bfloat16
   validate_placement: false
@@ -116,6 +116,9 @@ accelerator:
   tp_size: 1  # The fused CSA2 attention path requires TP1.
   cp_size: 4
   ep_size: 8
+  ep_config:
+    megakernel: true
+    dispatch_mode: push  # Use pull for GET dispatch.
   vp_size: 8
   pp_size: 1
   sequence_parallel: true

@@ -292,7 +292,7 @@ bash hyper_parallel/models/kimi_k3/recipe/run.sh --distributed
 
 八卡和单卡共用 [kimi_k3_crop.yaml](recipe/kimi_k3_crop.yaml)。[run.sh](recipe/run.sh) 在启动时覆盖并行参数，
 开启 TP=2、SP、Ulysses CP=2、EP=4 和 MoonEP。稠密参数按 4 卡分片，专家参数按 2 卡分片。
-添加 `--model.config_overrides.text_config.moonep=false` 可切换到常规 all-to-all。
+添加 `--accelerator.ep_config.moonep=false` 可切换到常规 all-to-all。
 
 默认关闭[视觉并行](#视觉并行)，视觉塔和投影层在 TP、CP 上保留完整输入。解码器按图像的全局位置，
 将对应特征写入当前 CP 和 SP 片段。纯文本批次跳过视觉分支。[QB](components/quantile_balancing.py) 在统计路由时排除 padding，

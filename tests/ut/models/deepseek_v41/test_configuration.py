@@ -254,11 +254,11 @@ class TestDeepseekV41Configuration(unittest.TestCase):
                     self.assertEqual(vars(config)["v41_engram_table_pad_multiple"], 16)
                     for layer_id, logical, physical in zip(
                             assets["layer_ids"], assets["num_embeddings"], assets["padded_num_embeddings"]):
-                        table = Engram(config=_engram_config(config, layer_id, assets))
+                        table = Engram(_engram_config(config, layer_id, assets), layer_id)
                         self.assertEqual(table.logical_num_embeddings, logical)
                         self.assertEqual(table.embed.weight.shape[0], physical)
                     unpadded_assets = {key: value for key, value in assets.items() if key != "padded_num_embeddings"}
-                    table = Engram(config=_engram_config(config, 1, unpadded_assets))
+                    table = Engram(_engram_config(config, 1, unpadded_assets), 1)
                     logical = assets["num_embeddings"][0]
                     self.assertEqual(table.logical_num_embeddings, logical)
                     self.assertEqual(table.embed.weight.shape[0], (logical + 15) // 16 * 16)

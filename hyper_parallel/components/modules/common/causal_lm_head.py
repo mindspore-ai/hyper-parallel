@@ -36,26 +36,13 @@ class CausalLMHeadModule(nn.Linear):
     supports_chunked_cross_entropy = True
 
     def __init__(
-        self, *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None
+        self, in_features: int, out_features: int, bias: bool = False,
+        device: torch.device | str | None = None, dtype: torch.dtype | None = None,
     ) -> None:
-        """Construct a bias-free head or adopt an existing compatible projection."""
-        del module_fqn, context
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        if module is None:
-            for name in ("hidden_size", "vocab_size"):
-                value = getattr(config, name, None)
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise ValueError(f"{name} must be a positive integer")
-            super().__init__(config.hidden_size, config.vocab_size, bias=False)
-        else:
-            if not isinstance(module, nn.Linear) or module.bias is not None:
-                raise ValueError("CausalLMHead requires a bias-free Linear source")
-            nn.Module.__init__(self)
-            self.in_features, self.out_features = module.in_features, module.out_features
-            self.register_parameter("weight", module.weight)
-            self.register_parameter("bias", None)
-            self.training = module.training
+        """Construct the bias-free vocabulary projection with the Linear interface."""
+        if bias:
+            raise ValueError("CausalLMHead requires a bias-free Linear")
+        super().__init__(in_features, out_features, bias=False, device=device, dtype=dtype)
 
     def make_transforms(self) -> list:
         """Projection names and shapes are unchanged."""
@@ -87,17 +74,46 @@ class CausalLMHeadModule(nn.Linear):
         return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=(targets != ignore_index).sum())
 
 
+def _build_causal_lm_head(
+    member: type[CausalLMHeadModule], *, config: Any, module: nn.Module | None, context: Any,
+    in_features: int | None = None, out_features: int | None = None, bias: bool = False,
+    device: torch.device | str | None = None, dtype: torch.dtype | None = None,
+) -> CausalLMHeadModule:
+    """Build the vocabulary projection or reuse a source weight, including tied embeddings."""
+    del config, context
+    if module is None:
+        for name, value in (("in_features", in_features), ("out_features", out_features)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        return member(in_features, out_features, bias=bias, device=device, dtype=dtype)
+    if in_features is not None or out_features is not None or bias or device is not None or dtype is not None:
+        raise TypeError("CausalLMHead constructor arguments are only used to construct a new layer")
+    if not isinstance(module, nn.Linear) or module.bias is not None:
+        raise ValueError("CausalLMHead requires a bias-free Linear source")
+    result = member(module.in_features, module.out_features, device="meta")
+    result.weight = module.weight
+    result.training = module.training
+    return result
+
+
 @module_replacement
 def CausalLMHead(
+    in_features: int | None = None,
+    out_features: int | None = None,
+    bias: bool = False,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
     *,
-    config: Any = None,
     module: nn.Module | None = None,  # pylint: disable=invalid-name
     module_fqn: str = "",
     context: Any = None,
     mesh: Any = None,
 ) -> nn.Module:
     """Construct the tracked vocabulary-projection and chunked-CE component."""
-    return build_family(CausalLMHead, config=config, module=module, module_fqn=module_fqn, context=context, mesh=mesh)
+    return build_family(
+        CausalLMHead, in_features=in_features, out_features=out_features, bias=bias, device=device, dtype=dtype,
+        module=module, module_fqn=module_fqn, context=context, mesh=mesh,
+    )
 
 
 register_module_family(
@@ -105,6 +121,6 @@ register_module_family(
         name="causal_lm_head",
         baseline=CausalLMHead,
         variants={"local": "hyper_parallel.components.modules.common.causal_lm_head.CausalLMHeadModule"},
-        default_variant="local",
+        default_variant="local", member_builder=_build_causal_lm_head,
     )
 )

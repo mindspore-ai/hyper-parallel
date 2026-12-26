@@ -213,7 +213,7 @@ class Qwen35DecoderLayer(GradientCheckpointingLayer):
             context=context,
         )
         # Upstream normalizes with zero-centred weights: ``x * (1 + weight)``.
-        norm_options = {"hidden_size": config.hidden_size, "eps": config.rms_norm_eps, "context": context}
+        norm_options = {"dim": config.hidden_size, "eps": config.rms_norm_eps, "context": context}
         self.input_layernorm = OffsetRMSNorm(**norm_options)
         self.post_attention_layernorm = OffsetRMSNorm(**norm_options)
 
@@ -328,7 +328,7 @@ class Qwen35TextModel(Qwen35PreTrainedModel):
             Qwen35DecoderLayer(config, layer_idx, context=context)
             for layer_idx in range(config.num_hidden_layers)
         )
-        self.norm = OffsetRMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
+        self.norm = OffsetRMSNorm(dim=config.hidden_size, eps=config.rms_norm_eps, context=context)
         # Follow the parameters' construction device, including offline materialization.
         with torch.device(self.embed_tokens.weight.device):
             self.rotary_emb = RotaryEmbedding(config=_rotary_config(config), context=context)

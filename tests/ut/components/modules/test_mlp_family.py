@@ -17,6 +17,7 @@
 import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -25,14 +26,14 @@ from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertCon
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 
 from hyper_parallel.components.modules import (
-    MLP, SharedExpert, get_family_build_info,
+    MLP, SharedExpert, SharedExpertModule, get_family_build_info,
 )
 from hyper_parallel.components.modules.mlp.mlp_family import mlp_sharding, validate_mlp_layout
 from hyper_parallel.components.modules.module_family import FamilyShardingContext
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.mesh import LogicalDeviceMesh
-from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.module_build import construct_family_model, prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 
 
@@ -163,13 +164,56 @@ class TestMLPFamily(unittest.TestCase):
                 with self.subTest(factory=factory.__name__, bias=bias):
                     check_parity(factory, source, bias=bias)
 
+    def test_shared_expert_activation_dtype_is_scoped_to_its_family(self) -> None:
+        """Apply the SharedExpert option in both construction paths without changing MLP precision."""
+        options = {"shared_expert": {"activation_dtype": "float32"}}
+        config = SimpleNamespace(**vars(SharedExpertConfig(8, 12)), optimized_modules=options)
+        for factory, expected in ((MLP, "input"), (SharedExpert, "float32")):
+            with self.subTest(factory=factory.__name__):
+                direct = factory(config=config)
+                actual = direct.activation_dtype
+                self.assertEqual(actual, expected, f"Expected direct dtype {expected}, got {actual}")
+                model = nn.Sequential(SourceMLP())
+                model.config = config
+                rules = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
+                model, _ = prepare_model_components(model, rules)
+                actual = model[0].activation_dtype
+                self.assertEqual(actual, expected, f"Expected replacement dtype {expected}, got {actual}")
+
+    def test_shared_expert_inherits_root_layout_before_initialization(self) -> None:
+        """A model factory can build SharedExpert with the root layout and reuse its weights at preparation."""
+        root_config = SimpleNamespace(optimized_modules={"shared_expert": {"preserve_source_layout": True}})
+        child_config = SharedExpertConfig(4, 8, num_layers=4)
+        context = {}
+
+        def factory(config: SimpleNamespace) -> nn.Module:
+            """Build a child using only its local dimensions."""
+            root = nn.Module()
+            root.config = config
+            root.layer = SharedExpert(child_config)
+            return root
+
+        root = construct_family_model(factory, root_config, context=context)
+        layer = root.layer
+        weights = dict(layer.named_parameters())
+        expected = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}
+        self.assertEqual(set(weights), expected, f"Expected separate weights {expected}, got {set(weights)}")
+        root, _ = prepare_model_components(root, context)
+        self.assertIs(root.layer, layer, f"Expected the original layer {id(layer)}, got {id(root.layer)}")
+        for name, weight in root.layer.named_parameters():
+            self.assertIs(weight, weights[name], f"Expected original {name} {id(weights[name])}, got {id(weight)}")
+
     def test_fused_shared_identity_and_bias(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Already fused shared sources retain projections and output-bias tuples.
         Expectation: Replacement keeps projection identity and preserves tensor or output/bias return values.
         """
         source = SharedExpert(config=SharedExpertConfig(16, 32, True, True))
-        candidate = SharedExpert(module=source)
+        with patch.object(
+            SharedExpertModule, "__init__", autospec=True, side_effect=SharedExpertModule.__init__,
+        ) as initialize:
+            candidate = SharedExpert(module=source)
+        initialize.assert_called_once()
         self.assertIs(candidate.linear_fc1, source.linear_fc1)
         self.assertIs(candidate.linear_fc2, source.linear_fc2)
         x = torch.randn(2, 16)

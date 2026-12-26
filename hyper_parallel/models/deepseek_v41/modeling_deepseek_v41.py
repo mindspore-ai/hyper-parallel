@@ -59,6 +59,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbeddingModule
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
+from hyper_parallel.components.modules.config import resolve_optimized_modules
 from hyper_parallel.components.modules.engram import Engram, EngramModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
@@ -70,7 +71,7 @@ from hyper_parallel.components.modules.module_family import (
 )
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.moe_utils import router_sharding
-from hyper_parallel.components.modules.moe.router import GateModule, MegaGateModule
+from hyper_parallel.components.modules.moe.router import GateModule, MegaGateModule, _build_gate
 from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
 from hyper_parallel.models.deepseek_v41.checkpoint_mapping import load_hf_weights
 from hyper_parallel.models.deepseek_v41.components.dspark import (
@@ -164,7 +165,7 @@ def _engram_config(config: Any, layer_id: int, assets: dict[str, Any]) -> Simple
     if padded < rows:
         raise ValueError("Engram padded table cannot be smaller than its hash address space")
     return SimpleNamespace(
-        assets=assets, layer_id=layer_id, hidden_size=config.hidden_size, hc_mult=config.hc_mult,
+        assets=assets, hidden_size=config.hidden_size, hc_mult=config.hc_mult, engram_storage_backend=backend,
         eps=config.rms_norm_eps, clamp_value=1.0e-6, padded_num_embeddings=padded,
         embedding_dim=int(assets["head_dim"]),
         engram_max_pending_entries=int(getattr(config, "engram_max_pending_entries", 1000000)),
@@ -223,14 +224,14 @@ register_module_family(ModuleFamily(
     name="deepseek_v41_gate", baseline=deepseek_v41_gate,
     variants={"local": f"{__name__}.DeepseekV41GateModule", "mega": f"{__name__}.DeepseekV41MegaGateModule"},
     default_variant="local", sharding=router_sharding,
+    member_builder=partial(_build_gate, implementation="local"),
     selector_specs={"megakernel": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"megakernel": True, "parallel": False}, "mega"),),
 ))
 
 
 def _build_experts(
-        config: DeepseekV4Config, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions,
-        *, draft: bool = False,
+        config: DeepseekV4Config, context: Mapping[str, Any] | None, *, draft: bool = False,
 ) -> tuple[nn.Module, nn.Module]:
     """Build the packed routed experts and separate shared projections used by both decoders."""
     # The drafter evaluates clamped SiLU in the input dtype. The backbone uses FP32.
@@ -243,16 +244,22 @@ def _build_experts(
             swiglu_limit=None if draft else config.swiglu_limit, activation_dtype="input" if draft else "float32",
             routing_weight_mode="output", init_method_std=config.initializer_range,
         ),
-        context=context, megakernel=options.use_mega_moe, dispatch_mode=options.expert_dispatch_mode,
+        context=context, megakernel=False if draft else None, moonep=False if draft else None,
+        overlap_shared_expert=True if draft else None,
     )
+    shared_options = resolve_optimized_modules(config)["shared_expert"]
+    if draft:
+        shared_options.update(preserve_source_layout=True, activation_dtype="input", swiglu_limit=config.swiglu_limit)
     shared = SharedExpert(
         config=SimpleNamespace(
             hidden_size=config.hidden_size, intermediate_size=config.moe_intermediate_size,
             bias=config.mlp_bias, return_bias_tuple=False, num_layers=config.num_hidden_layers,
             init_method_std=config.initializer_range,
+            preserve_source_layout=True, activation_dtype="input" if draft else "float32",
+            swiglu_limit=config.swiglu_limit,
+            optimized_modules={"shared_expert": shared_options},
         ),
-        context=context, preserve_source_layout=True, activation_dtype="input" if draft else "float32",
-        swiglu_limit=config.swiglu_limit,
+        context=context,
     )
     # V4.1 initializes all three projections without Megatron down-projection scaling.
     if draft:
@@ -265,16 +272,15 @@ class DeepseekV41MoE(nn.Module):
     """Route text and image tokens to packed experts and add the shared expert."""
 
     def __init__(
-            self, config: Any, *, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions,
+            self, config: Any, *, context: Mapping[str, Any] | None,
     ) -> None:
         """Keep the two modality counters and the checkpoint's three shared projections."""
         super().__init__()
         self.is_hash = False
         self.num_experts = config.num_local_experts
-        self.gate = deepseek_v41_gate(
-            config=config, context=context, megakernel=options.use_mega_gate,
-        )
-        self.experts, self.shared_experts = _build_experts(config, context, options)
+        gate_options = resolve_optimized_modules(config)["gate"]
+        self.gate = deepseek_v41_gate(config=config, context=context, megakernel=gate_options["implementation"] == "mega")
+        self.experts, self.shared_experts = _build_experts(config, context)
 
     def forward(
             self,
@@ -360,16 +366,19 @@ def _identity_residual_mix(reference: torch.Tensor) -> torch.Tensor:
 
 
 def _build_mhc(
-        config: Any, context: Mapping[str, Any] | None, *, megakernel: bool = False,
+        config: Any, context: Mapping[str, Any] | None,
 ) -> nn.Module:
     """Build the backbone's shifted coefficient predictor."""
+    mhc_options = resolve_optimized_modules(config)["pipelined_mhc"]
+    mhc_options["shifted"] = True
     return PipelinedMhc(
         config=SimpleNamespace(
             num_stream=config.hc_mult, hidden_size=config.hidden_size, sinkhorn_iters=config.hc_sinkhorn_iters,
             hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=False,
             init_scale=1.0, init_method_std=config.initializer_range,
+            optimized_modules={"pipelined_mhc": mhc_options},
         ),
-        context=context, shifted=True, megakernel=megakernel,
+        context=context,
     )
 
 
@@ -393,18 +402,15 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             indexer_balance_block_size=options.indexer_balance_block_size,
             indexer_zigzag_min_length=options.indexer_zigzag_min_length,
         )
-        self.mlp = DeepseekV41MoE(config, context=context, options=options)
+        self.mlp = DeepseekV41MoE(config, context=context)
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
         self.post_attention_layernorm = RMSNorm(
             hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context,
         )
-        self.attn_hc = _build_mhc(config, context, megakernel=options.use_mega_mhc)
-        self.ffn_hc = _build_mhc(config, context, megakernel=options.use_mega_mhc)
+        self.attn_hc = _build_mhc(config, context)
+        self.ffn_hc = _build_mhc(config, context)
         if engram_assets is not None:
-            self.engram = Engram(
-                config=_engram_config(config, layer_idx, engram_assets), context=context,
-                engram_storage_backend=getattr(config, "engram_storage_backend", "device"),
-            )
+            self.engram = Engram(_engram_config(config, layer_idx, engram_assets), layer_idx, context=context)
 
     def forward(
             self,
@@ -1423,9 +1429,7 @@ class DSparkMoE(nn.Module):
         self.is_hash = False
         self.num_experts = draft.num_local_experts
         self.gate = deepseek_v41_gate(config=draft, context=context)
-        self.experts, self.shared_experts = _build_experts(
-            draft, context, DeepseekV41BuildOptions(), draft=True,
-        )
+        self.experts, self.shared_experts = _build_experts(draft, context, draft=True)
 
     def forward(
             self,
@@ -1467,7 +1471,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = DeepseekV41Model(config, context=context, options=options)
         self.vocab_size = config.vocab_size
-        self.lm_head = CausalLMHead(config=config, context=context)
+        self.lm_head = CausalLMHead(config.hidden_size, config.vocab_size, context=context)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -1599,7 +1603,7 @@ def load_model(
         config: Model dimensions, layer roles, router and Engram settings.
         engram_assets_path: Engram assets matching the recipe.
         config_path: Local HF directory for weights or code generation.
-        build_options: Optional family selectors. Defaults use the unfused members.
+        build_options: Optional attention communication and Indexer settings.
         load_base_model: Initialize from the weights at config_path.
         verify_hf_weights: Optional report directory for HF weight checks.
         **kwargs: Trainer topology, precision and other shared builder options.

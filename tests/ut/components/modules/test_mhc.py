@@ -26,6 +26,7 @@ import torch
 from examples.torch.module_family.config import MHCPreConfig, MHCPostConfig, MegaMhcConfig, PipelinedMhcConfig
 from hyper_parallel.components.modules import MHCPre, MHCPost, MegaMhc, PipelinedMhc
 from hyper_parallel.components.modules.mhc import pipelined_mhc_post
+from hyper_parallel.components.modules.mhc.pipelined_mhc import ShiftedPipelinedMhcModule
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
@@ -254,10 +255,11 @@ class TestMHCLocalBoundaries(unittest.TestCase):
     def test_shifted_and_mega_preserve_every_gradient(self) -> None:
         """Both shifted interfaces preserve token ownership, predictor gradients and norm gradients."""
         config = SimpleNamespace(num_stream=4, hidden_size=8, sinkhorn_iters=20,
-                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
+                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False,
+                                 optimized_modules={"pipelined_mhc": {"shifted": True}})
         for mega in (False, True):
             with self.subTest(mega=mega):
-                member = MegaMhc(config=MegaMhcConfig(8)) if mega else PipelinedMhc(config=config, shifted=True)
+                member = MegaMhc(config=MegaMhcConfig(8)) if mega else PipelinedMhc(config=config)
                 reference = deepcopy(member)
                 self._prepare_validation(member)
                 inputs = [torch.randn(shape, requires_grad=True) for shape in
@@ -281,8 +283,9 @@ class TestMHCLocalBoundaries(unittest.TestCase):
     def test_native_advance_uses_the_shared_local_boundary(self) -> None:
         """The native dispatch receives local tokens and full parameters and restores all five outputs."""
         config = SimpleNamespace(num_stream=4, hidden_size=8, sinkhorn_iters=20,
-                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
-        member = PipelinedMhc(config=config, shifted=True, megakernel=True)
+                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False,
+                                 optimized_modules={"pipelined_mhc": {"shifted": True, "megakernel": True}})
+        member = PipelinedMhc(config=config)
         self._prepare_validation(member)
         inputs = [torch.randn(shape, requires_grad=True) for shape in
                   ((2, 3, 8), (2, 3, 4, 8), (2, 3, 4), (2, 3, 4), (2, 3, 4, 4))]
@@ -320,7 +323,8 @@ class TestMHCLocalBoundaries(unittest.TestCase):
         compute = Mock(side_effect=_kernel)
         native.hyper_mega_mhc = compute
         with patch.dict(sys.modules, {native_name: native, common_name: common}):
-            member = MegaMhc(config=MegaMhcConfig(8), backend="fused")
+            config = SimpleNamespace(**vars(MegaMhcConfig(8)), optimized_modules={"mega_mhc": {"backend": "fused"}})
+            member = MegaMhc(config=config)
             reference_weights = [value.detach().clone().requires_grad_() for value in member.parameters()]
             self._prepare_validation(member)
             inputs = [torch.randn(shape, requires_grad=True) for shape in
@@ -341,7 +345,7 @@ class TestMHCLocalBoundaries(unittest.TestCase):
         """The advance entry checks token ownership because it bypasses Module.__call__."""
         config = SimpleNamespace(num_stream=4, hidden_size=8, sinkhorn_iters=20,
                                  hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
-        member = PipelinedMhc(config=config, shifted=True)
+        member = ShiftedPipelinedMhcModule(config=config)
         values = [torch.randn(shape) for shape in
                   ((2, 3, 8), (2, 3, 4, 8), (2, 3, 4), (2, 3, 4), (2, 3, 4, 4))]
         args = [DTensor.from_local(value, self.mesh, self.placements) for value in values]

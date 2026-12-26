@@ -836,6 +836,8 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
         cfg.accelerator.tp_size = 2
         cfg.accelerator.cp_size = 2
         cfg.accelerator.ep_size = 2
+        cfg.accelerator.ep_config.megakernel = True
+        cfg.accelerator.ep_config.dispatch_mode = "pull"
         cfg.fsdp_config.dp_shard_size = 2
         cfg.fsdp_config.edp_shard_size = 2
         rt = DryRunRuntime(rank=0, world_size=8, local_rank=0)
@@ -853,6 +855,7 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
             setup = runner._build_distributed_setup(rt, "cpu")
             self.assertEqual(setup.mesh_context.dp_size, 2)
             self.assertEqual(setup.mesh_context.dp_replicate_size, 2)
+            self.assertIs(setup.ep_config, cfg.accelerator.ep_config)
             with fsdp_device_context(torch.device("cpu")):
                 pass
         finally:

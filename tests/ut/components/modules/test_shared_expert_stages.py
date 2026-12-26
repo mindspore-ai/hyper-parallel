@@ -16,6 +16,7 @@
 
 import copy
 from itertools import product
+from types import SimpleNamespace
 import unittest
 
 import torch
@@ -69,7 +70,8 @@ class TestSharedExpertStages(unittest.TestCase):
                                                          (0., .7), layouts):
             with self.subTest(dtype=dtype, limit=limit, separate=separate, bias_tuple=bias_tuple):
                 config = SharedExpertConfig(8, 12, bias=True, return_bias_tuple=bias_tuple, swiglu_limit=limit)
-                shared = SharedExpertModule(config=config, preserve_source_layout=separate).to(dtype=dtype)
+                module_config = SimpleNamespace(**vars(config), preserve_source_layout=separate)
+                shared = SharedExpertModule(config=module_config).to(dtype=dtype)
                 reference = copy.deepcopy(shared)
                 hidden = torch.randn(2, 3, 8, dtype=dtype, requires_grad=True)
                 other = hidden.detach().clone().requires_grad_()

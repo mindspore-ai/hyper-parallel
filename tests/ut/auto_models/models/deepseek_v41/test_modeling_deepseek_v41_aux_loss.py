@@ -39,7 +39,7 @@ from hyper_parallel.distributed.apply import apply_sharding_plan
 from hyper_parallel.distributed._builder.parameter_sharding import ParameterSourceMeshes
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
-from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions, build_config
+from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM,
     deepseek_v41_gate,
@@ -472,7 +472,7 @@ class _RouterCarrier(DeepseekV41MoE):
     def __init__(self) -> None:
         """Construct a router with initialized parameters."""
         config = tiny_config()
-        super().__init__(config, context=None, options=DeepseekV41BuildOptions())
+        super().__init__(config, context=None)
         for parameter in self.parameters():
             if parameter.requires_grad:
                 torch.nn.init.normal_(parameter)

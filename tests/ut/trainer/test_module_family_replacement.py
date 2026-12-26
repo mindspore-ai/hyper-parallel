@@ -138,21 +138,26 @@ class TestDeferredFamilyReplacement(unittest.TestCase):
         action.pop("source_type")
         action.pop("exact_type")
         target = "hyper_parallel.components.modules.PipelinedMhc"
-        action["implementation"] = {"_target_": target, "shifted": True, "megakernel": True}
+        action["implementation"] = {"_target_": target}
+        raw["model"]["optimized_modules"] = {"pipelined_mhc": {"shifted": True, "megakernel": True}}
         resolved = resolve_config(raw)
         serialized = resolved.plan_overrides[0].replace.implementation.to_dict()
-        expected = {"_target_": target, "config": None, "shifted": True, "megakernel": True, "token_tile": 32}
+        expected = {"_target_": target}
         self.assertEqual(serialized, expected,
-                         f"Expected megakernel request {expected}, got {serialized}")
+                         f"Expected replacement request {expected}, got {serialized}")
         action["implementation"] = serialized
+        raw["model"] = resolved.model.to_dict()
         restored = resolve_config(yaml.safe_load(yaml.safe_dump(raw)))
         source = PipelinedMhcModule(config=SimpleNamespace(
             num_stream=4, hidden_size=16, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6, use_gamma=False,
         ))
-        member = _install(nn.Sequential(source), restored)[0]
+        model = nn.Sequential(source)
+        model.config = SimpleNamespace(optimized_modules=restored.model.optimized_modules)
+        member = _install(model, restored)[0]
         variant = get_family_build_info(member).resolved.variant
         self.assertEqual(variant, "shifted_npu", f"Expected native shifted member, got {variant}")
-        action["implementation"] = {"_target_": target, "shifted": True, "use_fused_ops": True}
+        self.assertIs(member.fn, source.fn)
+        action["implementation"] = {"_target_": target, "use_fused_ops": True}
         with self.assertRaisesRegex(ConfigResolutionError, "use_fused_ops"):
             resolve_config(raw)
 

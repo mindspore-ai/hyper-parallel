@@ -14,7 +14,6 @@
 # ============================================================================
 """Pipelined mHC coefficient and post computation."""
 from __future__ import annotations
-from collections.abc import Mapping
 from typing import Any
 from math import isfinite
 import torch
@@ -22,7 +21,7 @@ from torch import nn
 from torch.nn import functional as F
 from hyper_parallel.components.ops import mhc_post, sinkhorn
 from hyper_parallel.core.dtensor.dtensor import DTensor
-from ._utils import _validate_settings
+from hyper_parallel.components.modules.mhc._utils import _validate_settings
 
 
 class _UnweightedRMSNorm(nn.Module):
@@ -40,36 +39,21 @@ class _UnweightedRMSNorm(nn.Module):
 class PipelinedMhcModule(nn.Module):
     """Coefficient module for cross-sublayer pipelined mHC."""
 
-    def __init__(
-        self,
-        *,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-        config: Any = None,
-        token_tile: int = 32,
-    ) -> None:
-        """Reuse the source module's ``fn/base/scale`` parameter layout."""
+    def __init__(self, config: Any) -> None:
+        """Initialize the configured coefficient layout."""
         super().__init__()
-        del module_fqn, context
-        if isinstance(token_tile, bool) or not isinstance(token_tile, int) or token_tile < 1:
+        self.token_tile = getattr(config, "token_tile", 32)
+        if isinstance(self.token_tile, bool) or not isinstance(self.token_tile, int) or self.token_tile < 1:
             raise ValueError("token_tile must be a positive integer")
-        self.token_tile = token_tile
-        if (module is None) == (config is None):
-            raise ValueError("provide exactly one of config or module")
-        source = config if config is not None else module
-        self.init_scale = getattr(source, "init_scale", 0.01 if config is not None else 1.0)
-        self.init_method_std = getattr(source, "init_method_std", 0.02)
+        self.init_scale = getattr(config, "init_scale", 0.01)
+        self.init_method_std = getattr(config, "init_method_std", 0.02)
         if (isinstance(self.init_scale, bool) or not isinstance(self.init_scale, (int, float))
                 or not isfinite(self.init_scale)):
             raise ValueError("init_scale must be finite")
         if (isinstance(self.init_method_std, bool) or not isinstance(self.init_method_std, (int, float))
                 or not isfinite(self.init_method_std) or self.init_method_std <= 0):
             raise ValueError("init_method_std must be positive and finite")
-        if config is not None:
-            self._init_from_config(config)
-        else:
-            self._adopt_source(module)
+        self._init_from_config(config)
 
     def _init_from_config(self, config: Any) -> None:
         """Allocate coefficient state with the declared normalization and initialization policy."""
@@ -88,28 +72,17 @@ class PipelinedMhcModule(nn.Module):
 
     def _adopt_source(self, module: nn.Module) -> None:
         """Adopt source coefficient matrices and validate stream-divisible mixing dimensions."""
-        required = ("input_norm", "fn", "base", "scale", "hc_mult")
-        missing = [name for name in required if not hasattr(module, name)]
-        if missing:
-            raise TypeError(f"pipelined MHC source is missing required attributes: {missing}")
         self.input_norm = module.input_norm
         self.fn = module.fn
         self.base = module.base
         self.scale = module.scale
-        if not all(isinstance(value, nn.Parameter) for value in (self.fn, self.base, self.scale)):
-            raise TypeError("pipelined MHC fn/base/scale must be Parameters")
-        self.hc_mult = int(module.hc_mult)
-        self.hc_sinkhorn_iters = int(module.hc_sinkhorn_iters)
-        self.hc_eps = float(module.hc_eps)
         expected_mix = (self.hc_mult + 2) * self.hc_mult
         if tuple(self.fn.shape)[0] != expected_mix or self.base.numel() != expected_mix:
             raise ValueError("pipelined MHC fn/base shapes do not match hc_mult")
         if self.scale.numel() != 3:
             raise ValueError("pipelined MHC scale must contain three values")
-        if self.fn.ndim != 2 or self.fn.shape[1] % self.hc_mult:
+        if self.fn.shape[1] % self.hc_mult:
             raise ValueError("pipelined MHC fn must be a matrix with stream-divisible input width")
-        _validate_settings(self.hc_mult, self.fn.shape[1] // self.hc_mult,
-                              self.hc_sinkhorn_iters, self.hc_eps)
         self.train(module.training)
 
     @torch.no_grad()
@@ -208,18 +181,21 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
 
     fp32_parameter_names = ("fn", "base", "scale")
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 module_fqn: str = "", context: Mapping[str, Any] | None = None,
-                 token_tile: int = 32) -> None:
+    def __init__(self, config: Any) -> None:
         """Retain the ordinary coefficient state keys for the shifted training protocol."""
-        super().__init__(config=config, module=module, module_fqn=module_fqn, context=context, token_tile=token_tile)
+        super().__init__(config)
+        self._set_shifted_norm()
+
+    def _adopt_source(self, module: nn.Module) -> None:
+        """Reuse the source normalization and its epsilon for the shifted boundary."""
+        super()._adopt_source(module)
+        self._set_shifted_norm()
+
+    def _set_shifted_norm(self) -> None:
         if tuple(self.input_norm.parameters()):
             raise ValueError("Shifted pipelined mHC requires unweighted coefficient normalization")
         if self.hc_mult != 4 or self.hc_sinkhorn_iters != 20:
             raise ValueError("Shifted pipelined mHC requires four streams and twenty Sinkhorn iterations")
-        if isinstance(token_tile, bool) or not isinstance(token_tile, int) or token_tile < 1:
-            raise ValueError("token_tile must be a positive integer")
-        self.token_tile = token_tile
         self.norm_eps = getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", None))
         if self.norm_eps is None:
             raise ValueError("Shifted pipelined mHC requires the source normalization epsilon")

@@ -513,11 +513,16 @@ def replacement_spec_for_observation(
     rule: SourceObservation, model_type: str | None = None,
 ) -> ReplacementSpec | None:
     """Resolve the same native observation for coverage checks and rendering."""
-    if rule.construction is not None:
+    if rule.construction is not None and not rule.construction.get("use_family"):
         return observed_constructor_spec(rule)
     spec = replacement_spec_for(rule.replace_target, model_type, module_type=rule.module_type)
     if spec is None:
         return None
+    return _with_construction_kwargs(spec, rule)
+
+
+def _with_construction_kwargs(spec: ReplacementSpec, rule: SourceObservation) -> ReplacementSpec:
+    """Combine declaration defaults and the arguments recorded for this replacement."""
     arguments = {item.split("=", 1)[0]: item for item in spec.keyword_args}
     arguments.update({item.split("=", 1)[0]: item for item in rule.construction_kwargs})
     return replace(spec, keyword_args=tuple(arguments.values()))
@@ -537,6 +542,9 @@ def observed_constructor_spec(rule: Any) -> ReplacementSpec | None:
             arguments.append(f"{key}={value}")
     mode = _observed_constructor_mode(component, parameters)
     if mode == "wrap_source" and "module" not in parameters:
+        family_spec = _module_family_replacement_spec(rule.replace_target or "", rule.module_type)
+        if family_spec is not None:
+            return _with_construction_kwargs(family_spec, rule)
         return (replacement_spec_for(rule.replace_target, module_type=rule.module_type)
                 or _observed_factory_spec(rule, component))
     imports, snippets = _observed_component_source(component)

@@ -101,7 +101,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         self.assertEqual(member.make_transforms(), [])
         _source_gradients(reference, member, torch.randn(3, 8).bfloat16(), atol=0, rtol=0)
         torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=0, rtol=0)
-        restored = OffsetRMSNorm(hidden_size=8, eps=member.eps).bfloat16()
+        restored = OffsetRMSNorm(dim=8, eps=member.eps).bfloat16()
         restored.load_state_dict(member.state_dict())
         values = torch.randn(3, 8).bfloat16()
         torch.testing.assert_close(restored(values), member(values), atol=0, rtol=0)
@@ -164,8 +164,11 @@ class TestFamilySourceContracts(unittest.TestCase):
             with self.subTest(limit=limit):
                 source = DeepseekV4MLP(_mlp_config()).bfloat16()
                 source.limit = limit
-                member = SharedExpert(module=source, preserve_source_layout=True,
-                                      swiglu_limit=limit, activation_dtype="float32")
+                source.config.optimized_modules = {
+                    "shared_expert": {"preserve_source_layout": True, "swiglu_limit": limit,
+                                      "activation_dtype": "float32"},
+                }
+                member = SharedExpert(module=source)
                 self.assertIs(member.gate_proj.weight, source.gate_proj.weight)
                 self.assertEqual(tuple(member.state_dict()), tuple(source.state_dict()))
                 self.assertEqual(member.make_transforms(), [])
@@ -213,11 +216,11 @@ class TestFamilySourceContracts(unittest.TestCase):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
                 factory(config=SimpleNamespace(hidden_size=8, intermediate_size=12, bias=False,
                                                return_bias_tuple=False, activation_dtype="float16"))
-        for factory in (RMSNorm, OffsetRMSNorm):
+        for factory, width_name in ((RMSNorm, "hidden_size"), (OffsetRMSNorm, "dim")):
             for options in ({"cast_order": "unknown"}, {"fp32_weight": True},
                             {"source_representation": "scale"}, {"use_fused_ops": True}):
                 with self.subTest(factory=factory.__name__, options=options), self.assertRaises(TypeError):
-                    factory(hidden_size=8, **options)
+                    factory(**{width_name: 8, **options})
             with self.assertRaises(TypeError):
                 factory(module=nn.Module())
             with self.assertRaises(ValueError):
@@ -233,8 +236,12 @@ class TestFamilySourceContracts(unittest.TestCase):
         source.limit = 0
         with self.assertRaises(ValueError):
             MLP(module=source)
+        config = SimpleNamespace(
+            **vars(SharedExpertConfig(8, 12, return_bias_tuple=True)),
+            optimized_modules={"shared_expert": {"preserve_source_layout": True}},
+        )
         with self.assertRaises(ValueError):
-            SharedExpert(config=SharedExpertConfig(8, 12, return_bias_tuple=True), preserve_source_layout=True)
+            SharedExpert(config=config)
         with torch.device("meta"):
             separate = MLP(config=SwiGLUMLPConfig(8, 12))
         separate.to_empty(device="cpu")

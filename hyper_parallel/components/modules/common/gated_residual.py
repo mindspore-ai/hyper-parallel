@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from math import isfinite
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -88,39 +89,17 @@ class _GroupedOffsetRMSNorm(nn.Module):
 class GatedResidualModule(nn.Module):
     """Configurable Gated Residual module family member."""
 
-    def __init__(
-        self,
-        *,
-        config: Any = None,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-        use_combine: bool | None = None,
-    ) -> None:
-        """Construct from config or adopt an existing Transformers module.
-
-        ``use_combine`` is inferred from a source module's
-        ``block_inject_weight``.  For direct construction it defaults to true;
-        the final model mixer can pass ``use_combine=False``.
-        """
+    def __init__(self, config: Any, use_combine: bool = True) -> None:
+        """Construct the mixer and optionally create the block injection projection."""
         super().__init__()
-        del module_fqn, context
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-
-        source_config = config if config is not None else getattr(module, "config", None)
-        self.config = source_config
-        if module is not None:
-            self._adopt_source(module, use_combine)
-            return
-
+        self.config = config
         self.hidden_size = _positive_int(_config_value(config, "hidden_size"), "hidden_size")
         self.hc_count = _positive_int(_config_value(config, "hc_count", 4), "hc_count")
         self.hc_lowrank = _positive_int(_config_value(config, "hc_lowrank", 320), "hc_lowrank")
         eps = _positive_float(_config_value(config, "rms_norm_eps", 1e-6), "rms_norm_eps")
-        self.use_combine = True if use_combine is None else use_combine
-        if not isinstance(self.use_combine, bool):
+        if not isinstance(use_combine, bool):
             raise TypeError("GatedResidual use_combine must be bool")
+        self.use_combine = use_combine
         self.hc_norm = _GroupedOffsetRMSNorm(self.hyper_hidden_size, self.hidden_size, eps)
         self.input_mix_weight_down = nn.Linear(self.hyper_hidden_size, self.hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(self.hc_lowrank, self.hyper_hidden_size, bias=False)
@@ -165,29 +144,13 @@ class GatedResidualModule(nn.Module):
         injected = block_output.unsqueeze(-2) * injection_weights.unsqueeze(-1)
         return (streams + injected).flatten(-2)
 
-    def _adopt_source(self, module: nn.Module, use_combine: bool | None) -> None:
+    def _adopt_source(self, module: nn.Module) -> None:
         """Retain source children and parameter identities during replacement."""
-        required = ("hc_norm", "input_mix_weight_down", "input_mix_weight_up")
-        if any(not hasattr(module, name) for name in required):
-            raise TypeError("GatedResidual source must expose hc_norm and input-mix projections")
         self.hc_norm = module.hc_norm
         self.input_mix_weight_down = module.input_mix_weight_down
         self.input_mix_weight_up = module.input_mix_weight_up
-        source_inject = getattr(module, "block_inject_weight", None)
-        inferred = source_inject is not None
-        self.use_combine = inferred if use_combine is None else use_combine
-        if not isinstance(self.use_combine, bool):
-            raise TypeError("GatedResidual use_combine must be bool")
         if self.use_combine:
-            if source_inject is None:
-                raise ValueError("GatedResidual source has no block_inject_weight")
-            self.block_inject_weight = source_inject
-
-        self.hc_count = _positive_int(getattr(module, "hc_count", None), "hc_count")
-        self.hidden_size = _positive_int(getattr(module, "hidden_size", None), "hidden_size")
-        self.hc_lowrank = _positive_int(
-            getattr(module.input_mix_weight_down, "out_features", None), "hc_lowrank"
-        )
+            self.block_inject_weight = module.block_inject_weight
         expected = self.hyper_hidden_size
         if module.input_mix_weight_down.in_features != expected:
             raise ValueError("GatedResidual source down projection has incompatible input width")
@@ -259,25 +222,49 @@ def gated_residual_sharding(*, module: nn.Module, module_fqn: str, member: Any, 
     )
 
 
+def _build_gated_residual(
+    member: type[GatedResidualModule], *, config: Any, module: nn.Module | None, context: Mapping[str, Any],
+    use_combine: bool = True,
+) -> GatedResidualModule:
+    """Use the source layer's projection layout to distinguish blocks and the final mixer."""
+    del context
+    if module is None:
+        return member(config, use_combine)
+    if use_combine is not True:
+        raise TypeError("GatedResidual use_combine is only used to construct a new layer")
+    if any(not hasattr(module, name) for name in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up")):
+        raise TypeError("GatedResidual source must expose hc_norm and input-mix projections")
+    source_config = getattr(module, "config", None)
+    config = SimpleNamespace(
+        hidden_size=getattr(module, "hidden_size", None), hc_count=getattr(module, "hc_count", None),
+        hc_lowrank=getattr(module.input_mix_weight_down, "out_features", None),
+    )
+    with torch.device("meta"):
+        result = member(config, use_combine=getattr(module, "block_inject_weight", None) is not None)
+    result.config = source_config
+    result._adopt_source(module)  # pylint: disable=protected-access
+    return result
+
+
 @module_replacement
 def GatedResidual(  # pylint: disable=invalid-name
-    *,
     config: Any = None,
+    use_combine: bool = True,
+    *,
     module: nn.Module | None = None,
     module_fqn: str = "",
     context: Mapping[str, Any] | None = None,
     mesh: Any = None,
-    use_combine: bool | None = None,
 ) -> nn.Module:
     """Build the config-selected Gated Residual family member from config or source."""
     return build_family(
         GatedResidual,
         config=config,
+        use_combine=use_combine,
         module=module,
         module_fqn=module_fqn,
         context=context,
         mesh=mesh,
-        use_combine=use_combine,
     )
 
 
@@ -287,7 +274,7 @@ register_module_family(
         baseline=GatedResidual,
         variants={"local": "hyper_parallel.components.modules.common.gated_residual.GatedResidualModule"},
         default_variant="local",
-        sharding=gated_residual_sharding,
+        sharding=gated_residual_sharding, member_builder=_build_gated_residual,
     )
 )
 

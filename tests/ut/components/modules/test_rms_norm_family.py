@@ -16,6 +16,7 @@
 
 import sys
 import unittest
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -32,11 +33,12 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
     MultiLatentAttentionModule,
 )
 from hyper_parallel.components.modules.module_family import build_family, get_module_family
-from hyper_parallel.models.deepseek_v41.components.vision_attention import (
-    DeepseekV41VisionRMSNorm as VisionRMSNormModule,
-)
-from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.distributed.mesh import DistributedSetup
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionRMSNorm as VisionRMSNormModule
+from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
+from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
+from hyper_parallel.trainer.config.resolver import ConfigResolutionError, replace_override_path, resolve_config
 from tests.common.rms_norm_reference import rms_norm_reference
 
 
@@ -72,13 +74,13 @@ class TestRMSNormFusedContracts(unittest.TestCase):
         """The kernel stand-in checks activation dtype and input/parameter gradients."""
         generator = torch.Generator().manual_seed(26)
         with patch.dict(sys.modules, {"torch_npu": None}):
-            for factory in (RMSNorm, OffsetRMSNorm):
+            for factory, width_name in ((RMSNorm, "hidden_size"), (OffsetRMSNorm, "dim")):
                 for dtype in (torch.float32, torch.bfloat16, torch.float16):
                     weight_dtypes = ((torch.float32, torch.bfloat16)
                                      if factory is RMSNorm and dtype != torch.float16 else (torch.float32,))
                     for weight_dtype in weight_dtypes:
                         with self.subTest(factory=factory.__name__, dtype=dtype, weight_dtype=weight_dtype):
-                            member = factory(hidden_size=8).to(weight_dtype)
+                            member = factory(**{width_name: 8}).to(weight_dtype)
                             torch.nn.init.uniform_(member.weight, -0.3, 0.3)
                             weight = member.weight.detach().clone().requires_grad_()
                             inputs = torch.randn(3, 8, generator=generator).to(dtype).requires_grad_()
@@ -144,13 +146,62 @@ class TestRMSNormFamily(unittest.TestCase):
                     self.assertEqual(norm.eps, config.rms_norm_eps)
                     self.assertEqual(get_family_build_info(norm).origin, "direct")
 
-    def test_direct_and_legacy(self):
+    def test_direct_construction(self):
         """Tracked construction retains the original concrete type and layout."""
-        member = RMSNorm(hidden_size=8, eps=1e-6)
+        parameters = tuple(signature(RMSNormModule).parameters)
+        self.assertEqual(parameters, ("hidden_size", "eps"), f"Unexpected constructor parameters: {parameters}")
+        direct = RMSNormModule(8, 1e-6)
+        member = RMSNorm(8)
         self.assertIsInstance(member, RMSNormModule)
         self.assertEqual(get_family_build_info(member).origin, "direct")
-        torch.testing.assert_close(member.weight, RMSNormModule(hidden_size=8).weight)
+        torch.testing.assert_close(member.weight, direct.weight)
         self.assertEqual(member.eps, 1e-6)
+
+    def test_trainer_replacement_initializes_and_reuses_weight(self) -> None:
+        """A configured replacement calls the normal constructor and reuses the source weight."""
+        config = resolve_config({
+            "model": {"_target_": "torch.nn.Identity"},
+            "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
+            "plan_overrides": [{"match": "0", "replace": {
+                "kind": "module", "implementation": {"_target_": "hyper_parallel.components.modules.RMSNorm"},
+            }}],
+        })
+        setup = DistributedSetup()
+        normalize_distributed_setup_overrides(setup, config)
+        source = DirectSource(8, eps=2e-4).eval()
+        model = torch.nn.Sequential(source)
+
+        with patch.object(RMSNormModule, "__init__", autospec=True, side_effect=RMSNormModule.__init__) as initialize:
+            prepared, _ = prepare_model_components(model, build_module_context(setup))
+
+        member = prepared[0]
+        initialize.assert_called_once_with(member, 8, source.eps)
+        self.assertIs(type(member), RMSNormModule, f"Unexpected replacement type: {type(member)}")
+        self.assertIs(member.weight, source.weight, f"Expected weight {id(source.weight)}, got {id(member.weight)}")
+        self.assertEqual(member.eps, source.eps, f"Expected eps {source.eps}, got {member.eps}")
+        self.assertFalse(member.training, f"Expected eval mode, got training={member.training}")
+
+    def test_replacement_config_rejects_direct_arguments(self) -> None:
+        """Reject direct constructor arguments in YAML and CLI replacement options."""
+        for factory, width_name in ((RMSNorm, "hidden_size"), (OffsetRMSNorm, "dim")):
+            implementation = {"_target_": f"hyper_parallel.components.modules.{factory.__name__}"}
+            raw = {
+                "model": {"_target_": "torch.nn.Identity"},
+                "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
+                "plan_overrides": [{"match": "0", "replace": {
+                    "kind": "module", "implementation": implementation,
+                }}],
+            }
+            target = resolve_config(raw).plan_overrides[0].replace.implementation
+            self.assertEqual(target.to_dict(), implementation)
+            for name, value in ((width_name, 8), ("eps", 1e-6)):
+                with self.subTest(factory=factory.__name__, name=name):
+                    with self.assertRaisesRegex(ConfigResolutionError, "unknown target argument"):
+                        replace_override_path(target, [name], value, path="plan_overrides.0.replace.implementation")
+                    implementation[name] = value
+                    with self.assertRaisesRegex(ConfigResolutionError, "unknown replacement arguments"):
+                        resolve_config(raw)
+                    del implementation[name]
 
     def test_source_identity(self):
         """Replacement preserves loaded parameters, freezing and eval state."""
@@ -173,10 +224,10 @@ class TestRMSNormFamily(unittest.TestCase):
 
     def test_meta_and_checkpoint(self):
         """Both parameter representations retain reset identity and independent checkpoint state."""
-        for factory, initial in ((RMSNorm, 1.0), (OffsetRMSNorm, 0.0)):
+        for factory, width_name, initial in ((RMSNorm, "hidden_size", 1.0), (OffsetRMSNorm, "dim", 0.0)):
             with self.subTest(factory=factory.__name__):
                 with torch.device("meta"):
-                    member = factory(hidden_size=8, eps=1e-5)
+                    member = factory(eps=1e-5, **{width_name: 8})
                 self.assertTrue(member.weight.is_meta)
                 self.assertTrue(getattr(member, "_hp_reset_after_materialization", False))
                 member.to_empty(device="cpu")
@@ -184,7 +235,7 @@ class TestRMSNormFamily(unittest.TestCase):
                 member.reset_parameters()
                 self.assertIs(member.weight, parameter)
                 torch.testing.assert_close(member.weight, torch.full((8,), initial), rtol=0, atol=0)
-                restored = factory(hidden_size=8, eps=member.eps)
+                restored = factory(eps=member.eps, **{width_name: 8})
                 self.assertIsNot(restored.weight, member.weight)
                 restored.load_state_dict(member.state_dict())
                 torch.testing.assert_close(restored.weight, member.weight, rtol=0, atol=0)
@@ -208,26 +259,26 @@ class TestRMSNormFamily(unittest.TestCase):
 
     def test_invalid_configuration(self) -> None:
         """Invalid dimensions and removed legacy arguments fail at the public boundary."""
-        for factory in (RMSNorm, OffsetRMSNorm):
+        for factory, width_name in ((RMSNorm, "hidden_size"), (OffsetRMSNorm, "dim")):
             for size in (None, 0, -1, True, 1.5):
                 with (
                     self.subTest(factory=factory.__name__, size=size),
                     self.assertRaisesRegex(ValueError, "positive integer"),
                 ):
-                    factory(hidden_size=size)
+                    factory(**{width_name: size})
             for eps in (0, -1, float("nan"), float("inf")):
                 with (
                     self.subTest(factory=factory.__name__, eps=eps),
                     self.assertRaisesRegex(ValueError, "finite and positive"),
                 ):
-                    factory(hidden_size=8, eps=eps)
-            with self.assertRaisesRegex(TypeError, "unknown replacement arguments"):
-                build_family(factory, hidden_size=8, epsilon=1e-4)
-            for options in ({"config": SimpleNamespace(hidden_size=8, eps=1e-5)},
+                    factory(eps=eps, **{width_name: 8})
+            with self.assertRaisesRegex(TypeError, "only used to construct a new layer"):
+                build_family(factory, module=DirectSource(8, eps=1e-5), eps=1e-4)
+            for options in ({width_name: 8}, {"eps": 1e-5},
                             {"use_fused_ops": True}, {"cast_order": "before_weight"},
                             {"fp32_weight": True}, {"source_representation": "scale"}):
                 with self.subTest(factory=factory.__name__, options=options), self.assertRaises(TypeError):
-                    factory(hidden_size=8, **options)
+                    factory(module=DirectSource(8, eps=1e-5), **options)
 
     def test_offset_loaded_state_and_roundtrip(self):
         """Small BF16 offsets round-trip through independent source and target parameters."""
@@ -235,11 +286,15 @@ class TestRMSNormFamily(unittest.TestCase):
         original = torch.tensor([0.001, -0.002, 0.125, -0.25] * 2, dtype=torch.bfloat16)
         with torch.no_grad():
             source.weight.copy_(original)
-        member = OffsetRMSNorm(module=source)
+        with patch.object(
+            OffsetRMSNormModule, "__init__", autospec=True, side_effect=OffsetRMSNormModule.__init__,
+        ) as initialize:
+            member = OffsetRMSNorm(module=source)
+        initialize.assert_called_once_with(member, 8, source.eps)
         self.assertIs(member.weight, source.weight)
         self.assertEqual(tuple(member.state_dict()), ("weight",))
         self.assertEqual(member.make_transforms(), [])
-        restored = OffsetRMSNormModule(hidden_size=8, eps=source.eps).bfloat16()
+        restored = OffsetRMSNormModule(dim=8, eps=source.eps).bfloat16()
         source_restored = OffsetSource(8, eps=source.eps).bfloat16()
         self.assertIsNot(restored.weight, source.weight)
         self.assertIsNot(source_restored.weight, source.weight)
@@ -252,9 +307,12 @@ class TestRMSNormFamily(unittest.TestCase):
 
     def test_family_members_preserve_parameter_representation(self) -> None:
         """Repeated family adoption retains parameters, checkpoint keys and the base variant."""
-        for factory, member_type in ((RMSNorm, RMSNormModule), (OffsetRMSNorm, OffsetRMSNormModule)):
+        for factory, member_type, width_name in (
+            (RMSNorm, RMSNormModule, "hidden_size"),
+            (OffsetRMSNorm, OffsetRMSNormModule, "dim"),
+        ):
             with self.subTest(factory=factory.__name__):
-                source = factory(hidden_size=8, eps=1e-5)
+                source = factory(eps=1e-5, **{width_name: 8})
                 converted = factory(module=source)
                 adopted = factory(module=converted)
                 self.assertIs(type(source), member_type)
@@ -269,9 +327,9 @@ class TestRMSNormFamily(unittest.TestCase):
 
     def test_epsilon_alias_is_read_only_and_tracks_eps(self) -> None:
         """Both public norm contracts expose the source-compatible epsilon alias."""
-        for factory in (RMSNorm, OffsetRMSNorm):
+        for factory, width_name in ((RMSNorm, "hidden_size"), (OffsetRMSNorm, "dim")):
             with self.subTest(factory=factory.__name__):
-                member = factory(hidden_size=8, eps=2e-4)
+                member = factory(eps=2e-4, **{width_name: 8})
                 self.assertEqual(member.variance_epsilon, member.eps)
                 member.eps = 1e-5
                 self.assertEqual(member.variance_epsilon, 1e-5)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 
 from hyper_parallel.codegen.inline.ir import (
@@ -62,7 +63,7 @@ def build_replacement_patches(
     patch_set = InlinePatchSet()
     scopes_by_target: dict[tuple, set[str]] = defaultdict(set)
     fqns_by_target: dict[tuple, set[str]] = defaultdict(set)
-    specs_by_target: dict[tuple, Any] = {}
+    specs_by_target: dict[tuple, tuple[SourceObservation, Any]] = {}
     source_fqns_by_target: dict[tuple, set[str]] = defaultdict(set)
     shared_by_target: dict[tuple, list[tuple[str, ...]]] = defaultdict(list)
     for rule in rules:
@@ -73,14 +74,14 @@ def build_replacement_patches(
         if spec is None:
             continue
         key = (target, rule.module_type, spec.keyword_args)
-        specs_by_target.setdefault(key, spec)
+        specs_by_target.setdefault(key, (rule, spec))
         if rule.construction is not None:
             source_fqns_by_target[key].update(rule.construction["source_fqns"])
         if len(rule.shared_fqns) > 1:
             shared_by_target[key].append(rule.shared_fqns)
         scopes_by_target[key].update(_scope_attrs(rule))
         fqns_by_target[key].update(fqn for fqn in rule.match if fqn)
-    for target, spec in specs_by_target.items():
+    for target, (rule, spec) in specs_by_target.items():
         scope_attrs = tuple(sorted(scopes_by_target[target]))
         if not scope_attrs:
             logger.warning(
@@ -88,14 +89,19 @@ def build_replacement_patches(
                 target,
             )
             continue
+        deferred = _requires_deferred_scope(spec, source_fqns_by_target[target],
+                                            scope_attrs, fqns_by_target[target], shared_by_target[target])
+        if deferred and spec.mode == "construct":
+            # A direct constructor cannot take an existing layer when the rewrite is scoped by FQN.
+            spec = replacement_spec_for_observation(replace(rule, construction=None), model_type)
+            if spec is None or spec.mode != "wrap_source":
+                raise ValueError(f"codegen: {rule.replace_target!r} has no source factory for a scoped replacement")
         patch_set.imports.extend(spec.imports)
         if spec.replacement_note:
             patch_set.module_snippets.append(
                 ModuleSnippetPatch(f"# Codegen replacement: {spec.replacement_note}")
             )
         patch_set.module_snippets.extend(spec.snippets)
-        deferred = _requires_deferred_scope(spec, source_fqns_by_target[target],
-                                            scope_attrs, fqns_by_target[target], shared_by_target[target])
         patch_set.constructor_replaces.append(
             ConstructorReplacePatch(
                 old_ctor=spec.old_ctor,

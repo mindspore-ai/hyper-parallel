@@ -54,6 +54,30 @@ accelerator:
 
 外层字段的类型注解确定嵌套 mapping 对应的 dataclass。因此根 YAML 只接受 `TrainerConfig` 声明的字段，嵌套配置也只接受对应 dataclass 声明的字段。
 
+### 专家并行（EP）配置
+
+通过 `accelerator.ep_size` 设置 EP 组大小，该值需要整除全局专家数。普通 `GroupedExperts` 的 EP 后端和通信参数写在
+[`accelerator.ep_config`](../../../hyper_parallel/trainer/config/parallelism.py#L56) 下。
+
+```yaml
+accelerator:
+  ep_size: 8
+  ep_config:
+    megakernel: true
+    dispatch_mode: push
+```
+
+`megakernel` 启用融合专家计算和通信的 MegaKernel 后端，`moonep` 启用支持动态专家副本的 MoonEP 后端。
+两者默认均为 `false`，最多开启一个。`ep_size > 1` 且两者均关闭时使用普通 EP。
+`ep_size: 1` 时使用本地实现，开启任一后端会提示并回退。
+
+- `overlap_shared_expert` 默认 `true`。在普通 EP 或 MoonEP 下，将已绑定的 SharedExpert 计算与 token 交换重叠执行。
+- `dispatch_mode` 设置 MegaKernel 的 token 派发方式。默认 `push`，使用 PUT。`pull` 使用 GET。
+- `initial_capacity_factor` 设置 MegaKernel 接收缓冲区的初始容量倍率，`capacity_growth_factor` 设置扩容倍率。
+  两者仅用于 `push` 模式，默认 `null`，使用后端默认值。显式设置时需为不小于 `1.0` 的有限数值。
+- `moonep_replica_capacity` 设置 MoonEP 每个 rank 可复制的不同远端专家的最大数量。
+  接受非负整数，默认 `null`，表示全局专家数除以 `ep_size`。
+
 ### NPU 算子级在线压测
 
 通过与 `training` 并列的 [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py)

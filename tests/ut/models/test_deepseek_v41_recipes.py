@@ -28,6 +28,7 @@ import yaml
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RotaryEmbedding
 
 from hyper_parallel.components.modules import Engram, GroupedExperts, PipelinedMhc
+from hyper_parallel.components.modules.config import resolve_optimized_modules
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
@@ -94,7 +95,7 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 self.assertFalse(any("replace" in rule for rule in recipe["plan_overrides"]))
                 settings = recipe["accelerator"]
                 spec = get_model_adapter("deepseek_v41")
-                setup = SimpleNamespace(mesh_context=args.accelerator)
+                setup = SimpleNamespace(mesh_context=args.accelerator, ep_config=args.accelerator.ep_config)
                 context = build_module_context(setup, model_spec=spec, config=config)
                 self.assertEqual(context["sequence_parallel"], settings["sequence_parallel"])
                 with torch.device("meta"):
@@ -121,13 +122,13 @@ class TestDeepseekV41Recipes(unittest.TestCase):
 
                 overridden = parse_training_args([
                     str(path),
-                    "--model.config.v41_indexer_loss_coeff=0.025", "--model.build_options.use_mega_gate=false",
+                    "--model.config.v41_indexer_loss_coeff=0.025", "--model.config.optimized_modules.gate.implementation=local",
                 ])
                 with patch.object(HyperAutoModelForCausalLM, "from_config") as build:
                     overridden.model.build(config_path=directory, engram_assets_path=str(assets))
                 self.assertEqual(build.call_args.args[0].v41_indexer_loss_coeff, 0.025)
-                options = build.call_args.kwargs["model_factory"].keywords["options"]
-                self.assertFalse(options.use_mega_gate)
+                gate = resolve_optimized_modules(build.call_args.args[0])["gate"]
+                self.assertEqual(gate["implementation"], "local")
 
     def _check_rotary_embeddings(self, decoder, config) -> None:
         """Check both RoPE tables after meta initialization, including long-context rounding."""
@@ -246,11 +247,12 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 self.assertFalse(recipe["plan_overrides"])
                 with torch.device("meta"):
                     layer = torch.nn.Module()
-                    layer.engram = Engram(config=small_config(max(16, context.get("vp_size", 1))), context=context)
+                    layer.engram = Engram(small_config(max(16, context.get("vp_size", 1))), 0, context=context)
                     settings = SimpleNamespace(num_stream=4, hidden_size=4, sinkhorn_iters=20,
-                                               hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0)
-                    layer.attn_hc = PipelinedMhc(config=settings, context=context, shifted=True)
-                    layer.ffn_hc = PipelinedMhc(config=settings, context=context, shifted=True)
+                                               hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0,
+                                               optimized_modules={"pipelined_mhc": {"shifted": True}})
+                    layer.attn_hc = PipelinedMhc(config=settings, context=context)
+                    layer.ffn_hc = PipelinedMhc(config=settings, context=context)
                     layer.mlp = torch.nn.Module()
                     layer.mlp.experts = GroupedExperts(config=GroupedExpertsConfig(
                         max(16, context["ep_size"]), 4, 4, num_layers=1, top_k=2,
@@ -289,7 +291,7 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 self.assertIs(getattr(importlib.import_module(module), name), factories.deepseek_v41_ep_compute_fn)
                 self.assertEqual(recipe["plan_overrides"], [expert])
                 with torch.device("meta"):
-                    member = Engram(config=small_config(), context=settings)
+                    member = Engram(small_config(), 0, context=settings)
                 context = FamilyShardingContext(
                     ("tp",), {"tp": settings["tp_size"], "cp": 1, "ep": settings["ep_size"], "vp": 1}, {},
                 )

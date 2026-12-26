@@ -30,9 +30,11 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.runtime import close_module_runtimes, prepare_module_runtimes
+from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding, validate_parallel_module
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.models.module_build import build_module_context
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
 from hyper_parallel.trainer.config.resolver import resolve_config
@@ -142,12 +144,14 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         Expectation: Warn and construct the ordinary local member without importing the native backend.
         """
         config = replace(self.config, top_k=None, activation=torch.mul)
+        ep_config = {"dispatch_mode": "pull",
+                     "initial_capacity_factor": 2.0,
+                     "capacity_growth_factor": 1.5}
         with patch.dict(sys.modules, {"hyper_multicore": None}):
             for context in (None, {"ep_size": 1}):
                 with self.subTest(context=context), self.assertWarnsRegex(UserWarning, "EP=1 falls back"):
                     module = GroupedExperts(
-                        config=config, megakernel=True, context=context, dispatch_mode="pull",
-                        initial_capacity_factor=2.0, capacity_growth_factor=1.5,
+                        config, megakernel=True, context={**(context or {}), "ep_config": ep_config},
                     )
                 self.assertIs(type(module), GroupedExpertsModule)
                 self.assertEqual(module.config, config)
@@ -162,16 +166,18 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
     )
     def test_yaml_replacement_infers_routing_width_and_keeps_mega_tuning(self) -> None:
         """Feature: EP-only Mega expert execution.
-        Description: Resolve actual YAML-style arguments through the public replacement planner.
+        Description: Load job-level EP policy through the public replacement planner.
         Expectation: Preserve parameter identity, infer top-k and route tuning to the selected Mega member.
         """
         config = resolve_config({
             "model": {"_target_": "torch.nn.Identity"},
             "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
+            "accelerator": {"ep_config": {
+                "megakernel": True, "dispatch_mode": "pull",
+            }},
             "plan_overrides": [{
                 "match": "experts", "replace": {"kind": "module", "implementation": {
                     "_target_": "hyper_parallel.components.modules.GroupedExperts",
-                    "megakernel": True, "dispatch_mode": "pull",
                 }},
             }],
         })
@@ -185,11 +191,14 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
                 source = model.experts
                 rules = entries_to_module_replacements(config.plan_overrides)
                 plan = compile_module_replacements(model, rules)
+                context = build_module_context(DistributedSetup(
+                    mesh_context=SimpleNamespace(ep_size=ep), ep_config=config.accelerator.ep_config,
+                ))
                 if ep == 1:
                     with self.assertWarnsRegex(UserWarning, "EP=1 falls back"):
-                        apply_module_replacements(model, plan, weights_mapping=[], context={"ep_size": ep})
+                        apply_module_replacements(model, plan, weights_mapping=[], context=context)
                 else:
-                    apply_module_replacements(model, plan, weights_mapping=[], context={"ep_size": ep})
+                    apply_module_replacements(model, plan, weights_mapping=[], context=context)
                     self.assertEqual(model.experts._runtime.tuning["dispatch_mode"], "pull")
                 self.assertIs(type(model.experts), expected)
                 self.assertIs(model.experts.gate_up_proj, source.gate_up_proj)
@@ -206,8 +215,10 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         """
         for mode in ("output", "before_fc2"):
             with self.subTest(mode=mode):
-                module = GroupedExperts(config=replace(self.config, routing_weight_mode=mode, swiglu_limit=1.5),
-                                        megakernel=True, dispatch_mode="pull", context={"ep_size": 2})
+                module = GroupedExperts(
+                    replace(self.config, routing_weight_mode=mode, swiglu_limit=1.5), megakernel=True,
+                    context={"ep_size": 2, "ep_config": {"dispatch_mode": "pull"}},
+                )
                 group = self._bind(module)
                 prepare_module_runtimes(module)
                 options = module._runtime.executor.options
@@ -224,28 +235,30 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
     )
     def test_ordinary_members_reject_mega_tuning_before_argument_projection(self) -> None:
         """Feature: EP-only Mega expert execution.
-        Description: Signature filtering must preserve validation of public Mega-only options.
+        Description: Validate job-level Mega-only options before constructing a member.
         Expectation: Reject Mega-only tuning for ordinary members in both construction paths.
         """
         source = GroupedExperts(config=self.config)
         for ep in (1, 2):
-            for tuning in ({"dispatch_mode": "pull"}, {"initial_capacity_factor": 2.0},
+            for tuning in ({"dispatch_mode": "pull"},
+                           {"initial_capacity_factor": 2.0},
                            {"capacity_growth_factor": 1.5}):
                 with self.subTest(ep=ep, tuning=tuning):
                     with self.assertRaisesRegex(ValueError, "require megakernel=True"):
-                        GroupedExperts(config=self.config, context={"ep_size": ep}, **tuning)
+                        GroupedExperts(self.config, context={"ep_size": ep, "ep_config": tuning})
                     config = resolve_config({
                         "model": {"_target_": "torch.nn.Identity"},
                         "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
+                        "accelerator": {"ep_config": tuning},
                         "plan_overrides": [{"match": "experts", "replace": {
                             "kind": "module", "implementation": {
-                                "_target_": "hyper_parallel.components.modules.GroupedExperts", **tuning,
+                                "_target_": "hyper_parallel.components.modules.GroupedExperts",
                             },
                         }}],
                     })
                     target = config.plan_overrides[0].replace.implementation
                     with self.assertRaisesRegex(ValueError, "require megakernel=True"):
-                        target.build(module=source, context={"ep_size": ep})
+                        target.build(module=source, context={"ep_size": ep, "ep_config": config.accelerator.ep_config})
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

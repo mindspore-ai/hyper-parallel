@@ -57,8 +57,8 @@ class Qwen4ExpMultiTokenPrediction(DecoderInitialization, Qwen4ExpPreTrainedMode
         draft._experts_implementation = "eager"  # pylint: disable=protected-access
         super().__init__(draft)
         width = config.hidden_size
-        self.pre_fc_norm_hidden = OffsetRMSNorm(hidden_size=config.hc_count * width, eps=config.rms_norm_eps)
-        self.pre_fc_norm_embedding = OffsetRMSNorm(hidden_size=width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = OffsetRMSNorm(dim=config.hc_count * width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = OffsetRMSNorm(dim=width, eps=config.rms_norm_eps)
         self.fc_embedding = nn.Linear(width, width, bias=False)
         self.fc_hidden = nn.Linear(width, width, bias=False)
         self.layers = nn.ModuleList([Qwen4ExpTextDecoderLayer(draft, 0, context=context)])

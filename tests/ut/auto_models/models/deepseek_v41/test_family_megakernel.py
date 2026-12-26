@@ -25,7 +25,6 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
-from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41MoE
 
 
@@ -45,8 +44,8 @@ class TestV41MegaFamily(unittest.TestCase):
             "hidden_size": 16, "moe_intermediate_size": 24, "n_routed_experts": 4,
             "num_experts_per_tok": 2, "num_hidden_layers": 4, "swiglu_limit": 1.5,
         })
-        options = DeepseekV41BuildOptions(use_mega_moe=megakernel)
-        return DeepseekV41MoE(config, context={"ep_size": ep_size}, options=options).experts
+        context = {"ep_size": ep_size, "ep_config": {"megakernel": megakernel}}
+        return DeepseekV41MoE(config, context=context).experts
 
     def test_direct_expert_selection(self) -> None:
         """Feature: DeepSeek-V4.1 expert families.
