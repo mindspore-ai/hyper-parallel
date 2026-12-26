@@ -509,27 +509,6 @@ def _npu_dense(
     return output
 
 
-def _npu_mla(
-    x: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: torch.Tensor | None,
-    *, causal: bool, scale: float, dropout: float, window: int | None,
-    lengths: AttentionLengths | None, query_offset: int | None,
-) -> torch.Tensor:
-    """Preserve the latent projection's precision through the fused attention VJP."""
-    output_dtype = x.dtype
-    if output_dtype == torch.bfloat16:
-        x, key, value = x.float(), key.float(), value.float()
-    output = _npu_dense(
-        x, key, value, mask, causal=causal, scale=scale, dropout=dropout,
-        window=window, lengths=lengths, query_offset=query_offset,
-    )
-    return output.to(output_dtype) if output_dtype == torch.bfloat16 else output
-
-
-def _load_npu_mla() -> DenseAttentionFn:
-    require_symbol(require_package("torch_npu"), "npu_fusion_attention")
-    return _npu_mla
-
-
 def _load_npu_dense() -> DenseAttentionFn:
     require_symbol(require_package("torch_npu"), "npu_fusion_attention")
     return _npu_dense
@@ -548,8 +527,7 @@ def _npu_mla_with_stats(
     """Run one TND FA and return dense-indexer statistics."""
     query_ends = query_ends.tolist() if isinstance(query_ends, torch.Tensor) else query_ends
     key_ends = key_ends.tolist() if isinstance(key_ends, torch.Tensor) else key_ends
-    dtype = torch.float32 if query.dtype == torch.bfloat16 else query.dtype
-    q_flat, k_flat, v_flat = (tensor.flatten(0, 1).to(dtype) for tensor in (query, key, value))
+    q_flat, k_flat, v_flat = (tensor.flatten(0, 1) for tensor in (query, key, value))
     num_heads = q_flat.shape[1]
     causal_mask = torch.ones((2048, 2048), dtype=torch.bool, device=query.device).triu(diagonal=1)
     # The native training kernel is optional outside the Ascend backend.
@@ -561,7 +539,7 @@ def _npu_mla_with_stats(
         pre_tockens=1048576, next_tockens=0, keep_prob=1.0, inner_precise=0,
         actual_seq_qlen=query_ends, actual_seq_kvlen=key_ends, sparse_mode=3,
     )
-    output = result[0].to(query.dtype).reshape(*query.shape[:3], value.shape[-1])
+    output = result[0].reshape(*query.shape[:3], value.shape[-1])
     if not need_stats:
         return output, None, None
 
@@ -641,8 +619,7 @@ def register_attention(registry: OpRegistry) -> None:
         registry.register_impl(
             spec, name="sdpa", devices=("cpu", "cuda"), load=lambda: _make_dense_reference(_sdpa_dense),
         )
-        load = _load_npu_mla if spec is MULTI_LATENT_ATTENTION else _load_npu_dense
-        registry.register_impl(spec, name="torch_npu", devices=("npu",), load=load)
+        registry.register_impl(spec, name="torch_npu", devices=("npu",), load=_load_npu_dense)
     registry.register_impl(
         MULTI_LATENT_ATTENTION_WITH_STATS, name="native", devices=("cpu", "cuda", "npu"),
         load=_make_mla_stats_reference,

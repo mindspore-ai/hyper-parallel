@@ -106,6 +106,17 @@ def _attention_options(
     return pre_tokens, next_tokens, sparse_mode, sliding_window, is_causal
 
 
+def _explicit_mask(query, key, attention_mask, is_causal, sliding_window, sparse_mode):
+    """Combine broadcast padding and the global causal cutoff in the NPU mask."""
+    if attention_mask is not None and attention_mask.ndim == 2:
+        attention_mask = attention_mask.to(device=query.device, dtype=torch.bool)[:, None, None, :]
+        attention_mask = attention_mask.expand(-1, 1, query.shape[2], -1)
+    npu_mask = None if attention_mask is None else _npu_attention_mask(attention_mask)
+    if npu_mask is not None and is_causal and sparse_mode == 0:
+        npu_mask = npu_mask | _causal_attention_mask(query, key, sliding_window)
+    return npu_mask
+
+
 def _prepare_attention_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -132,12 +143,7 @@ def _prepare_attention_inputs(
         if sparse_mode in (2, 4):
             return query, key, value, "BNSD", _get_compressed_causal_mask(query.device), sparse_mode
         return query, key, value, "BNSD", _causal_attention_mask(query, key, sliding_window), 0
-    if attention_mask is not None and attention_mask.ndim == 2:
-        attention_mask = attention_mask.to(device=query.device, dtype=torch.bool)[:, None, None, :]
-        attention_mask = attention_mask.expand(-1, 1, query.shape[2], -1)
-    npu_mask = None if attention_mask is None else _npu_attention_mask(attention_mask)
-    if npu_mask is not None and is_causal and sparse_mode == 0:
-        npu_mask = npu_mask | _causal_attention_mask(query, key, sliding_window)
+    npu_mask = _explicit_mask(query, key, attention_mask, is_causal, sliding_window, sparse_mode)
     return query, key, value, "BNSD", npu_mask, sparse_mode
 
 
@@ -177,6 +183,30 @@ def _prepare_padding_attention(
     return True
 
 
+def _select_causal_mode(context, is_causal, sliding_window, compressible):
+    """Set kernel distances and the sparse mode for dense or packed causal input."""
+    if not context.is_packed and context.attention_mask is None and is_causal:
+        context.sparse_mode = 0
+        if compressible:
+            if sliding_window is not None:
+                context.sparse_mode = 4
+                context.pre_tokens = sliding_window - 1
+            elif context.query_length > _COMPRESSED_CAUSAL_MASK_SIZE:
+                context.sparse_mode = 2
+    if context.is_packed and sliding_window is not None and sliding_window > 0:
+        # Match the existing padding-to-TND window contract: W includes the current token.
+        context.pre_tokens = sliding_window - 1
+
+
+def _align_rectangular_mask(context, is_causal):
+    """Let a right-aligned explicit mask fully determine the visible suffix."""
+    if (not context.is_packed and context.query.shape[2] < context.key.shape[2] and context.sparse_mode == 0
+            and is_causal and context.attention_mask is not None and context.next_tokens == 0):
+        # The explicit mask already contains the right-aligned causal cut. A second
+        # upper-left cut at q in the NPU backward loses keys between q and q + K - Q.
+        context.next_tokens = 2147483647
+
+
 def _prepare_attention_mask(
     context: _FusionAttentionContext,
     is_causal: bool,
@@ -189,17 +219,7 @@ def _prepare_attention_mask(
     if compressible and context.attention_mask is not None and context.attention_mask.ndim == 2:
         if _prepare_padding_attention(context, sliding_window):
             return
-    if not context.is_packed and context.attention_mask is None and is_causal:
-        context.sparse_mode = 0
-        if compressible:
-            if sliding_window is not None:
-                context.sparse_mode = 4
-                context.pre_tokens = sliding_window - 1
-            elif context.query_length > _COMPRESSED_CAUSAL_MASK_SIZE:
-                context.sparse_mode = 2
-    if context.is_packed and sliding_window is not None and sliding_window > 0:
-        # Match the existing padding-to-TND window contract: W includes the current token.
-        context.pre_tokens = sliding_window - 1
+    _select_causal_mode(context, is_causal, sliding_window, compressible)
     prepared = _prepare_attention_inputs(
         context.query, context.key, context.value, context.attention_mask,
         is_packed=context.is_packed,
@@ -211,6 +231,7 @@ def _prepare_attention_mask(
         context.query, context.key, context.value,
         context.input_layout, context.attention_mask, context.sparse_mode,
     ) = prepared
+    _align_rectangular_mask(context, is_causal)
 
 
 def _prepare_fusion_attention_context(
