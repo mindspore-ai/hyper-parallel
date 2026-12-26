@@ -46,7 +46,7 @@ Responsibilities:
 5. Reshard (``fsdp_reshard_after_forward``): sink each AllGather to its first
    forward use, free the replicated parameter after its last forward read,
    and, for parameters the backward still needs, re-gather plus rematerialize
-   the saved view chain just before the first backward consumer. Peak memory
+   each saved view once its inputs are available. Peak memory
    tracks the forward working set instead of every replicated parameter.
 
 All DP logic (which parameters, the collectives, and the sharding itself)
@@ -56,7 +56,6 @@ lives in this pass; the trainer simply feeds ``model.parameters()``.
 __all__ = ["FSDPPass", "SourceGradientReductionPass", "FsdpParamSpec", "FsdpPlan"]
 
 import logging
-import operator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple
@@ -70,12 +69,13 @@ from torch.fx.node import _side_effectful_functions
 from torch.ops import _c10d_functional, prims
 
 from ...pass_config import GradientReduction, PassConfig, normalize_dp_mode
+from ..activation_checkpoint import _aliased_input_nodes
 from ..base import GraphPass
+from ..graph_metadata import written_nodes
 from ..overlap.utils import rs_layout_preparation
 
 _LOG = logging.getLogger(__name__)
 
-_GETITEM = operator.getitem
 _DEFAULT_GRADIENT_REDUCTION = GradientReduction()
 
 
@@ -344,19 +344,6 @@ class _GradReductionInfo:
     reduction: GradientReduction
     replicate_group_name: Optional[str] = None
     replicate_degree: int = 1
-
-
-def _iter_arg_nodes(node: fx.Node) -> Iterator[fx.Node]:
-    """Yield every ``fx.Node`` in ``node.args`` / ``node.kwargs`` (nested)."""
-    stack: List[Any] = list(node.args) + list(node.kwargs.values())
-    while stack:
-        item = stack.pop()
-        if isinstance(item, fx.Node):
-            yield item
-        elif isinstance(item, (tuple, list)):
-            stack.extend(item)
-        elif isinstance(item, dict):
-            stack.extend(item.values())
 
 
 @contextmanager
@@ -1484,61 +1471,59 @@ class FSDPPass(GraphPass):
         if not pass_config.fsdp_reshard_after_forward:
             return graph_module
 
+        # A later rematerialized view may also read an earlier gather through
+        # a non-alias input (functional set clones self before binding source).
+        # Finalize both storage lifetimes only after all clones are wired.
+        graph = graph_module.graph
+        releasable = []
         for param_node in param_nodes:
             record = self._unsharded_params.get(param_node.name)
-            if record is None:
-                continue
-            self._reshard_param(graph_module.graph, record)
+            if record is not None:
+                for wait in self._reshard_param(graph, record):
+                    releasable.append((record, wait))
+
+        order = {node: index for index, node in enumerate(graph.nodes)}
+        for record, wait in releasable:
+            backward = wait is not record.wait_node or self._feeds_backward(wait, self._alias_descendants(wait))
+            self._insert_reshard_free(graph, wait, record, order, backward=backward)
         return graph_module
 
-    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam) -> None:
-        """Reshard one FSDP parameter (free + backward re-gather/remat)."""
-        wait = record.wait_node
-        alias_nodes = self._alias_descendants(wait)
+    def _reshard_param(self, graph: fx.Graph, record: _UnshardedParam) -> Tuple[fx.Node, ...]:
+        """Rebuild backward uses and return the gathers eligible for release."""
+        alias_nodes = self._alias_descendants(record.wait_node)
         order = {n: i for i, n in enumerate(graph.nodes)}
-
-        # Alias (view) descendants the backward reads must be rematerialized
-        # from the re-gathered parameter; the unsharded tensor itself may be
-        # consumed directly by the backward in some models.
-        needed = [
-            n for n in [wait, *alias_nodes] if self._feeds_backward(n, alias_nodes)
-        ]
-
-        # Remat plan first: the forward free is only safe once every backward
-        # consumer has been rewired onto fresh (re-gathered) storage. If the
-        # view chain cannot be cloned, keep the previous resident-for-the-graph
-        # behavior — a missed free costs memory, a misordered one is unsound.
-        if self._rematerialize_for_backward(graph, record, needed, order):
-            # 1. Free after the last forward data read of the unsharded storage.
-            self._insert_reshard_free(graph, wait, record, order, backward=False)
+        return self._rematerialize_for_backward(graph, record, alias_nodes, order)
 
     def _rematerialize_for_backward(
         self,
         graph: fx.Graph,
         record: _UnshardedParam,
-        needed: List[fx.Node],
+        alias_nodes: Set[fx.Node],
         order: Dict[fx.Node, int],
-    ) -> bool:
-        """Re-gather ahead of the first backward consumer and remat views.
-
-        The saved forward view chain is cloned against the re-gathered
-        parameter so the backward reads identical values from a fresh,
-        correctly-sized tensor.
+    ) -> Tuple[fx.Node, ...]:
+        """Re-gather before the first backward consumer and rebuild saved views.
 
         Returns:
-            ``True`` when the free may proceed — no backward consumer exists,
-            or every one of them was rewired onto rematerialized storage.
-            ``False`` when a needed view cannot be cloned; the caller must
-            keep the unsharded parameter resident.
+            Wait nodes eligible for release after their final readers. An unsafe
+            view chain keeps the original storage resident and returns no nodes.
         """
+        wait = record.wait_node
+        needed = [
+            n for n in [wait, *alias_nodes] if self._feeds_backward(n, alias_nodes)
+        ]
         backward_users = [
             u for n in needed for u in n.users if u.meta.get("autograd_backward", False)
         ]
         if not backward_users:
-            return True
+            return (wait,)
 
-        wait = record.wait_node
-        uncloneable = [n for n in needed if n is not wait and not self._cloneable(n)]
+        # A void Tensor[] write has no aliasing result to follow. Inspect
+        # writable input edges separately, including writes to sibling views.
+        uncloneable = {n for n in alias_nodes if not self._cloneable(n)}
+        for source in (wait, *alias_nodes):
+            for user in source.users:
+                if not user.meta.get("autograd_backward", False) and source in written_nodes(user):
+                    uncloneable.add(user)
         if uncloneable:
             _LOG.warning(
                 "FSDP reshard: cannot rematerialize %s for '%s'; keeping the "
@@ -1546,28 +1531,24 @@ class FSDPPass(GraphPass):
                 [n.format_node() for n in uncloneable],
                 record.param_node.meta.get("param_name"),
             )
-            return False
+            return ()
 
         anchor = min(backward_users, key=lambda u: order.get(u, len(order)))
         wait2 = self._insert_backward_gather(graph, record, anchor)
 
         recreate: Dict[fx.Node, fx.Node] = {wait: wait2}
         last_inserted = wait2
-        for node in sorted(
-            (n for n in needed if n is not wait), key=lambda n: order[n]
-        ):
-            last_inserted = self._clone_with_remap(
-                graph, node, recreate, wait, wait2, last_inserted
-            )
+        for node in sorted((n for n in needed if n is not wait), key=order.__getitem__):
+            last_inserted = self._clone_with_remap(graph, node, recreate, last_inserted)
 
         self._rewire_backward_users(recreate)
-        self._insert_reshard_free(graph, wait2, record, order, backward=True)
-        return True
+        return wait, wait2
 
     @staticmethod
     def _cloneable(node: fx.Node) -> bool:
         """Whether ``node`` can be cloned as a rematerialized view op."""
-        return node.op == "call_function" and callable(node.target)
+        schema = getattr(node.target, "_schema", None)
+        return node.op == "call_function" and callable(node.target) and not (schema and schema.is_mutable)
 
     def _insert_backward_gather(
         self, graph: fx.Graph, record: _UnshardedParam, anchor: fx.Node
@@ -1615,15 +1596,19 @@ class FSDPPass(GraphPass):
         graph: fx.Graph,
         node: fx.Node,
         recreate: Dict[fx.Node, fx.Node],
-        wait: fx.Node,
-        wait2: fx.Node,
-        insert_after: fx.Node,
+        previous: fx.Node,
     ) -> fx.Node:
-        """Clone ``node`` after ``insert_after``, remapping args to re-gathers."""
-        args = tuple(self._remap_arg(a, recreate, wait, wait2) for a in node.args)
-        kwargs = {
-            k: self._remap_arg(v, recreate, wait, wait2) for k, v in node.kwargs.items()
-        }
+        """Preserve view order while waiting for every remapped input."""
+
+        def remap(source: fx.Node) -> fx.Node:
+            return recreate.get(source, source)
+
+        # A side input can follow the gather's first backward consumer. Since
+        # views are visited in original order, all earlier views' inputs also
+        # precede this view's consumers.
+        insert_after = max(previous, *(remap(source) for source in node.all_input_nodes))
+        args = fx.map_arg(node.args, remap)
+        kwargs = fx.map_arg(node.kwargs, remap)
         with graph.inserting_after(insert_after):
             clone = graph.call_function(node.target, args=args, kwargs=kwargs)
         self._copy_recreated_meta(node, clone)
@@ -1649,8 +1634,8 @@ class FSDPPass(GraphPass):
         order: Dict[fx.Node, int],
         backward: bool,
     ) -> None:
-        """Free ``tensor``'s storage after its last reader in the phase."""
-        last_reader = self._last_data_reader(tensor, order, backward=backward)
+        """Free ``tensor``'s storage after its last reader across both phases."""
+        last_reader = self._last_data_reader(tensor, order)
         if last_reader is None:
             return
         comm_type = "fsdp_reshard_free_backward" if backward else "fsdp_reshard_free"
@@ -1678,33 +1663,32 @@ class FSDPPass(GraphPass):
                     continue
                 if user.meta.get("autograd_backward", False):
                     continue
-                if current not in set(_iter_arg_nodes(user)):
-                    continue
-                if not self._propagates_alias(user):
+                if not self._propagates_alias(user, current):
                     continue
                 alias.add(user)
                 stack.append(user)
         return alias
 
     @staticmethod
-    def _propagates_alias(node: fx.Node) -> bool:
-        """Whether ``node``'s output aliases its already-aliasing input.
-
-        Two forms propagate. Schema-declared view returns (``aten.t``,
-        ``aten.slice``, ...), and ``operator.getitem`` picking one output of a
-        multi-output view op such as ``aten.chunk`` / ``aten.split`` /
-        ``aten.unbind`` — getitem itself has no schema, so the alias must be
-        inherited from the indexed producer (which the caller has already
-        established is in the alias closure).
-        """
-        if node.op != "call_function":
-            return False
-        if node.target is _GETITEM:
-            return True
-        schema = getattr(node.target, "_schema", None)
-        if schema is None:
-            return False
-        return any(ret.alias_info is not None for ret in schema.returns)
+    def _propagates_alias(node: fx.Node, source: fx.Node) -> bool:
+        """Check the specific input edge, since in-place ops can also read unrelated tensors."""
+        if node.target in (
+            torch.ops.aten.set.source_Tensor,
+            torch.ops.aten.set_.source_Tensor,
+            torch.ops.aten.set_.source_Tensor_storage_offset,
+        ):
+            # Both set and set_ share source storage without a schema alias. The out overload copies.
+            if (node.args[1] if len(node.args) > 1 else node.kwargs.get("source")) is source:
+                return True
+        if node.target in (
+            torch.ops.aten._unsafe_view.default,
+            torch.ops.aten.lift.default,
+            torch.ops.aten.unsafe_split.Tensor,
+            torch.ops.aten.unsafe_split_with_sizes.default,
+        ):
+            # These ops share storage with self despite missing schema alias metadata.
+            return (node.args[0] if node.args else node.kwargs.get("self")) is source
+        return source in _aliased_input_nodes(node)
 
     def _feeds_backward(self, node: fx.Node, alias_nodes: Set[fx.Node]) -> bool:
         """Whether ``node`` (or an aliasing descendant) is read by backward."""
@@ -1736,18 +1720,19 @@ class FSDPPass(GraphPass):
         return visit(node)
 
     def _last_data_reader(
-        self, root: fx.Node, order: Dict[fx.Node, int], backward: bool
+        self, root: fx.Node, order: Dict[fx.Node, int], backward: Optional[bool] = None
     ) -> Optional[fx.Node]:
-        """Latest, in graph order, op that reads ``root``'s storage data.
+        """Latest op in graph order that requires live storage for ``root``.
 
         Walks the alias (view) chain so a free is not placed after a view
         *creation* but before the non-view op that actually reads it: freeing
         between ``t_2 = t(w)`` and ``mm(grad, t_2)`` would invalidate ``t_2``.
         Multi-output views reach their consumers through ``getitem``, so the
         walk continues through those picks instead of mistaking them for the
-        final reader. ``backward=False`` picks the last forward read (free
-        point for the unsharded parameter); ``backward=True`` the last
-        backward read (free point for the backward re-gather).
+        final reader. A phase filter is optional for phase-specific queries.
+        Storage release must consider both phases because a backward binding
+        can precede a forward metric that reads the same gather. Return None
+        if no reader exists or an output alias keeps the storage live.
         """
         last: Optional[fx.Node] = None
         last_pos = -1
@@ -1760,40 +1745,18 @@ class FSDPPass(GraphPass):
             seen.add(current)
             for user in current.users:
                 if user.op == "output":
-                    continue
-                if self._propagates_alias(user) and current in set(
-                    _iter_arg_nodes(user)
-                ):
+                    # A returned loss or metric may be read after graph execution.
+                    return None
+                if self._propagates_alias(user, current):
                     stack.append(user)
-                    continue
-                if bool(user.meta.get("autograd_backward", False)) != backward:
+                # Even an unused forward slice left after rewiring checks storage bounds.
+                if backward is not None and bool(user.meta.get("autograd_backward", False)) != backward:
                     continue
                 pos = order.get(user, -1)
                 if pos > last_pos:
                     last_pos = pos
                     last = user
         return last
-
-    @classmethod
-    def _remap_arg(
-        cls,
-        arg: Any,
-        recreate: Dict[fx.Node, fx.Node],
-        wait: fx.Node,
-        wait2: fx.Node,
-    ) -> Any:
-        """Rewrite an op arg for a rematerialized clone (nested containers)."""
-        if arg is wait:
-            return wait2
-        if isinstance(arg, fx.Node):
-            return recreate.get(arg, arg)
-        if isinstance(arg, tuple):
-            return tuple(cls._remap_arg(a, recreate, wait, wait2) for a in arg)
-        if isinstance(arg, list):
-            return [cls._remap_arg(a, recreate, wait, wait2) for a in arg]
-        if isinstance(arg, dict):
-            return {k: cls._remap_arg(v, recreate, wait, wait2) for k, v in arg.items()}
-        return arg
 
     @staticmethod
     def _copy_recreated_meta(original: fx.Node, clone: fx.Node) -> None:

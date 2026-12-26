@@ -82,6 +82,7 @@ from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
 if TYPE_CHECKING:
+    from hyper_parallel.compile.gradient_accumulation import GradientWindow
     from hyper_parallel.compile.graph_shard_init import GraphInitShard
 
 # Older torch's make_fx predates record_stack_traces / record_module_stack
@@ -800,6 +801,7 @@ def run_traced_graph(
     inputs: Dict[str, Any],
     *,
     validate_inputs: bool = True,
+    gradient_window: GradientWindow | None = None,
 ) -> tuple:
     """
     Execute a traced joint graph against the live model state.
@@ -823,6 +825,8 @@ def run_traced_graph(
             dtype, device, aliasing and shape guards). Disable it when the
             caller intentionally feeds a different shape than the one traced,
             as the pipeline whole-step entry does.
+        gradient_window: Optional scheduled FX variants and live accumulation state.
+            When supplied, gradients are consumed inside FX and the returned list is empty.
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
@@ -864,7 +868,10 @@ def run_traced_graph(
     flat_inputs = list(state_flat) + list(user_flat)
 
     with torch.no_grad():
-        outputs = joint_graph.graph_module(*flat_inputs)
+        if gradient_window is None:
+            outputs = joint_graph.graph_module(*flat_inputs)
+        else:
+            outputs = gradient_window.run(model_state, flat_inputs)
 
     loss_dict_keys = getattr(joint_graph.graph_module, "loss_dict_keys", [])
     num_loss_outputs = len(loss_dict_keys)
@@ -882,5 +889,6 @@ def run_traced_graph(
         )
     else:
         loss, grads, loss_dict = outputs, [], {}
-    _restore_unused_gradients(joint_graph, trainable, grads)
+    if gradient_window is None:
+        _restore_unused_gradients(joint_graph, trainable, grads)
     return loss, grads, loss_dict

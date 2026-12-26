@@ -56,6 +56,7 @@ from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
 
 from . import checkpoint_metadata, optimizer_state
+from .gradient_accumulation import GradientWindow, accumulate_gradient
 from .mixed_precision import GraphMixedPrecision
 from .replica_gradients import ReplicaGradients, ReplicaLayout
 from .pass_config import (
@@ -64,7 +65,7 @@ from .pass_config import (
     build_pass_config_from_trainer_config,
     normalize_dp_mode,
 )
-from .passes.pipeline import PassPipeline
+from .passes.pipeline import GradientAccumulationPass, PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.parallel.pp_pass import PpPass
@@ -173,6 +174,10 @@ class GraphCompiler:
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
         self._fsdp_config = _get_graph_fsdp_config(trainer_config)
+        self._delay_sync = getattr(self._fsdp_config, "requires_grad_sync", True) is False
+        self._retain_params = getattr(self._fsdp_config, "reshard_after_backward", True) is False
+        self._gradient_window: Optional[GradientWindow] = None
+        self._last_microbatch = True
         # Set by ``forward_backward_micro_batches`` before the lazy compile:
         # that whole-step entry follows the Trainer loss contract (every
         # microbatch loss is a token-weighted numerator, normalized later by
@@ -393,6 +398,8 @@ class GraphCompiler:
         # Validate the terminal backend before tracing / partitioning mutates
         # the live model, so a missing DVM backend fails on a retry-safe state.
         validate_inductor_backend(self.pass_config)
+        if (self._delay_sync or self._retain_params) and not self._uses_gradient_window():
+            raise ValueError("Delayed sync and parameter retention require non-PP FSDP FX without Inductor or ACLGraph")
 
         if self.dynamic and self.pass_config.pp_enabled:
             raise ValueError(
@@ -423,10 +430,8 @@ class GraphCompiler:
         # still needs a different sync schedule.
         if mesh.cp_size > 1:
             raise ValueError("Graph FSDP mixed precision requires CP=1")
-        if not config.requires_grad_sync or config.replicate_params:
-            raise ValueError(
-                "Graph FSDP mixed precision does not support deferred gradient sync or replicate_params"
-            )
+        if config.replicate_params:
+            raise ValueError("Graph FSDP mixed precision does not support replicate_params")
         return mixed_precision
 
     def _prepare_ac_scope(self) -> Any:
@@ -519,9 +524,23 @@ class GraphCompiler:
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
 
-        pipeline = PassPipeline.from_config(self.pass_config)
+        schedule = self.pass_config
+        if self._retain_params:
+            # Keep a single gathered value alive across forward, backward and
+            # replay. The reshard pass would resize its storage to zero.
+            schedule = copy(schedule)
+            schedule.fsdp_reshard_after_forward = False
+        pipeline = PassPipeline.from_config(schedule)
 
         pass_kwargs = self._build_pass_kwargs()
+        accumulation = None
+        if self._uses_gradient_window():
+            use_main = self._mixed_precision is not None and self._mixed_precision.policy.apply_grad_on_fp32_main_grad
+            accumulation = GradientAccumulationPass(
+                joint_graph.param_names, joint_graph.unused_params, self._delay_sync, self._retain_params, use_main
+            )
+            pipeline.passes.append(accumulation)
+            pass_kwargs["delay_gradient_sync"] = self._delay_sync
         # Backend compilation and capture passes use fake inputs to refresh
         # metadata on regions transformed by earlier passes.
         pass_kwargs["example_inputs"] = joint_graph.example_inputs
@@ -537,6 +556,8 @@ class GraphCompiler:
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
+        if accumulation is not None:
+            self._gradient_window = accumulation.window
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
         self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
 
@@ -638,6 +659,22 @@ class GraphCompiler:
             reductions, layouts, comm_fusion=getattr(self._fsdp_config, "comm_fusion", False)
         )
 
+    def _uses_gradient_window(self) -> bool:
+        config = self.pass_config
+        return (config.fsdp_enabled and not config.pp_enabled
+                and config.inductor_mode == "off" and config.aclgraph_mode == "off")
+
+    def set_microbatch(self, micro_step: int, num_micro_steps: int) -> None:
+        """Select the next FX replay within an optimizer window, using zero-based indices."""
+        if not 0 <= micro_step < num_micro_steps:
+            raise ValueError("micro_step must be within the optimizer window")
+        self._last_microbatch = micro_step == num_micro_steps - 1
+        if micro_step == 0:
+            if self._gradient_window is not None:
+                self._gradient_window.reset()
+            if self._replica_gradients is not None:
+                self._replica_gradients.reset()
+
     def set_requires_replica_sync(self, required: Optional[bool], *, new_step: bool = False) -> None:
         """Set the replica synchronization policy for the next microbatch.
 
@@ -666,7 +703,9 @@ class GraphCompiler:
 
         Compiles lazily on the first call. Gradients are ACCUMULATED into
         ``param.grad`` (not overwritten), so several micro-batch calls may
-        run before the caller's optimizer step / zero_grad. With PP, lazy
+        run before the caller's optimizer step / zero_grad. With delayed FSDP
+        synchronization or retained weights, call ``set_microbatch`` before
+        each replay to identify the optimizer window. With PP, lazy
         compilation traces the first microbatch of the full batch. For
         per-microbatch scalar vectors, explicitly compile with a scalar
         sample so the schedule can distinguish them from batched vectors.
@@ -708,7 +747,8 @@ class GraphCompiler:
 
         loss, grads, loss_dict = self._run_graph(**inputs)
 
-        self._accumulate_grads(grads)
+        if self._gradient_window is None:
+            self._accumulate_grads(grads)
 
         return loss, loss_dict
 
@@ -1127,6 +1167,8 @@ class GraphCompiler:
             self._replica_gradients.reset()
         if self._joint_graph is not None:
             teardown_aclgraph(self._joint_graph.graph_module)
+        if self._gradient_window is not None:
+            self._gradient_window.reset()
 
     def to(self, device: torch.device) -> "GraphCompiler":
         """Move the model to ``device`` and remember it for graph execution.
@@ -2151,11 +2193,17 @@ class GraphCompiler:
 
         # The joint graph's parameters/buffers are static inputs: feed the
         # live (FSDP-sharded) model state in FQN order each step.
+        window = self._gradient_window
+        if window is not None:
+            window.last = self._last_microbatch
+            window.replicas = self._replica_gradients
+            window.sync_replicas = self._requires_replica_sync is not False
         return run_traced_graph(
             self._joint_graph,
             self.model,
             inputs,
             validate_inputs=validate_inputs,
+            gradient_window=window,
         )
 
     def _accumulate_grads(self, grads: List[Optional[torch.Tensor]]) -> None:
@@ -2193,25 +2241,11 @@ class GraphCompiler:
         if self._replica_gradients is not None:
             self._replica_gradients.accumulate(grads, self._requires_replica_sync is not False)
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
-        attribute = "main_grad" if use_main else "grad"
-        # Keep the FQN order while releasing each output in constant time.
         grads.reverse()
         for param in trainable:
             grad = grads.pop()
-            if grad is None:
-                continue
-            if precision is not None and not use_main:
-                # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
-                grad = grad.to(param.dtype)
-            accumulated = getattr(param, attribute, None)
-            if accumulated is None:
-                # Match eager's gradient layout so optimizer kernels see the
-                # parameter's strides rather than a backward matmul's view.
-                accumulated = torch.empty_like(param, dtype=grad.dtype if use_main else param.dtype)
-                accumulated.copy_(grad)
-                setattr(param, attribute, accumulated)
-            else:
-                accumulated.add_(grad)
+            if grad is not None:
+                accumulate_gradient(param, grad, use_main)
 
     @staticmethod
     def _trainable_params_in_state_order(

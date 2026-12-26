@@ -1384,6 +1384,7 @@ class BaseTrainer(Stateful, ABC):
         )
         compiler = getattr(self, "graph_compiler", None)
         if compiler is not None:
+            compiler.set_microbatch(micro_step, num_micro_steps)
             compiler.set_requires_replica_sync(replica_sync, new_step=micro_step == 0)
 
     def configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int) -> None:
