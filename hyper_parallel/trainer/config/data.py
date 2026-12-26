@@ -32,6 +32,14 @@ class ModelAssetsConfig:
     chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
     tokenizer: Optional[Target[Any]] = None
 
+    def build_tokenizer(self, model_path: str | None) -> Any:
+        """Build the text tokenizer using its configured path or the model path."""
+        if self.tokenizer is None:
+            return None
+        if getattr(self.tokenizer, "pretrained_model_name_or_path", None):
+            return self.tokenizer.build()
+        return self.tokenizer.build(pretrained_model_name_or_path=model_path)
+
 
 @dataclass
 class DatasetConfig:
