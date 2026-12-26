@@ -20,12 +20,12 @@ python -c "import hyper_parallel, os; print(hyper_parallel.__file__)"
 # Unit tests (no multi-card)
 pytest -vs tests/ut
 
-# Lint / commit / PR (GitCode fork workflow)
-python3 .agent/skills/autogit/scripts/autogit.py check
-python3 .agent/skills/autogit/scripts/autogit.py commit -m "feat: ..."
-python3 .agent/skills/autogit/scripts/autogit.py pr
+# Lint / commit / PR (GitHub fork workflow)
+python3 .agent/skills/autogithub/scripts/autogithub.py check
+python3 .agent/skills/autogithub/scripts/autogithub.py commit -m "feat: ..."
+python3 .agent/skills/autogithub/scripts/autogithub.py pr
 
-# AGENTS.md Skills/Agents table vs disk (also in: autogit check / autogit commit).
+# AGENTS.md Skills/Agents table vs disk (also in: autogithub check / autogithub commit).
 # Non-zero exit is blocking. Run it whenever the diff touches *.md.
 # Check changed documentation links separately; this script only checks catalogs.
 python3 .agent/scripts/check_agents_catalog.py
@@ -99,9 +99,10 @@ Highest-risk reminders (see rules for full text):
 ## Git Workflow
 
 - Conventional Commits (`feat:` / `fix:` / `docs:`), **~80-char** subject, imperative (see `.agent/rules/code-style.md` § Commit Convention; code line width is ~120)
-- Squash WIP before opening PR; use **autogit** for GitCode fork + upstream
+- Use [autogithub](.agent/skills/autogithub/SKILL.md) for GitHub fork submissions.
+- Write PR titles and descriptions and issue titles and bodies in English. Follow the [repository templates](.agent/skills/autogithub/references/orchestration.md#language-and-templates).
 - Keep exactly one commit per PR. Amend subsequent fixes into that commit. Back up before rewriting history and use `--force-with-lease` with the expected remote SHA when updating the PR's own source branch.
-- Optional git hook: copy `.agent/hooks/commit-msg` → `.git/hooks/commit-msg` (rejects AI attribution trailers; `autogit` also checks)
+- Optional git hook: copy `.agent/hooks/commit-msg` → `.git/hooks/commit-msg` (rejects AI attribution trailers; `autogithub` also checks)
 
 ---
 
@@ -115,7 +116,7 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | `check-op-yaml.sh` | After Write/Edit | Op YAML ↔ impl pairing checks |
 | `commit-msg` | git `commit-msg` (manual install) | Block AI attribution trailers |
 
-**Target harness today:** Claude Code–compatible agent settings consuming `.agent/settings.json`. Other IDEs may not run these hooks — treat **autogit check / pre-commit / CI** as the cross-tool fallback. Do not assume hooks fire outside that harness.
+**Target harness today:** Claude Code–compatible agent settings consuming `.agent/settings.json`. Other IDEs may not run these hooks — treat **autogithub check / pre-commit / CI** as the cross-tool fallback. Do not assume hooks fire outside that harness.
 
 ---
 
@@ -127,12 +128,12 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 
 | Skill | Description | Usage |
 |-------|-------------|-------|
-| **autogit** | GitCode fork: commit, PR, status, squash, lint/test gates | `/commit`, `/create-pr`, `/test`, … |
+| **autogithub** | GitHub fork: commit, PR, status, squash, lint/test gates | `/commit`, `/create-pr`, `/test`, … |
 | **code-review** | Full distributed review (stream/memory/DTensor/collectives) | `/code-review` |
 | **dist-op-analysis** | Operator analysis → plan (human confirm) | called before dist-op-dev |
 | **dist-op-dev** | Implement + test from confirmed plan | `/dist-op-dev` |
 | **op-select-dev** | OpSelect operator families, fused backends, module call sites and precision acceptance | `$op-select-dev` / OpSelect 算子接入与验收 |
-| **gate-doctor** | GitCode PR gate diagnose → autofix to green | 门禁 / autofix / `/retest` |
+| **gate-doctor** | Diagnose GitHub checks for the current PR head | 门禁 / autofix / `/retest` |
 | **parallel-strategy-analyzer** | DP/FSDP/TP/PP/EP/CP strategy + cost estimate | `/parallel-strategy-analyzer` |
 | **sapp-parallel-strategy** | Layout for a job on Ascend dies, every valid layout priced by ND: the pick, the next two, why | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
@@ -147,9 +148,9 @@ and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_dia
 
 | Command | Description |
 | ------- | ----------- |
-| `/commit` | `autogit commit` |
-| `/test` | `autogit test` (pytest `tests/ut`) |
-| `/create-pr` | `autogit pr` → upstream |
+| `/commit` | `autogithub commit` |
+| `/test` | `autogithub test` (pytest `tests/ut`) |
+| `/create-pr` | `autogithub pr` → upstream |
 | `/code-review` | `code-review` skill (+ mandatory `code-style.md`) |
 | `/gen-commit-msg` | Message only, no commit |
 

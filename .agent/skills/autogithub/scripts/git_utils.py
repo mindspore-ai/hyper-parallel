@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Git subprocess operations for AutoGit."""
+"""Git subprocess operations for AutoGitHub."""
 
+import os
 import re
 import subprocess
 from datetime import datetime
@@ -58,48 +59,35 @@ def get_remote_url(remote: str) -> Optional[str]:
         return None
 
 
-def parse_gitcode_url(url: str) -> Optional[Tuple[str, str]]:
-    """Parse a GitCode URL and return (owner, repo).
+FORK_REMOTE = os.environ.get("AUTOGITHUB_FORK_REMOTE", "origin")
+UPSTREAM_REMOTE = os.environ.get("AUTOGITHUB_UPSTREAM_REMOTE", "upstream")
+_REPO = r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)"
+
+
+def parse_github_url(url: str) -> Optional[Tuple[str, str]]:
+    """Resolve a github.com fetch or push URL without accepting unrelated hosts.
 
     Args:
-        url: Git remote URL (SSH or HTTPS).
-
-    Returns:
-        Tuple of (owner, repo) or None if the URL is not a GitCode URL.
+        url: HTTPS or SSH repository URL.
     """
-    patterns = [
-        r"git@gitcode\.com:([^/]+)/([^/]+?)(?:\.git)?$",
-        r"https?://gitcode\.com/([^/]+)/([^/]+?)(?:\.git)?$",
-    ]
-    for pattern in patterns:
-        m = re.match(pattern, url)
-        if m:
-            return m.group(1), m.group(2)
-    return None
+    match = re.fullmatch(
+        rf"(?:git@github\.com:|(?:https://|ssh://git@)github\.com/){_REPO}(?:\.git)?/?",
+        url, re.IGNORECASE,
+    )
+    return match.groups() if match else None
 
 
 def get_upstream_default_branch() -> Optional[str]:
     """Detect the default branch of the upstream remote.
 
-    Tries symbolic-ref first, then ``remote show``, then common names.
+    Read the advertised remote HEAD, including any slashes in the branch name.
 
     Returns:
         Default branch name, or None if it cannot be determined.
     """
-    result = run_git("symbolic-ref", "refs/remotes/upstream/HEAD", check=False)
-    if result.returncode == 0:
-        return result.stdout.strip().split("/")[-1]
-
-    result = run_git("remote", "show", "upstream", check=False)
-    if result.returncode == 0:
-        for line in result.stdout.split("\n"):
-            if "HEAD branch:" in line:
-                return line.split(":")[-1].strip()
-
-    for branch in ["main", "master", "develop"]:
-        if run_git("rev-parse", f"upstream/{branch}", check=False).returncode == 0:
-            return branch
-    return None
+    result = run_git("ls-remote", "--symref", UPSTREAM_REMOTE, "HEAD")
+    match = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", result.stdout, re.MULTILINE)
+    return match.group(1) if match else None
 
 
 def get_current_branch() -> str:
@@ -162,55 +150,24 @@ def get_branch_tracking_info(branch: str) -> Optional[str]:
     return None
 
 
-def branch_exists_on_remote(remote: str, branch: str) -> bool:
-    """Check whether a branch exists on the specified remote.
-
-    Args:
-        remote: Remote name (e.g. 'origin').
-        branch: Branch name to look up.
-
-    Returns:
-        True if the branch exists on the remote.
-    """
-    result = run_git("ls-remote", "--heads", remote, branch, check=False)
-    return bool(result.stdout.strip())
-
-
 def parse_pr_ref(ref: str) -> Optional[Tuple[str, str, int]]:
-    """Parse a PR reference and return (owner, repo, number).
-
-    Supports full GitCode URLs, owner/repo#N, and bare #N (resolved via upstream).
+    """Parse a GitHub pull URL, owner/repo#N or a number relative to the upstream remote.
 
     Args:
-        ref: PR reference string.
-
-    Returns:
-        Tuple of (owner, repo, number) or None if unparsable.
+        ref: PR reference supplied on the command line.
     """
-    m = re.match(
-        r"https?://gitcode\.com/([^/]+)/([^/]+)/(?:pull|pulls|merge_requests)/(\d+)",
-        ref
-    )
-    if m:
-        return m.group(1), m.group(2), int(m.group(3))
-
-    m = re.match(r"([^/]+)/([^#]+)#(\d+)", ref)
-    if m:
-        return m.group(1), m.group(2), int(m.group(3))
-
-    m = re.match(r"#?(\d+)$", ref.strip())
-    if m:
-        upstream_url = get_remote_url("upstream")
-        if upstream_url:
-            parsed = parse_gitcode_url(upstream_url)
-            if parsed:
-                return parsed[0], parsed[1], int(m.group(1))
+    ref = ref.strip()
+    match = re.fullmatch(rf"https://github\.com/{_REPO}/pull/([1-9]\d*)/?", ref)
+    if not match:
+        match = re.fullmatch(rf"{_REPO}#([1-9]\d*)", ref)
+    if match:
+        return match.group(1), match.group(2), int(match.group(3))
+    if re.fullmatch(r"#?[1-9]\d*", ref):
+        upstream = parse_github_url(get_remote_url(UPSTREAM_REMOTE) or "")
+        if upstream:
+            return upstream[0], upstream[1], int(ref.lstrip("#"))
     return None
 
-
-# ============================================================================
-# Copyright year management
-# ============================================================================
 
 def update_copyright_years(filepaths: List[str]) -> List[str]:
     """Check and update copyright years in modified files.
@@ -326,8 +283,8 @@ def _is_import_reorder_only(added: List[str], removed: List[str]) -> bool:
             return prefix + ", ".join(symbols)
         return re.sub(r"\s+", " ", line)
 
-    return sorted(normalize_import(l) for l in added) == \
-        sorted(normalize_import(l) for l in removed)
+    return sorted(normalize_import(line) for line in added) == \
+        sorted(normalize_import(line) for line in removed)
 
 
 def _is_line_reorder_only(added: List[str], removed: List[str]) -> bool:
@@ -363,8 +320,8 @@ def _check_diff_patterns(filepath: str) -> Tuple[bool, str]:
     if not added and not removed:
         return False, ""
 
-    added_nonempty = [l for l in added if l.strip()]
-    removed_nonempty = [l for l in removed if l.strip()]
+    added_nonempty = [line for line in added if line.strip()]
+    removed_nonempty = [line for line in removed if line.strip()]
 
     if filepath.endswith(".py") and added_nonempty and removed_nonempty:
         if _is_import_reorder_only(added_nonempty, removed_nonempty):
@@ -445,10 +402,10 @@ def detect_base_ref() -> Optional[str]:
     if not default_branch:
         return None
 
-    result = run_git("rev-parse", f"upstream/{default_branch}", check=False)
+    result = run_git("rev-parse", f"{UPSTREAM_REMOTE}/{default_branch}", check=False)
     if result.returncode != 0:
         return None
-    return f"upstream/{default_branch}"
+    return f"{UPSTREAM_REMOTE}/{default_branch}"
 
 
 def _get_branch_scope_files(base_ref: str) -> set:

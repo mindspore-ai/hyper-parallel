@@ -3,11 +3,11 @@
 Per-subcommand mechanics. The loop shape, cadence, terminal states,
 and triage flowchart live elsewhere:
 
-- Diagnose JSON / bypass builds / dual-phase next-action table →
+- GitHub checks and optional Jenkins signals →
   [diagnose-signals.md](diagnose-signals.md)
 - Loop discipline + cadence + terminal states →
   [closed-loop.md](closed-loop.md)
-- 3-question triage + Path A/B/C routing → [flake-policy.md](flake-policy.md)
+- 3-question failure triage → [flake-policy.md](flake-policy.md)
 - PR-INDUCED production-fix rule + complexity split →
   [root-cause-fix.md](root-cause-fix.md)
 - Final-report template → [final-report.md](final-report.md)
@@ -18,32 +18,15 @@ subcommand, and how to unstick a gate that won't run.
 
 ## Common preconditions
 
-Before any subcommand runs:
-
-1. `GITCODE_TOKEN` is set (`echo ${GITCODE_TOKEN:+set}` prints "set").
-2. Current working dir is inside a git repo whose `origin` is the user's
-   GitCode fork and `upstream` is the upstream repo.
-3. Local branch matches the PR head branch — if not, switch:
-
-   ```bash
-   git checkout <pr_head_branch>
-   git fetch origin '+refs/heads/<pr_head_branch>:refs/remotes/origin/<pr_head_branch>'
-   ```
-
-   The explicit refspec (`+refs/heads/...`) is **required**: a plain
-   `git fetch origin <branch>` only updates FETCH_HEAD, leaving the
-   remote-tracking ref stale. (autogit has the same gotcha.)
-4. Set `GATE_DOCTOR_REPO=owner/hyper-parallel` before using bare PR numbers,
-   or pass a full GitCode PR URL / `owner/repo#N` explicitly.
-5. For `diagnose` and `autofix`, set `JENKINS_URL` to the actual Jenkins
-   base URL, including any deployment context path. Obtain it from the CI
-   configuration; do not guess a host.
+Authenticate with `gh auth login`, `GH_TOKEN` or `GITHUB_TOKEN`. Select the PR by GitHub URL
+or `owner/repo#N`. Bare numbers need `GATE_DOCTOR_REPO`. Inspection requires no checkout.
+Before publishing fixes verify the fork, branch and current head with [autogithub](../../autogithub/SKILL.md).
 
 ## `retest`
 
 ```text
 user: 触发门禁 #647            # requires GATE_DOCTOR_REPO
-user: 触发门禁 https://gitcode.com/<owner>/hyper-parallel/pull/647
+user: 触发门禁 https://github.com/<owner>/hyper-parallel/pull/647
 user: 触发门禁 <owner>/hyper-parallel#647
 ```
 
@@ -52,12 +35,8 @@ Steps:
 1. `python3 gate_doctor.py retest <ref>` → POSTs `/retest` as a PR comment
    on the repo resolved from `<ref>`. A bare number uses
    `GATE_DOCTOR_REPO`; full URL / `owner/repo#N` overrides.
-2. Wait ~30s; re-call `diagnose <ref>` and check whether a new pipeline
-   number appears in the comments (`micro-compass: The pipeline #NNNN is
-   running...`).
-3. Report the new pipeline number + link to the user.
-
-Verify: latest comment author is the user; comment body is exactly `/retest`.
+2. Confirm the conversation contains the exact command. Report a build number only when
+   a bot or a verified job associates it with this PR and current head.
 
 ## `check-pr`
 
@@ -68,42 +47,20 @@ build pipeline.
 ## `diagnose` (read-only)
 
 ```text
-user: 看下 #92567 流水线为啥挂了
+python3 .agent/skills/gate-doctor/scripts/gate_doctor.py diagnose mindspore-ai/hyper-parallel#647
 ```
 
-Steps:
+Read `pr.head`, `statuses` and `check_runs`. If `incomplete` is true, inspect the remaining pages
+before drawing conclusions. `autofix` returns suggested next steps for the same head.
 
-1. Pull comments → walk newest-first → find the freshest of these signals:
-   - A "Build Result" table line containing `FAILURE`.
-   - A `/check-pr` failure block (matches `当前/check-pr未通过`).
-2. If pipeline failure → extract Jenkins build URL → fetch `consoleText` →
-   parse failure lines per [common-failures.md](common-failures.md)
-   patterns.
-3. Emit JSON to stdout:
+### Optional Jenkins diagnostics
 
-   ```text
-   {
-     "pipeline_number": 3903,
-     "pipeline_url": "<jenkins-build-url>",
-     "failed_stages": ["Check_Pylint", "Check_DT_Design"],
-     "failures": [
-       {"stage": "Check_DT_Design", "rule": "DT_Design",
-        "file": "", "line": null, "function": "test_pynative_mhc_basic",
-        "message": "missing docstring fields: Description:, Expectation:"},
-       {"stage": "Check_Pylint", "rule": "W1510",
-        "file": "tests/.../test_pynative_hp.py", "line": 118,
-        "function": null,
-        "message": "'subprocess.run' used without explicitly defining the value for 'check'."}
-     ],
-     "raw_log_excerpt": "...last ~200 ERROR/FAILURE lines from Jenkins..."
-   }
-   ```
+Only the explicit `--jenkins-job` mode uses the stages below. Set `JENKINS_URL` to the real base URL
+and verify the job, PR number and commit before interpreting a build.
 
-4. **Show the JSON to the user**. Don't patch yet.
-
-Verify: `pipeline_number` must be non-null OR `check_pr_failure` set.
-Otherwise the script returns exit 1 and the LLM should fall back to
-`retest`.
+Inspect [the diagnostic fields](diagnose-signals.md). Confirm the tested commit in the bot report.
+An empty response may mean there is no build for the current head. Check for a running job
+before considering a rerun.
 
 ## `autofix` per-iteration mechanics
 
@@ -115,8 +72,8 @@ only the cheap mechanical bits of one iteration.
 
 ### Per-iteration steps (trivial PR-INDUCED fix)
 
-1. **Diagnose:** `gate_doctor.py diagnose <pr>`. Read the JSON.
-2. **Recipe lookup:** for each unique stage in `failed_stages`, find
+1. **Diagnose** the current head. Read the check logs or verified Jenkins report.
+2. **Recipe lookup** for each failing stage. Find
    the recipe in [common-failures.md](common-failures.md). Build an
    ordered patch list of `(file, line, action)`.
 3. **Patch:** apply each edit with `Read` + `Edit`. Never rewrite
@@ -129,23 +86,14 @@ only the cheap mechanical bits of one iteration.
 
    Resolve the reported violations. Use the pylint version declared in
    `.pre-commit-config.yaml` and the repository's `.pylintrc`.
-5. **Commit + push:**
-
-   ```bash
-   python3 .agent/skills/autogit/scripts/autogit.py commit \
-       -m "fix(<pkg>): satisfy <Check_X> (<rule>)"
-   ```
-
-   The commit message must cite the failing stage and rule so the
-   next `diagnose` can confirm it was addressed.
-6. **Retest:** `gate_doctor.py retest <pr>`.
-7. **Wait + re-diagnose** via ScheduleWakeup on the growing cadence
-   in [closed-loop.md](closed-loop.md).
+5. Verify the PR head and the permission to update it. For a one-commit PR use
+   `autogithub pr --to N --amend --no-rebase --ut changed` from the matching checkout.
+   Confirm the new SHA on GitHub before requesting a rerun.
+6. If authorized, request a retest and [monitor the new head](closed-loop.md).
 
 ### Anti-patterns
 
-- ❌ Calling `autogit pr --squash` mid-loop. Squash only at the end after
-  a green run, when the maintainer asks.
+- ❌ Rewriting a branch after validation and reporting the old result for the new head.
 - ❌ Editing files mentioned only in `raw_log_excerpt` but not in
   `failures[]`. The excerpt is for human sanity; the parsed `failures`
   list is the source of truth.
@@ -158,9 +106,6 @@ only the cheap mechanical bits of one iteration.
 
 ## Recovery from a stuck gate
 
-If the gate page shows a pipeline label like `stat/checking` for >30 min and
-no Jenkins log appears:
-
-1. `gate_doctor.py retest <pr>` to nudge it.
-2. If still stuck, escalate to the HyperParallel CI maintainers with the
-   PR link and observed pipeline state. Do not edit code blindly.
+Read [the troubleshooting guide](../../../../CONTRIBUTING.md#when-a-gate-fails).
+If the request was rejected or no build appears, give a CI maintainer the
+PR URL, head SHA, command and bot response.
