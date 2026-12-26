@@ -418,6 +418,8 @@ class TestTrainVlEntry(unittest.TestCase):
 
     def _load_entry(self):
         path = Path(__file__).resolve().parents[4] / "scripts" / "train_vl.py"
+        if not path.exists():
+            self.skipTest("scripts/train_vl.py is unavailable in UT-only bundle")
         spec = importlib.util.spec_from_file_location("_train_vl_entry_under_test", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
