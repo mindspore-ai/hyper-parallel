@@ -6,7 +6,19 @@
 2. BF16 MegaMoE 上，FSDP 配合 MoonEP 管理副本，相对内置 HotReplica 的整步时间和峰值显存怎样？相对无副本基线，副本本身是否值得？
 3. 变化主要来自路由规划、权重和梯度交换、MegaMoE 内核，还是输入等待和优化器？
 
-**当前状态**　四份 YAML 已在交接机上通过 HyperParallel 配置解析及模块替换解析，已从模型资产实际构建裁剪后的配置对象。A3 原生制品、8 卡训练、精度和性能均待实机验证。文中阈值是建议的实验判据，未测出任何 A3 性能数字。
+**本轮交接 · 2026-12-26**　A3 由接手人手动执行。两仓定向单测和七组配置解析已在交接机完成。A3 构建、整网数值、显存、性能和 profiler 仍待实测。以下阈值用于排查，不能作为已取得的结果。
+
+**第一次跑**　按第 3 节准备两仓和资产，先做 E0、E1。四组和新增开关通过精度检查后，再做 E2 整网比较、E3 单变量实验和 E4 多卡 profiler。只使用仓内的 `scripts/moonep_a3_bf16/run.sh`，避免误用旧目录同名脚本。
+
+| 本次改动 | A3 怎么确认 | 结果能说明什么 |
+| --- | --- | --- |
+| 当前 Top-6 统计、设备规划、物理 ID、HCCL 清单、BF16 exact Push | E1 检查每卡实际调用，E3 扫接收倍率，E4 查看计数和排序是否重叠 | 设备算子支持这组拓扑，规划结果通过容量和守恒检查 |
+| 通信成本与多卡就绪时间 | E3 同一参数比较 device、priced、ready，E4 逐层对齐八卡 | 区分少搬副本、缩小入核偏差和改善内核尾部三种效果 |
+| 前向释放副本、反向恢复、重算复用计划 | E0、E1 对比数值，E4 查看权重重传和显存时间线 | 重算没有额外规划，前向副本没有按层保留到反向 |
+| 副本梯度回传、按来源归并、无回收数据的 rank 提前累加、FSDP 完成事件 | E3 对比 A3_DEFER，E4 分别看两个微批 | 能否缩短核外反向和步尾等待，是否改变梯度 |
+| NF 共用权重和梯度生命周期，独立路由 | E0、E1 先跑 nf，E2 留整网基线 | 不需要加载 HyperMulticore 的 NF 路径能否工作 |
+
+**覆盖边界**　A3 主实验使用 BF16、HCCL、EFS1。A5 MXFP8 的双轴量化、peer/Fabric 读取、Router 提前触发和异步调度、重传优先、转置传输和专用梯度缓冲区要在对应的 A5 路径回归。A3 这里的 `moonep + hccl` 在 [梯度交换绑定](../../hyper_parallel/components/modules/moe/grouped_experts/ep/moonep_grouped_experts.py) 中跳过默认直接交换。E0 的通用 EP2 × EFS2 用例不覆盖新分片路径。仅改并行度也不能证明 EP × EFS 融合 A2AV 生效。需要另用 [EP4 × EFS2 配置](../../training_config_moonep_8p_ep4_efs2.yaml) 在支持 peer 的环境核对跨分片清单、一次融合交换及本地求和。详见 [MoonEP 执行说明](../../hyper_parallel/distributed/expert_parallel/moonep/README.md)。
 
 ## 1. 先选对实验组
 
@@ -21,7 +33,7 @@
 
 ### 为什么要通过 run.sh 启动
 
-当前 [HP 的普通 Mega 适配器](https://github.com/yaoyifanx/hyper-parallel/blob/f9548d418ba08dff5e30b0995e06952eaeeb371e/hyper_parallel/components/modules/moe/grouped_experts/ep/ep_mega_grouped_experts.py#L54) 只允许用专门的 MXFP8 选项打开 HotReplica。[HyperMulticore 自身支持 A3 BF16 HotReplica](https://github.com/yaoyifanx/hyper-multicore/blob/edb1336e8e38e7a3abc67e9a6b64cc1c0acfccc1/docs/hot_replica.md#支持范围)。为避免跑错基线，启动脚本 [launch.py](launch.py) 在本次进程内为 mega 和 hot 替换 `_MegaExpertsRuntime.configure`。二者都用 BF16 Push、输出端乘路由分数、FP32 partial dW，唯一执行策略区别为 `expert_placement=None` 或 `HotReplicaPlanner(replica_slots_per_rank=2)`。原有 FSDP、权重输入、训练循环和工作区共享继续使用仓内实现。
+当前 [HP 的普通 Mega 适配器](../../hyper_parallel/components/modules/moe/grouped_experts/ep/ep_mega_grouped_experts.py#L54) 只允许用专门的 MXFP8 选项打开 HotReplica。[HyperMulticore 自身支持 A3 BF16 HotReplica](https://github.com/yaoyifanx/hyper-multicore/blob/b887d38c31b4b9cc330bdbed650683ab82f15623/docs/hot_replica.md#支持范围)。为避免跑错基线，启动脚本 [launch.py](launch.py) 在本次进程内为 mega 和 hot 替换 `_MegaExpertsRuntime.configure`。二者都用 BF16 Push、输出端乘路由分数、FP32 partial dW，唯一执行策略区别为 `expert_placement=None` 或 `HotReplicaPlanner(replica_slots_per_rank=2)`。原有 FSDP、权重输入、训练循环和工作区共享继续使用仓内实现。
 
 **单独将 hot.yaml 交给原版训练脚本会跑成普通 MegaMoE。** 以启动参数和 `policy*.json` 为准。适配器依赖下列提交的私有方法，升级后先复核。HotReplica 允许不放副本。`invocations>0, placements=0` 表示观察到规划但未实际复制，`invocations=0` 表示尚未确认进入规划器。两种结果都不能用于声称已测到副本通信收益。
 
@@ -61,27 +73,40 @@ execution_options:
   placement_policy: bounded
   replica_planner: moonep
   weight_transport: hccl
+  defer_replica_gradients: true
   device_route_token_bound: 4096
   device_route_receive_factor: 1.3
 ```
 
-1. FSDP 恢复原参数，MoonEP 对当前层 Top-6 选择做计数并在 EP 组汇总。HP 的 `MegaMoeExecution.bind_replica_planner` 绑定 HyperMulticore 的 `MoonEPDevicePlanner`。每个原始前向通过 `ExternalMoonPlanner.plan → moonep_device_plan → MoonDevicePlan.Build` 得到配额和副本表。这里没有 Top8 限制。
+1. FSDP 恢复原参数，MoonEP 对当前层 Top-6 选择做计数并在 EP 组汇总。HP 的 `MegaMoeExecution.bind_replica_planner` 绑定 HyperMulticore 的 `MoonEPDevicePlanner`。每个原始前向通过 `ExternalMoonPlanner.plan_vote → moonep_device_plan → MoonDevicePlan.Build` 得到配额和副本表。本例使用 Top-6。内部函数名仍有 `current_k64`，配置入口为 `moonep`，传输方式单独设置。
 2. HP 在设备上生成物理 ID，压紧空副本位；一次控制表回读同时供 HCCL 切分和 BF16 引擎的 INT32 物理计数使用。8 个来源 × 32 个物理位置，与权重槽顺序一致。BF16 走 exact Push，MegaMoE 内部不再做副本规划。重算沿用原始计划。
-3. 权重按需走 HCCL A2AV，梯度由 MoonEP 的 FSDP 回调归并。A3 不开启 MXFP8 双缓存、Peer 权重映射或 MXFP8 延迟梯度开关。A5 的 `weight_transport: peer` 和 `hccl` 仍可选，旧 `k64_peer` 和 `k64` 配置保留兼容性。
+3. 前向按需用 HCCL A2AV 发送 BF16 权重。重算和反向复用路由计划，FSDP 恢复本地权重后重新获取副本。前向副本随当前权重表租约释放。EFS1 的副本梯度仍按 FP32 回传，MoonEP 在独立流上归并，FSDP 在消费前等待完成事件。
 4. 满批平均 24576 行，倍率 1.3 的实际规划上限为 31949 行。BF16 引擎初始接收预留按 128 对齐到 32000 行，实际按本批物理表执行。缩短 SEQ 时脚本按 SEQ / CP8 更新源 token 上界。规划失败或算子缺失直接报错，不能回退旧 HP 扩展或 Host 后继续计入主实验。
 
-每个 rank 的 `policy*.json` 必须显示 `planner=MoonEPDevicePlanner`、`weight_transport=hccl`。`device_plan_calls` 统计实际提交成功的 HyperMulticore 设备规划调用。预期为每步 8 层 × 2 微批，3 步 48 次、20 步 320 次。启动器拒绝旧 balanced 入口，训练结束和汇总脚本都会检查调用次数。读回 HCCL 清单是预期行为，不能据此推断在 CPU 上规划。
+在 A3 上对比异步梯度回传时，只切换 `defer_replica_gradients`，保持样本、绑核和重算层数一致。BF16 不支持跨前反向缓存副本。用 profiler 分别统计前向和反向的权重交换、梯度回传和整步耗时。
+
+每卡必须有 `policy<rank>.json`，并满足下列条件。
+
+- `weight_transport=hccl`。device 和 priced 的 `planner=MoonEPDevicePlanner`，ready 为 `MoonEPReadinessPlanner`。启动器检查实际绑定对象和设备算子调用，统计复用已有主机结果，不为计数追加设备回读。
+- `device_plan_calls = observed_plans = 步数 × 8 层 × 2 微批`，3 步为 48，20 步为 320。重算不应重复计数。按层读取动态 HCCL 切分表仍存在。
+- `plans_with_guests` 是发生迁移的计划次数。`guest_rows` 累计的是副本个数，并非 token 行数。同一 EP 组每卡观察同一张表，取 rank 0，勿将八卡相加。
+- `deferred_returns` 和 `no_incoming` 是各卡实际延后次数和其中没有待收副本梯度的次数。无待收数据的卡仍要参加集合通信，可以先做本地累加和缩放。第一微批在反向返回前汇合，末微批由 FSDP 在消费梯度前等待完成事件。关闭延后时前一计数必须为零。打开时若一直为零，检查是否发生迁移以及参数分片、梯度精度和调度条件。
 
 ## 3. 在 A3 上准备
 
-两个仓库均使用 `moonep-hp-plan` 分支。启动脚本和配置随 HyperParallel 一起检出。HyperMulticore 已有的 [edb1336](https://github.com/yaoyifanx/hyper-multicore/commit/edb1336e8e38e7a3abc67e9a6b64cc1c0acfccc1) 提供独立设备规划器。使用独立的干净源码目录，构建会替换本地制品。先激活 A3 适配的 CANN、torch、torch_npu、Transformers、datasets 以及两仓依赖，记录实际版本。
+两仓均在 `moonep-hp-plan` 分支。固定 [HyperParallel 运行代码 dd3c2ab5](https://github.com/yaoyifanx/hyper-parallel/commit/dd3c2ab578a0147bf82f33acb3b35b1058554ace) 和 [HyperMulticore b887d38](https://github.com/yaoyifanx/hyper-multicore/commit/b887d38c31b4b9cc330bdbed650683ab82f15623)。HP 后续的交接提交只改文档。以下命令在运行代码一致时保留分支上的新手册。若分支已更新，命令会切回上述代码提交，请继续按本页操作。先激活 A3 的 CANN、torch、torch_npu、Transformers、datasets 及两仓依赖，记录实际版本。
 
 ```bash
-# 在两个仓库的共同父目录执行。已有检出时在各仓切换到 moonep-hp-plan 并执行 git pull --ff-only。
+# 新建干净目录执行，构建会覆盖本地制品
 git clone -b moonep-hp-plan https://github.com/yaoyifanx/hyper-parallel.git
 git clone -b moonep-hp-plan https://github.com/yaoyifanx/hyper-multicore.git
 export HP_ROOT="$PWD/hyper-parallel"
 export MC_ROOT="$PWD/hyper-multicore"
+git -C "$MC_ROOT" checkout --detach b887d38c31b4b9cc330bdbed650683ab82f15623
+git -C "$HP_ROOT" diff --quiet dd3c2ab578a0147bf82f33acb3b35b1058554ace HEAD -- . \
+  ':(exclude)scripts/moonep_a3_bf16/README.md' ':(exclude)docs/guide/moonep_replica_communication.zh.md' \
+  || git -C "$HP_ROOT" checkout --detach dd3c2ab578a0147bf82f33acb3b35b1058554ace
+
 export KIT="$HP_ROOT/scripts/moonep_a3_bf16"
 export OUT_ROOT="$KIT/results"
 git -C "$HP_ROOT" rev-parse HEAD
@@ -101,7 +126,15 @@ cd "$KIT"
 # export DATA_ROOT=/data/SuperFlickr-30K-LARGE-Remastered
 # export ASSETS=/data/processor_assets
 # export ENGRAM=/data/engram_disabled.json
-for mode in nf mega moon hot; do CHECK_ONLY=1 bash run.sh "$mode" || break; done
+unset CHECK_ONLY A3_PLAN A3_DEFER A3_FACTOR A3_COST_ROWS A3_GRADIENT_OVERLAP_ROWS
+export A3_ISOLATED=0 MOONEP_PROFILE_STEP=-1
+(
+  set -eo pipefail
+  export CHECK_ONLY=1 OUT_ROOT="$KIT/results/parse"
+  for mode in nf mega moon hot; do bash run.sh "$mode"; done
+  for plan in priced ready; do A3_PLAN=$plan A3_FACTOR=1.2 bash run.sh moon; done
+  A3_DEFER=0 A3_FACTOR=1.5 bash run.sh moon
+)
 ```
 
 `CHECK_ONLY` 验证资产、数据分片和训练框架的实际配置解析，不会启动多卡训练。检查解析输出中 `use_mxfp8=False`、`weight_format` 和 `linear_format` 为空、`quantized_linears=None`。每次调用都会在输出根目录创建独立子目录，实际运行参数见 `config.yaml`。
@@ -128,7 +161,14 @@ for mode in nf mega moon hot; do CHECK_ONLY=1 bash run.sh "$mode" || break; done
 
 ```bash
 cd "$KIT"
-for mode in nf mega moon hot; do STEPS=3 SEQ=8192 bash run.sh "$mode" || break; done
+(
+  set -eo pipefail
+  export STEPS=3 SEQ=8192 OUT_ROOT="$KIT/results/smoke-$(date +%Y%m%d-%H%M%S)"
+  for mode in nf mega moon hot; do bash run.sh "$mode"; done
+  A3_DEFER=0 bash run.sh moon
+  for plan in priced ready; do A3_PLAN=$plan bash run.sh moon; done
+  python summary.py "$OUT_ROOT"/*/ | tee "$OUT_ROOT/summary.jsonl"
+)
 ```
 
 核查每组均为 8 个专家层、2 个微批，日志包含 `VLM experts`、`A3_CASE`、`VLM batch` 和 3 个 `FULL_STEP`，8 个 rank 都写出结果。检查 loss、grad_norm 有限，所有 rank 完整结束。若 8192 装不下图文样本，统一切到 16384 并复核有效样本，禁止只调整某一组。
@@ -144,45 +184,104 @@ cd "$KIT"
 export SEQ=32768 STEPS=20 MOONEP_PROFILE_STEP=-1
 export OUT_ROOT="$KIT/results/perf-$SEQ-$(date +%Y%m%d-%H%M%S)"
 (
-  set -e
+  set -eo pipefail
   for mode in nf mega hot moon moon hot mega nf hot moon nf mega; do
     bash run.sh "$mode"
   done
-  python summary.py "$OUT_ROOT"/*.* | tee "$OUT_ROOT/summary.jsonl"
+  python summary.py "$OUT_ROOT"/*/ | tee "$OUT_ROOT/summary.jsonl"
 )
 ```
 
-每组 3 轮。moon 只接受 MoonEPDevicePlanner。每轮取第 6 至 20 步，同一步先取 8 卡 `ms` 最大值，再求中位与 P95。15 个有效步的最近秩 P95 等于最大值，适合发现异常，长尾结论可加跑 60 步确认。三轮取各轮中位数的中位数，保留每轮原值。
+每组 3 轮。本轮 moon 用 device、倍率 1.3、延后开启。每轮取第 6 至 20 步，同一步先取 8 卡 `ms` 最大值，再求中位与 P95。15 个有效步的最近秩 P95 等于最大值，适合发现异常，长尾结论可加跑 60 步确认。三轮取各轮中位数的中位数，保留每轮原值。
 
 - 整步耗时下降百分比为 `100 × (hot_ms − moon_ms) / hot_ms`。吞吐提升为 `100 × (hot_ms / moon_ms − 1)`。两者分母不同。
 - `packed_slots_s` 按 `2 × SEQ × 1000 / ms` 估算打包位置吞吐，包含补齐和图像位置。CP8 不再乘 8。报告有效文本 token/s 时另取实际 loss mask 计数。
 - 建议三轮方向一致、整步下降至少 3%、精度检查通过且峰值显存可接受时再报明确收益。差异落在重复波动范围时结论写“未区分”。记录 `fetch_ms`，数据等待异常应复测，不能仅删掉不利样本。
 
-### E3　独立采集 profiler
+`median_forward_ms`、`median_backward_ms` 使用每步整步最慢的那张卡，分别累加两个微批再取中位数。原始 `rank*.json` 还保留 `microbatches` 的输入间隔、前向、反向、反向后处理以及整步的 `tail_ms`。它们是当前流事件间隔，包含依赖等待。各区间中位数相加通常不等于整步中位数。
+
+### E3　只改变一个条件
+
+| 比较 | 固定项 | 看什么 |
+| --- | --- | --- |
+| device 的 A3_DEFER=0 和 1 | 相同路由、接收倍率 1.3 | 首步数值、延后次数、无待收数据的卡、两个微批的反向和步尾 |
+| device 和 priced | A3_DEFER=1、倍率 1.3 | 在原计划上计入传输代价后，能否减少可省的副本，最慢卡是否变慢 |
+| priced 和 ready | 同一组三项成本、相同接收上限 | 就绪时间估计能否减少入核偏差、dispatch 等待和最晚完成时间 |
+| device 的 1.2、1.3、1.5 | 长度、成本、延后和输入顺序 | 容量校验、迁移次数、峰值显存和整步的关系 |
+
+`ready` 使用独立的 [MoonEPReadinessPlanner](https://github.com/yaoyifanx/hyper-multicore/blob/b887d38c31b4b9cc330bdbed650683ab82f15623/hyper_multicore/modules/mega_moe/hot_replica/planner/readiness.py)。它复用设备候选，比较保留、撤销部分独立副本和全部本地等合法方案。按来源和目标估计权重就绪、dispatch、串行 GMM 和 combine 的完成时间，再计入反向重传及未掩盖的梯度回传，比较所有卡中最晚的完成时间。依据来自本次路由。打分图只捕获整数运算，副本搬运仍由 MoonEP 调度。估计值需用 E4 的真实时间线核实。
+
+`A3_COST_ROWS` 依次为前向读权重、反向恢复、梯度回传的每副本等效计算行数。`1024,256,768` 仅是试验起点。先用 E4 估计关键路径上每副本暴露的微秒数，除以每行计算微秒数并取整。用同一参数复跑 priced 和 ready。若已扣除可掩盖的梯度时间，保持 `A3_GRADIENT_OVERLAP_ROWS=0`，避免重复扣减。三项全零的基线用 device。
 
 ```bash
 cd "$KIT"
-export OUT_ROOT="$KIT/results/profile-$(date +%Y%m%d-%H%M%S)"
-for mode in hot moon mega nf; do
-  STEPS=10 SEQ=32768 MOONEP_PROFILE_STEP=8 MOONEP_PROFILE_MICRO=2 \
-    MOONEP_INTERNAL=1 bash run.sh "$mode" || break
-done
+(
+  set -eo pipefail
+  export OUT_ROOT="$KIT/results/ablation-$(date +%Y%m%d-%H%M%S)"
+  export SEQ=${SEQ:-32768} STEPS=20 MOONEP_PROFILE_STEP=-1
+  export A3_COST_ROWS=1024,256,768 A3_GRADIENT_OVERLAP_ROWS=0 A3_DEFER=1 A3_FACTOR=1.3
+  A3_PLAN=device A3_DEFER=0 bash run.sh moon
+  for plan in device priced ready; do A3_PLAN=$plan bash run.sh moon; done
+  for factor in 1.5 1.2; do A3_PLAN=device A3_FACTOR=$factor bash run.sh moon; done
+  python summary.py "$OUT_ROOT"/*/ | tee "$OUT_ROOT/summary.jsonl"
+)
 ```
 
-若 E2 已调整长度，这里同步调整。第 8 步第 2 个微批观察最终梯度交付。另跑第 1 个微批对照累加行为。仓内 `benchmark_moonep_vlm.py` 对 8 卡采集 torch_npu CPU/NPU 外部时间线，MegaMoE 组另外导出 `profile/internal0.json` 和 `internal4.json`，NF 无内部 trace。第 2 个微批的 profiler 窗口不覆盖完整 optimizer step，整步数据以 E2 为准。若 A3 版本不支持内部采集，保留错误并用 `MOONEP_INTERNAL=0` 单独采外部，不能声称已验证内部耗时。
+先筛一轮，再将候选和 hot 交替跑三轮，沿用 E2 口径。若 `fetch_ms` 干扰明显，可设 `export A3_ISOLATED=1` 让所有对照组统一使用独立加载器，先核对输入序列再重跑，结果单列。
 
-按同一层和微批对齐各卡事件。先看路由统计与主机读取，再看副本权重等待、进入 MegaMoE 的最早和最晚时间、dispatch、两次 GMM、combine、重算、反向 dX/dW 和副本梯度返回。多流通信总时长不能直接相加，报告阻塞下一项计算的部分。若内部时间相近，先定位最慢卡在进入引擎前和离开引擎后等待了多久。若卡时钟未对齐，用公共同步点校正后再比较。
+接收倍率要求 1 至 4 且能表示为整数百分比。规划硬上限为 `ceil(本次全组有效选择总数 × 倍率 / EP)`。满长满批的 1.2、1.3、1.5 分别允许 29492、31949、36864 行。倍率同时传入设备规划和引擎初始接收预留，按 128 对齐的预留空间不会放宽规划上限。可核对 [引擎绑定](../../hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py) 及 [守恒与上限校验](../../hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py)。通过校验只证明该批未超限，不能保证所有分布可解或整网不会 OOM。副本位、离散切分和工作区都可能成为限制。
+
+若 1.2 失败，停止该组并保留日志、配置、rank、步号及错误。把“无法满足容量”“非法 ID 或行数不守恒”“设备内存不足”分开报告。对已完成的目录单独执行 `python summary.py <完整运行目录>`。不丢 token，不把放宽约束后的结果填回原组。
+
+### E4　八卡外部和 MegaMoE 内部 profiler
+
+每次训练只采第 8 步的一个微批。两个微批分开跑，避免采集第一个影响第二个。默认对比 hot、device、ready 和关闭延后的 device。若 E2 降低了 SEQ，这里保持相同长度。
+
+```bash
+cd "$KIT"
+(
+  set -eo pipefail
+  root="$KIT/results/profile-$(date +%Y%m%d-%H%M%S)"
+  export STEPS=10 SEQ=${SEQ:-32768} MOONEP_PROFILE_STEP=8
+  export MOONEP_INTERNAL=1 MOONEP_INTERNAL_ALL_RANKS=1
+  export A3_FACTOR=1.3 A3_DEFER=1 A3_COST_ROWS=1024,256,768 A3_GRADIENT_OVERLAP_ROWS=0
+  for mb in 1 2; do
+    export MOONEP_PROFILE_MICRO=$mb OUT_ROOT="$root/mb$mb"
+    bash run.sh hot
+    A3_PLAN=device bash run.sh moon
+    A3_PLAN=ready bash run.sh moon
+    A3_PLAN=device A3_DEFER=0 bash run.sh moon
+    for dir in "$OUT_ROOT"/*/; do
+      for rank in {0..7}; do test -s "${dir}profile/internal$rank.json"; done
+      python "$HP_ROOT/scripts/analyze_moonep_entry.py" "${dir}profile" \
+        --ranks 0 1 2 3 4 5 6 7 > "${dir}entry.csv"
+    done
+  done
+)
+```
+
+需要无副本对照时，在循环内加 `bash run.sh mega`。NF 仅采外部时间线，另用单独输出目录运行，不交给入核分析脚本。每个 MegaMoE 运行目录应有 8 份 `profile/internal*.json` 和 8 卡外部数据库 `ascend_pytorch_profiler_*.db`。若 A3 环境只导出了原始 trace，先用配套 torch_npu 工具完成数据库导出。若内部采集不支持，保留错误，可单独设 `MOONEP_INTERNAL=0` 重采外部，内部耗时注明缺失。
+
+按同一步、微批、层、原始前向或重算、反向调用对齐。先确认八卡时钟同源、调用顺序和数量一致，跨时钟域先校时。检查下列区间。
+
+1. **入核前**　对齐 Top-K、统计 AllGather、排序、设备规划、一次主机控制表回读、HCCL 权重传输和物理 ID 就绪。检查哪张卡最后提交，哪张卡最后真正启动。必要时回看前一层的计算和流等待。
+2. **入核与核内**　[分析脚本](../analyze_moonep_entry.py) 的 `entry.csv` 按设备最早和最晚入核的两张卡计算 `entry_skew_ms = host_delta_ms + queue_delta_ms`。两项可为负，排队差包含依赖等待。`after_last_entry_ms` 是最后入核至全组最晚结束的区间。再从内部 trace 看 dispatch、GMM1、GMM2、combine、dX、dW 的空隙。切勿把入核偏差和内部等待重复相加。
+3. **核外反向**　分开量反向开始至首个反向专家核、相邻专家核间隙、最后一个专家核结束至微批末端。单列重算、权重恢复、梯度 A2AV、按来源本地求和、累加和完成事件等待。无待收梯度的卡也必须完成本次通信。比较同层开启和关闭延后时，下一项依赖计算实际提前了多少。
+4. **步尾**　微批 1 重点看累加，微批 2 看最终梯度消费。该 profiler 窗口在单个微批内结束，且包含采集同步，不能据此给优化器计时。用 E2 的 `post_backward_ms`、`tail_ms` 和整步核实等待有没有后移。若还需区分裁剪、更新与同步，补采覆盖完整训练步的外部时间线。多流重叠只计算实际阻塞后继任务的区间。
 
 ## 5. 结果交接和故障定位
 
-每次归档 `config.yaml`、`hp.sha`、可用时的 `mc.sha`、`npu.txt`、`train.log`、8 份 `rank*.json` 和 `policy*.json`。补充 CANN、驱动、Torch、torch_npu、CPU 亲和性、数据版本与 profiler 目录。`summary.py` 会拒绝缺步、混入 profiler、非有限 loss 或 grad_norm 的结果。
+每组用运行目录名、variant、A3_DEFER、A3_FACTOR 和成本参数标识。每次归档 `config.yaml`、`hp.sha`、可用时的 `mc.sha`、`npu.txt`、`train.log`、8 份 `rank*.json` 和 `policy*.json`。补充 CANN、驱动、Torch、torch_npu、CPU 亲和性、数据版本与 profiler 目录。`summary.py` 会拒绝缺步、混入 profiler、非有限 loss 或 grad_norm 的结果。
 
 | 组别 | 规划证据 | 首步 loss / grad_norm | 三轮中位 ms | P95 ms | 峰值 GiB | 结论 |
 | --- | --- | --- | --- | --- | --- | --- |
 | nf | collective_managed | 待填 | 待填 | 待填 | 待填 | |
 | mega | configured > 0，无 planner | 待填 | 待填 | 待填 | 待填 | |
 | hot | invocations / placement_candidates / placements | 待填 | 待填 | 待填 | 待填 | |
-| moon | device_plan_calls = 320 / rank（20 步） | 待填 | 待填 | 待填 | 待填 | |
+| moon / device | device_plan_calls = 320 / rank（20 步） | 待填 | 待填 | 待填 | 待填 | |
+| moon / device，关闭延后 | deferred_returns = 0 | 待填 | 待填 | 待填 | 待填 | |
+| moon / priced | costs、guest_rows | 待填 | 待填 | 待填 | 待填 | |
+| moon / ready | MoonEPReadinessPlanner、guest_rows | 待填 | 待填 | 待填 | 待填 | |
 
 `placements` 记录实际提交副本执行的次数，不能把 8 卡重复观察的同一层相加。候选多而提交少时，检查 `protocol_rejections` 和 `heap_rejections`。重算可复用路由，参考 `route_replays`。`peak_bytes` 为 Torch NPU 分配器累计峰值，不能代表全部 SHMEM 或设备常驻显存，另记录设备侧峰值。若 hot 没有实际副本，优先保留真实路由结论，再用固定热点的层级实验补充，禁止把合成负载当作真实整网结果。
 
