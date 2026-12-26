@@ -428,6 +428,9 @@ class MeshContext:
             "mesh_dim_names": ("fsdp_replicate", "fsdp_shard", "tp"),
             "init_backend": init_backend,
         }
+        if self.cp_size > 1:
+            # FSDP and attention can communicate on the same ranks during prefetch.
+            dense_mesh_kwargs["isolated_group_dims"] = ("fsdp_replicate", "fsdp_shard")
         self.fsdp_non_moe_mesh = self._stage_mesh(dense_mesh_kwargs)
         _validate_dense_tp_rank_layout(self.device_mesh, self.fsdp_non_moe_mesh)
         self._build_expert_parallel_mesh(device_type, init_backend)
@@ -443,6 +446,7 @@ class MeshContext:
             "device_type": device_type,
             "mesh_shape": shape,
             "mesh_dim_names": names,
+            "isolated_group_dims": names[:-1] if self.cp_size > 1 else (),
             "init_backend": init_backend,
         })
         if (hasattr(self.fsdp_vocab_mesh, "rank_list") and hasattr(self.device_mesh, "rank_list")
@@ -496,6 +500,8 @@ class MeshContext:
             "mesh_dim_names": expert_mesh_names,
             "init_backend": init_backend,
         }
+        if self.cp_size > 1:
+            expert_mesh_kwargs["isolated_group_dims"] = expert_mesh_names[:-1]
         self.fsdp_moe_mesh = self._stage_mesh(expert_mesh_kwargs)
 
 
