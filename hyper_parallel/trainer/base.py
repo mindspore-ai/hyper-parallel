@@ -372,6 +372,7 @@ class BaseTrainer(Stateful, ABC):
 
     def _setup(self):
         """Initialize logging, distributed state, and the local device."""
+        self.config.training.validate_gc()
         # log args
         setup_logging()
         timers = configure_timers(self.config.monitor.enabled)
@@ -1683,6 +1684,7 @@ class BaseTrainer(Stateful, ABC):
         self.on_epoch_begin()
 
     @recovery_train_loop
+    @GarbageCollectionCallback.manage_gc
     def train(self) -> None:
         """Run the configured training loop."""
         offload_context = getattr(self, "auto_offload_context", None)

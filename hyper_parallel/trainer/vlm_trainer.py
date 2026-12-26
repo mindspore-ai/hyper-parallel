@@ -42,6 +42,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
 )
 from hyper_parallel.trainer.runtime.device import synchronize  # pylint: disable=syntax-error
 from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.callbacks import GarbageCollectionCallback
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
 
@@ -396,6 +397,7 @@ class VLMTrainer:
         return False
 
     @recovery_train_loop
+    @GarbageCollectionCallback.manage_gc
     def train(self) -> None:
         """Run the VLM training loop."""
         try:

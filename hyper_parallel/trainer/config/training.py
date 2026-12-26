@@ -47,12 +47,31 @@ class TrainingConfig:
     seed: Optional[int] = None
     enable_full_determinism: bool = False
     gc_steps: int = 0
+    """Run a full Python collection every N optimizer steps. Zero disables periodic collection."""
     empty_cache_steps: int = 0
     empty_cache_before_backward: bool = False
     eval_steps: int = 0
     eval_epochs: int = 0
     logging_steps: int = 1
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
+    manual_gc: bool = False
+    """Suspend automatic cyclic GC during train() and collect at entry and every gc_steps updates."""
+    minor_gc_steps: int = 0
+    """Collect generation zero every N optimizer steps in manual mode. Zero disables minor collections."""
+
+    def validate_gc(self) -> None:
+        """Validate the GC policy after all CLI overrides have been applied."""
+        if not isinstance(self.manual_gc, bool):
+            raise ValueError("training.manual_gc must be a boolean")
+        if self.manual_gc and (
+            isinstance(self.gc_steps, bool) or not isinstance(self.gc_steps, int) or self.gc_steps <= 0
+        ):
+            raise ValueError("training.manual_gc requires training.gc_steps to be a positive integer")
+        minor = self.minor_gc_steps
+        if isinstance(minor, bool) or not isinstance(minor, int) or minor < 0:
+            raise ValueError("training.minor_gc_steps must be a non-negative integer")
+        if minor and not self.manual_gc:
+            raise ValueError("training.minor_gc_steps requires training.manual_gc to be enabled")
 
     def __post_init__(self) -> None:
         """Keep explicit epoch plans separate from legacy global run limits."""
