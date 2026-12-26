@@ -1009,12 +1009,11 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             trace.append(f"ns:{inputs}")
             return f"updates:{inputs}"
 
-        def _pack(params, updates, coords, ranks, *, device, buffer_cache):
-            del updates, coords, ranks
-            self.assertEqual(device, torch.device("cpu"))
-            self.assertIsInstance(buffer_cache, dict)
-            trace.append(f"broadcast:{params[0]}")
-            return params[0]
+        def _scatter(batch, updates, stages, buffers):
+            del updates, stages
+            self.assertIsInstance(buffers.scatter, dict)
+            trace.append(f"scatter:{batch.params[0]}")
+            return SimpleNamespace(batch=batch)
 
         def _apply(pending, broadcaster):
             del broadcaster
@@ -1022,8 +1021,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
 
         optimizer._prepare_shard_batch = _prepare
         optimizer._compute_shard_updates = _compute
-        optimizer._pack_shard_updates = _pack
-        optimizer._launch_shard_axis_broadcasts = lambda *_args: []
+        optimizer._scatter_pipeline_batch = _scatter
         optimizer._apply_pipeline_batch = _apply
 
         adapter = SimpleNamespace(optimizer=optimizer)
@@ -1062,11 +1060,11 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             "release:0",
             "gather:second",
             "ns:first",
-            "broadcast:first",
+            "scatter:first",
             "release:1",
             "ns:second",
             "apply:first",
-            "broadcast:second",
+            "scatter:second",
             "apply:second",
         ])
         adapter._run_unit.assert_not_called()
