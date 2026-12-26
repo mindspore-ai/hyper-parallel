@@ -162,6 +162,9 @@ class PassConfig:
             and delay their wait/view nodes independently of enable_overlap.
         fsdp_overlap_grad_reduce: Advance backward reduce-scatter launches and
             delay their waits independently of parameter prefetch and enable_overlap.
+        defer_shard_reduction: Accumulate local gradients before the final FSDP reduction.
+        fsdp_reshard_after_backward: Release gathered parameters between microbatches.
+        gradient_accumulation: Optional dtype, weight-gradient fusion and capture settings.
         max_in_flight_gb: GiB of early FSDP all-gather replicas before first use,
             shared across anchors in each phase. Uses PyTorch's overlap scheduler
             naming and binary units. Zero disables early launches, not wait sinking.
@@ -393,6 +396,9 @@ class PassConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    defer_shard_reduction: bool = False
+    fsdp_reshard_after_backward: bool = True
+    gradient_accumulation: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.dp_mode = normalize_dp_mode(self.dp_mode)
@@ -415,6 +421,37 @@ class PassConfig:
         self._validate_ac()
         self._validate_ac_swap()
         self._validate_aclgraph()
+        self._validate_gradient_accumulation()
+
+    def _validate_gradient_accumulation(self) -> None:
+        """FSDP owns communication timing. Only graph optimizations belong in the mapping."""
+        if self.defer_shard_reduction:
+            if self.pp_enabled or not self.fsdp_enabled or self.inductor_mode != "off" or self.fsdp_bucketing:
+                raise ValueError("Deferred reduction requires non-pipeline FSDP without Inductor or FSDP buckets")
+            if self.fsdp_reshard_after_forward and not self.fsdp_reshard_after_backward:
+                raise ValueError("To keep parameters across microbatches, also set reshard_after_forward=False")
+        self._validate_accumulation_options()
+
+    def _validate_accumulation_options(self) -> None:
+        """Validate the optional graph optimizations separately from FSDP timing."""
+        options = self.gradient_accumulation
+        if options is None:
+            return
+        keys = {"accumulation_dtype", "fuse_wgrad_accumulation", "aclgraph_max_tensor_mib"}
+        if not isinstance(options, dict) or set(options) - keys:
+            raise ValueError(f"Invalid gradient_accumulation settings: {options}")
+        if not isinstance(options.get("fuse_wgrad_accumulation", False), bool):
+            raise ValueError("fuse_wgrad_accumulation must be a boolean")
+        dtype = options.get("accumulation_dtype", "parameter")
+        if dtype not in ("parameter", "bfloat16", "float32"):
+            raise ValueError("accumulation_dtype must be parameter, bfloat16 or float32")
+        limit = options.get("aclgraph_max_tensor_mib", 0)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("aclgraph_max_tensor_mib must be a nonnegative integer")
+        if not self.defer_shard_reduction and (
+            limit or options.get("fuse_wgrad_accumulation") or dtype != "parameter"
+        ):
+            raise ValueError("Gradient accumulation optimizations require deferred FSDP reduction")
 
     def _validate_ac(self) -> None:
         """Validate the activation checkpointing mode and layer selectors."""
@@ -739,6 +776,8 @@ class PassConfig:
         """Validate boolean flags and the overlap memory budget."""
         for name in (
             "fsdp_bucketing",
+            "defer_shard_reduction",
+            "fsdp_reshard_after_backward",
             "fsdp_allgather_prefetch",
             "fsdp_overlap_grad_reduce",
         ):
@@ -1341,10 +1380,19 @@ def _graph_mode_kwargs(
     }
 
 
+def _defer_shard_reduction(config: Any, dp_size: Optional[int], microbatch_size: int) -> bool:
+    """Defer reduction only for multi-microbatch steps with sharded dense parameters."""
+    fsdp = config.fsdp_config
+    batch = getattr(getattr(config, "training", None), "global_batch_size", None)
+    accumulating = dp_size is None or batch != dp_size * microbatch_size
+    return accumulating and fsdp.dp_shard_size > 1 and not getattr(fsdp, "requires_grad_sync", True)
+
+
 def build_pass_config_from_trainer_config(
     config: Any,
     *,
     fsdp_enabled: Optional[bool] = None,
+    dp_size: Optional[int] = None,
     enable_overlap: bool = False,
 ) -> PassConfig:
     """Project trainer topology intent onto graph-mode pass config.
@@ -1393,6 +1441,7 @@ def build_pass_config_from_trainer_config(
             ``accelerator``, ``pipeline`` and ``training`` surfaces are read.
         fsdp_enabled: Overrides the sharded-DP intent derived from
             ``config.fsdp_config`` when provided.
+        dp_size: Data-parallel mesh size for determining single-microbatch steps.
         enable_overlap: Value for the legacy ``AutoOverlapPass`` switch.
 
     Returns:
@@ -1433,6 +1482,9 @@ def build_pass_config_from_trainer_config(
         fsdp_overlap_grad_reduce=getattr(
             compile_config, "fsdp_overlap_grad_reduce", True
         ),
+        fsdp_reshard_after_backward=getattr(config.fsdp_config, "reshard_after_backward", True),
+        defer_shard_reduction=fsdp_enabled and _defer_shard_reduction(config, dp_size, pp_microbatch_size),
+        gradient_accumulation=getattr(compile_config, "gradient_accumulation", None),
         max_in_flight_gb=getattr(compile_config, "max_in_flight_gb", 0.25),
         inductor_mode="regional" if dvm_enabled else "off",
         inductor_backend="dvm" if dvm_enabled else "default",

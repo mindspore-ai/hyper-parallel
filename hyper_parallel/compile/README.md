@@ -522,6 +522,89 @@ The compiled graph is a `GraphModule` that:
 - Scatters gradients via ReduceScatter
 - Outputs loss + grads
 
+### Gradient accumulation in the FSDP joint graph
+
+The default `fsdp_config.requires_grad_sync: true` schedule runs the original FSDP communication
+on each microbatch. The first reduced shard can become `param.grad` directly
+when its final wait is exclusive and the tensor owns storage with the
+parameter's exact layout. Other outputs use the usual copy. Later microbatches
+add into the existing shard in FX. Clear gradients with `set_to_none=True`
+to allow reuse at the start of the next step.
+
+Eager and graph training use the same FSDP configuration. Set
+`requires_grad_sync: false` to accumulate full gradients locally and run
+the reduction chain on the last microbatch. To reuse full parameters as
+well, disable both reshard flags as shown below.
+
+```yaml
+fsdp_config:
+  dp_shard_size: 4
+  requires_grad_sync: false
+  reshard_after_forward: false
+  reshard_after_backward: false
+compile:
+  enabled: true
+  use_joint_graph: true
+  # Optional graph optimizations for deferred reduction
+  gradient_accumulation:
+    accumulation_dtype: parameter
+    fuse_wgrad_accumulation: false
+    aclgraph_max_tensor_mib: 0
+```
+
+Omit `compile.gradient_accumulation` to use the defaults shown above.
+This section does not select a communication schedule. With the default
+`reshard_after_backward: true`, the graph gathers parameters again for
+each microbatch. Cross-microbatch parameter reuse in graph mode requires
+deferred reduction and both reshard flags set to false. The graph does
+not support retaining only backward gathers during deferred reduction.
+
+For a bitwise comparison, use the same FSDP settings in both modes and
+leave graph optimizations at their defaults. With BF16, adding
+256 and 1 rounds to 256, so summing across ranks before microbatches can give
+a different result from summing across microbatches first. Match the reduction
+dtype as well as the order when comparing to TorchTitan.
+
+The Trainer supplies the zero-based microbatch index and step length. A custom
+loop using `GraphCompiler` must call `compiler.set_microbatch(index, count)`
+before each `forward_backward` when using this policy. Use the same schedule
+on all ranks. With one microbatch the original joint graph runs directly.
+For multiple microbatches the first graph owns private gradient buffers and
+any parameters retained across microbatches. It reuses the first full gradient when its storage
+is exclusive, including full transpose views of private results. Shared or
+unproven storage is copied before any in-place update. Intermediate calls
+update only the buffers. The last graph publishes gradients after the original
+scaling, padding, ReduceScatter and any source-layout reductions. Clip and
+step the optimizer after the final call. The Trainer still calls microbatch
+callbacks and reads floating loss scalars together at step end.
+
+- Delaying reduction retains full gradients across microbatches. Retaining
+  full parameters is optional. Allow additional device memory. It also changes the order of
+  floating-point addition, so results can differ from per-microbatch reduction.
+- The default `parameter` policy keeps each local gradient's native dtype.
+  `bfloat16` and `float32` set the accumulation and reduction dtype. For two
+  microbatches FP32 promotion happens just before the single addition. For
+  longer steps the FP32 accumulator lives across microbatches.
+- Optional WGrad fusion replaces eligible single-use, same-dtype matrix
+  gradients and their addition with `addmm_`. It may change rounding. Keep it
+  off for the closest comparison with unfused accumulation.
+- `fsdp_overlap_grad_reduce` controls the existing scheduler for the last graph.
+  ACLGraph capture is applied separately to the specialized graphs. State
+  transfers and accumulator writes stay outside captured regions. Start with
+  `aclgraph_mode: dynamic` and `aclgraph_max_capture_regions: 1` when memory
+  permits. The region limit is shared across cached variants in construction
+  order. With a limit of one, the first eligible graph uses the available
+  region and subsequent graphs run in FX. Captured regions retain additional
+  device storage. To keep large transfers out of those pools, set
+  `gradient_accumulation.aclgraph_max_tensor_mib` (for example `64`). For
+  statically sized tensors above this limit, producers and immediate consumers
+  stay in FX. Zero disables the size filter. Total memory also depends on the
+  number of live tensors and the allocator.
+- This policy requires unbucketed FSDP with explicit gathers and reductions.
+  Pipeline parallelism, Inductor, deferred replica reductions and separate
+  mixed-precision gradient writeback are unsupported. Keep the default
+  schedule for these configurations.
+
 ## Usage
 
 ```python
