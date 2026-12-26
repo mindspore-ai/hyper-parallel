@@ -27,12 +27,14 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.checkpoint.weight_conversion import ConversionOps, WeightConverter, WeightRenaming
 from hyper_parallel.components.losses.aux_loss import (
+    _local_global_counts,
     aux_loss_auto_scale,
     global_load_balancing_loss,
     load_balancing_loss,
     router_batch_rows,
     sequence_load_balancing_loss,
 )
+from hyper_parallel.components.losses.router_counts import active_router_counts
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
 )
@@ -260,16 +262,7 @@ def _global_counts(
         accumulate: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reduce detached counts and update the step accumulators during training."""
-    num_tokens = indices.shape[0]
-    valid_int = (
-        indices.new_ones(num_tokens, dtype=torch.int64)
-        if valid is None
-        else valid.to(dtype=torch.int64)
-    )
-    counts = indices.new_zeros(gate.num_experts, dtype=torch.int64).scatter_add(
-        0, indices.to(torch.int64).reshape(-1),
-        valid_int.unsqueeze(-1).expand(-1, gate.top_k).reshape(-1),
-    )
+    counts = _local_global_counts(indices, valid, gate.num_experts)
     for group in global_groups:
         dist.all_reduce(counts, group=group)
     total_tokens = counts.sum().to(torch.float32) / gate.top_k
@@ -715,7 +708,16 @@ class GateModule(nn.Module):
             coeff = self.get_aux_loss_coeff(name)
             if coeff == 0:
                 continue
-            reduction_groups = local_groups
+            reduction_groups = (
+                self._resolve_global_groups(groups, global_groups) if name == "global_aux_loss" else local_groups
+            )
+            batch = active_router_counts() if reduction_groups and not torch.compiler.is_compiling() else None
+            if batch is not None:
+                rows = router_batch_rows(hidden, sequence_ids, num_sequences) if name == "seq_aux_loss" else None
+                partial, metric = batch.add(self, name, reduction_groups, scores, indices, valid, rows)
+                self.pending_aux_metrics[name] = (metric, reduction_groups)
+                weights = aux_loss_auto_scale(weights, partial * coeff, scale_reduce_groups=reduction_groups)
+                continue
             if name == "aux_loss":
                 partial = load_balancing_loss(
                     scores, indices, valid, local_groups, return_local_partial=bool(local_groups),
@@ -726,7 +728,6 @@ class GateModule(nn.Module):
                     return_local_partial=bool(local_groups),
                 )
             else:
-                reduction_groups = self._resolve_global_groups(groups, global_groups)
                 partial = self._global_auxiliary(scores, indices, valid, reduction_groups)
             if reduction_groups:
                 self.pending_aux_metrics[name] = (partial.detach(), reduction_groups)
