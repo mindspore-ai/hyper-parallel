@@ -232,10 +232,12 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         widths = []
 
         def _metadata(*_args, **kwargs):
+            self.assertEqual(kwargs["cmp_mask_mode"], 3)
             widths.append(kwargs["cmp_topk"])
             return torch.zeros(1, dtype=torch.int32)
 
         def _forward(query, **kwargs):
+            self.assertEqual(kwargs["cmp_mask_mode"], 3)
             self.assertEqual(kwargs["cmp_sparse_indices"].shape[-1], widths[-1])
             return query.clone(), torch.zeros(query.shape[:-1])
 
@@ -265,7 +267,7 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         grad_metadata_loader.assert_called()
         self.assertEqual(widths, [4, 4, 64, 64, 512, 512])
 
-    def test_swa_only_attention_disables_compressed_mask(self):
+    def test_swa_only_attention_uses_device_mask(self):
         """BSND and packed TND must pass the native no-Main-KV mask contract."""
         metadata_modes = []
         forward_modes = []
@@ -287,8 +289,8 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
             torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
             return grad, torch.zeros_like(kwargs["ori_kv"]), None, torch.zeros_like(kwargs["sinks"]), None, None
 
-        for cached in (_attention_metadata, attention_ops._tnd_attention_metadata):
-            cached.cache_clear()
+        caches = (_attention_metadata, attention_ops._tnd_attention_metadata, attention_ops._swa_cmp_mask_mode)
+        for cached in caches:
             self.addCleanup(cached.cache_clear)
         query = torch.ones(1, 8, 4, 512, dtype=torch.bfloat16, requires_grad=True)
         raw = torch.ones(1, 1, 4, 512, dtype=torch.bfloat16)
@@ -296,21 +298,27 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         segments = (((0, 4, 0, 0, 0),), ((0, 2, 0, 0, 0), (2, 4, 0, 0, 0)))
         with (
             patch.object(attention_ops, "_load_attention_ops", return_value=(_forward, _backward, _metadata)),
+            patch.object(attention_ops.torch, "npu", create=True) as npu,
+            # Hold the planner fixed to verify mask selection is independent of backward metadata.
             patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
             patch.object(
                 attention_ops, "_load_attention_grad_metadata_op",
                 return_value=lambda *_args, **_kwargs: torch.ones(1, dtype=torch.int32),
             ) as grad_metadata_loader,
         ):
-            for document_segments in segments:
-                output = attention_ops.sparse_flash_mla(
-                    query, raw, None, None, sinks, 512**-.5, 0, 128, 0, document_segments,
-                )
-                output.sum().backward()
+            for device_name in ("Ascend910_9382", "Ascend950DT_9582"):
+                npu.get_device_name.return_value = device_name
+                for cached in caches:
+                    cached.cache_clear()
+                for document_segments in segments:
+                    output = attention_ops.sparse_flash_mla(
+                        query, raw, None, None, sinks, 512**-.5, 0, 128, 0, document_segments,
+                    )
+                    output.sum().backward()
         grad_metadata_loader.assert_called()
-        self.assertEqual(metadata_modes, [0, 0])
-        self.assertEqual(forward_modes, [0, 0])
-        self.assertEqual(backward_modes, [0, 0])
+        self.assertEqual(metadata_modes, [3, 3, 0, 0])
+        self.assertEqual(forward_modes, metadata_modes)
+        self.assertEqual(backward_modes, metadata_modes)
 
     def test_underflow_recovery_ignores_invalid_slots_and_empty_rows(self):
         """Only valid zero probabilities need stable recomputation."""
