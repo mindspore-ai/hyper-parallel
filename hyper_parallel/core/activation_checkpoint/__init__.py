@@ -23,4 +23,4 @@ from .activation_checkpoint import (
     swap_tensor_wrapper,
 )
 from .recompute_state import get_recompute_state, is_recomputing
-from .swap import SwapManager
+from .swap import PinnedMemoryPool, SwapManager

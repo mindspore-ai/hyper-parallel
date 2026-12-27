@@ -376,6 +376,7 @@ class TestApplyReducedGrad(unittest.TestCase):
         Expectation: _to_dtype_if_needed is called with _orig_dtype
         """
         hsdp_param = MagicMock()
+        hsdp_param.sharded_param._hsdp_replica_reducer = None
         hsdp_param.sharded_size = (8, 8)
         hsdp_param.mp_policy = MixedPrecisionPolicy()
         hsdp_param.offload_to_cpu = False
@@ -411,6 +412,7 @@ class TestApplyReducedGrad(unittest.TestCase):
         local_tensor = MagicMock()
         existing_grad._local_tensor = local_tensor
         hsdp_param = MagicMock()
+        hsdp_param.sharded_param._hsdp_replica_reducer = None
         hsdp_param.sharded_size = (4,)
         hsdp_param.mp_policy = MixedPrecisionPolicy()
         hsdp_param.offload_to_cpu = False
@@ -435,6 +437,7 @@ class TestApplyReducedGrad(unittest.TestCase):
         and the transient full-grad reference is cleared.
         """
         hsdp_param = MagicMock()
+        hsdp_param.sharded_param._hsdp_replica_reducer = None
         hsdp_param.sharded_size = (4,)
         hsdp_param.mp_policy = MixedPrecisionPolicy()
         hsdp_param.offload_to_cpu = False
@@ -461,6 +464,7 @@ class TestApplyReducedGrad(unittest.TestCase):
         Expectation: unsharded_accumulated_grad is reset to None after materializing sharded_param.grad
         """
         hsdp_param = MagicMock()
+        hsdp_param.sharded_param._hsdp_replica_reducer = None
         hsdp_param.sharded_size = (4,)
         hsdp_param.mp_policy = MixedPrecisionPolicy()
         hsdp_param.offload_to_cpu = False
@@ -488,6 +492,7 @@ class TestApplyReducedGrad(unittest.TestCase):
         Expectation: callers can synchronize the current stream after gradient materialization
         """
         hsdp_param = MagicMock()
+        hsdp_param.sharded_param._hsdp_replica_reducer = None
         hsdp_param.sharded_size = (4,)
         hsdp_param.mp_policy = MixedPrecisionPolicy()
         hsdp_param.offload_to_cpu = True

@@ -183,7 +183,8 @@ def swap(function, *args, policy_fn=None, group_swap=False, **kwargs):
 
 
 def checkpoint_exclude_wrapper(
-    module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None
+    module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None,
+    swap: bool = False, pinned_pool: Optional[Any] = None,
 ) -> Any:
     """Exclude local operator calls from activation recomputation.
 
@@ -196,12 +197,15 @@ def checkpoint_exclude_wrapper(
             replay, for excluded graphs back-propagated before their trunk.
         exclude_single_op: True for local kernels, False for the entire region.
             None defaults to False for Cells and True for other callables.
+        swap: Register eligible outputs and saved intermediates in the active layer swap group.
+        pinned_pool: Optional shared pool for the excluded tensors.
 
     Returns:
         The platform-specific checkpoint exclusion wrapper.
     """
     return plat.checkpoint_exclude_wrapper(
-        module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op
+        module, preserve_inputs=preserve_inputs, exclude_single_op=exclude_single_op,
+        swap=swap, pinned_pool=pinned_pool,
     )
 
 

@@ -1395,7 +1395,8 @@ class Platform:
 
     @staticmethod
     def checkpoint_exclude_wrapper(
-        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None
+        module: Any, *, preserve_inputs: bool = False, exclude_single_op: Optional[bool] = None,
+        swap: bool = False, pinned_pool: Optional[Any] = None,
     ) -> Any:
         """Wrap a callable whose activations should be saved instead of recomputed.
 
@@ -1404,6 +1405,8 @@ class Platform:
             preserve_inputs: Retain saved inputs for backward without outer replay.
             exclude_single_op: True for local kernels, False for the entire region.
                 None selects the backend default for the callable type.
+            swap: Register eligible outputs and saved intermediates in the active layer swap group.
+            pinned_pool: Optional shared pool for the excluded tensors.
 
         Returns:
             The wrapped module or callable.
@@ -1425,13 +1428,16 @@ class Platform:
         raise NotImplementedError("Platform subclasses must implement swap_wrapper")
 
     @staticmethod
-    def swap_tensor_wrapper(target, tag=None, group_swap=False):
+    def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                            *, pinned_pool: Optional[Any] = None) -> Any:
         """Register target tensors into the current swap group.
 
         Args:
             target: A tensor or nested container of tensors to register.
             tag: Optional debug tag associated with the wrapped tensors.
             group_swap (bool, optional): Whether tensors participate in group copy fusion. Default: ``False``.
+            pinned_pool: Optional PinnedMemoryPool shared by explicitly swapped tensors.
+                Packed group copies keep their own staging buffers.
 
         Returns:
             The original target structure, unchanged semantically.

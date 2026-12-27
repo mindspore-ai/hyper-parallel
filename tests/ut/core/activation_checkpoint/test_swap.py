@@ -24,7 +24,9 @@ import torch
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
 swap_module = importlib.import_module("hyper_parallel.core.activation_checkpoint.swap")
+from hyper_parallel.core.activation_checkpoint import swap_tensor_wrapper  # noqa: E402
 from hyper_parallel.core.activation_checkpoint.swap import (  # noqa: E402
+    PinnedMemoryPool,
     SwapGroup,
     SwapManager,
     SwapTensor,
@@ -180,6 +182,94 @@ class TestModuleFunctions(unittest.TestCase):
             t_cpu = torch.empty(10, device="cpu")
             result = _collect_device_storage_ptrs(t_cpu)
             self.assertEqual(len(result), 0)
+
+
+class TestPinnedMemoryPool(unittest.TestCase):
+    """Exercise the individual transfer path with real CPU storage and mock streams."""
+
+    def test_exact_key_and_capacity(self) -> None:
+        """Equal byte counts with different metadata must never hit the pool."""
+        for invalid in (True, 0, -1, "20", 1e-12, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                PinnedMemoryPool(invalid)
+        pool = PinnedMemoryPool(max_memory_gb=32 / 1e9)
+        first = torch.ones(2, 4)
+        ready = MagicMock()
+        pool._put(first, "cuda:0", ready)
+        pool._put(torch.ones(8), "cuda:0", MagicMock())
+        self.assertIsNone(pool.get((8,), first.dtype, "cuda:0"))
+        self.assertIsNone(pool.get((2, 4), torch.int32, "cuda:0"))
+        self.assertIsNone(pool.get((2, 4), first.dtype, "cuda:1"))
+        ready.wait.assert_not_called()
+        with _swap_plat_patch() as mock_platform:
+            self.assertIs(pool.get((2, 4), first.dtype, "cuda:0"), first)
+            ready.wait.assert_called_once_with(mock_platform.get_current_stream())
+            self.assertIsNone(pool.get((2, 4), first.dtype, "cuda:0"))
+
+    def test_byte_budget_across_shapes_and_dtypes(self) -> None:
+        """Use storage bytes across buckets, accept an exact fit and reclaim capacity on checkout."""
+        pool = PinnedMemoryPool(max_memory_gb=48 / 1e9)
+        ready = MagicMock()
+        first = torch.ones(8, dtype=torch.float32)
+        second = torch.ones(8, dtype=torch.bfloat16)
+        pool._put(first, "cuda:0", ready)
+        pool._put(second, "cuda:0", ready)
+        pool._put(torch.ones(1), "cuda:0", ready)
+        self.assertEqual(pool.cached_bytes, 48)
+        self.assertIsNone(pool.get((1,), torch.float32, "cuda:0"))
+        with _swap_plat_patch():
+            self.assertIs(pool.get((8,), first.dtype, "cuda:0"), first)
+            self.assertEqual(pool.cached_bytes, 16)
+            pool._put(torch.ones(32, dtype=torch.uint8), "cuda:0", ready)
+            self.assertEqual(pool.cached_bytes, 48)
+        large = MagicMock()
+        large.untyped_storage.return_value.size.return_value = 20_000_000_000
+        default = PinnedMemoryPool()
+        self.assertEqual(default.cached_bytes, 0)
+        default._put(large, "cuda:0", ready)
+        default._put(second, "cuda:0", ready)
+        self.assertEqual(default.cached_bytes, 20_000_000_000)
+
+    def test_concurrent_inputs_recycle_after_reload(self) -> None:
+        """Two outstanding identical shapes retain independent data and wait before overwrite."""
+        pool = PinnedMemoryPool()
+        mock_platform = _build_mock_platform()
+        mock_platform.new_event.side_effect = MagicMock
+        mock_platform.get_stream_context = lambda: lambda stream: contextlib.nullcontext()
+        mock_platform.empty_like = MagicMock(side_effect=mock_platform.empty_like)
+        with patch.object(swap_module, "platform", mock_platform):
+            group = SwapGroup("checkpoint")
+            previous = None
+            for step in range(2):
+                inputs = [torch.full((8,), step * 2 + i, dtype=torch.float32) for i in range(2)]
+                expected = [x.clone() for x in inputs]
+                manager = SwapManager()
+                with patch.object(manager, "get_current_group_name", return_value="checkpoint"), \
+                        patch.object(manager, "add_storage") as register, \
+                        patch.object(torch.Tensor, "device", property(lambda _: torch.device("cuda:0"))):
+                    result = swap_tensor_wrapper(inputs, pinned_pool=pool)
+                self.assertIs(result[0], inputs[0])
+                self.assertIs(result[1], inputs[1])
+                storage = register.call_args.args[1]
+                entries = storage.iter_swap_tensors()
+                group.add(storage)
+                mock_platform.get_current_stream.return_value = step + 10
+                group.launch_offload(step + 10)
+                self.assertIsNot(entries[0].val_cpu, entries[1].val_cpu)
+                self.assertEqual(mock_platform.empty_like.call_count, 2)
+                if previous is not None:
+                    self.assertEqual(previous.wait.call_count, 3)
+                    previous.wait.assert_called_with(step + 10)
+                group.wait_offload()
+                self.assertTrue(all(x.untyped_storage().size() == 0 for x in inputs))
+                group.launch_load(step + 20)
+                previous = group._load_event
+                self.assertIsNone(pool.get((8,), torch.float32, "cpu"))
+                group.wait_load()
+                self.assertEqual(previous.wait.call_count, 1)
+                self.assertTrue(all(x.val_cpu is None for x in entries))
+                for actual, target in zip(inputs, expected):
+                    self.assertTrue(torch.equal(actual, target))
 
 
 class TestSwapTensor(unittest.TestCase):

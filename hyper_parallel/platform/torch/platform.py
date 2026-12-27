@@ -1476,10 +1476,11 @@ class TorchPlatform(Platform):
         return swap_wrapper(module, policy_fn=policy_fn, group_swap=group_swap)
 
     @staticmethod
-    def swap_tensor_wrapper(target, tag=None, group_swap=False):
+    def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                            *, pinned_pool: Optional[Any] = None) -> Any:
         # pylint: disable=C0415
         from hyper_parallel.platform.torch.activation_checkpoint.activation_swap import swap_tensor_wrapper
-        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap)
+        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap, pinned_pool=pinned_pool)
 
     @staticmethod
     def get_class_activation_wrapper():

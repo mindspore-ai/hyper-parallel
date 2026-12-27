@@ -13,8 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """HSDP parameter"""
+import math
 from typing import Callable, List, Optional, Tuple, Union, cast
-import itertools
+
 import mindspore as ms
 from mindspore import nn
 from mindspore.common.api import _no_grad
@@ -159,6 +160,9 @@ class MindSporeHSDPParamV2(HSDPParamV2):
     """
     MindSpore HSDP parameter.
     """
+    supports_replica_provider = True
+    supports_unsharded_replica_reducer = True
+    supports_replica_publication = True
 
     def __init__(
         self,
@@ -198,6 +202,9 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         self._init_group_infos()
         self._save_backward_hooks(param)
         self.all_gather_outputs: List[ms.Tensor] = []
+        self._unpacked_buffer: Optional[ms.Tensor] = None
+        self._gather_alloc_stream = None
+        self._unpack_alloc_stream = None
         self.unsharded_accumulated_grad = None
         self._unsharded_param: Optional[Parameter] = None
         self._param_fqn: Optional[str] = None
@@ -447,7 +454,10 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             self._sharded_local_tensor,
             self.shard_world_size if self.is_sharded else 1,
         )
-        unsharded_param = unpack_from_all_gather(unsharded_tensor, plan)
+        if plan.pack_kind == "chunk_cat_non_dim0":
+            unsharded_param = self._unpack_into_buffer(unsharded_tensor, plan)
+        else:
+            unsharded_param = unpack_from_all_gather(unsharded_tensor, plan)
         if getattr(self, "_orig_param_is_dtensor", False):
             unsharded_param = DTensor.from_local(
                 unsharded_param,
@@ -455,6 +465,46 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 self._orig_dtensor_placements,
             )
         return unsharded_param
+
+    @staticmethod
+    def _buffer_stream(tensor):
+        return None if tensor.device.startswith("CPU") else ms.runtime.current_stream()
+
+    @staticmethod
+    def _release_buffer(tensor, owner_stream):
+        storage = tensor.untyped_storage()
+        if not storage.size():
+            return
+        if owner_stream is not None:
+            consumer = ms.runtime.current_stream()
+            if consumer != owner_stream:
+                owner_stream.wait_stream(consumer)
+        storage.resize_(0)
+
+    def _unpack_into_buffer(self, packed, plan):
+        """Write rank-major chunks directly into stable parameter storage."""
+        shape = plan.unpacked_shape
+        rows = math.prod(shape[:plan.shard_dim])
+        if rows == 1 or packed.numel() == 0:
+            # Without a row boundary the packed order is already correct.
+            return packed.view(shape)
+        if self._unpacked_buffer is None:
+            self._unpacked_buffer = ms.mint.empty_like(packed).view(shape)
+        out = self._unpacked_buffer
+        if out.shape != shape or out.dtype != packed.dtype or out.numel() != packed.numel():
+            raise RuntimeError("The unsharded parameter layout changed between all-gathers")
+        storage = out.untyped_storage()
+        if storage.size() == 0:
+            storage.resize_(out.numel() * out.itemsize)
+        self._unpack_alloc_stream = self._buffer_stream(out)
+
+        # MindSpore cat has no out argument. Fold the dimensions before the
+        # shard axis into rows and transpose only the rank and row axes.
+        width = math.prod(shape[plan.shard_dim:]) // plan.world_size
+        source = packed.view(plan.world_size, rows, width).swapaxes(0, 1)
+        copy_without_bumping_version(out.view(rows, plan.world_size, width), source)
+        self._release_buffer(packed, self._gather_alloc_stream)
+        return out
 
     def to_sharded(self) -> None:
         if not self.uses_param_shard and self._unsharded_param is not None:
@@ -537,13 +587,17 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             if storage.size() != expected_size:
                 storage.resize_(expected_size)
 
+        # The communication buffer may be allocated during prefetch on a
+        # different stream from the one that consumes it during unpack.
+        placement = getattr(self, "hsdp_placement", None)
+        if self.all_gather_outputs and placement is not None and placement.dim != 0:
+            self._gather_alloc_stream = self._buffer_stream(self.all_gather_outputs[0])
+
     def free_unsharded_param(self) -> None:
-        for tensor in itertools.chain(
-            self.all_gather_outputs
-        ):
-            storage = tensor.untyped_storage()
-            if storage.size() != 0:
-                storage.resize_(0)
+        for tensor in self.all_gather_outputs:
+            self._release_buffer(tensor, self._gather_alloc_stream)
+        if self._unpacked_buffer is not None:
+            self._release_buffer(self._unpacked_buffer, self._unpack_alloc_stream)
 
     @property
     def all_gather_inputs(self) -> list[ms.Tensor]:
@@ -707,6 +761,13 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         Returns:
             (unsharded_param, handle): Unsharded parameter data and communication handle.
         """
+        # A replica owner may provide the local shard on demand. Restore its
+        # storage before reset_sharded_param checks the cached view's data_ptr.
+        provider = getattr(getattr(self, "sharded_param", None), "_hsdp_shard_provider", None)
+        if provider is not None:
+            if not self._uses_all_gather_collective() or self.offload_to_cpu:
+                raise ValueError("On-demand replica storage requires a device-side, sharded all-gather.")
+            provider.materialize(self.sharded_param)
         self.reset_sharded_param()
         all_gather_input = self.all_gather_inputs[0]
 
@@ -759,6 +820,11 @@ class MindSporeHSDPParamV2(HSDPParamV2):
 
     def _materialize_local_unsharded_param(self) -> None:
         """Materialize a deferred unshard that does not require communication."""
+        # A local replica may still be receiving an optimizer owner's update.
+        # Fence before reset/cast/copy, at consumption rather than prefetch.
+        publication = getattr(getattr(self, "sharded_param", None), "_hsdp_replica_publication", None)
+        if publication is not None:
+            publication.ensure_ready(self.sharded_param)
         _, handle = self._get_unsharded_param_data(async_op=False)
         if handle is not None:
             raise RuntimeError("Expected no communication handle for local unshard")
@@ -785,6 +851,11 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             return
         handle.wait()
 
+        # Prefetch can outlive the unshard call. The input remains valid until
+        # the collective completes. The independent output backs the full weight.
+        provider = getattr(getattr(self, "sharded_param", None), "_hsdp_shard_provider", None)
+        if provider is not None:
+            provider.release(self.sharded_param)
         self.init_unsharded_param()
         self.to_unsharded()
         self.prefetch_handle = None
@@ -1029,7 +1100,20 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 "cpu", non_blocking=non_blocking
             )
             need_synchronize = True
-        if sharded_grad is None:
+        reducer = getattr(self.sharded_param, "_hsdp_replica_reducer", None)
+        if reducer is not None:
+            microbatches = getattr(reducer, "microbatches", 1)
+            accumulating = isinstance(microbatches, int) and microbatches > 1
+            if ((sharded_grad is not None and not accumulating) or self.offload_to_cpu
+                    or not self.mp_policy.apply_grad_on_fp32_main_grad):
+                raise RuntimeError("A replica reducer requires a fresh, on-device FP32 main gradient.")
+            # The caller waited for reduce-scatter. The owner retains a local
+            # Tensor, other replicas release the shard before the next layer.
+            self.sharded_param.main_grad = (
+                reducer(reduced_grad, previous=sharded_grad) if accumulating else reducer(reduced_grad)
+            )
+            self.sharded_param.grad = None
+        elif sharded_grad is None:
             if self.mp_policy.apply_grad_on_fp32_main_grad:
                 self.sharded_param.main_grad = self.to_sharded_dtensor(reduced_grad)
                 self.sharded_param.grad = None

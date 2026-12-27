@@ -910,7 +910,9 @@ class TestAllReduceParamGroupReduceDtypeResolution(MindSporeFullyShardUnitTest):
         )
         self.assertEqual(group.reduce_dtype, ms.bfloat16)
 
-        group.allocate_fused_buffer("CPU")
+        # The mocked empty + zero_ allocator is the Ascend path. CPU uses
+        # ops.zeros directly because InplaceZero is unavailable there.
+        group.allocate_fused_buffer("Ascend")
 
         _, empty_kwargs = mock_empty.call_args
         self.assertEqual(empty_kwargs["dtype"], ms.bfloat16)

@@ -53,6 +53,7 @@ def _to_dtype_if_needed(
 
 class MindSporeHSDPStateV2(HSDPState):
     """MindSpore HSDP cell state"""
+    supports_deferred_replica_sum = True
     # DTensor compat parameters in pure-TP mode can accumulate gradients
     # directly on ``sharded_param.grad`` without materializing an
     # ``_unsharded_param``. Track those async all-reduces separately from the
@@ -121,6 +122,7 @@ class MindSporeHSDPStateV2(HSDPState):
         self.reshard_after_backward = True
         # Requires AllReduce for grad When HSDP
         self.requires_all_reduce = True
+        self.deferred_replica_all_reduce = None
         # Default reduce op is decided at the fully_shard-state level:
         # if any managed parameter is DTensor-backed, use SUM; otherwise AVG.
         self.reduce_op_type = self._resolve_default_reduce_op()
@@ -347,10 +349,26 @@ class MindSporeHSDPStateV2(HSDPState):
             if not self._has_pending_unsharded_grad(hsdp_param):
                 continue
             if self._should_run_all_reduce(hsdp_param):
-                self._queue_compat_all_reduce(hsdp_param)
+                bucket = getattr(hsdp_param.sharded_param, "_hsdp_deferred_sum", None)
+                if bucket is None:
+                    self._queue_compat_all_reduce(hsdp_param)
+                else:
+                    self._stage_replica_sum(hsdp_param, bucket)
             else:
                 need_synchronize = self._apply_pending_unsharded_grad_locally(hsdp_param)
                 self._synchronize_current_stream_if_needed(need_synchronize)
+
+    def _stage_replica_sum(self, hsdp_param: MindSporeHSDPParamV2, bucket: object) -> None:
+        """Stage one local SUM contribution for a trainer-owned pre-optimizer reduction."""
+        param = hsdp_param.sharded_param
+        if (self._resolve_reduce_op() != ops.ReduceOp.SUM or hsdp_param.offload_to_cpu
+                or not self.mp_policy.apply_grad_on_fp32_main_grad or hsdp_param.reduce_dtype != ms.float32
+                or getattr(param, "main_grad", None) is not None or getattr(param, "_hsdp_replica_reducer", None)):
+            raise RuntimeError("Deferred replica SUM requires a fresh local FP32 main gradient without offload")
+        grad = _to_dtype_if_needed(self._get_pending_unsharded_grad(hsdp_param), ms.float32).contiguous()
+        apply_gradient_scaling_factor(grad, hsdp_param.gradient_scaling_factor)
+        hsdp_param.apply_reduced_grad(grad, hsdp_param.orig_dtype)
+        bucket.register(param, hsdp_param.unsharded_group_info)
 
     def _drain_reduce_scatter_params(self) -> bool:
         """Wait pending reduce-scatter ops and apply sharded grads."""
@@ -409,6 +427,7 @@ class MindSporeHSDPStateV2(HSDPState):
         if MindSporeHSDPStateV2.pre_all_reduce_groups:
             prev_groups = list(MindSporeHSDPStateV2.pre_all_reduce_groups)
             MindSporeHSDPStateV2.pre_all_reduce_groups.clear()
+            immediate_groups = []
             for prev_group in prev_groups:
                 for hsdp_param in prev_group.hsdp_params:
                     hsdp_param.reduce_scatter_output()
@@ -417,7 +436,11 @@ class MindSporeHSDPStateV2(HSDPState):
                         hsdp_param.unsharded_accumulated_grad = None
                     elif hsdp_param.unsharded_param.grad is not None:
                         hsdp_param.unsharded_param.grad = None
-            return prev_groups
+                if prev_group.deferred_bucket is None:
+                    immediate_groups.append(prev_group)
+                else:
+                    prev_group.deferred_bucket.mark_ready(prev_group)
+            return immediate_groups
         return []
 
     def _wait_and_apply_prev_no_allreduce_params(self):
@@ -459,6 +482,16 @@ class MindSporeHSDPStateV2(HSDPState):
         self._issue_reduce_scatter_for_current_module()
         self._issue_prev_fused_allreduce(prev_group)
 
+    def _replica_reducer(self, hsdp_param):
+        """Validate the common reduction contract for both sharded and whole parameters."""
+        reducer = getattr(hsdp_param.sharded_param, "_hsdp_replica_reducer", None)
+        if reducer is not None:
+            if self._resolve_reduce_op() != ops.ReduceOp.SUM:
+                raise RuntimeError("A replica reducer requires SUM gradients.")
+            if not self.requires_all_reduce and getattr(reducer, "microbatches", 1) == 1:
+                raise RuntimeError("The replica reducer does not support deferred synchronization.")
+        return reducer
+
     def _issue_reduce_scatter_for_current_module(self):
         """Issue reduce_scatter for current module with fused all-reduce when needed."""
         params_to_reduce = self._collect_params_for_reduce_scatter()
@@ -467,7 +500,11 @@ class MindSporeHSDPStateV2(HSDPState):
 
         groups_by_comm = defaultdict(list)
         for hsdp_param in params_to_reduce:
-            if self._should_run_all_reduce(hsdp_param):
+            # An optimizer may consume the completed shard directly and do
+            # its own replica reduction. Do not also queue a fused all-reduce.
+            if self._replica_reducer(hsdp_param) is not None:
+                groups_by_comm[None].append(hsdp_param)
+            elif self._should_run_all_reduce(hsdp_param):
                 replicate_group = hsdp_param.unsharded_group_info.group
                 key = id(replicate_group) if replicate_group is not None else None
                 groups_by_comm[key].append(hsdp_param)
@@ -498,7 +535,10 @@ class MindSporeHSDPStateV2(HSDPState):
                 mp_policy=self.mp_policy,
                 replicate_world_size=group_info.rank_size,
             )
-            group.allocate_fused_buffer(self.device)
+            if self.deferred_replica_all_reduce is None:
+                group.allocate_fused_buffer(self.device)
+            else:
+                self.deferred_replica_all_reduce.reserve(group, self.device)
             for idx, hsdp_param in enumerate(hsdp_params):
                 buffer_view = group.get_param_buffer_view(idx)
                 hsdp_param.reduce_scatter_grad(
@@ -610,6 +650,24 @@ class MindSporeHSDPStateV2(HSDPState):
             (hsdp_param, handle, reduced_grad, grad, reduce_group_size, False)
         )
 
+    def _apply_unsharded_replica_reducer(self, hsdp_param):
+        """Reduce a complete local expert gradient once per microbatch without an inner RS."""
+        if getattr(hsdp_param, "shard_size", None) != 1 or not hasattr(hsdp_param, "sharded_param"):
+            return False
+        if self._replica_reducer(hsdp_param) is None:
+            return False
+        # DTENSOR_COMPAT may leave the local gradient directly on sharded_param.
+        # The owner reducer consumes each microbatch, including non-final ones.
+        if self._has_pending_unsharded_grad(hsdp_param):
+            grad = self._get_pending_unsharded_grad(hsdp_param)
+        else:
+            grad = self._get_local_sharded_grad(hsdp_param)
+        if grad is not None:
+            grad = _to_dtype_if_needed(grad, hsdp_param.reduce_dtype).contiguous()
+            apply_gradient_scaling_factor(grad, hsdp_param.gradient_scaling_factor)
+            hsdp_param.apply_reduced_grad(grad, hsdp_param.orig_dtype)
+        return True
+
     def post_backward(self, *_):
         """Post-backward hook that accumulates, reduces, and reshards gradients for all managed parameters."""
         for hsdp_param in self._iter_managed_params():
@@ -622,6 +680,8 @@ class MindSporeHSDPStateV2(HSDPState):
             for hsdp_param in self._iter_managed_params():
                 # replicate_params are queued once by _queue_replicate_params_allreduce().
                 if not getattr(hsdp_param, "enable_fsdp_shard", True):
+                    continue
+                if self._apply_unsharded_replica_reducer(hsdp_param):
                     continue
                 if not hasattr(hsdp_param, "_unsharded_param") or hsdp_param.unsharded_param is None:
                     if self._can_direct_all_reduce_compat_grad(hsdp_param):
