@@ -39,6 +39,7 @@ from hyper_parallel.core.fully_shard.hsdp_state import HSDPState
 from hyper_parallel.core.fully_shard.hsdp_utils import FullyShardParamMode, GroupInfo
 from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy, MixedPrecisionPolicy
 from hyper_parallel.platform.mindspore.fully_shard import state as state_mod
+from hyper_parallel.platform.mindspore.fully_shard.param_group import DeferredReplicaAllReduce
 from hyper_parallel.platform.mindspore.fully_shard.state import MindSporeHSDPStateV2
 from tests.ut.platform.mindspore.fully_shard.conftest import (
     MindSporeFullyShardUnitTest,
@@ -65,6 +66,7 @@ def _make_state():
         comm_fusion_zero_copy=False,
     )
     state.comm_fusion = False
+    state.deferred_replica_all_reduce = None
     state.mesh_info = SimpleNamespace(mesh="mesh-info")
     state.modules = []
     state.reduce_grads = True
@@ -100,6 +102,24 @@ class TestStateParamBookkeeping(MindSporeFullyShardUnitTest):
         HSDPState.pre_reduce_scatter_params.clear()
         HSDPState.pre_all_reduce_params.clear()
         MindSporeHSDPStateV2.pre_direct_all_reduce_grads = []
+
+    def test_deferred_bucket_rejects_invalid_units(self) -> None:
+        """Reject non-isolated or duplicate units and fail before reading incomplete gradients."""
+        state = _make_state()
+        state.hsdp_params = [SimpleNamespace(
+            sharded_param=SimpleNamespace(requires_grad=True), shard_size=2, dp_size=4,
+            unsharded_group_info=GroupInfo("replica", "group", 4), offload_to_cpu=False,
+        )]
+        unit = SimpleNamespace(hsdp_state=state, isolated_backward=False)
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            DeferredReplicaAllReduce([unit])
+        unit.isolated_backward = True
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            DeferredReplicaAllReduce([unit, unit])
+        self.assertIsNone(state.deferred_replica_all_reduce)
+        bucket = DeferredReplicaAllReduce([unit])
+        with self.assertRaisesRegex(RuntimeError, "0/1"):
+            bucket.finish_backward()
 
     @patch("hyper_parallel.platform.mindspore.fully_shard.state._get_param_module_infos")
     @patch("hyper_parallel.platform.mindspore.fully_shard.state.infer_fully_shard_param_mode")

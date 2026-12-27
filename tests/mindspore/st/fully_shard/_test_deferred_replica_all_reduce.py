@@ -26,6 +26,7 @@ from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.platform import get_platform
 from hyper_parallel.platform.mindspore.autograd_compat import enable_mindspore_backward_compat
 from hyper_parallel.platform.mindspore.fully_shard import param as param_mod
+from hyper_parallel.platform.mindspore.fully_shard.param_group import DeferredReplicaAllReduce
 
 
 class LinearLoss(nn.Cell):
@@ -79,6 +80,42 @@ def _check_configuration(shard_size: int, reduce_op: str, main_grad: bool) -> No
             local_weight.copy_(local_weight - grad.to_local() * 0.125)
 
 
+def _check_isolated_units(reduce_op: str) -> None:
+    """Reverse the arrival order and check that a normal root cannot drain the bucket."""
+    rank = get_rank()
+    mesh = init_device_mesh("npu", (4, 2), mesh_dim_names=("replicate", "shard"))
+    with SkipDTensorDispatch():
+        units = [LinearLoss() for _ in range(3)]
+    for unit in units:
+        fully_shard(unit, mesh=mesh, comm_fusion=False,
+                    mp_policy=MixedPrecisionPolicy(reduce_dtype=ms.float32, apply_grad_on_fp32_main_grad=True))
+        unit.set_reduce_op_type(reduce_op)
+        unit.set_gradient_scaling_factor(0.125)
+        unit.set_isolated_backward(True)
+    bucket = DeferredReplicaAllReduce([unit.hsdp_scheduler for unit in units])
+    for step, count in enumerate((1, 3)):
+        for unit in units:
+            unit.zero_grad()
+        with patch.object(param_mod.dist, "all_reduce", wraps=param_mod.dist.all_reduce) as collective:
+            with SkipDTensorDispatch():
+                for micro in range(count):
+                    for index in reversed(range(len(units))):
+                        unit = units[index]
+                        unit.set_requires_all_reduce(micro == count - 1)
+                        value = rank + micro + step + index + 1
+                        unit(Tensor(np.full((1, 4), value, np.float32))).backward()
+                        assert collective.call_count == int(micro == count - 1 and index == 0)
+                units[0].hsdp_scheduler.wait_for_pending_reductions()
+                assert all(getattr(unit.linear.weight, "main_grad", None) is None for unit in units)
+                bucket.finish_backward()
+        for index, unit in enumerate(units):
+            expected = sum(peer + micro + step + index + 1 for peer in range(8) for micro in range(count)) * 0.125
+            if reduce_op == "avg":
+                expected /= 8
+            grad = unit.linear.weight.main_grad.to_local().asnumpy()
+            np.testing.assert_array_equal(grad, np.full(grad.shape, expected, np.float32))
+
+
 def test_deferred_replica_all_reduce() -> None:
     """Check the analytic gradient and one collective per step on all eight ranks."""
     ms.set_context(mode=ms.PYNATIVE_MODE)
@@ -90,3 +127,5 @@ def test_deferred_replica_all_reduce() -> None:
         for reduce_op in ("sum", "avg"):
             for main_grad in (False, True):
                 _check_configuration(shard_size, reduce_op, main_grad)
+    for reduce_op in ("sum", "avg"):
+        _check_isolated_units(reduce_op)

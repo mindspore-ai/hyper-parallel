@@ -122,6 +122,7 @@ class MindSporeHSDPStateV2(HSDPState):
         self.reshard_after_backward = True
         # Requires AllReduce for grad When HSDP
         self.requires_all_reduce = True
+        self.deferred_replica_all_reduce = None
         # Default reduce op is decided at the fully_shard-state level:
         # if any managed parameter is DTensor-backed, use SUM; otherwise AVG.
         self.reduce_op_type = self._resolve_default_reduce_op()
@@ -426,6 +427,7 @@ class MindSporeHSDPStateV2(HSDPState):
         if MindSporeHSDPStateV2.pre_all_reduce_groups:
             prev_groups = list(MindSporeHSDPStateV2.pre_all_reduce_groups)
             MindSporeHSDPStateV2.pre_all_reduce_groups.clear()
+            immediate_groups = []
             for prev_group in prev_groups:
                 for hsdp_param in prev_group.hsdp_params:
                     hsdp_param.reduce_scatter_output()
@@ -434,7 +436,11 @@ class MindSporeHSDPStateV2(HSDPState):
                         hsdp_param.unsharded_accumulated_grad = None
                     elif hsdp_param.unsharded_param.grad is not None:
                         hsdp_param.unsharded_param.grad = None
-            return prev_groups
+                if prev_group.deferred_bucket is None:
+                    immediate_groups.append(prev_group)
+                else:
+                    prev_group.deferred_bucket.mark_ready(prev_group)
+            return immediate_groups
         return []
 
     def _wait_and_apply_prev_no_allreduce_params(self):
@@ -529,7 +535,10 @@ class MindSporeHSDPStateV2(HSDPState):
                 mp_policy=self.mp_policy,
                 replicate_world_size=group_info.rank_size,
             )
-            group.allocate_fused_buffer(self.device)
+            if self.deferred_replica_all_reduce is None:
+                group.allocate_fused_buffer(self.device)
+            else:
+                self.deferred_replica_all_reduce.reserve(group, self.device)
             for idx, hsdp_param in enumerate(hsdp_params):
                 buffer_view = group.get_param_buffer_view(idx)
                 hsdp_param.reduce_scatter_grad(

@@ -716,6 +716,7 @@ class AllReduceParamGroup:
         else:
             self.replicate_world_size = 1
         self.fused_buffer: Optional[ms.Tensor] = None
+        self.deferred_bucket: Optional[DeferredReplicaAllReduce] = None
         self.param_offsets: List[int] = []
         self.param_numels: List[int] = []
         self.all_reduce_handle: Optional[CommHandle] = None
@@ -820,3 +821,72 @@ class AllReduceParamGroup:
             hsdp_param.accumulated_allreduced_grad = True
         self.fused_buffer = None
         return need_synchronize
+
+
+class DeferredReplicaAllReduce:
+    """Fuse the replica leg of a static sequence of isolated HSDP backwards.
+
+    Register units in the same order on all ranks before training. Each trainable
+    shard must contribute once on the last micro-batch. Earlier micro-batches
+    follow the normal requires_all_reduce=False accumulation path. The caller
+    must finish the bucket after backward and before reading gradients.
+    """
+
+    def __init__(self, schedulers: List[Any]) -> None:
+        """Bind one on-device bucket to isolated units with the same replica group."""
+        states = [scheduler.hsdp_state for scheduler in schedulers]
+        if not all(scheduler.isolated_backward for scheduler in schedulers):
+            raise ValueError("Deferred replica all-reduce requires isolated backward units.")
+        self._params = [param for state in states for param in state.hsdp_params
+                        if param.sharded_param.requires_grad and param.shard_size > 1 and param.dp_size > 1]
+        self._indices = {id(param): index for index, param in enumerate(self._params)}
+        if not self._params or len(self._indices) != len(self._params):
+            raise ValueError("Expected distinct trainable HSDP shards with a replica group.")
+        info = self._params[0].unsharded_group_info
+        if any(param.unsharded_group_info.group != info.group or param.dp_size != info.rank_size
+               or param.offload_to_cpu or getattr(param.sharded_param, "_hsdp_replica_reducer", None) is not None
+               for param in self._params):
+            raise ValueError("Expected one on-device replica group without custom replica reducers.")
+        if any(state.comm_fusion or state.deferred_replica_all_reduce is not None
+               or state.mp_policy != states[0].mp_policy for state in states):
+            raise ValueError("Expected matching precision policies, comm_fusion=False and unbound units.")
+        self._reserved = set()
+        self._ready = 0
+        self._group: Optional[AllReduceParamGroup] = None
+        for state in states:
+            state.deferred_replica_all_reduce = self
+
+    def reserve(self, group: AllReduceParamGroup, device: Any) -> None:
+        """Point each RS output directly at its fixed offset in the step buffer."""
+        keys = [id(param) for param in group.hsdp_params]
+        if any(key not in self._indices or key in self._reserved for key in keys):
+            raise RuntimeError("Unexpected or repeated HSDP shard in deferred replica all-reduce.")
+        if self._group is None:
+            self._group = AllReduceParamGroup(
+                group.replicate_group, self._params, [param.sharded_param.dtype for param in self._params],
+                group.reduce_dtype, group.reduce_op, group.mp_policy, group.replicate_world_size,
+            )
+            self._group.allocate_fused_buffer(device)
+        if group.reduce_dtype != self._group.reduce_dtype or group.reduce_op != self._group.reduce_op:
+            raise ValueError("Deferred replica all-reduce requires a common reduction dtype and operation.")
+        self._reserved.update(keys)
+        group.deferred_bucket = self
+        group.fused_buffer = self._group.fused_buffer
+        group.param_offsets = [self._group.param_offsets[self._indices[key]] for key in keys]
+        group.param_numels = [self._group.param_numels[self._indices[key]] for key in keys]
+
+    def mark_ready(self, group: AllReduceParamGroup) -> None:
+        """Launch once all RS handles have been waited, outside the per-root drain queue."""
+        self._ready += len(group.hsdp_params)
+        if self._ready == len(self._params):
+            self._group.accumulate_existing_grads_to_buffer()
+            self._group.issue_async_allreduce()
+
+    def finish_backward(self) -> None:
+        """Join the asynchronous SUM and publish the resulting gradient views exactly once."""
+        if self._ready != len(self._params):
+            raise RuntimeError(f"Incomplete deferred replica all-reduce: {self._ready}/{len(self._params)} ready.")
+        self._group.wait_and_apply_grads()
+        self._group = None
+        self._reserved.clear()
+        self._ready = 0
