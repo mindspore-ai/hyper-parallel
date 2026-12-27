@@ -5,6 +5,7 @@ recipes, data preparation, launchers, and validation manifests are grouped by
 family:
 
 - `qwen3_moe/`: cropped and full-model Qwen3-MoE text demos;
+- [Kimi K3](kimi_k3/README.md) 4K and 8K examples for indexed text and online image-text training.
 - `deepseek_v41/`: DeepSeek-V4.1 text/VLM crops and validation tooling.
 
 ## Qwen3-MoE cropped Hugging Face demos

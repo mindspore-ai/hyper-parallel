@@ -1,0 +1,203 @@
+phase,case,route,data,mode,vision,layout,length,layers,hidden,GBS,MBS,TP,CP,EP,PP,SP,FSDP,EDP,MoonEP,optimizer,mtp,activation,save,restore,stop_step
+视觉开关,lm4ep,LLM,离线 Wiki,离线文本,关闭,Packed,4096,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,52
+视觉开关,lm4pp,LLM,离线 Wiki,离线文本,关闭,Packed,4096,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,52
+视觉开关,lm4single,LLM,离线 Wiki,离线文本,关闭,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,请求恢复训练,52
+视觉开关,lm8ep,LLM,离线 Wiki,离线文本,关闭,Packed,8192,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,52
+视觉开关,lm8pp,LLM,离线 Wiki,离线文本,关闭,Packed,8192,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,52
+视觉开关,lm8single,LLM,离线 Wiki,离线文本,关闭,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,请求恢复训练,52
+视觉开关,vl4single,VLM,OBELICS,pretrain,开启,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+视觉开关,vl8single,VLM,OBELICS,pretrain,开启,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,kda_single,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,kda_sp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,kda_tp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,2,1,1,1,False,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,lm4check,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,lm4cp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,2,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm4dp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm4ep,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm4mbs,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm4pp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm4ref,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,权重初始化,51
+长序列,lm4tp,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,2,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8check,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,lm8cp,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,2,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8dp,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8ep,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8mbs,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8pp,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,lm8ref,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,权重初始化,51
+长序列,lm8tp,LLM,离线 Wiki,离线文本,冻结,Packed,8192,4,2048,2,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4check,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,vl4cp,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,2,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4dp,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4ep,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4mbs,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4pp,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl4ref,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,权重初始化,51
+长序列,vl4tp,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8check,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,27
+长序列,vl8cp,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,2,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8dp,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8ep,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8mbs,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8pp,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,vl8ref,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,权重初始化,51
+长序列,vl8tp,VLM,OBELICS,pretrain,默认构造,Packed,8192,4,2048,2,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+长序列,warm,VLM,OBELICS,pretrain,默认构造,Packed,4096,4,2048,2,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,True,权重初始化,210
+双优化器,back,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,51
+双优化器,cp,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,2,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,dense,VLM,监督量对照,sft,默认构造,Dense,256,4,2048,4,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,dense2,VLM,监督量对照,sft,默认构造,Dense,256,4,2048,4,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,dp,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,150
+双优化器,ep,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,150
+双优化器,frozenResume,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,6
+双优化器,frozenStart,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,无,3
+双优化器,longDP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,375
+双优化器,longEP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,Muon + AdamW,0,off,False,请求恢复训练,375
+双优化器,longSingle,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,375
+双优化器,mbs2,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,mu25,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,权重初始化,25
+双优化器,perf-full,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,full,False,无,25
+双优化器,perf-off,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,无,25
+双优化器,perf-selective,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,recompute,False,无,25
+双优化器,perf-swap,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,swap,False,无,25
+双优化器,pp,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,Muon + AdamW,0,off,True,请求恢复训练,51
+双优化器,selective,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,recompute,False,请求恢复训练,50
+双优化器,single,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,swap,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,Muon + AdamW,0,swap,False,请求恢复训练,50
+双优化器,text,LLM,离线 Wiki,离线文本,默认构造,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,无,3
+双优化器,text25,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,权重初始化,25
+双优化器,textContinuous,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,权重初始化,50
+双优化器,textFrozen,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,6
+双优化器,textRestart,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,50
+双优化器,textResume,LLM,离线 Wiki,离线文本,默认构造,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,6
+双优化器,tp,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,2,1,1,1,True,1,2,False,Muon + AdamW,0,off,False,请求恢复训练,50
+监督量及断点,balanced1,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,balanced2,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,balancedDP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,balancedEP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,dp100,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,请求恢复训练,125
+监督量及断点,dpLong,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+监督量及断点,epLong,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,225
+监督量及断点,fixedEP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,225
+监督量及断点,fixedShrink,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,225
+监督量及断点,fromPP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,full1,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,full2,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,fullDP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,fullEP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,mu25,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,权重初始化,25
+监督量及断点,muPP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+监督量及断点,muRef,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,50
+监督量及断点,oldShrink,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+监督量及断点,pp100,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,AdamW,0,off,True,请求恢复训练,100
+监督量及断点,ppRef,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,shrinkLong,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,225
+监督量及断点,sparse1,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,sparse2,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,sparseDP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,sparseEP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,toPP,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,AdamW,0,off,False,请求恢复训练,125
+监督量及断点,warm,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,True,无,50
+监督量及断点,warm100,VLM,监督量对照,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,True,请求恢复训练,125
+首轮矩阵,4k-both,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,AdamW,0,recompute+swap,False,无,25
+首轮矩阵,4k-full,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,AdamW,0,full,False,无,25
+首轮矩阵,4k-off,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,无,25
+首轮矩阵,4k-selective,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,AdamW,0,recompute,False,无,25
+首轮矩阵,4k-swap,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,1,1,1,1,1,1,False,1,1,False,AdamW,0,swap,False,无,25
+首轮矩阵,audit-expand,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,audit-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,audit-shrink,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,audit-single,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,both,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,recompute+swap,False,请求恢复训练,50
+首轮矩阵,change-gbs,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,2,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,cp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,dense,VLM,在线 messages,sft,默认构造,Dense,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,dense-mbs2,VLM,在线 messages,sft,默认构造,Dense,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,encoder-cp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,encoder-dp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,ep-long,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,150
+首轮矩阵,expand,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,50
+首轮矩阵,fsdp-cp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp-ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp-long,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,150
+首轮矩阵,fsdp-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp-shrink,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp-tp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,1,1,1,True,1,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,fsdp8,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,1,1,1,1,1,False,8,8,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,full,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,full,False,请求恢复训练,50
+首轮矩阵,gbs8-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,50
+首轮矩阵,gbs8-mbs2,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,2,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,gbs8-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,hsdp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,joint,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,2,2,1,True,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,joint8,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,2,4,1,True,4,2,True,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,joint8-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,2,2,2,True,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,layers6-base,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,50
+首轮矩阵,layers6-cross,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,2,1,1,1,True,1,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,layers6-ep,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,layers6-full,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,full,False,请求恢复训练,50
+首轮矩阵,layers6-resume,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,mbs2,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,moonep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,True,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,mtp-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,1,off,True,无,50
+首轮矩阵,mtp-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,1,off,False,请求恢复训练,50
+首轮矩阵,mtp43-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,1,off,True,无,68
+首轮矩阵,mtp43-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,1,off,False,请求恢复训练,68
+首轮矩阵,muon-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,无,50
+首轮矩阵,muon-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,muon-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,muon145-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,无,170
+首轮矩阵,muon88-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,True,无,113
+首轮矩阵,muon88-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,113
+首轮矩阵,muon88-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,Muon + AdamW,0,off,False,请求恢复训练,113
+首轮矩阵,offline-aligned,VLM,预编码图文,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,offline-vlm,VLM,预编码图文,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,pp-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,AdamW,0,off,True,无,50
+首轮矩阵,pp-ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,2,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,pp-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,pp-tp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,1,1,2,True,1,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,repeat,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,repeat-init,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,无,50
+首轮矩阵,selective,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,recompute,False,请求恢复训练,50
+首轮矩阵,shrink,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,shrink-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,single-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,True,无,50
+首轮矩阵,single-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,stability,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,无,2001
+首轮矩阵,swap,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,swap,False,请求恢复训练,50
+首轮矩阵,switch,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,4,4,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,tp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,2,1,1,1,True,1,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,width-base,VLM,在线 messages,sft,默认构造,Packed,256,4,2560,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,50
+首轮矩阵,width-cross,VLM,在线 messages,sft,默认构造,Packed,256,4,2560,4,1,2,1,1,1,True,1,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,width-resume,VLM,在线 messages,sft,默认构造,Packed,256,4,2560,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+首轮矩阵,wiki-base,LLM,离线 Wiki,离线文本,默认构造,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,225
+首轮矩阵,wiki-cp,LLM,离线 Wiki,离线文本,默认构造,Packed,512,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+首轮矩阵,wiki-fixed-base,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,True,无,225
+首轮矩阵,wiki-fixed-cp,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,2,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+首轮矩阵,wiki-fixed-resume,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+首轮矩阵,wiki-freeze-recovery,LLM,离线 Wiki,离线文本,冻结,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+首轮矩阵,wiki-resume,LLM,离线 Wiki,离线文本,默认构造,Packed,512,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,225
+首轮矩阵,wiki4k-base,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,8,1,1,1,1,1,False,4,4,False,AdamW,0,off,True,无,170
+首轮矩阵,wiki4k-freeze-joint8,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,8,1,2,2,4,1,True,4,2,False,AdamW,0,off,False,请求恢复训练,170
+首轮矩阵,wiki4k-freeze-resume,LLM,离线 Wiki,离线文本,冻结,Packed,4096,4,2048,8,1,1,1,1,1,False,4,4,False,AdamW,0,off,False,请求恢复训练,170
+首轮矩阵,wiki4k-joint8,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,8,1,2,2,4,1,True,4,2,False,AdamW,0,off,False,请求恢复训练,170
+首轮矩阵,wiki4k-resume,LLM,离线 Wiki,离线文本,默认构造,Packed,4096,4,2048,8,1,1,1,1,1,False,4,4,False,AdamW,0,off,False,请求恢复训练,170
+历史升精度实验,dense-mbs2-rotate,VLM,在线 messages,sft,默认构造,Dense,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,ep-long,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,150
+历史升精度实验,ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,expand,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,fsdp-ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,150
+历史升精度实验,fsdp-shrink,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,fsdp8,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,1,1,1,1,1,False,8,8,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,gbs8-mbs2-rotate,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,2,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,gbs8-mbs2,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,8,2,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,hsdp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,2,2,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,layers6-ep,VLM,在线 messages,sft,默认构造,Packed,256,6,2048,4,1,1,1,2,1,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,mbs2-rotate,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,mbs2,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,2,1,1,1,1,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,muon88-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,Muon + AdamW,0,off,False,请求恢复训练,113
+历史升精度实验,pp-ep,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,2,2,False,2,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,shrink-pp,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,2,False,1,1,False,AdamW,0,off,False,请求恢复训练,50
+历史升精度实验,switch,VLM,在线 messages,sft,默认构造,Packed,256,4,2048,4,1,1,1,1,1,False,4,4,False,AdamW,0,off,False,请求恢复训练,50

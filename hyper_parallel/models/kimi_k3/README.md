@@ -13,6 +13,8 @@ Kimi K3 的纯文本和图文对话共用 [VLM Trainer 入口](../../../scripts/
 `moonshotai/Kimi-K3` 的配置，再应用 `model.config_overrides`。**默认从随机权重开始训练。**
 `load_base_model: false` 跳过预训练权重下载，`quantization_config: null` 清除发布版的 MXFP4 量化配置。
 
+双卡运行离线索引文本或在线图文预训练，可参考 [4K 和 8K YAML 示例](../../../examples/training_demo/kimi_k3/README.md)。
+
 ## 1. 目录结构
 
 ```text

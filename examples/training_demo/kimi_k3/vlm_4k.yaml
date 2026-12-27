@@ -1,0 +1,217 @@
+# Kimi K3 · 4096 位置 · 图文预训练，使用 scripts/train_vl.py 和 messages JSONL。
+# 双卡 FSDP2，GBS 2、MBS 1。从随机权重训练两步，不读取旧断点。
+
+# 模型与加载方式。模型目录、词表和处理器要使用同一版本。
+model:
+  _target_: hyper_parallel.models.kimi_k3.modeling_kimi_k3.load_model
+  # 模型 ID 或本地目录。离线运行时一并调整下方 tokenizer 或 processor 的路径。
+  pretrained_model_name_or_path: ./models/Kimi-K3
+  revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  # 仅使用可信的模型源码。使用本地目录时也应核对来源和版本。
+  trust_remote_code: true
+  # false 跳过 HF 预训练权重。若指定 checkpoint.restore_from，仍会加载训练断点。
+  load_base_model: false
+  # 模型加载的数据类型。训练时的计算和规约类型见 fsdp_config.mix_precision。
+  torch_dtype: float32
+  attn_implementation: eager
+  config_overrides:
+    # 清除发布权重的 MXFP4 量化配置。文本子配置也需要同步清除。
+    quantization_config: null
+    text_config:
+      quantization_config: null
+      use_cache: false
+      # 是否选用 MoonEP 专家通信。专家并行度另由 accelerator.ep_size 设置。
+      moonep: false
+      # 0 关闭 MTP，1 增加一层辅助预测。后面的系数仅在开启时生效。
+      num_nextn_predict_layers: 0
+      mtp_loss_scaling_factor: 0.3
+      # 修改层数时同步检查 KDA/MLA 层号和 PP 切分点。
+      num_hidden_layers: 4
+      # AttnRes 在相邻层间的分块大小。续训时保留原来的分块方式。
+      attn_res_block_size: 2
+      # 解码器宽度。图文训练时与 vision_config.text_hidden_size 保持一致。
+      hidden_size: 2048
+      # 稠密前馈层中间维度。路由专家单独使用 moe_intermediate_size。
+      intermediate_size: 2048
+      # MLA 头数。调整并行度时，同时检查这里和 KDA 头数对 TP × CP 的整除关系。
+      num_attention_heads: 4
+      num_key_value_heads: 4
+      # MLA 查询投影和键值投影使用的低秩维度分别由此项和 kv_lora_rank 指定。
+      q_lora_rank: 192
+      kv_lora_rank: 64
+      # KDA 配置整体替换。下面两组层号从 1 开始，分别指定 KDA 和全注意力 MLA。
+      linear_attn_config:
+        num_heads: 4
+        kda_layers: [1, 3]
+        full_attn_layers: [2, 4]
+        # 每个 KDA 头的宽度。short_conv_kernel_size 指局部因果卷积核长度。
+        head_dim: 128
+        short_conv_kernel_size: 4
+        gate_lower_bound: -5.0
+        use_full_rank_gate: true
+      # 路由专家的潜空间宽度。下一项是专家内部前馈层宽度。
+      routed_expert_hidden_size: 256
+      moe_intermediate_size: 256
+      # 路由专家总数应能被 EP 整除。num_experts_per_token 为每个 token 激活的路由专家数。
+      num_experts: 16
+      num_experts_per_token: 4
+    # 视觉塔和投影层的维度需与裁剪后的语言模型匹配。
+    vision_config:
+      attn_implementation: sdpa
+      # 视觉编码层数，下方分别配置注意力头数、隐藏宽度和前馈宽度。
+      vt_num_hidden_layers: 3
+      vt_num_attention_heads: 2
+      vt_hidden_size: 128
+      vt_intermediate_size: 512
+      qkv_hidden_size: 192
+      # 投影器视觉侧宽度与 vt_hidden_size 对齐，语言侧宽度与文本 hidden_size 对齐。
+      mm_hidden_size: 128
+      text_hidden_size: 2048
+
+# 参数初始化类型。与前向计算精度分开配置。
+model_init_dtype: float32
+
+# 算子选择。ascendc、torch_npu 和 native 指定各算子的后端，实际命中情况以训练日志为准。
+ops:
+  # AscendC 的 AttnRes 反向要求隐藏维度至少 2048。较窄的模型使用 native。
+  block_attention_residuals: ascendc
+  kda: ascendc
+  causal_conv1d: ascendc
+  situ: ascendc
+  attention: torch_npu
+  rms_norm: torch_npu
+  grouped_matmul: torch_npu
+  moe_token_permute: torch_npu
+  moe_token_unpermute: torch_npu
+
+# 训练步数、批量和梯度。恢复训练时，步数上限包含断点之前已完成的更新。
+training:
+  epochs: 1
+  max_steps: 2
+  # 每次更新的全局样本数。每个 DP 副本的微批次数 = GBS / (MBS × DP)，应为正整数。
+  global_batch_size: 2
+  # 单个数据并行副本每次前后向的样本数。固定 GBS 时增大会减少梯度累积次数。
+  micro_batch_size: 1
+  backend: hccl
+  # 先在 meta 上搭建结构，再按并行策略分配实际参数。
+  init_device: meta
+  # 按参与监督的 token 加权。图像前缀、提示词或文档边界可能被掩码排除。
+  loss_aggregation: token_weighted
+  # 超过阈值时裁剪梯度。验收对比裁剪前的全局范数。
+  max_grad_norm: 1.0
+  # 随机种子。复跑还需保持数据顺序、断点和确定性设置一致。
+  seed: 99173
+  enable_full_determinism: true
+  logging_steps: 1
+
+# 并行布局。总进程数 = DP × TP × CP × PP。EP 复用阶段内的进程，不额外乘卡数。
+accelerator:
+  # 张量并行，切分层内矩阵。
+  tp_size: 1
+  # 上下文并行，切分序列。
+  cp_size: 1
+  # 专家并行，按专家分发 token。同步核对 edp_shard_size。
+  ep_size: 1
+  # 流水线阶段数。大于 1 时检查 pipeline 的切分点和微批次数。
+  pp_size: 1
+  # TP 内的序列并行，和 CP 独立配置。
+  sequence_parallel: false
+  # 仅在词表分片且需要并行计算损失时开启。
+  loss_parallel: false
+  # 视觉编码器并行要求 PP=1。
+  encoder_parallel:
+    enabled: false
+    # 视觉 CP 大小，视觉 DP = (CP × TP) / encoder_cp_size。
+    encoder_cp_size: 1
+    projector_mode: leader
+
+# 全分片数据并行。先定进程拓扑，再分别设置稠密和专家参数的分片度。
+fsdp_config:
+  # 稠密参数的分片数，可能同时覆盖 DP 和 CP。
+  dp_shard_size: 2
+  # 同一个专家在专家数据并行组内的分片数，与专家数不同。
+  edp_shard_size: 2
+  # 前向后重新分片可降低驻留显存，反向前可能需要重新收集。
+  reshard_after_forward: true
+  # 反向后是否恢复分片。requires_grad_sync 控制梯度同步。
+  reshard_after_backward: true
+  requires_grad_sync: true
+  # 参数计算使用 BF16，梯度规约使用 FP32。cast_forward_inputs 控制是否转换传入的浮点张量。
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+
+# Trainer 的混合精度开关。这里关闭后，前面的 FSDP 混合精度配置仍生效。
+mixed_precision:
+  enabled: false
+
+# 激活管理。off 关闭，full 指定整层重算，selective 可分模块配置重算或 swap。层号从 0 开始。
+activation_checkpoint:
+  mode: 'off'
+
+# build 根据当前模型和并行配置构建适配代码。
+model_integration:
+  mode: build
+
+# 数据集与监督方式。需与 dataloader.get_batch 和启动脚本匹配。
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  # pretrain 监督对话中的文本，sft 仅监督末轮回答。两者都屏蔽图像占位符。
+  training_mode: pretrain
+  # 图片相对路径以 JSONL 所在目录为准。
+  data_path: ./data/kimi_k3/train.jsonl
+  data_config:
+    # 每行位置数上限，含图像展开位置。核对实际监督量时还要查看 loss_mask 或 step_tokens。
+    max_seq_len: 4096
+    # 是否允许重复使用数据集。复验时仍需核对样本和读取顺序。
+    repeat: true
+  # 数据侧加载的资源需与模型的词表、特殊 token 和图像处理规则对应。
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: ./models/Kimi-K3
+    revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  data_transform:
+    _target_: hyper_parallel.models.kimi_k3.data.omni_transform.KimiK3OmniTransform
+    sample_format: messages
+
+# 批处理。collate_fn 合并样本，get_batch 准备各并行进程所需的输入和监督信号。
+dataloader:
+  _target_: hyper_parallel.data.batching.OmniPackingLoader
+  # 留出多个候选样本，方便按实际长度打包。
+  min_buffered_samples: 4
+  collate_fn:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniCollator
+  get_batch:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniBatch
+    # Packed 按文档边界处理展平后的 token 序列。
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.data.packed_runtime.KimiK3PackedRuntime
+  sampler_type: cyclic
+
+# 逐头 Muon + AdamW。矩阵按规则交给 Muon，词嵌入、输出头等使用 AdamW。
+optimizer:
+  _target_: hyper_parallel.models.kimi_k3.components.headwise_muon.build_per_head_muon
+  # 保留 FP32 主权重用于参数更新。
+  fp32_main_params: true
+  adamw_config:
+    # AdamW 初始学习率，未额外指定 Muon 学习率时也作为其默认值。修改时核对下方调度器。
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.0
+
+# 学习率调度。constant 保持恒定，lr_warmup_steps 为预热更新步数。
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-05
+    min_lr: 0.0
+    lr_warmup_steps: 0
+
+# 训练断点。保存文件与恢复来源独立设置，续训前核对模型结构、优化器和数据游标。
+checkpoint:
+  # 开启后才按 save_steps 或 save_epochs 保存。输出目录应与其他实验分开。
+  save_ckpt: false
+  checkpoint_dir: ./outputs/kimi_k3/vlm_4k/ckpt
+  save_steps: 0
+  save_epochs: 0
