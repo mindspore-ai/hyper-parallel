@@ -298,6 +298,8 @@ class GraphCompiler:
         if layouts is self._optimizer_layout_source:
             return self._optimizer_parameter_layouts
         sharded = getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", frozenset())
+        replicate_names = getattr(self._fsdp_config, "replicate_params", None) or ()
+        replicas = {self.model.get_parameter(name) for name in replicate_names}
         result = {}
         for name, parameter in self.model.named_parameters():
             if parameter not in layouts:
@@ -306,6 +308,16 @@ class GraphCompiler:
             if shape is None:
                 raise ValueError(f"Missing pre-shard shape for graph optimizer parameter {name!r}")
             local_shape = tuple(parameter.shape)
+            mesh = self._parameter_meshes.get(name)
+            # Eager retains Shard(0) even on a size-one axis. Muon uses that placement
+            # to group updates, while clipping and checkpoints need the original storage layout.
+            singleton_shard = name not in sharded and self._is_singleton_shard_mesh(mesh)
+            if singleton_shard and parameter.requires_grad and parameter.ndim > 0 and parameter not in replicas:
+                layout = self._build_parameter_layout(
+                    parameter, mesh, self.source_layout_for_parameter(name), sharded=True, unsharded_shape=shape,
+                )
+                result[parameter] = (layout, local_shape)
+                continue
             if name in sharded:
                 mesh = self._parameter_fsdp_mesh(name)
                 axis = self._fsdp_shard_axis(mesh)
@@ -1211,6 +1223,16 @@ class GraphCompiler:
         if mesh is None:
             raise ValueError(f"Graph parameter {name!r} requires an initialized FSDP mesh or parameter binding")
         return mesh
+
+    @staticmethod
+    def _is_singleton_shard_mesh(mesh: Optional[DeviceMesh]) -> bool:
+        """Return whether the last mesh axis is a size-one FSDP or EDP shard axis."""
+        return (
+            mesh is not None
+            and bool(mesh.mesh_dim_names)
+            and mesh.mesh_dim_names[-1] in ("fsdp_shard", "edp_shard", "dp_shard")
+            and mesh.size(-1) == 1
+        )
 
     @staticmethod
     def _fsdp_shard_axis(mesh: DeviceMesh) -> int:
