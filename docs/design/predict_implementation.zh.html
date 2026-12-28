@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Predict 如何复用训练前向 · HyperParallel PR #2180 实现详解</title>
+<meta name="description" content="跟随两条 DeepSeek V4.1 请求，查看模型构建、训练与预测共享输入、位置与文档边界、逐步 logits 验证和并行推理计划。">
+<style>
+*{box-sizing:border-box}
+:root{
+  --blue:#1254bd; --navy:#142b46; --teal:#007565; --ink:#253951; --mid:#48617b;
+  --rule:#dbe4ee; --mono:"SFMono-Regular","Liberation Mono",Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  scroll-padding-top:88px
+}
+body{margin:0;font:16px/1.84 var(--sans);color:var(--ink);background:#fff}
+a{color:var(--blue);text-decoration:none;overflow-wrap:anywhere}
+a:hover{text-decoration:underline;text-underline-offset:4px}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button{border:1px solid #c7d6e5;border-radius:7px;padding:6px 13px;background:white}
+button:hover{background:#edf5ff}
+:focus-visible{outline:3px solid #d98616;outline-offset:4px}
+header{border-bottom:1px solid var(--rule);background:#fffffffa;position:sticky;top:0;z-index:6}
+.bar,main{width:min(1216px,92%);margin:auto}
+.bar,.actions,.logo,.legend,.controls,.diagram-top,footer{display:flex;align-items:center}
+.bar,footer,.diagram-top{justify-content:space-between;gap:18px}
+.bar{height:66px}.logo{font:700 20px Arial,sans-serif;letter-spacing:-.6px;gap:9px;color:var(--navy)}
+.logo small{font:500 14px var(--sans);margin-left:7px;padding-left:16px;color:var(--mid);border-left:1px solid #b6c4d1}
+.actions{gap:22px;font-size:14px}.actions a{font-weight:500}
+#indicator{position:absolute;bottom:-1px;width:0;height:2px;background:var(--blue)}
+main{display:grid;grid-template-columns:212px minmax(0,1fr);gap:clamp(26px,4.4vw,70px)}
+aside{position:sticky;top:94px;align-self:start;max-height:calc(100vh - 110px);overflow:auto}
+aside b{font-size:13px;color:#55708f;letter-spacing:1px;padding-left:13px}
+nav{display:grid;gap:4px;margin-top:12px}
+nav a{padding:9px 8px 9px 13px;border-radius:7px;display:flex;align-items:baseline;color:#425770;line-height:1.6;font-size:15px;gap:12px}
+nav a span{font:13px var(--mono);color:#6382a3}
+nav a:hover,nav a[aria-current]{color:var(--blue);background:#edf4ff;text-decoration:none}
+nav a[aria-current]{font-weight:650}
+nav a[aria-current] span{color:var(--blue)}
+aside p{margin:20px 12px 0;padding-top:15px;border-top:1px solid var(--rule);font-size:13px;color:var(--mid)}
+aside p a{display:block;margin-top:5px}
+article{min-width:0}section{padding:34px 0 42px;border-bottom:1px solid var(--rule)}
+.mast{margin-top:27px;border:1px solid #d3e4f4;border-radius:15px;padding:30px 34px 27px;background:linear-gradient(112deg,#edf5ff,#edf9f8)}
+h1,h2,h3,strong{color:var(--navy)}
+h1{margin:6px 0 10px;line-height:1.33;letter-spacing:-1.1px;font-size:clamp(28px,3.1vw,42px)}
+h1 em{font-style:normal;color:var(--blue)}
+.eyebrow{font:600 13px/1.5 var(--mono);letter-spacing:1px;color:var(--blue)}
+.mast p{margin:0;color:#405c78;max-width:760px}.mast p a{white-space:nowrap}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);margin-top:24px;gap:15px}
+.steps a{display:block;position:relative;color:var(--navy);background:#fff;border:1px solid #d4e2ef;border-radius:9px;padding:11px 12px;font-size:15px;font-weight:650;line-height:1.6}
+.steps a span{display:block;font:12px/1.55 var(--mono);color:#385579;margin-top:3px;overflow-wrap:anywhere}
+.steps a:not(:last-child):after{content:"";position:absolute;width:16px;top:50%;right:-17px;border-top:2px solid #93b2d8}
+.steps a:nth-child(2){border-color:#87b5f3;color:var(--blue)}.steps a:nth-child(3){border-color:#89cebf;color:var(--teal)}
+h2{font-size:25px;letter-spacing:-.45px;line-height:1.45;margin:0 0 18px;display:flex;align-items:baseline;gap:14px}
+h2 span{color:var(--blue);font:600 16px/1.1 var(--mono);padding-right:14px;border-right:1px solid #b5cce3}
+h3{margin:25px 0 9px;font-size:18px;line-height:1.5}
+p,ol,ul{margin:12px 0}section>p:last-child{margin-bottom:0}
+li+li{margin-top:9px}ol,ul{padding-left:1.5em}li::marker{font-weight:650;color:var(--blue)}
+code,pre{font-family:var(--mono)}
+code{font-size:.89em;color:#154a81;background:#eff5fb;padding:2px 4px;border-radius:4px;overflow-wrap:anywhere}
+.source{position:relative;overflow:hidden;border-radius:10px;margin:14px 0 18px;background:#132840;color:#e2f1ff}
+.srcbar{background:#1e3753;display:flex;align-items:center;justify-content:space-between;padding:5px 14px 5px 20px;font:13px/1.5 var(--mono);color:#cae0f6}
+.srcbar button{padding:4px 9px;border:0;background:transparent;font:13px var(--sans);color:#f3f7ff}
+.srcbar button:hover{background:#304e6b}
+pre{padding:17px 21px 19px;line-height:1.68;font-size:14px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+pre code{font:inherit;color:inherit;padding:0;background:none}
+.k,.kn,.kc,.ow{color:#c9b2ff}.s,.s1,.s2{color:#98e3c8}.mi,.mf{color:#ffc28d}.nb,.nf{color:#86d5ff}.c1{color:#a6c1d9}
+table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.7;margin:17px 0}
+th,td{padding:12px 14px;text-align:left;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid var(--rule)}
+th{background:#eef4fb;color:#365475;font-weight:650;font-size:14px}
+td:first-child{font-weight:600;color:var(--navy)}
+#batch td:first-child,#tests td:first-child{width:21%}#tests td:first-child{width:38%}
+#files td:first-child{width:47%;font:13px/1.65 var(--mono)}
+#files td{padding:9px 12px}#files td a{overflow-wrap:anywhere}
+.refs{font-size:14px;color:var(--mid);border-left:3px solid #b0cced;padding:4px 0 4px 13px;margin-top:21px}
+.refs a{white-space:normal}
+#parallel h2 span{color:#976120}
+#parallel>p:first-of-type{background:#fff8e9;padding:12px 16px;border-left:3px solid #d5a342;line-height:1.75;font-size:15px}
+#fields>p:first-of-type,.trace-out{padding:13px 17px;color:#185d56;background:#eff9f7;border-radius:9px}
+footer{color:var(--mid);padding:25px 0 40px;font-size:14px}
+[hidden]{display:none!important}
+.mobile-nav{display:none}
+.diagram{background:#f7fafd;border:1px solid #d2e0ed;border-radius:13px;padding:19px 20px 17px;margin:17px 0;color:var(--navy)}
+.diagram-top h3{margin:0;font-size:16px}
+.controls,.legend{gap:6px;flex-wrap:wrap}.controls button{padding:5px 13px;font-size:14px}
+.controls button[aria-pressed=true]{background:var(--blue);color:white;border-color:var(--blue)}
+.legend{font-size:13px;gap:18px;margin:14px 0 12px}
+.legend i{width:11px;height:11px;display:inline-block;border-radius:3px;margin-right:5px}
+.i-a{background:#2460c3}.i-b{background:#0a8071}
+.matrix{display:grid;gap:5px;align-items:center;grid-template-columns:121px minmax(0,1fr)}
+.matrix .key{font:13px var(--mono);color:#425c7a}
+.cells{display:grid;gap:3px;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;text-align:center;font:600 15px/2.3 var(--mono)}
+.cells span{background:#e0ecff;color:#174b9d;border-radius:5px}
+.cells .b{background:#dbf3ed;color:#00665b}
+.cells .tip{background:#2460c3;color:white}.cells .b.tip{background:#0a8071;color:white}
+.idx span,.idx .b{color:#58728e;background:transparent;font-weight:400;line-height:1.25;font-size:13px}
+.matrix .boundary{font:600 14px/2 var(--mono);padding-left:7px}
+.trace-note{font-size:14px;line-height:1.72;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--rule)}
+#trace tbody tr.active{background:#edf9f6}
+#trace td:first-child{white-space:nowrap}
+@media(max-width:1080px){
+  main{grid-template-columns:182px minmax(0,1fr);gap:25px}
+  .steps a{padding:9px 7px;font-size:14px}.steps a span{font-size:11px}
+  nav a{font-size:14px;gap:7px}
+}
+@media(max-width:930px){
+  main{display:block}.bar,main{width:91%}
+  aside,.logo small{display:none}.mobile-nav{display:block;max-width:220px;padding:7px;background:#edf4ff;color:var(--blue);border:0;border-radius:7px}
+  .actions{gap:14px}
+}
+@media(max-width:680px){
+  :root{scroll-padding-top:74px}
+  .actions>a{display:none}.bar{height:58px;gap:6px}.logo{font-size:16px;gap:5px}.logo svg{width:24px}
+  .mobile-nav{font-size:13px;padding:5px;max-width:42vw}
+  .actions{gap:5px}.print{font-size:12px;padding:5px 6px}
+  body{font-size:15px}
+  .mast{padding:17px 16px 19px;margin-top:15px}
+  .mast p,.eyebrow{font-size:13px}
+  h1{font-size:clamp(22px,6.2vw,28px);letter-spacing:-.5px}
+  .steps{grid-template-columns:1fr 1fr;margin-top:15px;gap:8px}
+  .steps a:not(:last-child):after{display:none}
+  .steps a{font-size:13px;padding:8px}
+  .steps a span{font-size:10.5px}
+  h2{font-size:20px;gap:10px}h2 span{font-size:14px;padding-right:10px}
+  h3{font-size:17px;margin-top:20px}
+  section{padding:25px 0}
+  pre{font-size:12.5px;padding:12px 14px}
+  .srcbar{padding:4px 7px 4px 14px}
+  td,th{font-size:13px;padding:9px 7px}
+  .tablewrap{overflow-x:auto;max-width:100%}
+  #trace table{min-width:615px}
+  #parallel table{min-width:485px}
+  #files table,#files tbody,#files tr,#files td{display:block;width:100%!important}
+  #files thead{display:none}#files td:first-child{border-bottom:0;padding-bottom:0}
+  #files td:last-child{padding-top:2px}
+  .diagram{padding:13px 11px}
+  .diagram-top{display:block}.controls{margin-top:10px}.controls button{font-size:13px;padding:5px 11px}
+  .matrix{display:block}.matrix .key{display:block;font-size:12px;margin:7px 0 3px}
+  .cells{font-size:13px;gap:2px}.cells span{border-radius:4px}.idx span{font-size:11px}
+  .legend{font-size:12px;gap:10px}
+  #files td{padding-left:0}
+}
+@media(max-width:380px){.print{display:none}.mobile-nav{max-width:48vw}.steps a span{font-size:10px}}
+@page{size:A4;margin:14mm 15mm 15mm}
+@media print{
+  :root{scroll-padding-top:0}
+  header,aside,footer,.srcbar,.controls,.steps,.mobile-nav,.eyebrow{display:none!important}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body{font-size:10pt;line-height:1.59}
+  main{display:block;width:100%}section{padding:0;border:0}
+  section+section{break-before:page}
+  .mast{background:none;border:0;padding:0 0 10px;margin:0 0 12px;border-bottom:2px solid var(--blue);border-radius:0}
+  .mast p{font-size:9pt}
+  h1{font-size:23pt;margin:0 0 4px}
+  h2{font-size:18pt;margin-bottom:13px}
+  h3{font-size:12pt;margin:17px 0 6px}
+  h2,h3{break-after:avoid}
+  .source,.diagram,tr,li{break-inside:avoid}
+  .source{background:#f0f5fa;border:1px solid var(--rule);margin:8px 0 11px;border-radius:6px}
+  pre,pre span{color:#183c63!important}
+  pre{font-size:9pt;line-height:1.48;padding:11px 14px}
+  p,ol,ul{margin:8px 0}
+  li+li{margin-top:6px}
+  table{font-size:9.4pt;line-height:1.48;margin:10px 0}
+  td,th,#files td{font-size:9.4pt;padding:8px 9px}
+  #files td:first-child{font-size:8.6pt}
+  .refs,#parallel>p:first-of-type,.trace-note{font-size:9.2pt}
+  .refs{margin-top:14px}
+  .diagram{margin:10px 0;padding:14px}
+  .diagram-top h3{font-size:11pt}
+  .legend{margin:9px 0}
+  .trace-note{margin-top:10px;padding-top:8px}
+  .trace-out{padding:10px 13px}
+  #trace thead,#trace tr{break-inside:avoid}
+  #fields{font-size:9.8pt}
+  #files td a{font-size:8.7pt}
+}
+
+@media screen and (max-width:490px){
+  .print{display:none}
+  .logo{white-space:nowrap}
+  .mobile-nav{max-width:46vw}
+}
+@media print{
+  @page {
+    @top-left {content:"HyperParallel    /    Predict";font:9pt Arial;color:#527092}
+    @bottom-left {content:"PR #2180";font:9pt Arial;color:#527092}
+    @bottom-right {content:counter(page) "   /   " counter(pages);font:9pt Arial;color:#527092}
+  }
+  .mast p{display:none}
+  .mast {margin-bottom:9px;padding-bottom:5px}
+  #start {font-size:9.6pt;line-height:1.46}
+  #start h2,#start h3,#batch h3{margin:9px 0 5px}
+  #start .source,#batch .source{margin:6px 0 8px}
+  #start pre,#batch pre{font-size:8.8pt;line-height:1.36;padding:7px 12px}
+  #start td,#start th{font-size:9.2pt;padding:6px 8px}
+  #batch td,#batch th,#fields td,#fields th{padding:6px 8px}
+  #batch p,#batch ul{margin:7px 0}
+  #batch li+li{margin-top:4px}
+  #batch,#fields{line-height:1.49}
+  #trace table{margin:8px 0}
+  #trace td,#trace th{padding:6px 9px}
+  #files td{padding:9px 9px}
+}
+</style>
+</head>
+<body id="top">
+<header>
+<div class="bar">
+<a class="logo" href="#top">
+<svg width="31" height="29" viewBox="0 0 32 30" aria-hidden="true">
+<path fill="#205bd3" d="M0 27 10 3h6L6 27zm15 0L25 3h6L21 27z"/><path fill="#16aa9b" d="M8 18l3-7h13l-3 7z"/>
+</svg>HyperParallel <small>代码实现详解</small></a>
+<div class="actions"><a href="https://github.com/mindspore-ai/hyper-parallel/pull/2180">PR #2180 ↗</a>
+<a href="./predict_training_forward.zh.html">设计与用法</a>
+<select class="mobile-nav" id="jump" aria-label="转到章节"><option value="start">01　调用入口</option>
+<option value="build">02　模型与权重</option>
+<option value="batch">03　共享批次构造</option>
+<option value="trace">04　三步张量跟踪</option>
+<option value="fields">05　位置与文档边界</option>
+<option value="loop">06　生成循环</option>
+<option value="parallel">07　并行推理计划</option>
+<option value="tests">08　精度验证</option>
+<option value="files">09　源码索引</option></select>
+<button type="button" class="print" onclick="window.print()">打印 / PDF</button></div>
+</div><div id="indicator"></div></header>
+<main>
+<aside>
+<b>阅读目录</b>
+<nav aria-label="章节"><a href="#start"><span>01</span>调用入口</a>
+<a href="#build"><span>02</span>模型与权重</a>
+<a href="#batch"><span>03</span>共享批次构造</a>
+<a href="#trace"><span>04</span>三步张量跟踪</a>
+<a href="#fields"><span>05</span>位置与文档边界</a>
+<a href="#loop"><span>06</span>生成循环</a>
+<a href="#parallel"><span>07</span>并行推理计划</a>
+<a href="#tests"><span>08</span>精度验证</a>
+<a href="#files"><span>09</span>源码索引</a></nav>
+<p>张量与上下文并行的适配计划见第 7 节。<a href="#parallel">查看当前限制与后续计划 →</a></p>
+</aside>
+<article>
+<div class="mast">
+<div class="eyebrow">HYPERPARALLEL　 /　 PR #2180</div>
+<h1><em>Predict</em> 如何复用训练前向</h1>
+<p>跟踪独立推理的两条 DeepSeek V4.1 请求，从训练配方到每一步的模型输入，查看位置编号、文档边界和末位 logits 如何对应。<a href="#trace">直接看三步实测 →</a></p>
+<div class="steps">
+<a href="#build">构建模型<span>build_predictor</span></a>
+<a href="#batch">构造输入<span>TextParallelBatch</span></a>
+<a href="#fields">执行前向<span>model(**inputs)</span></a>
+<a href="#loop">选择下一 token<span>sample_next_token</span></a>
+</div>
+</div>
+<section id="start">
+<h2><span>01</span>先看一次调用</h2>
+<p><strong>核心变化是把“如何构造模型输入”交还给训练侧的批次构造器。</strong> 生成引擎维护各请求的 token 序列，每一步把完整前缀交给 <code>get_batch.build_prediction_inputs</code>，再用模型返回的末位 logits 选下一个 token。模型自己的 RoPE、Engram 和注意力计算仍在原来的 <code>forward</code> 中执行。</p>
+<h3>独立加载模型</h3>
+<p>在独立脚本中读取 YAML，使用 <code>build_predictor</code> 创建预测器。工厂按配置构建模型、加载权重并创建分词器与批次构造器，全程无需启动 Trainer。</p>
+<p>下例假设 <code>train.yaml</code> 可在单设备上创建完整模型，且指定目录下已保存完整的分布式检查点（DCP）。</p>
+<div class="source"><div class="srcbar"><span>Python</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code><span class="kn">from</span><span class="w"> </span><span class="nn">hyper_parallel.trainer.config.parser</span><span class="w"> </span><span class="kn">import</span> <span class="n">load_training_config</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">hyper_parallel.trainer.predict</span><span class="w"> </span><span class="kn">import</span> <span class="n">build_predictor</span>
+
+<span class="n">config</span> <span class="o">=</span> <span class="n">load_training_config</span><span class="p">(</span><span class="s2">"train.yaml"</span><span class="p">,</span> <span class="n">cli_overrides</span><span class="o">=</span><span class="p">[</span>
+    <span class="s2">"--checkpoint.checkpoint_dir=/checkpoints"</span><span class="p">,</span>
+    <span class="s2">"--checkpoint.restore_from=LATEST"</span><span class="p">,</span>
+<span class="p">])</span>
+<span class="n">predictor</span> <span class="o">=</span> <span class="n">build_predictor</span><span class="p">(</span><span class="n">config</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"npu:0"</span><span class="p">,</span> <span class="n">batch_size</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span></code></pre></div>
+<p>纯文本和 <code>prompt</code> 直接分词，<code>messages</code> 先套用对话模板。要和训练结果比较，先确认两侧的模板、特殊 token 和分词结果一致。</p>
+<div class="source"><div class="srcbar"><span>Python</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code><span class="n">results</span> <span class="o">=</span> <span class="n">predictor</span><span class="o">.</span><span class="n">predict</span><span class="p">(</span>
+    <span class="p">[</span><span class="s2">"介绍北京"</span><span class="p">,</span> <span class="p">{</span><span class="s2">"id"</span><span class="p">:</span> <span class="s2">"city"</span><span class="p">,</span> <span class="s2">"prompt"</span><span class="p">:</span> <span class="s2">"介绍上海"</span><span class="p">}],</span>
+    <span class="n">max_new_tokens</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span> <span class="n">do_sample</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">use_cache</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">results</span><span class="p">:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">item</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="n">item</span><span class="p">[</span><span class="s2">"generated_text"</span><span class="p">])</span></code></pre></div>
+<h3>如何选择输入配置</h3>
+<p>工厂根据训练配方的 <code>dataloader.get_batch</code> 创建新的批次构造器。V4.1 的压缩注意力、位置规则、文档边界和自定义字段来自配方与运行时适配器。请确保模型参数、分词器和检查点彼此匹配。</p>
+<p class="refs">源码入口　<a href="../../hyper_parallel/trainer/predict.py#L104-L146">配方工厂</a> · <a href="../../hyper_parallel/trainer/runtime/build.py#L48-L71">批次构造</a></p>
+</section>
+<section id="build">
+<h2><span>02</span>模型、权重和算子如何复用</h2>
+<p><code>load_training_config(config_file, cli_overrides=())</code> 读取 YAML，解析目标和类型，应用 <code>--字段路径=值</code> 形式的覆盖项，返回 <code>TrainerConfig</code>。此时还没有加载模型张量。<code>build_predictor</code> 才开始构建模型及其输入依赖。</p>
+<h3>训练与预测调用同一组工厂</h3>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>共享函数</th>
+<th>原来所在的训练逻辑</th>
+<th>预测时的动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>model_builder</code></td>
+<td><code>BaseTrainer._build_model</code></td>
+<td>绑定模型目标、PEFT、激活重计算、编译配置和初始化精度，再传入运行所需的并行上下文</td>
+</tr>
+<tr>
+<td><code>build_text_tokenizer</code></td>
+<td><code>TextTrainer._build_model_assets</code></td>
+<td>优先使用传入的分词器，否则构建配方中的目标。目标未指定路径时使用模型目录</td>
+</tr>
+<tr>
+<td><code>build_text_batch</code></td>
+<td><code>TextTrainer._build_get_batch</code></td>
+<td>构建 <code>TextParallelBatch</code> 和嵌套适配器，传入数据配置、设备、分词器和数据并行上下文</td>
+</tr>
+</tbody>
+</table></div>
+<p>训练继续初始化优化器、数据集和训练循环。预测工厂创建单设备上下文，调用模型目标并返回处于评估模式的 <code>_RecipePredictor</code>。批大小、分桶和模板参数交给构造函数，采样和长度参数交给 <code>predict()</code>。</p>
+<h3>权重加载为什么涉及 DCP</h3>
+<ol>
+<li><code>checkpoint.restore_from=None</code> 时由模型目标加载基础权重。若目标明确禁用 <code>load_base_model</code> 且没有指定检查点，工厂拒绝启动。</li>
+<li>指定步目录、检查点根目录或 <code>LATEST</code> 时，<code>resolve_checkpoint_path</code> 解析完整检查点。训练恢复可以在未找到 <code>LATEST</code> 时从头开始，预测会报错，避免误用初始权重。</li>
+<li><code>_build_model</code> 用模型当前的 <code>state_dict</code> 建立读取目标，只提交 <code>{&quot;model&quot;: ...}</code>。读取后严格加载键，检查初始化精度并刷新量化参数。优化器、学习率、随机数和训练进度都不恢复。预测拒绝仅 PEFT 或部分模型恢复。</li>
+<li>普通 Python 进程没有初始化通信组时，<code>no_dist=not dist.is_initialized()</code> 使 DCP 按单进程读取，使用 rank 0、world size 1。否则底层会调用 <code>dist.get_rank()</code> 并报错。已有通信组时保持原分布式加载行为。检查点格式和保存流程不变。</li>
+</ol>
+<h3>为什么增加 ops.use_backends</h3>
+<p>训练用 <code>ops.set_backends(config.ops)</code> 设置进程级算子选择。独立预测没有启动 Trainer，因而在模型构建和每次 <code>predict()</code> 两处临时应用配方。配置不同时切换到新状态，退出时用 <code>finally</code> 恢复原配置、解析缓存和使用记录。配置相同时沿用原状态。<strong>这是进程级切换，不能隔离并发线程使用的不同配置。</strong></p>
+<p class="refs">源码入口　<a href="../../hyper_parallel/trainer/runtime/build.py#L23-L71">共享工厂</a> · <a href="../../hyper_parallel/trainer/predict.py#L81-L102">模型恢复</a> · <a href="../../hyper_parallel/trainer/callbacks/checkpoint_callback.py#L75-L116">检查点选择</a> · <a href="../../hyper_parallel/core/distributed_checkpoint/api.py#L563-L588">DCP 单进程分支</a> · <a href="../../hyper_parallel/components/ops/factory.py#L72-L113">算子状态</a></p>
+</section>
+<section id="batch">
+<h2><span>03</span>训练和预测如何共用 get_batch</h2>
+<p>原来的 <code>TextParallelBatch.__call__</code> 接收数据迭代器，同时处理并行分发、前向字段与损失字段。预测每轮只有已生成的 token，缺少标签，也不需要从数据集取下一批。PR 保留训练入口，增加 <code>build_prediction_inputs</code>，把两端都需要的处理抽成方法。</p>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>训练 <code>__call__</code></th>
+<th>预测 <code>build_prediction_inputs</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>接收数据</td>
+<td>从迭代器读已整理的 batch，含标签</td>
+<td>传入形状为 <code>[B, S]</code> 的完整、等长 token 行</td>
+</tr>
+<tr>
+<td>解析文档</td>
+<td>读取整理好的边界，离线数据可按 EOD 识别</td>
+<td>在线默认每行一篇文档，离线沿用训练边界解析器</td>
+</tr>
+<tr>
+<td>准备多行</td>
+<td>按适配器需求展平，必要时逐行移动标签</td>
+<td>使用同一展平逻辑，跳过标签和损失掩码</td>
+</tr>
+<tr>
+<td>并行分发</td>
+<td><code>cp_sharder.shard</code> 后执行 <code>tp_broadcaster.broadcast</code></td>
+<td>当前要求 <code>CP=TP=1</code>，后续并行方案见第 7 节</td>
+</tr>
+<tr>
+<td>构造前向字段</td>
+<td>调用标签拆分钩子，复用 <code>_build_model_inputs</code></td>
+<td>直接调用 <code>_build_model_inputs</code>，省去监督字段</td>
+</tr>
+<tr>
+<td>返回</td>
+<td><code>(model_inputs, loss_inputs)</code></td>
+<td>只返回传给模型的字典</td>
+</tr>
+</tbody>
+</table></div>
+<h3>逐段看 get_batch.py 的改动</h3>
+<ul>
+<li><a href="../../hyper_parallel/data/batching/get_batch.py#L366-L397">训练入口</a>保留数据读取、统计、CP 切分和 TP 广播。训练调用可重写的 <code>_split_model_and_loss_inputs</code>。例如 Qwen4-Exp 为解码器保留完整序列，同时让每个 CP rank 只统计本地的标签和有效 token。预测绕过这个钩子。</li>
+<li><a href="../../hyper_parallel/data/batching/get_batch.py#L399-L429">预测入口</a>检查并行上下文和非空二维张量。显式给出 <code>cu_seq_lens</code> 时验证它从 0 开始、严格递增、覆盖全部 token，并包含每行的结束位置。</li>
+<li><a href="../../hyper_parallel/data/batching/get_batch.py#L431-L446">多行准备</a>仅当适配器声明 <code>requires_flattened_packed_batch</code> 且行数大于 1 时展平。训练标签需要移位时在行内完成，避免上一条请求的末位去预测下一条的首 token。</li>
+<li><a href="../../hyper_parallel/data/batching/get_batch.py#L448-L496">前向字段</a>保留已有位置，缺失时补齐。先构造通用注意力字段，再合并模型适配器的字段。扩展不能覆盖框架管理的 token、位置、标签、损失掩码或已生成的注意力字段。</li>
+</ul>
+<h3>只检查输入，不运行模型</h3>
+<p>以下示例假设 <code>predictor</code> 使用 V4.1 配方的文本适配器。底层接口接收二维整数张量，调用者无需额外准备位置编号或边界。下一节展示这三行输出及对应的真实生成步骤。</p>
+<div class="source"><div class="srcbar"><span>Python</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+
+<span class="n">ids</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([[</span><span class="mi">11</span><span class="p">,</span> <span class="mi">12</span><span class="p">,</span> <span class="mi">13</span><span class="p">],</span> <span class="p">[</span><span class="mi">21</span><span class="p">,</span> <span class="mi">22</span><span class="p">,</span> <span class="mi">23</span><span class="p">]],</span> <span class="n">device</span><span class="o">=</span><span class="n">predictor</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+<span class="n">inputs</span> <span class="o">=</span> <span class="n">predictor</span><span class="o">.</span><span class="n">get_batch</span><span class="o">.</span><span class="n">build_prediction_inputs</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"position_ids"</span><span class="p">]</span><span class="o">.</span><span class="n">tolist</span><span class="p">())</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"packed_seq_params"</span><span class="p">]</span><span class="o">.</span><span class="n">cu_seq_lens</span><span class="o">.</span><span class="n">tolist</span><span class="p">())</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"attention_mask"</span><span class="p">])</span></code></pre></div>
+<p><strong>兼容性细节</strong>　自定义适配器如果无条件读取 <code>batch[&quot;labels&quot;]</code>，预测时会失败。两端共用的字段应能从 token、边界和运行时上下文生成。依赖训练标签的处理应留在训练路径。</p>
+</section>
+<section id="trace">
+<h2><span>04</span>两条请求的三步实测</h2>
+<p>以下记录来自仓库的 <a href="../../tests/common/deepseek_v41_pipeline.py#L29-L68">40 层 DeepSeek V4.1 缩小模型</a>。使用 CPU 和 FP32，词表大小为 64。测试分词器把空格分隔的整数直接转为 token。关闭 EOS 提前停止，执行三步贪心生成。这里关注张量在代码中的变化，生成的数字只对这个测试模型有意义。</p>
+<h3>从两行到一条物理序列</h3>
+<p>第 1 步，<code>_RecipePredictor._generation_inputs</code> 将两个等长请求组成 <code>[2, 3]</code>。V4.1 文本适配器要求单条物理流，因此 <code>flatten_packed_batch</code> 将它们展平为 <code>[1, 6]</code>。两行仍是两个独立请求。</p>
+<div class="diagram" id="diagram" role="group" aria-label="两条请求的前向输入">
+<div class="diagram-top"><h3>V4.1 实际输入与段首标记</h3>
+<div class="controls" id="buttons" aria-label="选择前向步骤" role="group" hidden>
+<button type="button" aria-pressed="true">第 1 步</button><button type="button" aria-pressed="false">第 2 步</button><button type="button" aria-pressed="false">第 3 步</button></div></div>
+<div class="legend"><span><i class="i-a"></i>请求 A</span><span><i class="i-b"></i>请求 B</span><span>深色表示每行最后一个 token</span></div>
+<div class="matrix">
+<span class="key">物理下标</span><div class="cells idx" id="idx"><span class="a">0</span><span class="a">1</span><span class="a">2</span><span class="b">3</span><span class="b">4</span><span class="b">5</span></div>
+<span class="key">input_ids</span><div class="cells ids" id="ids"><span class="a">11</span><span class="a">12</span><span class="a tip">13</span><span class="b">21</span><span class="b">22</span><span class="b tip">23</span></div>
+<span class="key">position_ids</span><div class="cells positions" id="positions"><span class="a">0</span><span class="a">1</span><span class="a">2</span><span class="b">0</span><span class="b">1</span><span class="b">2</span></div>
+<span class="key">段首标记</span><div class="cells starts" id="starts"><span class="a">1</span><span class="a">0</span><span class="a">0</span><span class="b">1</span><span class="b">0</span><span class="b">0</span></div>
+<span class="key">cu_seq_lens</span><span class="boundary" id="bounds">[0, 3, 6]</span>
+</div>
+<div class="trace-note"><span id="step-info" aria-live="polite">第 1 步，读取物理下标 2 和 5 的 logits，选出 58 和 45。</span>
+<code>attention_mask=None</code>，模型从 <code>packed_seq_params.cu_seq_lens</code> 推导段首标记。</div>
+</div>
+<h3>每轮都要重建边界</h3>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>前向</th>
+<th>每行长度</th>
+<th>文档边界</th>
+<th>完整 logits 形状</th>
+<th>取值下标</th>
+<th>生成 A / B</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>第 1 步</td>
+<td>3</td>
+<td><code>[0, 3, 6]</code></td>
+<td><code>[1, 6, 64]</code></td>
+<td>2、5</td>
+<td>58 / 45</td>
+</tr>
+<tr>
+<td>第 2 步</td>
+<td>4</td>
+<td><code>[0, 4, 8]</code></td>
+<td><code>[1, 8, 64]</code></td>
+<td>3、7</td>
+<td>22 / 36</td>
+</tr>
+<tr>
+<td>第 3 步</td>
+<td>5</td>
+<td><code>[0, 5, 10]</code></td>
+<td><code>[1, 10, 64]</code></td>
+<td>4、9</td>
+<td>45 / 5</td>
+</tr>
+</tbody>
+</table></div>
+<p>这里的下标从 0 开始。第 1 步在物理下标 2 和 5 取出两行的分数，分别得到 58 和 45。下一轮先将新 token 追加到各自的行，再按行展平，得到 <code>[[11,12,13,58,21,22,23,45]]</code>。若直接向展平序列的尾部追加两个 token，A 的新 token 就会落入 B 的文档。</p>
+<p class="trace-out"><strong>实际返回</strong>　A 得到 <code>58 22 45</code>，B 得到 <code>45 36 5</code>。两条请求的 <code>prompt_tokens</code> 和 <code>generated_tokens</code> 都是 3，<code>finish_reason</code> 都是 <code>length</code>。用相同前缀重新构造训练批次，三步完整 logits 的最大绝对误差均为 0。</p>
+<p class="refs">源码入口　<a href="../../hyper_parallel/trainer/predict.py#L60-L65">组装 token 行</a> · <a href="../../hyper_parallel/data/parallel/batch_parallel.py#L215-L280">展平与位置</a> · <a href="../../hyper_parallel/infer/generation.py#L499-L512">恢复行并取末位</a></p>
+</section>
+<section id="fields">
+<h2><span>05</span>位置、文档边界与模型专用输入</h2>
+<p><strong>位置编号描述 token 在序列里的位置，文档边界描述哪些 token 属于同一条样本。</strong> 第 1 步中，token 21 的物理下标是 3，它是请求 B 的第一个 token，因此它的位置编号是 0。</p>
+<h3>推理时谁提供 position_ids</h3>
+<ul>
+<li><strong>多行 V4.1。</strong> <code>flatten_packed_batch</code> 在展平前生成缺失的位置。示例每行宽度为 3，默认先将 <code>arange(3)</code> 展开为两行，再展平到 <code>[[0,1,2,0,1,2]]</code>。打开 <code>reset_position_ids</code> 后会按每个文档边界重置，行内有多个文档时也会重置。</li>
+<li><strong>没有展平时。</strong> <code>_ensure_position_ids</code> 保留批次已有的位置。若缺失，<code>_build_local_position_ids</code> 根据序列区间生成，按训练配置决定是否在文档开头归零。当前单设备推理的区间从 0 开始。</li>
+<li><strong>模型消费。</strong> V4.1 推理仍需要位置信息来计算 RoPE。<code>_prepare_decoder_inputs</code> 把位置交给 <code>main</code> 和 <code>compress</code> 两套旋转位置嵌入。省略参数时模型会按物理长度构造连续编号，对上述两行会得到 <code>[0,1,2,3,4,5]</code>，不能表达两行各自从零开始的输入约定。调用者通常只需传文本。</li>
+</ul>
+<p><a href="../../hyper_parallel/models/deepseek_v41/recipe/train_deepseek_v41_online.yaml#L195-L208">V4.1 文本配方</a> 中的 <code>include_position_ids: false</code> 只关闭适配器中重复的位置生成。<code>TextParallelBatch</code> 已负责提供它们，模型仍会收到 <code>position_ids</code>。</p>
+<h3>谁生成和传递 cu_seq_lens</h3>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>数据来源</th>
+<th>边界如何得到</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>在线训练</td>
+<td><a href="../../hyper_parallel/data/batching/build_collate_fn.py#L95-L181">整理批次</a>时汇总样本边界，<code>OnlineBoundaryResolver</code> 从 batch 读取</td>
+</tr>
+<tr>
+<td>在线预测</td>
+<td><code>build_prediction_inputs</code> 默认每行一篇文档，用 <code>arange(0, B*S + 1, S)</code> 得到累计偏移。两行各 3 个 token 时为 <code>[0,3,6]</code></td>
+</tr>
+<tr>
+<td>离线索引数据</td>
+<td><a href="../../hyper_parallel/data/batching/runtime_input.py#L42-L92">IndexedBoundaryResolver</a> 优先使用已有边界，否则按文档结束符 EOD 和行尾恢复</td>
+</tr>
+<tr>
+<td>显式提供</td>
+<td>底层 <code>build_prediction_inputs(ids, cu_seq_lens=...)</code> 接受全局一维整数边界。普通 <code>predict()</code> 请求格式不接收这个张量</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>[0,3,6]</code> 描述两个左闭右开区间 <code>[0,3)</code> 和 <code>[3,6)</code>。它既不是 token 的值，也不是两条请求的长度列表。第 2 步宽度变为 4，第二条请求的起点随之变为 4。</p>
+<h3>模型专用输入是什么</h3>
+<p>模型专用输入指适配器为特定模型的前向计算额外生成的关键字参数。用户只提供请求，生成引擎原样转交这些字段。例如 V4.1 文本模型需要知道不同请求在同一条物理序列中的起止位置。</p>
+<p><a href="../../hyper_parallel/data/batching/runtime_input.py#L354-L378">通用注意力逻辑</a>按配置生成稠密掩码或返回 <code>attention_mask=None</code>。接着 <a href="../../hyper_parallel/models/deepseek_v41/data/processor.py#L756-L782">DeepseekV41Runtime</a> 将 <code>batch[&quot;cu_seq_lens&quot;]</code> 包进 <code>SharedCompressedPackedSequence</code>，以 <code>packed_seq_params</code> 为键合并到模型参数。第 1 步的另外三个值是 <code>local_query_start=0</code>、<code>local_query_length=6</code>、<code>global_sequence_length=6</code>。</p>
+<p>模型通过 <code>model(**inputs)</code> 接收这个对象。<a href="../../hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py#L979-L1000">解码器</a>准备压缩注意力布局和路由元数据，从边界推导段首标记 <code>[1,0,0,1,0,0]</code>，交给 <a href="../../hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py#L454-L466">Engram</a> 区分样本。压缩注意力利用文档范围执行隔离，所以此处不需要分配稠密掩码。</p>
+</section>
+<section id="loop">
+<h2><span>06</span>生成引擎如何执行共享前向</h2>
+<h3>从请求到模型调用</h3>
+<ol>
+<li><code>normalize_requests</code> 校验文本或字典，保留请求标识和输入序号。<code>encode_requests</code> 分词，<code>plan_batches</code> 按请求数及提示词预算分批。共享路径打开 <code>require_equal_length</code>，长度不同就拆批。可选的 <code>bucket_by_length</code> 先按长度排序，便于相同长度的请求一起执行。</li>
+<li><code>_RecipePredictor._generation_inputs</code> 将 <code>get_batch.build_prediction_inputs</code> 作为回调 <code>prepare_inputs</code> 传入 <code>generate</code>。<code>generate</code> 使用 <code>torch.no_grad()</code> 和 <code>model.eval()</code>，退出时恢复进入生成前的模型状态。</li>
+<li><code>_run_generation_loop</code> 每轮调用 <code>_full_prefix_logits</code>。传入的是提示词和已生成 token 组成的完整序列。共享路径跳过旧的 <code>_prefill</code>、<code>_decode</code> 和 KV Cache 更新，仍共用采样、停止及结果整理逻辑。</li>
+</ol>
+<h3>从 logits 到下一步</h3>
+<p>下面是 <a href="../../hyper_parallel/infer/generation.py#L499-L512">核心函数</a> 的等价简写，省略了形状检查。保留 <code>model(**inputs)</code> 调用，使模型的前向钩子继续生效。</p>
+<div class="source"><div class="srcbar"><span>Python</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code><span class="n">inputs</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">prepare_inputs</span><span class="p">(</span><span class="n">sequences</span><span class="p">))</span>
+<span class="c1"># 仅当 forward 显式支持 use_cache 或接收 **kwargs 时添加这个参数</span>
+<span class="k">if</span> <span class="n">accepts_use_cache</span><span class="p">:</span>
+    <span class="n">inputs</span><span class="p">[</span><span class="s2">"use_cache"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+<span class="n">outputs</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="o">**</span><span class="n">inputs</span><span class="p">)</span>
+<span class="n">logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"logits"</span><span class="p">]</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">outputs</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">outputs</span><span class="o">.</span><span class="n">logits</span>
+<span class="n">last</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">*</span><span class="n">sequences</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)[:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">:,</span> <span class="p">:]</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span></code></pre></div>
+<p><code>B</code> 为本批请求数，<code>S</code> 为每行当前长度，<code>V</code> 为词表大小。模型须返回 <code>[B,S,V]</code> 或按行展平的 <code>[1,B*S,V]</code>。重新解释形状后每行取最后一位，得到 <code>[B,1,V]</code>。复制这段小张量可避免切片长期引用整个词表输出。</p>
+<p><code>sample_next_token</code> 根据配置选择下一 token，<code>_append_next_token</code> 按行追加并更新完成状态。若某行先到 EOS，后续步骤对它使用占位 token，不再增加其生成计数。最终仅解码实际新增部分，按 <code>ordinal</code> 恢复调用顺序。每次生成都重新计算完整前缀，长文本需要评估计算量和显存。</p>
+<p>共享路径只支持 <code>use_cache=False</code>，不要求实现或传入 <code>past_key_values</code>。显式开启缓存、向共享接口提供带补齐的初始掩码，或返回缺少序列维的 logits 都会报错。</p>
+<h3>自定义模型的接入边界</h3>
+<p>模型无需实现缓存接口。<code>forward</code> 应接受批次构造器返回的字段，并以字典或对象属性提供 <code>logits</code>。新增的 Engram、RoPE 等逻辑在评估模式下执行就能复用。若新特性需要额外张量，请在共享 <code>RuntimeInputAdapter.build_runtime_inputs</code> 中从当前前缀构建，且在模型签名中接收它。只存在于训练数据预处理、损失或反向传播的逻辑不会自动进入预测流程。</p>
+<p class="refs">源码入口　<a href="../../hyper_parallel/infer/predict/batching.py#L71-L104">组批</a> · <a href="../../hyper_parallel/infer/generation.py#L624-L657">生成循环</a> · <a href="../../hyper_parallel/infer/generation.py#L687-L727">模式恢复</a> · <a href="../../tests/ut/predict/test_training_forward.py#L53-L77">自定义字段用例</a></p>
+</section>
+<section id="parallel">
+<h2><span>07</span>后续如何支持 CP 和 TP 推理</h2>
+<p><strong>并行推理是后续目标。</strong> 当前共享路径要求单设备完整模型。<code>build_predictor</code> 创建未启用分布式策略的上下文，<code>TextParallelBatch.build_prediction_inputs</code> 检查实际批次上下文的 CP 和 TP 大小。仅修改 YAML 或移除检查，无法完成模型切分、结果合并和逐步同步。下述为建议的后续实现，不代表本 PR 已支持。</p>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>任务如何分配</th>
+<th>当前状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>独立副本</td>
+<td>各进程拥有完整模型，分别处理自己的请求</td>
+<td>已验证双进程独立预测，调用方负责分发与汇总</td>
+</tr>
+<tr>
+<td>CP，上下文并行</td>
+<td>多卡分担同一序列的不同区间</td>
+<td>需切分输入、维护全局文档边界并定位每行末位</td>
+</tr>
+<tr>
+<td>TP，张量并行</td>
+<td>多卡共同计算一个模型层</td>
+<td>需切分模型，按输出布局处理分片词表或复制结果</td>
+</tr>
+</tbody>
+</table></div>
+<h3>为什么只放开 CP=TP=1 检查还不够</h3>
+<p>假设先按连续区间把第 1 步的 6 个 token 分给两个 CP rank。这是说明数据归属的简化例子，实际划分还要满足算子对齐约束。</p>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>CP rank</th>
+<th>全局物理区间</th>
+<th>本地 token</th>
+<th>本地 position_ids</th>
+<th>负责的末位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td><code>[0,3)</code></td>
+<td><code>11, 12, 13</code></td>
+<td><code>0, 1, 2</code></td>
+<td>A 的全局下标 2</td>
+</tr>
+<tr>
+<td>1</td>
+<td><code>[3,6)</code></td>
+<td><code>21, 22, 23</code></td>
+<td><code>0, 1, 2</code></td>
+<td>B 的全局下标 5</td>
+</tr>
+</tbody>
+</table></div>
+<p>两个 rank 都需要知道全局边界 <code>[0,3,6]</code>，本地查询起点分别为 0 和 3。若直接在各卡调用当前的 <code>reshape(B,S,V)</code>，本地没有完整的 6 个位置。第 2 步请求增长后，边界和末位归属也要重新计算。</p>
+<h3>建议的接入顺序</h3>
+<ol>
+<li><strong>构建并行模型。</strong> 让预测器接收真实进程组、设备网格和模型分片计划，复用训练的模型并行化及权重恢复流程。首先确认目标算子支持的布局。当前 <a href="../../hyper_parallel/models/deepseek_v41/recipe/train_deepseek_v41_online.yaml#L112-L119">V4.1 在线训练配方</a> 明确将融合 CSA2 的 TP 大小设为 1。</li>
+<li><strong>分发统一前缀。</strong> 同一模型并行组保持请求顺序、长度和停止状态一致。在全局边界和位置确定后，复用或适配训练的 <a href="../../hyper_parallel/data/parallel/batch_parallel.py#L283-L460">CP 切分和 TP 广播</a>。处理不整除、跨分片文档和局部查询偏移。</li>
+<li><strong>合并末位分数。</strong> 按逻辑行末位定位 CP 所属 rank。若 TP 分片词表，先按全局词表顺序合并每条请求的末位 logits 作为正确性基线。无需为采样收集全部历史位置。</li>
+<li><strong>统一采样和停止。</strong> 在指定 rank 采样，广播新 token、完成标志和有效长度。所有参与同一请求的 rank 保持相同的通信顺序，避免某卡提前退出。下一轮按新前缀更新元数据。</li>
+<li><strong>逐级验证。</strong> 先分别覆盖 CP 和 TP，再验证组合。以同权重单卡结果为基线，检查跨分片文档、奇偶长度、不同 EOS 步骤、固定随机种子及每步末位分数。跨设备归约可能改变舍入，按精度要求设定容差。</li>
+</ol>
+</section>
+<section id="tests">
+<h2><span>08</span>如何验证训练与预测一致</h2>
+<h3>比较采样之前的完整 logits</h3>
+<p><a href="../../tests/ut/predict/test_training_forward.py#L211-L245">TestDeepseekV41Forward._compare</a> 在实际模型上注册前向钩子，记录每步输入和完整输出，检查预测处于评估模式、关闭梯度和缓存，并且不携带标签。随后以相同的 token 行和文档边界，在训练模式下带标签重新执行模型，单独检查位置、掩码和边界。这里不执行反向传播或参数更新。</p>
+<div class="source"><div class="srcbar"><span>Python</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code><span class="n">expected</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="o">**</span><span class="n">train</span><span class="p">,</span> <span class="n">use_cache</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span><span class="o">.</span><span class="n">logits</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+<span class="n">torch</span><span class="o">.</span><span class="n">testing</span><span class="o">.</span><span class="n">assert_close</span><span class="p">(</span><span class="n">scores</span><span class="p">,</span> <span class="n">expected</span><span class="p">,</span> <span class="n">rtol</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">atol</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code></pre></div>
+<p><code>scores</code> 是钩子记录的全部位置和全部词表分数。上面的零容差断言比只比较贪心结果更严格。测试还根据训练前向最后位置的 argmax 重建生成结果，检查两条路径的输出文本。</p>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>仓库单测</th>
+<th>验证重点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>test_dense_masks_and_positions</code></td>
+<td>在线显式边界、离线 EOD、稠密及滑窗掩码、位置重置、非法跨行边界</td>
+</tr>
+<tr>
+<td><code>test_plain_predictor_has_no_recipe_injection</code></td>
+<td>基础接口不探测模型工厂，也不接受外部的批次构造器或网格</td>
+</tr>
+<tr>
+<td><code>test_variable_lengths_and_custom_fields</code></td>
+<td>不同长度拆批、额外字段随前缀重建、拒绝缓存和带补齐的共享输入</td>
+</tr>
+<tr>
+<td><code>test_training_recipe_and_checkpoint</code></td>
+<td>从步目录及 LATEST 恢复权重，缺失权重时报错，算子配置恢复</td>
+</tr>
+<tr>
+<td><code>test_shared_forward</code></td>
+<td>同一前缀逐步比较，再缩放 RoPE 逆频率，随后清零第 1、14 号层的 Engram 嵌入，检查改动有效且两端同步</td>
+</tr>
+<tr>
+<td><code>test_packed_rows</code></td>
+<td>两条各 8 个 token 的请求，连续两步验证展平、文档边界、完整 logits 和末位 token</td>
+</tr>
+</tbody>
+</table></div>
+<p>在安装了项目与测试依赖的仓库根目录执行下列命令。另用 Transformers 5.19.0 运行 Qwen4-Exp 的 <code>test_text_model_and_shifted_labels</code>，检查训练时的 CP 目标切分。第 4 节的三步跟踪为独立补测，使用同一个测试模型和不同输入。</p>
+<div class="source"><div class="srcbar"><span>Bash</span><button type="button" aria-live="polite" hidden>复制代码</button></div>
+<pre><code>python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> </span>-q<span class="w"> </span>tests/ut/predict/test_training_forward.py</code></pre></div>
+<h3>服务器补测与结论范围</h3>
+<p>在 Ascend 910B3 上，BF16 初始化的 V4.1 缩小模型保留 40 层结构和模型规定的 FP32 参数。四组配置各完成 9 次训练与预测对比，包括单条 3 步、双条 2 步、DCP 重载 2 步以及修改 RoPE、Engram 各 1 步。共 36 次，组内最大绝对误差为 0。Qwen3-0.6B 预训练权重另有 4 步对比，最大绝对误差也为 0。</p>
+<p>通过的 V4.1 配置使用原生稀疏注意力，其中一组在 CANN 9.2.1 上保留融合索引器及其 KL 算子。三个 DSA 算子全用 CANN 时，9.1.0 环境在滑动窗口层拒绝 <code>cmpMaskMode=0</code>，9.2.1 环境在带稀疏索引的压缩层拒绝 <code>cmp_ratio=2</code>。两项均在改动前的训练前向复现。未验证 V4.1 全量权重、完整生产算子组合或 CP/TP 推理。</p>
+</section>
+<section id="files">
+<h2><span>09</span>源码索引与排查顺序</h2>
+<p>下表覆盖 PR 的 14 个运行时代码文件和 1 个新增单测文件。路径以 <code>hyper_parallel/</code> 为根，测试路径以仓库为根。</p>
+<div class="tablewrap"><table>
+<thead>
+<tr>
+<th>代码位置</th>
+<th>重点看什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../../hyper_parallel/trainer/predict.py#L44-L146">trainer/predict.py</a></td>
+<td>独立预测入口、权重选择、设备和算子上下文</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/trainer/runtime/build.py#L23-L71">trainer/runtime/build.py</a></td>
+<td>模型、分词器和批次构造的共享工厂</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/trainer/base.py#L453-L460">trainer/base.py</a></td>
+<td>训练侧调用相同的模型构建器</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/trainer/text_trainer.py#L93-L193">trainer/text_trainer.py</a></td>
+<td>训练分词器和数据批次工厂的调用点</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/trainer/callbacks/checkpoint_callback.py#L75-L116">trainer/callbacks/checkpoint_callback.py</a></td>
+<td>读取器参数和 LATEST 路径解析</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/components/checkpoint/dcp_checkpointer.py#L652-L709">components/checkpoint/dcp_checkpointer.py</a></td>
+<td>未初始化进程组时的单进程读取</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/components/ops/factory.py#L90-L103">components/ops/factory.py</a></td>
+<td>临时切换算子选择并恢复</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/data/batching/get_batch.py#L399-L627">data/batching/get_batch.py</a></td>
+<td>训练和预测共用多行处理与前向字段构建</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/data/parallel/batch_parallel.py#L191-L280">data/parallel/batch_parallel.py</a></td>
+<td>共用边界校验，展平前保留行内位置</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/models/deepseek_v41/data/processor.py#L756-L782">models/deepseek_v41/data/processor.py</a></td>
+<td>V4.1 运行时适配器构造压缩注意力元数据</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/models/deepseek_v41/modeling_deepseek_v41.py#L1586-L1620">models/deepseek_v41/modeling_deepseek_v41.py</a></td>
+<td>按配方构建模型并选择基础权重来源</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/infer/predict/predictor.py#L43-L152">infer/predict/predictor.py</a></td>
+<td>请求分批、调用生成引擎、恢复请求顺序</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/infer/predict/batching.py#L71-L104">infer/predict/batching.py</a></td>
+<td>等长组批与 token 预算</td>
+</tr>
+<tr>
+<td><a href="../../hyper_parallel/infer/generation.py#L624-L727">infer/generation.py</a></td>
+<td>共享前向分支与原有缓存分支共用生成循环</td>
+</tr>
+<tr>
+<td><a href="../../tests/ut/predict/test_training_forward.py#L93-L269">tests/ut/predict/test_training_forward.py</a></td>
+<td>从批次字段、DCP 恢复到完整 logits 的回归验证</td>
+</tr>
+</tbody>
+</table></div>
+<h3>精度不一致时先看哪里</h3>
+<p>先固定权重、精度、算子后端和采样方式。依次比较实际分词结果、逻辑行和文档边界、位置与掩码、模型扩展字段、同一前缀的原始 logits，最后检查采样器。若从第 2 步开始分叉，优先确认新 token 是否追加到正确的逻辑行，以及每步是否重建了边界与位置。</p>
+</section>
+<footer><span>HyperParallel　/　<a href="https://github.com/mindspore-ai/hyper-parallel/pull/2180">PR #2180</a></span><a href="#top">返回顶部 ↑</a></footer>
+</article></main>
+<script>
+(() => {
+  const sel = id => document.getElementById(id)
+  const sections = Array.from(document.querySelectorAll('article section'))
+  const links = Array.from(document.querySelectorAll('nav a'))
+  const pick = sel('jump')
+  function reflect() {
+    const end = document.documentElement.scrollHeight - innerHeight
+    const index = scrollY >= end - 4 ? sections.length - 1 :
+      sections.reduce((active,node,i) => node.getBoundingClientRect().top <= 113 ? i : active,0)
+    links.forEach((link,i) => {
+      if (i === index) link.setAttribute('aria-current','location')
+      else link.removeAttribute('aria-current')
+    })
+    pick.selectedIndex = index
+    sel('indicator').style.width = (end ? 100 * scrollY / end : 0) + '%'
+  }
+  pick.onchange = () => { location.hash = pick.value }
+  addEventListener('scroll',reflect,{passive:true})
+  addEventListener('resize',reflect)
+  const rows = Array.from(document.querySelectorAll('#trace tbody tr'))
+  const buttons = Array.from(document.querySelectorAll('.controls button'))
+  const tokens = [[11,12,13,58,22,45],[21,22,23,45,36,5]]
+  function show(i) {
+    const length = i + 3
+    const ids = tokens.flatMap(row => row.slice(0,length))
+    const last = [length-1,length*2-1]
+    const values = {
+      idx:ids.map((v,j)=>j), ids:ids, positions:ids.map((v,j)=>j%length),
+      starts:ids.map((v,j)=>Number(j%length===0))
+    }
+    for (const [key,list] of Object.entries(values)) {
+      const cells = list.map((v,j)=>{
+        const el = document.createElement('span')
+        el.textContent = v
+        if (j>=length) el.classList.add('b')
+        if (key==='ids' && last.includes(j)) el.classList.add('tip')
+        return el
+      })
+      sel(key).replaceChildren(...cells)
+    }
+    sel('bounds').textContent = '[0, ' + length + ', ' + 2*length + ']'
+    sel('step-info').textContent = '第 ' + (i+1) + ' 步，A 占 [0, ' + length + ')，B 占 [' + length + ', ' + 2*length +
+      ')。读取下标 ' + last[0] + ' 和 ' + last[1] + ' 的 logits，分别选出 ' +
+      tokens[0][length] + ' 和 ' + tokens[1][length] + '。'
+    buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
+    rows.forEach((row,j)=>row.classList.toggle('active',j===i))
+    sel('diagram').dataset.step = i
+  }
+  buttons.forEach((b,i)=>{ b.onclick = ()=>show(i) })
+  sel('buttons').hidden = false
+  show(0)
+  let selected = 0
+  addEventListener('beforeprint',()=>{selected=Number(sel('diagram').dataset.step);show(0)})
+  addEventListener('afterprint',()=>show(selected))
+  document.querySelectorAll('.source').forEach(block=>{
+    const code = block.querySelector('code')
+    const button = block.querySelector('button')
+    button.hidden=false
+    button.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent)
+        button.textContent='已复制'
+      } catch {
+        const range=document.createRange()
+        range.selectNodeContents(code)
+        const selection=getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+        let ok=false
+        try { ok=document.execCommand('copy') } catch {}
+        button.textContent=ok ? '已复制' : '已选中，请手动复制'
+        if(ok) selection.removeAllRanges()
+      }
+      setTimeout(()=>{button.textContent='复制代码'},2200)
+    }
+  })
+  reflect()
+})()
+</script>
+</body>
+</html>

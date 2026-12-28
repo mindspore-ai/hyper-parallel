@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import torch
 
 from hyper_parallel.trainer.runtime.timers import get_timers
-from hyper_parallel.components.checkpoint import build_checkpointer
+from hyper_parallel.components.checkpoint import CheckpointerBase, CheckpointingConfig, build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
     initialize_optimizer_state,
@@ -70,6 +70,50 @@ _HF_WEIGHT_FILES = (
     "pytorch_model.bin",
     "pytorch_model.bin.index.json",
 )
+
+
+def build_recipe_checkpointer(config: CheckpointingConfig) -> CheckpointerBase:
+    """Create the configured DCP reader for training or weights-only prediction.
+
+        Args:
+            config: Training checkpoint policy and storage options.
+    """
+    return build_checkpointer(
+        extra_state_per_rank=config.save_extra_state_per_rank,
+        use_gloo=config.use_gloo,
+        enable_consistency_check=config.dcp_consistency_check,
+        partial_load_mode=config.partial_load_mode,
+    )
+
+
+def resolve_checkpoint_path(
+        checkpointer: CheckpointerBase, restore_from: Optional[str], checkpoint_dir: Optional[str], *,
+        allow_missing_latest: bool = False,
+) -> Optional[str]:
+    """Resolve a step, root or LATEST, allowing only training to start from scratch.
+
+        Args:
+            checkpointer: Reader that identifies complete checkpoints.
+            restore_from: Step directory, checkpoint root, LATEST or None.
+            checkpoint_dir: Root searched when restore_from is LATEST.
+            allow_missing_latest: Allow training to initialize without a saved step.
+    """
+    if restore_from is None:
+        return None
+    latest = restore_from.upper() == "LATEST"
+    root = checkpoint_dir if latest else restore_from
+    if not root:
+        raise ValueError("A checkpoint directory is required for restore")
+    if not latest and not os.path.isdir(root):
+        raise FileNotFoundError(f"Checkpoint directory not found: {root}")
+    resolved = checkpointer.find_latest_checkpoint(root)
+    if resolved is None:
+        if latest and allow_missing_latest:
+            logger.warning("No checkpoint found in %s, starting from scratch.", root)
+            return None
+        raise FileNotFoundError(f"No complete checkpoint found in: {root}")
+    logger.info("Resolved checkpoint: %s", resolved)
+    return resolved
 
 
 def _as_list(value: Any) -> List[Any]:
@@ -167,12 +211,7 @@ class CheckpointerCallback(Callback):
         self._initial_checkpoint_processed = False
         self._pending_optimizer_restore: Optional[str] = None
         self._pending_scheduler_state: Any = None
-        self.checkpointer = build_checkpointer(
-            extra_state_per_rank=self._save_extra_state_per_rank,
-            use_gloo=ckpt_cfg.use_gloo,
-            enable_consistency_check=ckpt_cfg.dcp_consistency_check,
-            partial_load_mode=ckpt_cfg.partial_load_mode,
-        )
+        self.checkpointer = build_recipe_checkpointer(ckpt_cfg)
         self._hf_checkpoint_manager = (
             CheckpointManager(trainer.model, getattr(trainer, "graph_compiler", None))
             if self._save_hf_weights
@@ -671,33 +710,9 @@ class CheckpointerCallback(Callback):
 
     def _resolve_restore_path(self) -> Optional[str]:
         """Resolve ``restore_from`` (including ``LATEST``) to a directory."""
-        if self._restore_from is None:
-            logger.info("No checkpoint to restore (restore_from is None).")
-            return None
-
-        restore_path = self._restore_from
-        if restore_path.upper() == "LATEST":
-            logger.info(
-                "restore_from='LATEST', searching for the latest checkpoint in %s",
-                self._checkpoint_dir,
-            )
-            resolved = self.checkpointer.find_latest_checkpoint(self._checkpoint_dir)
-            if resolved is None:
-                logger.warning(
-                    "restore_from='LATEST' but no checkpoint found in %s; "
-                    "starting from scratch.",
-                    self._checkpoint_dir,
-                )
-                return None
-            logger.info("Resolved LATEST checkpoint: %s", resolved)
-            return resolved
-
-        if not os.path.isdir(restore_path):
-            raise FileNotFoundError(f"Checkpoint directory not found: {restore_path}")
-        resolved = self.checkpointer.find_latest_checkpoint(restore_path)
-        if resolved is None:
-            raise FileNotFoundError(f"No complete checkpoint found in: {restore_path}")
-        return resolved
+        return resolve_checkpoint_path(
+            self.checkpointer, self._restore_from, getattr(self, "_checkpoint_dir", None), allow_missing_latest=True,
+        )
 
     def _build_restore_skeleton(self, restore_path: str,
                                 *, defer_optimizer: bool = False) -> tuple[Dict[str, Any], List[Any]]:

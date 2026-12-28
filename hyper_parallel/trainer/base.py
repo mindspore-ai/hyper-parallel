@@ -50,6 +50,7 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
+from hyper_parallel.trainer.runtime.build import model_builder
 from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.auto_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
@@ -453,16 +454,7 @@ class BaseTrainer(Stateful, ABC):
         """Build the model and derive Trainer-owned runtime state."""
         self.peft_config = self.config.peft
         ops.set_backends(getattr(self.config, "ops", {}))
-        build = partial(
-            self.config.model.build,
-            peft_config=self.peft_config,
-            activation_checkpoint=self.config.activation_checkpoint,
-            compile_config=self.config.compile,
-            # The final dtype is applied inside the atomic build (05 stage-5
-            # item 5); the Trainer no longer patches it afterwards.
-            model_init_dtype=self.config.model_init_dtype,
-        )
-        self._finalize_model_build(build)
+        self._finalize_model_build(model_builder(self.config))
 
     def _finalize_model_build(self, build: Callable) -> None:
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""
