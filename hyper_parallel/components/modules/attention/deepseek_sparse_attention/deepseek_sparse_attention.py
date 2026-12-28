@@ -326,12 +326,79 @@ class SparseAttentionInputs:
     selected: torch.Tensor | None = None
 
 
+def _kl_ranges(
+    query_ends: tuple[int, ...] | torch.Tensor,
+    key_ends: tuple[int, ...] | torch.Tensor,
+    valid_ranges: tuple[tuple[int, int], ...],
+) -> tuple[list[tuple[int, int]], tuple[int, ...], tuple[int, ...]]:
+    """Map complete local Q documents to their corresponding K prefixes, preserving right alignment."""
+    if isinstance(query_ends, torch.Tensor):
+        query_ends = tuple(query_ends.tolist())
+    if isinstance(key_ends, torch.Tensor):
+        key_ends = tuple(key_ends.tolist())
+    offsets = {end: i for i, end in enumerate((0, *query_ends))}
+    key_offsets = (0, *key_ends)
+    lengths_q, lengths_k, keys = [], [], []
+    last = q_total = k_total = 0
+    for start, end in valid_ranges:
+        if start < last or start >= end or start not in offsets or end not in offsets:
+            raise ValueError("packed_valid_query_ranges must select ordered, disjoint whole local documents")
+        first, stop = offsets[start], offsets[end]
+        ks, ke = key_offsets[first], key_offsets[stop]
+        keys.append((ks, ke))
+        lengths_q.extend(q_total + q - start for q in query_ends[first:stop])
+        lengths_k.extend(k_total + k - ks for k in key_ends[first:stop])
+        q_total, k_total, last = lengths_q[-1], lengths_k[-1], end
+    return keys, tuple(lengths_q), tuple(lengths_k)
+
+
+def _kl_rows(
+    tensor: torch.Tensor | None, ranges: Sequence[tuple[int, int]], dim: int = 0,
+) -> torch.Tensor | None:
+    """Take a view for the common trailing pad, concatenating only separated valid runs."""
+    if tensor is None:
+        return None
+    parts = [tensor.narrow(dim, start, end - start) for start, end in ranges]
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=dim)
+
+
+def _packed_indexer_loss(
+    module: nn.Module, student: tuple[torch.Tensor, ...], teacher: tuple[torch.Tensor, ...],
+    lengths: tuple, valid_ranges: tuple[tuple[int, int], ...] | None, coefficient: float,
+    *, topk: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Drop isolated padding documents only from KL. Main attention and selection retain their layouts."""
+    index_q, index_k, weights = student
+    query, key, qr, kr, maximum, total = teacher
+    q_ends, k_ends = lengths
+    if valid_ranges is not None and valid_ranges != ((0, index_q.shape[0]),):
+        if not valid_ranges:
+            # Keep zero-gradient edges to all student projections, including the inverse CP exchange.
+            return sum(t.narrow(0, 0, 0).float().sum() for t in student)
+        keys, q_ends, k_ends = _kl_ranges(q_ends, k_ends, valid_ranges)
+        index_q, weights, query, qr, topk = (
+            _kl_rows(t, valid_ranges) for t in (index_q, weights, query, qr, topk)
+        )
+        index_k, key, kr = (_kl_rows(t, keys) for t in (index_k, key, kr))
+        maximum, total = (_kl_rows(t, valid_ranges, dim=1) for t in (maximum, total))
+    if topk is None:
+        return dsa_indexer_kl_dense(
+            index_q, index_k, weights, query, key, maximum, total, qr, kr, q_ends, k_ends,
+            scale=module.scaling, loss_coeff=coefficient,
+            student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
+        )
+    return dsa_indexer_kl_packed(
+        index_q, index_k, weights, query, key, topk, maximum, total, qr, kr,
+        q_ends, k_ends, module.scaling, coefficient,
+    )
+
+
 def _deepseek_v32_dense_attention(
     module: nn.Module,
     index_states: tuple[torch.Tensor, ...],
     attention_states: tuple[torch.Tensor, ...],
     sequence_lengths: tuple[torch.Tensor, torch.Tensor],
-    *, aux_loss_coefficient: float,
+    *, aux_loss_coefficient: float, valid_ranges: tuple[tuple[int, int], ...] | None = None,
 ) -> torch.Tensor:
     """Run MLA FA and dense Indexer KL with the pre-resolved loss coefficient."""
     query, compressed_kv, query_rope, key_rope = attention_states
@@ -346,19 +413,13 @@ def _deepseek_v32_dense_attention(
         value, *sequence_lengths, scale=module.scaling, need_stats=compute_aux_loss,
     )
     if compute_aux_loss:
-        query_lengths, key_lengths = sequence_lengths
-        index_query, index_key, weights = (tensor.flatten(0, 1) for tensor in index_states)
-        teacher_query, teacher_key, teacher_qrope, teacher_krope, maximum, total = module.prepare_teacher(
+        student = tuple(tensor.flatten(0, 1) for tensor in index_states)
+        teacher = module.prepare_teacher(
             query.flatten(0, 1), key.flatten(0, 1),
             query_rope.flatten(0, 1), key_rope.flatten(0, 1), maximum, total,
             dense=True,
         )
-        loss = dsa_indexer_kl_dense(
-            index_query, index_key, weights, teacher_query, teacher_key, maximum, total,
-            teacher_qrope, teacher_krope, query_lengths, key_lengths,
-            scale=module.scaling, loss_coeff=aux_loss_coefficient,
-            student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
-        )
+        loss = _packed_indexer_loss(module, student, teacher, sequence_lengths, valid_ranges, aux_loss_coefficient)
         output = aux_loss_auto_scale(output, loss)
     return output
 
@@ -369,7 +430,8 @@ class DeepseekSparseAttentionModule(nn.Module):
     It supports causal training and packed sequences. Packed boundaries must
     be supplied through ``actual_seq_len``. ``attention_mask`` is a compatibility
     argument whose values are not consumed; causal masking comes from DSA kernels
-    and sequence metadata. Padding/custom masks, dropout, and KV cache are unsupported.
+    and sequence metadata. Physical padding can be excluded from the Indexer loss
+    via packed_valid_query_ranges. Arbitrary attention masks, dropout and KV cache are unsupported.
     """
 
     def bind_parallel(self, binding: ParallelBinding) -> None:
@@ -880,7 +942,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         softmax_stats: tuple[torch.Tensor, torch.Tensor],
         actual_q_len: torch.Tensor,
         actual_kv_len: torch.Tensor,
-        *, aux_loss_coefficient: float,
+        *, aux_loss_coefficient: float, valid_ranges: tuple[tuple[int, int], ...] | None = None,
     ) -> torch.Tensor:
         """Attach Indexer KL when the caller resolved a nonzero coefficient."""
         if not aux_loss_coefficient:
@@ -889,14 +951,13 @@ class DeepseekSparseAttentionModule(nn.Module):
             tensor.reshape(-1, tensor.shape[2], tensor.shape[3])
             for tensor in attention_states
         )
-        query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, maximum, total = self.prepare_teacher(
+        teacher = self.prepare_teacher(
             query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, *softmax_stats,
             dense=False,
         )
-        aux_loss = dsa_indexer_kl_packed(
-            *index_states, query_tnd, key_tnd,
-            topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
-            actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
+        aux_loss = _packed_indexer_loss(
+            self, index_states, teacher, (actual_q_len, actual_kv_len), valid_ranges,
+            aux_loss_coefficient, topk=topk_indices,
         )
         return aux_loss_auto_scale(attn_output, aux_loss)
 
@@ -1049,6 +1110,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         self, index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
         sequence_lengths: tuple[torch.Tensor, torch.Tensor], *, use_dense: bool,
         topk: torch.Tensor | None, aux_loss_coefficient: float, host_lengths: tuple | None = None,
+        valid_ranges: tuple[tuple[int, int], ...] | None = None,
     ) -> torch.Tensor:
         """Execute the shared dense/sparse kernel and restore local-head output.
 
@@ -1060,11 +1122,12 @@ class DeepseekSparseAttentionModule(nn.Module):
             topk: Precomputed document-local TopK returned to the owner or shared by its leader.
             aux_loss_coefficient: Coefficient for this layer's owner-side Indexer objective.
             host_lengths: Matching host cumulative ends, avoiding device synchronization.
+            valid_ranges: Optional complete runs of real local Q documents for Indexer KL.
         """
         if use_dense:
             return _deepseek_v32_dense_attention(
                 self, index_states, attention_states, host_lengths or sequence_lengths,
-                aux_loss_coefficient=aux_loss_coefficient,
+                aux_loss_coefficient=aux_loss_coefficient, valid_ranges=valid_ranges,
             ).flatten(2)
         # SFA forward, detached KL teacher and SFA backward share one layout.
         # Saving the original strided views would repeat these large copies.
@@ -1076,7 +1139,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         )
         output = self._apply_auxiliary_loss(
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),
-            aux_loss_coefficient=aux_loss_coefficient,
+            aux_loss_coefficient=aux_loss_coefficient, valid_ranges=valid_ranges,
         )
         heads = output.shape[2]
         weight = self.kv_b_proj.weight.view(
@@ -1099,9 +1162,23 @@ class DeepseekSparseAttentionModule(nn.Module):
         position_ids: torch.Tensor | None = None,
         actual_seq_len: torch.Tensor | Sequence[int] | None = None,
         index_state: IndexShareState | None = None,
+        packed_valid_query_ranges: tuple[tuple[int, int], ...] | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None] | tuple[torch.Tensor, None, IndexShareState]:
-        """Run attention, returning state as a third value for configured sharing layers."""
+        """Run attention, returning state as a third value for configured sharing layers.
+
+        Args:
+            hidden_states: Local batch-major input tokens.
+            position_embeddings: Optional rotary cosine and sine tables.
+            attention_mask: Compatibility argument for supported causal layouts.
+            past_key_values: Reserved for the model interface. Caching is unsupported.
+            position_ids: Positions aligned with the supplied tokens.
+            actual_seq_len: Cumulative document ends without a leading zero.
+            index_state: Optional selections shared by the group leader.
+            packed_valid_query_ranges: Ordered half-open runs of complete local document
+                fragments for KL. An empty tuple excludes every query on this rank.
+            **kwargs: Additional packed sequence metadata.
+        """
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
         metadata = self.preflight_attention(
@@ -1117,7 +1194,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         output = self.run_attention(
             index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
             use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
-            host_lengths=inputs.metadata.host_lengths,
+            host_lengths=inputs.metadata.host_lengths, valid_ranges=packed_valid_query_ranges,
         )
         output = self.project_output(output)
         if state is not None:

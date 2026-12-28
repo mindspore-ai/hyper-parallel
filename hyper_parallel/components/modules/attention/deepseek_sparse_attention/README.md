@@ -124,6 +124,37 @@ dense warm-up 不执行 worker LI/TopK，自动使用有效 `mode="none"` 的计
 创建 stream 区分，并兼容 inference 后训练。这里未接入 Trainer 预取，不保存训练激活，也不改变
 数据迭代器和断点续训游标。
 
+## 从 Packed Indexer KL 中排除物理补位
+
+在稀疏训练和 dense warm-up 中，可通过 `token_valid_mask` 指定真实的输入 token。
+掩码的 `True` 表示真实 token，`False` 表示物理补位。不要从 CE 标签推断该掩码。
+
+使用在线文本打包时，可以在已有的配置中启用以下选项。默认关闭。
+
+```yaml
+dataloader:
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    emit_token_valid_mask: true
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: online
+    attention_mode: compressed
+    runtime_input_adapter:
+      _target_: hyper_parallel.data.batching.runtime_input.PackedAttentionRuntime
+```
+
+例如，两篇长度为 6 和 5 的文档补齐到 16，边界为 `[0, 6, 11, 16]`。最后两段等长。
+Collator 在补齐前标记前 11 个真实 token。CP 切分和 TP 广播后，运行时将本地布尔
+`token_valid_mask` 转成按行展平的半开区间 `packed_valid_query_ranges`，供各层复用。
+已有数据源也可显式提供该布尔掩码。只有边界时保留所有文档。
+
+稀疏训练与 dense warm-up 都只在计算 KL 时选取完整的有效文档和配套的可见 K 前缀。
+不修改主注意力、TopK、位置或 CE。真实提示词即使使用 `-100` 标签仍属于有效文档。
+掩码只用于已隔离的补位段，不能用来从文档中间任意删除 token。纯补位 rank 产生零梯度，
+仍参与 Index K 反向通信。每次 KL 在本地按有效 Q 数取平均，Trainer 仍沿用原有的外层损失权重。
+当各卡的有效 Q 数不同时，本地均值的平均与按全局有效 Q 数归一化可能不同。
+
 ## Indexer 重计算
 
 在 attention 的 `implementation` 下设置 `exclude_indexer_recompute: true`，并使用 HyperParallel

@@ -32,7 +32,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors,
-    _apply_index_query_rope, _apply_index_rope,
+    _apply_index_query_rope, _apply_index_rope, _packed_indexer_loss,
 )
 from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
 from hyper_parallel.distributed.module_binding import ParallelBinding
@@ -89,6 +89,71 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         """Keep parameter initialization deterministic and preserve the caller RNG."""
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         torch.manual_seed(7)
+
+    def test_packed_padding_matches_unpadded_indexer_gradients(self) -> None:
+        """Feature: Packed Indexer loss in the public attention module.
+        Description: Compare a padded batch with the same unpadded documents in both training stages.
+        Expectation: Real outputs and all Indexer gradients match.
+        """
+        config = _config()
+        config.dsa_loss_coeff = 0.1
+        inputs = torch.randn(1, 8, config.hidden_size)
+        for dense in (True, False):
+            with self.subTest(dense=dense):
+                module = DeepseekSparseAttention(config=config, dense_warmup=dense)
+                student = tuple(module.indexer.parameters())
+                original = module(inputs[:, :5], actual_seq_len=(2, 5))[0]
+                padded = module(inputs, actual_seq_len=(2, 5, 8), packed_valid_query_ranges=((0, 5),))[0]
+                reference = torch.autograd.grad(original.sum(), student)
+                actual = torch.autograd.grad(padded[:, :5].sum(), student)
+                self.assertGreater(sum(grad.abs().sum().item() for grad in reference), 0.0)
+                torch.testing.assert_close(actual, reference)
+                torch.testing.assert_close(padded[:, :5], original)
+
+    def test_valid_documents_keep_longer_cp_prefixes(self) -> None:
+        """Feature: Packed Indexer KL with CP prefixes.
+        Description: Drop a middle document from local Q and its longer K bank.
+        Expectation: Dense and sparse KL values and gradients match explicit unpadding.
+        """
+        module = DeepseekSparseAttention(config=_config())
+        lengths = ((2, 5, 8), (4, 7, 12))
+        valid = ((0, 2), (5, 8))
+        q_rows, k_rows = [0, 1, 5, 6, 7], [0, 1, 2, 3, 7, 8, 9, 10, 11]
+        student = (torch.randn(8, 2, 4, requires_grad=True), torch.randn(12, 1, 4, requires_grad=True),
+                   torch.randn(8, 2, requires_grad=True))
+        for dense in (False, True):
+            heads = 2 if dense else 1
+            teacher = (torch.randn(8, 2, 4), torch.randn(12, heads, 4),
+                       torch.randn(8, 2, 2), torch.randn(12, heads, 2),
+                       torch.randn(heads, 8, 1), torch.randn(heads, 8, 1))
+            topk = None if dense else torch.arange(5, dtype=torch.int32).view(1, 1, 5).expand(8, 1, 5)
+            endpoints = tuple(torch.tensor(ends) for ends in lengths) if dense else lengths
+            loss = _packed_indexer_loss(module, student, teacher, endpoints, valid, 0.1, topk=topk)
+            reference = _packed_indexer_loss(
+                module, (student[0][q_rows], student[1][k_rows], student[2][q_rows]),
+                (teacher[0][q_rows], teacher[1][k_rows], teacher[2][q_rows], teacher[3][k_rows],
+                 teacher[4][:, q_rows], teacher[5][:, q_rows]),
+                ((2, 5), (4, 9)), None, 0.1, topk=None if dense else topk[q_rows],
+            )
+            torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+            grads = torch.autograd.grad(loss, student)
+            torch.testing.assert_close(grads, torch.autograd.grad(reference, student), rtol=0, atol=0)
+            self.assertGreater(grads[0].abs().sum().item(), 0.0)
+
+    def test_empty_owner_preserves_student_gradient_edges(self) -> None:
+        """Feature: Empty and invalid Indexer query ranges.
+        Description: Supply an all-padding owner with NaNs and invalid partial document ranges.
+        Expectation: The empty owner keeps zero gradient edges and malformed ranges raise.
+        """
+        module = DeepseekSparseAttention(config=_config())
+        student = tuple(torch.full((3, 2), float("nan"), requires_grad=True) for _ in range(3))
+        loss = _packed_indexer_loss(module, student, (None,) * 6, ((3,), (3,)), (), 1.0)
+        self.assertEqual(loss.item(), 0.)
+        for grad in torch.autograd.grad(loss, student):
+            self.assertEqual(grad.count_nonzero().item(), 0)
+        for runs in (((0, 2),), ((0, 3), (0, 3)), ((1, 3),)):
+            with self.assertRaisesRegex(ValueError, "whole local documents"):
+                _packed_indexer_loss(module, student, (None,) * 6, ((3,), (3,)), runs, 1.0)
 
     def test_native_config_selects_local_and_cp_members(self) -> None:
         """Feature: DSA native family construction.
