@@ -106,25 +106,13 @@ def _validate_strategy_and_yaml(
 
 
 def _load_yaml_to_inject(original_yaml_path: str) -> Dict[str, Any]:
-    """Load the original YAML and initialize its strategy sections."""
+    """Load the original YAML mapping."""
     with open(original_yaml_path, "r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     if data is None or not isinstance(data, dict):
         raise ValueError(
             f"Original YAML {original_yaml_path} must contain a top-level mapping."
         )
-    if is_auto_models_schema(data):
-        if not isinstance(data.get("training"), dict):
-            data["training"] = {}
-        if not isinstance(data.get("accelerator"), dict):
-            data["accelerator"] = {}
-        if not isinstance(data.get("fsdp_config"), dict):
-            data["fsdp_config"] = {}
-    else:
-        if "train" not in data or not isinstance(data["train"], dict):
-            data["train"] = {}
-        if not isinstance(data["train"].get("accelerator"), dict):
-            data["train"]["accelerator"] = {}
     return data
 
 
@@ -478,7 +466,7 @@ def write_ppb_config(
     logger.info("PPB config stub written to %s", output_path)
 
 
-def _apply_searched_batch_size(data: Dict[str, Any], config: NormalizedConfig) -> None:
+def _apply_searched_batch_size(data: Dict[str, Any], resolved: Dict[str, Any], searched: int) -> None:
     """Write the global batch size the search actually optimised for.
 
     ``-b`` and ``constraint.global_batch_size`` override the train.yaml for
@@ -486,7 +474,6 @@ def _apply_searched_batch_size(data: Dict[str, Any], config: NormalizedConfig) -
     config the trainer derives a different schedule from, or fail the batch
     check below with two numbers and no hint of where either came from.
     """
-    searched = int(config.constraint.get("global_batch_size", 0) or 0)
     if not searched:
         return
     section = data.get("training") if is_auto_models_schema(data) else data.get("train")
@@ -494,7 +481,6 @@ def _apply_searched_batch_size(data: Dict[str, Any], config: NormalizedConfig) -
         return
     # Only when the strategy really was scored at that batch size; otherwise
     # the check below is the right place for the disagreement to surface.
-    resolved = config.resolved_strategy or {}
     implied = (
         int(resolved.get("micro_batch_num", 0) or 0)
         * int(section.get("micro_batch_size", 1) or 1)
@@ -509,6 +495,35 @@ def _apply_searched_batch_size(data: Dict[str, Any], config: NormalizedConfig) -
             "writing the searched value", current, searched,
         )
     section["global_batch_size"] = searched
+
+
+def apply_strategy(
+    data: Dict[str, Any], resolved: Dict[str, Any], *, global_batch_size: int = 0,
+) -> None:
+    """Apply a resolved strategy to a parsed training recipe in place.
+
+    Args:
+        data: Training configuration with the batch settings used for search.
+        resolved: Degrees and checkpoint choices returned by the search.
+        global_batch_size: Optional batch override used for the search.
+
+    Raises:
+        ValueError: If the batch identity or checkpoint selection is inconsistent.
+    """
+    if is_auto_models_schema(data):
+        for section in ("training", "accelerator", "fsdp_config"):
+            if not isinstance(data.get(section), dict):
+                data[section] = {}
+    else:
+        if not isinstance(data.get("train"), dict):
+            data["train"] = {}
+        if not isinstance(data["train"].get("accelerator"), dict):
+            data["train"]["accelerator"] = {}
+    context = _drop_cost_model_context(data)
+    _apply_searched_batch_size(data, resolved, global_batch_size)
+    _inject_resolved_strategy(data, resolved)
+    if context.get("expert_shard") == "group":
+        _inject_expert_shard(data, resolved)
 
 
 def write_resolved_yaml(
@@ -548,11 +563,8 @@ def write_resolved_yaml(
     """
     _validate_strategy_and_yaml(config, original_yaml_path)
     data = _load_yaml_to_inject(original_yaml_path)
-    context = _drop_cost_model_context(data)
-    _apply_searched_batch_size(data, config)
-    _inject_resolved_strategy(data, config.resolved_strategy)
-    if context.get("expert_shard") == "group":
-        _inject_expert_shard(data, config.resolved_strategy)
+    batch = int(config.constraint.get("global_batch_size", 0) or 0)
+    apply_strategy(data, config.resolved_strategy, global_batch_size=batch)
     _write_output_yaml(data, output_path, overwrite, original_yaml_path)
 
 

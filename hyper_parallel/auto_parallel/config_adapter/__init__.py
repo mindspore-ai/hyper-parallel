@@ -35,10 +35,13 @@ from hyper_parallel.auto_parallel.config_adapter._normalized_config import (  # 
     ValidationSeverity,
 )
 from hyper_parallel.auto_parallel.config_adapter._config_loader import (  # noqa: E402
+    build_hp_yaml_config,
     read_hp_yaml_config,
     read_search_config,
 )
 from hyper_parallel.auto_parallel.config_adapter._search_runner import (  # noqa: E402
+    NoFeasibleStrategyError,
+    resolve_device_type,
     search_strategies,
 )
 from hyper_parallel.auto_parallel.config_adapter._constraint_checker import (  # noqa: E402
@@ -46,6 +49,7 @@ from hyper_parallel.auto_parallel.config_adapter._constraint_checker import (  #
     validate_strict,
 )
 from hyper_parallel.auto_parallel.config_adapter._strategy_output import (  # noqa: E402
+    apply_strategy,
     normalized_to_summary,
     write_ppb_config,
     write_resolved_strategy,
@@ -54,12 +58,16 @@ from hyper_parallel.auto_parallel.config_adapter._strategy_output import (  # no
 )
 
 __all__ = [
+    "NoFeasibleStrategyError",
     "NormalizedConfig",
     "ValidationError",
     "ValidationSeverity",
+    "apply_strategy",
+    "build_hp_yaml_config",
     "normalized_to_summary",
     "read_hp_yaml_config",
     "read_search_config",
+    "resolve_device_type",
     "search_strategies",
     "validate",
     "validate_strict",

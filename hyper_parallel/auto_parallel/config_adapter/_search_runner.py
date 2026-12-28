@@ -46,6 +46,10 @@ TRAINER_RECOMPUTE_MODES = HYPER_SEARCH_MODES
 CHOSEN_RECOMPUTE = ("auto", "per_layer")
 
 
+class NoFeasibleStrategyError(ValueError):
+    """ND evaluated the search space but found no feasible layout."""
+
+
 def _get_dim_module():
     """Lazy-import the sapp_nd dimensions module."""
     import hyper_parallel.auto_parallel.sapp_nd.nd.dimensions as dim_mod  # pylint: disable=C0415
@@ -300,8 +304,10 @@ def _build_hp_yaml_dict(config: NormalizedConfig) -> dict:
         "accelerator": accel,
         "fsdp_config": fsdp,
         "activation_checkpoint": gc_dict,
+        # The parser reads the training length from dataset.data_config, and
+        # warns that the config states none when it finds it anywhere else.
         "dataset": {
-            "data_transform": {
+            "data_config": {
                 "max_seq_len": model.get("max_position_embeddings", 4096),
             },
         },
@@ -324,6 +330,20 @@ _DEVICE_CODES: Dict[str, str] = {
 }
 
 
+def resolve_device_type(name: str) -> str:
+    """Return the sapp_nd device code *name* means.
+
+    Args:
+        name: A device as a user states it, such as ``"a3"`` or ``"ascend910_93"``.
+
+    Returns:
+        The code ``device_map`` keys on, or *name* itself where it names no
+        known alias: :class:`~hyper_parallel.auto_parallel.sapp_nd.nd.common.hardware.Machine`
+        then says whether it is a device at all.
+    """
+    return _DEVICE_CODES.get(name.strip().lower(), name)
+
+
 def _build_machine(config: NormalizedConfig) -> Any:
     """Build a ``Hard.Machine`` from cluster_spec."""
     hw_mod = _get_machine_mod()
@@ -332,7 +352,7 @@ def _build_machine(config: NormalizedConfig) -> Any:
     cards_per_node = max(1, cluster.get("cards_per_node", 8))
     total_devices = nodes * cards_per_node
     device_type = str(cluster.get("device_type", "A2"))
-    return hw_mod.Machine(total_devices, _DEVICE_CODES.get(device_type.lower(), device_type))
+    return hw_mod.Machine(total_devices, resolve_device_type(device_type))
 
 
 def _resolve_search_dimensions(config: NormalizedConfig) -> Tuple[List[Any], Set[Any]]:
@@ -678,15 +698,15 @@ def search_strategies(config: NormalizedConfig, offload: Optional[Mapping[str, A
     )
 
     if not scored_space:
-        raise ValueError("ND search returned no valid strategies.")
+        raise NoFeasibleStrategyError("ND search returned no valid strategies.")
 
     filtered = _post_filter(scored_space, config, candidate_dims)
     if not filtered:
         feasible = _filter_by_memory(scored_space, _memory_budget_gb(config))
         if feasible:
-            raise ValueError(_no_candidate_match(feasible, config, candidate_dims))
+            raise NoFeasibleStrategyError(_no_candidate_match(feasible, config, candidate_dims))
         lightest_gb = min(float(entry[1]) for entry in scored_space) / 1024.0
-        raise ValueError(
+        raise NoFeasibleStrategyError(
             "No strategy fits the memory budget of "
             f"{_memory_budget_gb(config):.1f} GB; the lightest strategy "
             f"found needs {lightest_gb:.1f} GB. Raise "

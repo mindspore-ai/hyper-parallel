@@ -729,6 +729,25 @@ def _build_config_from_hp_yaml(raw: Dict[str, Any]) -> NormalizedConfig:
     )
 
 
+def build_hp_yaml_config(raw: Dict[str, Any]) -> NormalizedConfig:
+    """Build a :class:`NormalizedConfig` from an already parsed train.yaml mapping.
+
+    A caller that states cost-model options of its own, such as a census, puts
+    them in the mapping's ``context`` section before building, which reading a
+    file cannot do.
+
+    Args:
+        raw: The parsed train.yaml mapping.
+
+    Returns:
+        A :class:`NormalizedConfig` instance.
+
+    Raises:
+        ValueError: If the mapping states no model dimensions.
+    """
+    return _build_config_from_hp_yaml(raw)
+
+
 def read_hp_yaml_config(path: str) -> NormalizedConfig:
     """Read a HyperParallel YAML configuration file.
 
