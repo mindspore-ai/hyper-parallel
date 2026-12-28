@@ -467,6 +467,11 @@ class ContextParallel(ParallelStyle):
         use_local_output: Return local tensors after CP when True.  When False,
                          keep CP DTensor outputs, or drop the CP axis from
                          composed CP+TP outputs and keep the non-CP layout.
+        tnd_window_left: Number of preceding tokens in causal TND self-attention.
+                         Colossal and Hybrid CP trim gathered K/V to the local Q
+                         interval and its left window. The module must
+                         take global cumulative ends as actual_seq_qlen and
+                         actual_seq_kvlen keyword arguments.
         load_balance:    Enable Head-Tail Q-exchange load balancing.
                          Only valid with Pure Colossal AI (``ulysses_degree=1``).
                          This is what the DSA dense warm-up's teacher attention uses: its
@@ -496,7 +501,14 @@ class ContextParallel(ParallelStyle):
         qkv_kwarg_names: tuple = (),
         use_local_output: bool = False,
         load_balance: bool = False,
-    ):
+        tnd_window_left: Optional[int] = None,
+    ) -> None:
+        """Configure the CP boundary and validate causal TND window constraints."""
+        if tnd_window_left is not None:
+            if isinstance(tnd_window_left, bool) or not isinstance(tnd_window_left, int) or tnd_window_left < 0:
+                raise ValueError("tnd_window_left must be a nonnegative integer.")
+            if seq_dim != 0 or load_balance:
+                raise ValueError("tnd_window_left requires TND without load balancing.")
         if load_balance and ulysses_degree != 1:
             raise ValueError(
                 "load_balance=True requires ulysses_degree=1 (Pure Colossal AI mode)."
@@ -508,6 +520,7 @@ class ContextParallel(ParallelStyle):
         self.qkv_kwarg_names = qkv_kwarg_names
         self.use_local_output = use_local_output
         self.load_balance = load_balance
+        self.tnd_window_left = tnd_window_left
 
     # ------------------------------------------------------------------
     # ParallelStyle interface
@@ -593,40 +606,58 @@ class ContextParallel(ParallelStyle):
                 output_layout = _output_layout_from_q(kwargs[q_name], submesh, self.seq_dim)
         _push_output_layout(module, output_layout)
 
-    def _pre_hook_colossal(self, module, args, kwargs, co_submesh):  # pylint: disable=unused-argument
-        """Wrap Q as ``DTensor(co_submesh, Shard(seq))``; all-gather K/V."""
+    def _colossal_input(self, tensor: Tensor, submesh: DeviceMesh, is_query: bool) -> Tensor:
+        """Keep Q local for TND windows and gather K/V with differentiable collectives."""
+        if is_query:
+            if self.tnd_window_left is not None:
+                return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+            shard = (Shard(self.seq_dim),)
+            return _to_cp_dtensor(tensor, submesh, shard, shard, self.seq_dim)
+        gathered = _gather_seq(tensor, submesh, self.seq_dim)
+        return gathered.to_local() if self.tnd_window_left is not None else gathered
+
+    def _pre_hook_colossal(self, module, args, kwargs, co_submesh):
+        """Prepare positional or named Q/K/V and record the output layout."""
         new_args = list(args)
         new_kwargs = dict(kwargs)
-
         self._record_q_output_tp_layout(module, new_args, new_kwargs, co_submesh)
-        q_idx = self.qkv_indices[0]
-        if q_idx < len(new_args) and _is_tensor_or_dtensor(new_args[q_idx]):
-            new_args[q_idx] = _to_cp_dtensor(
-                new_args[q_idx],
-                co_submesh,
-                (Shard(self.seq_dim),),
-                (Shard(self.seq_dim),),
-                self.seq_dim,
-            )
-        for idx in self.qkv_indices[1:]:
+        for position, idx in enumerate(self.qkv_indices):
             if idx < len(new_args) and _is_tensor_or_dtensor(new_args[idx]):
-                new_args[idx] = _gather_seq(new_args[idx], co_submesh, self.seq_dim)
-
-        if self.qkv_kwarg_names:
-            q_name = self.qkv_kwarg_names[0]
-            if q_name in new_kwargs and _is_tensor_or_dtensor(new_kwargs[q_name]):
-                new_kwargs[q_name] = _to_cp_dtensor(
-                    new_kwargs[q_name],
-                    co_submesh,
-                    (Shard(self.seq_dim),),
-                    (Shard(self.seq_dim),),
-                    self.seq_dim,
-                )
-            for name in self.qkv_kwarg_names[1:]:
-                if name in new_kwargs and _is_tensor_or_dtensor(new_kwargs[name]):
-                    new_kwargs[name] = _gather_seq(new_kwargs[name], co_submesh, self.seq_dim)
-
+                new_args[idx] = self._colossal_input(new_args[idx], co_submesh, position == 0)
+        for position, name in enumerate(self.qkv_kwarg_names):
+            if name in new_kwargs and _is_tensor_or_dtensor(new_kwargs[name]):
+                new_kwargs[name] = self._colossal_input(new_kwargs[name], co_submesh, position == 0)
+        if self.tnd_window_left is not None:
+            self._slice_tnd_window(new_args, new_kwargs, co_submesh.get_local_rank())
         return tuple(new_args), new_kwargs
+
+    def _slice_tnd_window(self, args: list, kwargs: dict, sequence_rank: int) -> None:
+        """Right-align each packed document's local Q with the corresponding KV prefix."""
+        q_idx, k_idx, v_idx = self.qkv_indices
+        named = self.qkv_kwarg_names
+        query = args[q_idx] if q_idx < len(args) else kwargs[named[0]]
+        rows = query.shape[0]
+        start = sequence_rank * rows
+        end = start + rows
+        kv_start = max(0, start - self.tnd_window_left)
+        kv_rows = end - kv_start
+        for position, idx in enumerate((k_idx, v_idx), start=1):
+            if idx < len(args):
+                args[idx] = args[idx].narrow(0, kv_start, kv_rows)
+            else:
+                name = named[position]
+                kwargs[name] = kwargs[name].narrow(0, kv_start, kv_rows)
+        # Clipping every cumulative end independently retains document boundaries
+        # even if the left window spans a previous document with no local queries.
+        for name, offset, length in (("actual_seq_qlen", start, rows),
+                                     ("actual_seq_kvlen", kv_start, kv_rows)):
+            ends = kwargs.get(name)
+            if ends is None:
+                raise ValueError(f"TND window attention requires {name}.")
+            if isinstance(ends, Tensor):
+                kwargs[name] = (ends - offset).clamp(0, length)
+            else:
+                kwargs[name] = tuple(min(max(item - offset, 0), length) for item in ends)
 
     def _pre_hook_ulysses(self, module, args, kwargs, ds_submesh, ds_size):  # pylint: disable=unused-argument
         """Seq→head all-to-all for Q, K, and V."""
@@ -749,6 +780,16 @@ class ContextParallel(ParallelStyle):
                 )
                 new_kwargs[name] = new_kwargs[name].redistribute(out_mesh, out_placements)
 
+        if self.tnd_window_left is not None:
+            # ATA has assembled the sequence within each head group. Use the
+            # outer sequence coordinate and keep the differentiable KV gather.
+            for idx in self.qkv_indices:
+                if idx < len(new_args) and isinstance(new_args[idx], DTensor):
+                    new_args[idx] = new_args[idx].to_local()
+            for name in self.qkv_kwarg_names:
+                if isinstance(new_kwargs.get(name), DTensor):
+                    new_kwargs[name] = new_kwargs[name].to_local()
+            self._slice_tnd_window(new_args, new_kwargs, hybrid_cp_mesh.get_local_rank(0))
         return tuple(new_args), new_kwargs
 
     @staticmethod
