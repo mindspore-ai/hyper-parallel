@@ -1495,8 +1495,11 @@ class BaseTrainer(Stateful, ABC):
         external = get_model_external_state(self.model)
 
         if external is not None:
+            options = {}
+            if getattr(self.config.training, "batch_dense_grad_norm", False) is True:
+                options["batch_dense_grad_norm"] = True
             preparation = external.prepare_optimizer_step(
-                max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
+                max_norm=max_grad_norm, gradient_divisor=gradient_divisor, **options)
             self.model_integration.after_clip(preparation.post_clip_norm)
             return preparation.global_norm
         grad_norm: Any = 0.0

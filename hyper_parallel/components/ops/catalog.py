@@ -34,6 +34,7 @@ from .impl.mhc_post import register_mhc_post
 from .impl.moe_router import register_moe_router
 from .impl.moe_token_permute import register_moe_token_permute
 from .impl.moe_token_unpermute import register_moe_token_unpermute
+from .impl.reciprocal_rms import register_reciprocal_rms
 from .impl.rms_norm import register_rms_norm
 from .impl.rope import register_rope
 from .impl.sinkhorn import register_sinkhorn
@@ -41,6 +42,7 @@ from .impl.situ import register_situ
 from .impl.swiglu import register_swiglu
 from .registry import builtin_registry
 
+register_reciprocal_rms(builtin_registry)
 register_rms_norm(builtin_registry)
 register_rope(builtin_registry)
 register_situ(builtin_registry)

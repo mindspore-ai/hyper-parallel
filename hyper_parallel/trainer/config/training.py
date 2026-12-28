@@ -58,6 +58,8 @@ class TrainingConfig:
     """Suspend automatic cyclic GC during train() and collect at entry and every gc_steps updates."""
     minor_gc_steps: int = 0
     """Collect generation zero every N optimizer steps in manual mode. Zero disables minor collections."""
+    batch_dense_grad_norm: bool = False
+    """Batch FP32 dense shard norms for joint dense and sparse gradient clipping."""
 
     def validate_gc(self) -> None:
         """Validate the GC policy after all CLI overrides have been applied."""

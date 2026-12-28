@@ -19,7 +19,6 @@ requires_grad=False tensors, the requires_grad attribute is preserved correctly
 after passing through PostBackwardFunction.apply.
 """
 # pylint: disable=W0212
-import os
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -819,7 +818,7 @@ class TestTorchSchedulerSetup(unittest.TestCase):
         hook = HSDPSchedulerV2._forward_pre_hook
 
         self.assertEqual(hook.__name__, "_forward_pre_hook")
-        self.assertEqual(hook.__wrapped__.__name__, "_forward_pre_hook")
+        self.assertEqual(vars(hook)["__wrapped__"].__name__, "_forward_pre_hook")
 
     def test_fsdp_runtime_hooks_are_dynamo_disabled(self):
         """All FSDP runtime scheduler entries should carry the native decorator."""
@@ -903,8 +902,10 @@ class TestTorchSchedulerSetup(unittest.TestCase):
         scheduler._fsdp_group_post_pending = set()
         scheduler._register_forward_module_hook = MagicMock()
         scheduler._register_forward_backward_hooks()
-        module_a.register_forward_pre_hook.assert_called_once_with(scheduler._grouped_forward_pre_hook, with_kwargs=True)
-        module_b.register_forward_pre_hook.assert_called_once_with(scheduler._grouped_forward_pre_hook, with_kwargs=True)
+        for module in (module_a, module_b):
+            module.register_forward_pre_hook.assert_called_once_with(
+                scheduler._grouped_forward_pre_hook, with_kwargs=True
+            )
         self.assertEqual(scheduler._register_forward_module_hook.call_count, 2)
         for call in scheduler._register_forward_module_hook.call_args_list:
             self.assertTrue(hasattr(call.args[1], "__wrapped__"))

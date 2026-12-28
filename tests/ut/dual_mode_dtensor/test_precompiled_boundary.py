@@ -1,7 +1,17 @@
 # Copyright 2025-2026 Huawei Technologies Co., Ltd
-# Licensed under the Apache License, Version 2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 # ============================================================================
-
 """test_s2_boundary.py: core merged suite file.
 
 Sources: test_s2_boundary_compile.py, test_s2_boundary_io.py, test_s2_path_utils.py,
@@ -230,6 +240,66 @@ def test_compile_input_plan(monkeypatch):
     )
     assert boundary.in_plan[0].execution_op is None, \
         "case: rank_order_mismatch_is_not_lowered"
+
+
+@pytest.mark.parametrize("kind", ["local_shard", "all_reduce", "all_gather", "reduce_scatter", "all_reduce_shard"])
+def test_single_rank_transition(kind):
+    """Singleton TP transitions need no initialized collective group."""
+    tensor = torch.randn(2, 3).t().requires_grad_()
+    output = TPExecutionOp(kind, None, 1, 0, tensor_dim=-1).execute(tensor)
+    torch.testing.assert_close(output, tensor)
+    if kind == "local_shard":
+        assert output.data_ptr() == tensor.data_ptr()
+    else:
+        assert output.is_contiguous()
+    output.sum().backward()
+    torch.testing.assert_close(tensor.grad, torch.ones_like(tensor))
+
+
+@pytest.mark.parametrize("kind", ["all_reduce", "all_gather", "reduce_scatter", "all_reduce_shard"])
+def test_single_rank_collective_owns_output(kind: str) -> None:
+    """A contiguous slice must stay intact when a consumer writes the collective output."""
+    source = torch.arange(12.).reshape(3, 4)
+    saved = source.clone()
+    output = TPExecutionOp(kind, None, 1, 0, tensor_dim=-1).execute(source[1:])
+    output.add_(7)
+    torch.testing.assert_close(source, saved)
+
+
+@pytest.mark.parametrize("kind", ["all_reduce", "all_gather"])
+def test_single_rank_inplace_residual_backward(kind: str) -> None:
+    """A write through a collective output must leave the residual gradient independent."""
+    leaf = torch.ones(2, 3, requires_grad=True)
+    residual = leaf * 2
+    result = TPExecutionOp(kind, None, 1, 0, tensor_dim=0).execute(residual)
+    output = residual + result.mul_(3)
+    torch.testing.assert_close(output, torch.full_like(output, 8))
+    output.sum().backward()
+    torch.testing.assert_close(leaf.grad, torch.full_like(leaf, 8))
+
+
+@pytest.mark.parametrize("kind, size", [("local_shard", 1), ("local_shard", 2),
+                                       ("reduce_scatter", 1), ("all_reduce_shard", 1)])
+def test_inplace_shard_preserves_autograd_guard(kind: str, size: int) -> None:
+    """Local shortcuts must retain autograd's ban on in-place writes to split views."""
+    source = torch.ones(4, 3, requires_grad=True) * 2
+    result = TPExecutionOp(kind, None, size, 0, tensor_dim=0).execute(source)
+    with pytest.raises(RuntimeError, match="view"):
+        result.add_(1)
+
+
+def test_tp_shard_boundary_cases():
+    """Preserve invalid dimensions and uneven or empty chunk semantics."""
+    tensor = torch.arange(5.0)
+    for size in (0, 5, 6):
+        source = torch.arange(size)
+        for rank, chunk in enumerate(source.chunk(3)):
+            result = TPExecutionOp("local_shard", None, 3, rank, tensor_dim=0).execute(source)
+            torch.testing.assert_close(result, chunk)
+    with pytest.raises(IndexError):
+        TPExecutionOp("local_shard", None, 1, 0, tensor_dim=2).execute(tensor)
+    with pytest.raises(ValueError, match="Unsupported"):
+        TPExecutionOp("unsupported", None, 1, 0).execute(tensor)
 
 
 def test_local_shard_backward(monkeypatch):

@@ -350,6 +350,17 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         trainer.model_integration.after_clip.assert_called_once_with(0.5)
 
 
+    def test_external_gradient_batching_requires_explicit_opt_in(self) -> None:
+        """Forward the optional keyword only when the caller requests batched norms."""
+        for enabled in (False, True):
+            trainer = MagicMock()
+            trainer.config.training = SimpleNamespace(max_grad_norm=1., batch_dense_grad_norm=enabled)
+            external = MagicMock()
+            with patch.object(base_module, "get_model_external_state", return_value=external):
+                base_module.BaseTrainer.clip_grad_norm(trainer, gradient_divisor=2.)
+            expected = {"batch_dense_grad_norm": True} if enabled else {}
+            external.prepare_optimizer_step.assert_called_once_with(max_norm=1., gradient_divisor=2., **expected)
+
     def test_main_grad_normalizes_before_clipping(self) -> None:
         """Feature: FP32 main-gradient normalization.
 

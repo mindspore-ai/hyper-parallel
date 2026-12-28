@@ -233,24 +233,15 @@ def _prepare_ulysses_send(
     """Split one tensor dimension and move the destination-rank axis first."""
     ndim = tensor.dim()
     scatter_dim = _normalize_dim(scatter_dim, ndim)
-    shape = list(tensor.shape)
-    scatter_size = shape[scatter_dim]
+    scatter_size = tensor.size(scatter_dim)
     if scatter_size % world_size:
         raise ValueError(
             f"tensor dimension {scatter_dim} size ({scatter_size}) must be "
             f"divisible by Ulysses degree ({world_size})"
         )
-    split_shape = (
-        shape[:scatter_dim]
-        + [world_size, scatter_size // world_size]
-        + shape[scatter_dim + 1:]
-    )
-    permutation = (
-        [scatter_dim]
-        + list(range(scatter_dim))
-        + list(range(scatter_dim + 1, ndim + 1))
-    )
-    return tensor.contiguous().reshape(split_shape).permute(permutation).contiguous()
+    # Splitting a single axis is a view even for strided Q/K/V inputs.
+    split = tensor.unflatten(scatter_dim, (world_size, scatter_size // world_size))
+    return split.movedim(scatter_dim, 0).contiguous()
 
 
 class _AsyncAllGatherWait(torch.autograd.Function):
@@ -545,26 +536,7 @@ def _ulysses_all_to_all(
     if scatter_dim == gather_dim:
         raise ValueError("Ulysses scatter_dim and gather_dim must be different")
 
-    shape = list(tensor.shape)
-    scatter_size = shape[scatter_dim]
-    if scatter_size % cp_size != 0:
-        raise ValueError(
-            f"tensor dimension {scatter_dim} size ({scatter_size}) must be "
-            f"divisible by Ulysses degree ({cp_size})"
-        )
-
-    split_shape = (
-        shape[:scatter_dim]
-        + [cp_size, scatter_size // cp_size]
-        + shape[scatter_dim + 1:]
-    )
-    split_ndim = ndim + 1
-    permutation = (
-        [scatter_dim]
-        + list(range(scatter_dim))
-        + list(range(scatter_dim + 1, split_ndim))
-    )
-    send = tensor.contiguous().reshape(split_shape).permute(permutation).contiguous()
+    send = _prepare_ulysses_send(tensor, scatter_dim, cp_size)
     received = communication.differentiable_all_to_all(
         send, list(send.shape), cp_mesh.get_group())
     return _reconstruct_all_to_all(received, gather_dim)

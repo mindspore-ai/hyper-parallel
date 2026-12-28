@@ -29,6 +29,10 @@ def _rms(x, weight, eps=1e-5):
     return (values / denominator.sqrt() * weight.to(values.dtype)).to(x.dtype)
 
 
+def _reciprocal_rms(x, eps):
+    return (x.float().norm(dim=-1).square() / x.shape[-1] + eps).sqrt().reciprocal()
+
+
 def _swiglu(x, dim=-1):
     gate, up = torch.tensor_split(x, 2, dim=dim)
     values = gate.double() if gate.dtype == torch.float64 else gate.float()
@@ -106,6 +110,9 @@ def pointwise_cases(dtype: torch.dtype, hardware: bool = False) -> list[Precisio
                                        (inputs.tensor(2, 5, 128, scale=magnitude),
                                         inputs.tensor(128, dtype=torch.float32 if variant == "fp32_affine" else dtype)),
                                        {"eps": 1e-6}, dtype))
+    for name, magnitude in (("streams", 1.0), ("near_zero", 1e-5), ("zero", 0.0)):
+        cases.append(PrecisionCase("reciprocal_rms", "standard", name, operators.reciprocal_rms, _reciprocal_rms,
+                                   (inputs.tensor(2, 5, 4, 128, scale=magnitude),), {"eps": 1e-6}, dtype))
     cases.append(PrecisionCase("swiglu", "standard", "last_dim", operators.swiglu, _swiglu,
                                (inputs.tensor(2, 5, 128, scale=2.0),), precision_dtype=dtype))
     cases.append(PrecisionCase("swiglu", "standard", "nonlast_dim", operators.swiglu, _swiglu,

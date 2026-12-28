@@ -16,7 +16,6 @@
 # pylint: disable=protected-access
 
 import gc
-import os
 import unittest
 import weakref
 from functools import partial
@@ -455,8 +454,8 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         self.assertGreater(sharded_buffer._version, 0)
 
         hsdp_param.unshard()
-        self.assertIs(hsdp_param.unsharded_param_buffers[0], sharded_buffer)
         hsdp_param.wait_for_unshard()
+        self.assertIs(hsdp_param.unsharded_param_buffers[0], sharded_buffer)
 
         unsharded = module.weight
         self.assertIs(unsharded, hsdp_param.unsharded_param)
@@ -507,18 +506,98 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         self.assertEqual(hsdp_param.param_dtype, torch.bfloat16)
 
         hsdp_param.unshard()
+        hsdp_param.wait_for_unshard()
         self.assertIsNot(hsdp_param.unsharded_param_buffers[0], hsdp_param._sharded_param_data)
         self.assertFalse(hsdp_param.unsharded_param_buffers[0].requires_grad)
         self.assertNotEqual(
             hsdp_param.unsharded_param_buffers[0].data_ptr(),
             hsdp_param._sharded_param_data.data_ptr(),
         )
-        hsdp_param.wait_for_unshard()
 
         self.assertEqual(module.weight.dtype, torch.bfloat16)
         torch.testing.assert_close(module.weight, torch.full((2, 2), 2, dtype=torch.bfloat16))
         module.weight.square().sum().backward()
         torch.testing.assert_close(module.weight.grad, torch.full((2, 2), 4, dtype=torch.bfloat16))
+
+    def test_local_prefetch_cast_reuses_storage_and_preserves_backward(self):
+        """Each materialization casts once, including after an optimizer update."""
+        module, param = _new_materialized_single_shard_param(model_dtype=torch.float32)
+        with patch.object(param, "_prepare_local_param", wraps=param._prepare_local_param) as prepare:
+            param.unshard(async_op=True)
+            param.unshard()
+            param.wait_for_unshard()
+            prepare.assert_called_once_with()
+        weight = module.weight
+        loss = weight.square().sum()
+        param.shard()
+        param.unshard()
+        param.wait_for_unshard()
+        self.assertIs(module.weight, weight)
+        loss.backward()
+        torch.testing.assert_close(weight.grad, torch.full_like(weight, 4))
+        param.shard()
+        param._sharded_param_data.add_(1)
+        param.unshard()
+        param.wait_for_unshard()
+        torch.testing.assert_close(module.weight, torch.full_like(weight, 3))
+
+    def test_local_prefetch_reads_latest_shard_on_wait(self) -> None:
+        """Unused prefetch has no snapshot, including updates through unversioned aliases."""
+        for dtype in (torch.float32, torch.bfloat16):
+            for direct_wait in (False, True):
+                with self.subTest(dtype=dtype, direct_wait=direct_wait), torch.no_grad():
+                    module, param = _new_materialized_single_shard_param(model_dtype=dtype)
+                    for _ in range(2):
+                        param.unshard(async_op=True)
+                    self.assertFalse(param.unsharded_param_buffers)
+                    module.weight._local_tensor.add_(3)
+                    if not direct_wait:
+                        param.unshard()
+                    param.wait_for_unshard()
+                    torch.testing.assert_close(module.weight, torch.full_like(module.weight, 5))
+                    param.shard()
+                    param.unshard(async_op=True)
+                    module.weight._local_tensor.data.fill_(9)
+                    param.wait_for_unshard()
+                    torch.testing.assert_close(module.weight, torch.full_like(module.weight, 9))
+
+    def test_local_prefetch_followed_by_replacement(self) -> None:
+        """A pending async handle must use the new parameter binding after reset."""
+        module, param = _new_materialized_single_shard_param(model_dtype=torch.float32)
+        param.unshard(async_op=True)
+        param.sharded_param._local_tensor = torch.full((2, 2), 11.)
+        param.reset_sharded_param()
+        param.wait_for_unshard()
+        torch.testing.assert_close(module.weight, torch.full_like(module.weight, 11))
+
+    def test_local_reset_can_switch_from_cast_to_borrowing(self):
+        """A converted shard must not keep the resharded cast buffer binding."""
+        module, param = _new_materialized_single_shard_param(model_dtype=torch.float32)
+        param.unshard()
+        param.wait_for_unshard()
+        param.shard()
+        replacement = torch.full((2, 2), 7, dtype=torch.bfloat16)
+        param.sharded_param._local_tensor = replacement
+        param.reset_sharded_param()
+        param.unshard()
+        param.wait_for_unshard()
+        self.assertEqual(module.weight.data_ptr(), replacement.data_ptr())
+        torch.testing.assert_close(module.weight, replacement)
+
+    def test_local_reset_switches_offsets_without_overwriting_borrowed_storage(self):
+        """Packed weights may move to another slice of the same allocation."""
+        module, param = _new_materialized_single_shard_param()
+        packed = torch.arange(12, dtype=torch.bfloat16)
+        for offset in (4, 8):
+            view = packed.narrow(0, offset, 4).view(2, 2)
+            param.sharded_param._local_tensor = view
+            param.reset_sharded_param()
+            param.unshard()
+            param.wait_for_unshard()
+            self.assertEqual(module.weight.data_ptr(), view.data_ptr())
+            torch.testing.assert_close(module.weight, view)
+            param.shard()
+        torch.testing.assert_close(packed, torch.arange(12, dtype=torch.bfloat16))
 
     def test_reset_sharded_param_releases_source_autograd_graph(self):
         """Refreshing storage must not retain the graph of a converted local shard."""
@@ -1048,6 +1127,8 @@ class TestParameterHookMigrator(unittest.TestCase):
 
         class _TargetParam:
             """Minimal parameter double for hook migration."""
+
+            migrate_backward_hooks_run_once: bool
 
             def __init__(self, requires_grad: bool) -> None:
                 self.requires_grad = requires_grad
