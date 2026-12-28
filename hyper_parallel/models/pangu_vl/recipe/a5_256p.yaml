@@ -1,0 +1,17 @@
+# PanGu VL synthetic BF16 training. TP=PP=1. CP ranks share one 16K sample.
+world_size: 256
+num_hidden_layers: 41
+num_experts: 256
+top_k: 8
+cp_size: 8
+ep_size: 32
+vp_size: 64
+dp_shard_size: 32
+edp_shard_size: 8
+vdp_shard_size: 2
+recompute_blocks: true
+use_sink_fa: true
+loss_chunk_size: 256
+steps: 20
+learning_rate: 0.0002
+seed: 42

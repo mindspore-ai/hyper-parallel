@@ -1,0 +1,45 @@
+# Single-rank model and optimizer smoke test with synthetic, prepacked patches.
+model:
+  _target_: hyper_parallel.models.pangu_vl.modeling_pangu_vl.load_model
+  tiny: true
+  torch_dtype: float32
+  attn_implementation: eager
+model_init_dtype: float32
+ops:
+  sinkhorn: native
+training:
+  epochs: 1
+  max_steps: 1
+  global_batch_size: 1
+  micro_batch_size: 1
+  seed: 42
+  max_grad_norm: 1.0
+  backend: hccl
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 1
+optimizer:
+  _target_: hyper_parallel.components.optim.Muon
+  extra_adamw_name_keywords: [memory.embed, query_scale, key_scale]
+  no_decay_params: [bias, norm, gamma, embed]
+  muon_config:
+    muon_lr: 2.0e-4
+    muon_weight_decay: 0.1
+    muon_momentum: 0.95
+    muon_nesterov: true
+    muon_ns_steps: 5
+    muon_ns_variant: asym5
+  adamw_config:
+    adamw_lr: 2.0e-4
+    adamw_weight_decay: 0.1
+    adamw_betas: [0.9, 0.95]
+    adamw_eps: 1.0e-8
+checkpoint:
+  save_ckpt: false

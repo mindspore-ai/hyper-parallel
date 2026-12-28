@@ -160,6 +160,12 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
         self._ep_group = group
         self._parallel_bound = True
 
+    def enable_mxfp8(self, quantizer: Any) -> None:
+        """Select MXFP8 weight packing before native runtime preparation."""
+        if self._runtime.executor is not None:
+            raise RuntimeError("Set MegaMoE precision before preparing runtimes")
+        self._runtime.quantizer = quantizer
+
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Declare canonical ownership and a fused token-level protocol."""
         return ParallelModuleSpec(
