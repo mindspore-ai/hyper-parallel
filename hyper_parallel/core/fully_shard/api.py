@@ -156,6 +156,9 @@ class HSDPModule:
     The hsdp block of neural networks with hsdp interface.
     """
 
+    # Only manager-owned units with their original reduction policy can share a loss scale.
+    _hp_fsdp_loss_divisor: Optional[int] = None
+
     def __init__(self):
         """Initialize HSDPModule."""
         self.hsdp_scheduler = None  # Initialized in hsdp_init()
@@ -450,6 +453,7 @@ class HSDPModule:
                 hsdp_state = module.hsdp_scheduler.hsdp_state
                 if hsdp_state:
                     hsdp_state.set_reduce_op_type(reduce_op_type)
+                    module._hp_fsdp_loss_divisor = None
 
     def set_gradient_scaling_factor(self, factor=None):
         """
@@ -490,6 +494,7 @@ class HSDPModule:
         hsdp_state = self.hsdp_scheduler.hsdp_state
         if hsdp_state:
             hsdp_state.set_gradient_scaling_factor(factor)
+            self._hp_fsdp_loss_divisor = None
 
 
 def _extend_module_with_hsdp_interface(module):

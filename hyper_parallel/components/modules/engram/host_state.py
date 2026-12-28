@@ -220,13 +220,17 @@ class HostEngramState:
         return all(vocab.get_local_rank(name) == 0 for name in
                    ("vdp_shard", "vdp_replicate") if name in (vocab.mesh_dim_names or ()))
 
+    @property
+    def loss_replica_divisor(self) -> int:
+        """Return the replica denominator used when synchronizing sparse gradients."""
+        mesh = self.mesh_context
+        return 1 if mesh is None else mesh.dp_size * mesh.cp_size * (1 if mesh.loss_parallel else mesh.tp_size)
+
     def _prepare_sparse_rows(self, gradient_divisor: float = 1.0) -> None:
         """Coalesce and synchronize each table before the shared failure gate."""
         mesh = self.mesh_context
         failed = False
-        denominator = 1 if mesh is None else (
-            mesh.dp_size * mesh.cp_size * (1 if mesh.loss_parallel else mesh.tp_size)
-        )
+        denominator = self.loss_replica_divisor
         for table in self.tables.values():
             try:
                 started = time.perf_counter()

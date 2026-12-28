@@ -118,6 +118,21 @@ model = fully_shard(model, mesh=mesh)
 model.set_gradient_scaling_factor(0.5)   # None disables scaling.
 ```
 
+With PP=1 and compilation disabled, the eager Text and VLM trainers can move a
+common gradient average to the scalar used for backward. The loss divisor D is
+DP × CP with loss parallelism and DP × CP × TP otherwise. Each microbatch uses
+`loss / D` for backward. The logged loss and final valid-token normalization stay unchanged.
+
+FSDP2Manager records the divisor of each unit it wraps. For ordinary FSDP/HSDP,
+AVG covers the shard and replica axes. For source-layout units the manager uses
+SUM with an explicit factor of `1/D`. When every divisor matches, the trainer
+selects SUM and clears the per-gradient factor. Host Engram compensates its
+sparse gradient divisor. Low-precision rounding can differ.
+
+Manual wrappers, additional ignored parameters, mismatched external divisors,
+and overrides of either reduction setting before trainer setup keep the original policy.
+Calling `fully_shard` directly still defaults to AVG.
+
 ---
 
 ## FSDP Performance Optimization
