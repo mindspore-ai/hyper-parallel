@@ -118,6 +118,32 @@ def test_compute_batched_ns_updates_with_transform_accepts_plain_parameter():
     assert updates[parameter].shape == parameter.shape
 
 
+@pytest.mark.parametrize("transform_enabled", [False, True])
+def test_flat_experts_muon_matches_independent_expert_matrices(transform_enabled: bool) -> None:
+    """An EP lane assembles its own matrices and returns an update in flat storage."""
+    optimizer = object.__new__(Muon)
+    optimizer.zeropower_fn = None
+    optimizer.reshape_fn = None
+    optimizer.ns_transform_fn = (lambda name, tensor: None) if transform_enabled else None
+    native = torch.randn(2, 8, 4, generator=torch.Generator().manual_seed(42))
+    flat_param = torch.nn.Parameter(torch.empty(32, 4))
+    flat_param.model_name = "routed_experts"
+    flat_param.logical_expert_shape = (4, 8, 4)
+    native_param = torch.nn.Parameter(native.clone())
+    native_param.model_name = "reference"
+    group = _plain_ns_group()
+
+    flat_update = optimizer._compute_batched_ns_updates(  # pylint: disable=protected-access
+        [flat_param], {flat_param: native.flatten(0, 1).clone()}, group
+    )[flat_param]
+    native_update = optimizer._compute_batched_ns_updates(  # pylint: disable=protected-access
+        [native_param], {native_param: native.clone()}, group
+    )[native_param]
+
+    assert flat_update.shape == (16, 4)
+    torch.testing.assert_close(flat_update.view_as(native), native_update)
+
+
 @pytest.mark.parametrize("input_mode", ["plain", "reshape", "transform"])
 def test_muon_gram_callback_restores_updates(input_mode: str) -> None:
     """Feature: Gram NS callback integration.

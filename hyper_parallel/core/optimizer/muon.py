@@ -131,6 +131,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "zero_rms_scale_mode": "zero",
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
+    "use_mega_muon": False,
 }
 
 
@@ -148,6 +149,7 @@ class _MuonAdvancedOptions:
     zero_rms_scale_mode: str
     apply_lr_in_update: bool
     overlap_shard_comm: bool
+    use_mega_muon: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -273,6 +275,9 @@ class Muon(BaseDistributedOptimizer):
             ns_variant: str = "asym5",
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
+            hsdp_batch_max_numel: Optional[int] = None,
+            balance_shard_compute: bool = False,
+            hsdp_batch_by_shape: bool = False,
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -307,9 +312,33 @@ class Muon(BaseDistributedOptimizer):
             zero_rms_scale_mode: Scaling behavior when matched AdamW RMS is zero.
             apply_lr_in_update: Whether the update callback applies the learning rate.
             hsdp_replica_count: Optional optimizer-state replica group size.
+            hsdp_batch_max_numel: Logical element limit per HSDP batch.
+                Zero assigns owners over each entire communication group.
+                None preserves the automatic limit.
+            balance_shard_compute: Rotate Newton-Schulz work across homogeneous
+                single-axis batches without changing optimizer state ownership.
+                Set consistently on all ranks.
+            hsdp_batch_by_shape: For single-axis NS groups without replicas,
+                bucket equal shapes and dtypes together with at most one record
+                per shard rank. Requires a positive logical element limit.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
         """
+        if hsdp_batch_max_numel is not None and (
+                isinstance(hsdp_batch_max_numel, bool)
+                or not isinstance(hsdp_batch_max_numel, int)
+                or hsdp_batch_max_numel < 0
+        ):
+            raise ValueError("hsdp_batch_max_numel must be a non-negative integer or None")
+        self.hsdp_batch_max_numel = hsdp_batch_max_numel
+        if not isinstance(balance_shard_compute, bool):
+            raise TypeError("balance_shard_compute must be a bool")
+        self.balance_shard_compute = balance_shard_compute
+        if not isinstance(hsdp_batch_by_shape, bool):
+            raise TypeError("hsdp_batch_by_shape must be a bool")
+        if hsdp_batch_by_shape and not hsdp_batch_max_numel:
+            raise ValueError("hsdp_batch_by_shape requires a positive hsdp_batch_max_numel")
+        self.hsdp_batch_by_shape = hsdp_batch_by_shape
         self.statistics_callback = None
         advanced = _resolve_muon_advanced_options(advanced_options)
         if not isinstance(advanced.overlap_shard_comm, bool):
@@ -357,6 +386,11 @@ class Muon(BaseDistributedOptimizer):
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm
+        self.use_mega_muon = advanced.use_mega_muon
+        if not isinstance(self.use_mega_muon, bool):
+            raise TypeError("use_mega_muon must be a bool")
+        if self.use_mega_muon and not self.overlap_shard_comm:
+            raise ValueError("MegaMuon transport requires overlap_shard_comm")
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -373,7 +407,7 @@ class Muon(BaseDistributedOptimizer):
         # Retain the original cache if graph binding has to roll back.
         self._split_sub_pg_cache = self._split_sub_pg_cache.copy()
         self._split_replicate_groups()
-        self._build_hsdp_batch()
+        self._build_hsdp_batch(max_batch_numel=self.hsdp_batch_max_numel)
         self._build_param_broadcast_info()
         self._classify_parameters_for_step()
 
@@ -637,12 +671,81 @@ class Muon(BaseDistributedOptimizer):
                 owner_buffer_cache=buffers.owner, overlap_work=while_gathering,
             )
 
+    def _make_mega_muon_plan(self, batch: _ShardBatch):
+        """Create a group-consistent owner plan for one equal-shard batch."""
+        group, = batch.assignment.shard_pgs
+        if not batch.params:
+            return None
+        shapes, axes = [], []
+        for param in batch.params:
+            meta = self._param_shard_metadata[param]
+            if len(meta.stage_metas) != 1:
+                return None
+            stage, = meta.stage_metas
+            if (len(set(stage.rank_shapes)) != 1 or any(size <= 0 for size in meta.local_shape)
+                    or len(meta.global_shape) < 2
+                    or meta.global_shape != tuple(
+                        size * stage.shard_size if axis == stage.tensor_dim else size
+                        for axis, size in enumerate(meta.local_shape)
+                    )):
+                return None
+            shapes.append(meta.global_shape)
+            axes.append(stage.tensor_dim)
+        coordinates = self._shard_compute_coord[batch.group_idx]
+        owner_by_param = {record.param: coordinates[record.index][0] for record in batch.assignment.owned_records}
+        from hyper_multicore.experimental import MuonShardPlan  # pylint: disable=import-outside-toplevel
+        return MuonShardPlan(group, shapes, [owner_by_param[p] for p in batch.params], axes,
+                             contiguous_shards=all(axis == 0 for axis in axes))
+
+    def _submit_mega_muon(self, pipeline, plan, batch: _ShardBatch, broadcaster, during_first_gather=None):
+        """Use the existing Muon math and optimizer state with PR82's owner transport."""
+        group = self.param_groups[batch.group_idx]
+        inputs = self._update_muon_momentum(group, batch.params)
+        device = to_local_if_dtensor(batch.params[0]).device
+        shards = [
+            inputs[p] if p in inputs else torch.zeros(shape, device=device, dtype=torch.bfloat16)
+            for p, shape in zip(batch.params, plan.local_shapes)
+        ]
+        owner_params = [batch.params[index] for index in plan.owned]
+
+        def compute(matrices):
+            updates = self._compute_shard_updates(dict(zip(owner_params, matrices)), group, plan.size)
+            return [updates[p] for p in owner_params]
+
+        def apply(updates):
+            self._apply_local_shard_updates(
+                [to_local_if_dtensor(p.data) for p in batch.params], list(updates), group
+            )
+            if batch.last_in_assignment and batch.assignment.is_replicated:
+                broadcaster.flush_group(batch.assignment)
+
+        with torch.profiler.record_function("B77::megamuon_submit"):
+            pipeline.submit(plan, shards, compute=compute, apply=apply,
+                            during_first_gather=during_first_gather)
+
     def _process_shard_pipeline(
             self, batches: Iterator[_ShardBatch], device: torch.device, broadcaster: AsyncReplicateBroadcaster,
             local_batches: Dict[_LocalQueueKey, _LocalBatches],
             quotas: _LocalWindowQuotas,
     ) -> None:
         """Overlap each batch's NS with its neighbors' collectives using two in-flight batches."""
+        if self.use_mega_muon:
+            prepared = [(batch, self._make_mega_muon_plan(batch)) for batch in batches]
+            if prepared and all(plan is not None for _, plan in prepared):
+                from hyper_multicore.experimental import DistributedMegaMuon  # pylint: disable=import-outside-toplevel
+                pipeline = DistributedMegaMuon(prepared[0][1].group, paired_exchange=True)
+                try:
+                    for batch, plan in prepared:
+                        key = batch.group_idx, device
+                        callback = partial(self._run_local_window, batch.group_idx,
+                                           local_batches.get(key), quotas.get(key))
+                        self._submit_mega_muon(pipeline, plan, batch, broadcaster, callback)
+                    pipeline.finish()
+                except Exception:
+                    pipeline.abort()
+                    raise
+                return
+            batches = iter(batch for batch, _ in prepared)
         first = next(batches)
         second = next(batches, None)
         if second is None:
@@ -740,6 +843,59 @@ class Muon(BaseDistributedOptimizer):
             )
             self.post_update_fn(param, local_tensor, context)
 
+    def _split_hsdp_records(self, hsdp_group: Any, max_batch_numel: int) -> List[List[Dict]]:
+        """Avoid mixing projection shapes or assigning multiple matrices to one NS rank."""
+        if (not self.hsdp_batch_by_shape or hsdp_group.replicate_pgs or len(hsdp_group.shard_pgs) != 1
+                or hsdp_group.shard_pgs[0] is None or not hsdp_group.layout_spec.is_last2d_sharded):
+            return super()._split_hsdp_records(hsdp_group, max_batch_numel)
+        shard_size = dist.get_world_size(hsdp_group.shard_pgs[0])
+        if shard_size <= 1:
+            return super()._split_hsdp_records(hsdp_group, max_batch_numel)
+
+        lanes = defaultdict(list)
+        for record in hsdp_group.records:
+            lanes[(tuple(record.param.shape), record.param.dtype)].append(record)
+        batches = []
+        for records in sorted(lanes.values(), key=lambda lane: -lane[0].param.numel()):
+            # A record is indivisible even when it alone exceeds the requested bound.
+            numel = max(1, records[0].param.numel())
+            width = min(shard_size, max(1, max_batch_numel // numel))
+            for start in range(0, len(records), width):
+                batches.append([{"record": record, "hsdp_group": hsdp_group}
+                                for record in records[start:start + width]])
+        return batches
+
+    def _assign_shard_compute(
+            self, assignments: List[HSDPGroupAssignment],
+    ) -> Dict[int, Tuple[int, ...]]:
+        """Assign NS work separately from the replica owners of optimizer state."""
+        owners = {}
+        counts = defaultdict(int)
+        lanes = defaultdict(list)
+        for assignment in assignments:
+            sizes, _, groups, _ = self._get_shard_info(assignment)
+            records = assignment.owned_records
+            mapping = build_owner_by_size(records=records, replicate_sizes=sizes)
+            owners.update(mapping)
+            if (not self.balance_shard_compute or len(sizes) != 1 or sizes[0] <= 1
+                    or assignment.is_replicated or not mapping):
+                continue
+            shapes = {(tuple(r.param.shape), r.param.dtype) for r in records if r.index in mapping}
+            if len(shapes) == 1:
+                # Keep separate lanes even if a tail bucket was sorted after another shape.
+                key = (groups[0], shapes.pop())
+                lanes[key].append((sizes[0], mapping))
+
+        # Start each shape at the previous shape's end to spread partial batches.
+        # Rotating all coordinates together preserves per-batch owner uniqueness.
+        for (group, _), batches in lanes.items():
+            for width, mapping in batches:
+                offset = counts[group]
+                for index, (rank,) in mapping.items():
+                    owners[index] = ((rank + offset) % width,)
+                counts[group] += len(mapping)
+        return owners
+
     def _classify_parameters_for_step(self) -> None:
         """Classify params by whether the last two dims are sharded.
 
@@ -774,15 +930,7 @@ class Muon(BaseDistributedOptimizer):
             # Shard params only include locally owned params; replica ownership is enforced at apply time.
             shard_params = [p for a in shard_hsdp_assignments for p in a.owned_params]
 
-            # Greedily assign NS compute across shard ranks.
-            self._shard_compute_coord[group_idx] = {}
-            for hsdp_assign in shard_hsdp_assignments:
-                shard_sizes, _, _, _ = self._get_shard_info(hsdp_assign)
-                compute_by_index = build_owner_by_size(
-                    records=hsdp_assign.owned_records,
-                    replicate_sizes=shard_sizes,
-                )
-                self._shard_compute_coord[group_idx].update(compute_by_index)
+            self._shard_compute_coord[group_idx] = self._assign_shard_compute(shard_hsdp_assignments)
 
             self.unshard_params_by_group[group_idx] = unshard_params
             self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
@@ -1079,7 +1227,8 @@ class Muon(BaseDistributedOptimizer):
         groups = defaultdict(list)
 
         for p in params:
-            core_shape = self._shape_to_core_shape(tuple(p.shape))
+            shape = getattr(p, "logical_expert_shape", tuple(p.shape))
+            core_shape = self._shape_to_core_shape(shape)
             groups[core_shape].append(p)
 
         return groups
@@ -1094,6 +1243,12 @@ class Muon(BaseDistributedOptimizer):
             return (shape[-2], shape[-1])
         raise ValueError('1D parameters are not supported in Muon')
 
+    @staticmethod
+    def _logical_ns_input(param: torch.nn.Parameter, ns_input: torch.Tensor) -> torch.Tensor:
+        """Return complete expert matrices from this EP lane's flat Muon input."""
+        expert_shape = getattr(param, "logical_expert_shape", None)
+        return ns_input if expert_shape is None else ns_input.view(-1, *expert_shape[-2:])
+
     def _reshape_ns_input(
             self,
             param: torch.nn.Parameter,
@@ -1101,22 +1256,23 @@ class Muon(BaseDistributedOptimizer):
     ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """Return the contiguous NS input and any reshape views used for NS."""
         working_input = ns_input if ns_input.is_contiguous() else ns_input.contiguous()
+        logical_input = self._logical_ns_input(param, working_input)
         if self.reshape_fn is None:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
         param_fqn = param.model_name
         if param_fqn is None:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
-        reshaped_inputs = list(self.reshape_fn(param_fqn, working_input))
+        reshaped_inputs = list(self.reshape_fn(param_fqn, logical_input))
         if not reshaped_inputs:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
-        if reshaped_inputs[0].shape != working_input.shape:
+        if reshaped_inputs[0].shape != logical_input.shape:
             logger.info_rank0(
                 "Reshape %s from %s to %s",
                 param_fqn,
-                working_input.shape,
+                logical_input.shape,
                 reshaped_inputs[0].shape,
             )
 
@@ -1135,10 +1291,11 @@ class Muon(BaseDistributedOptimizer):
         working_input = ns_input if ns_input.is_contiguous() else ns_input.contiguous()
         param_fqn = getattr(param, "model_name", None)
         if self.ns_transform_fn is not None and param_fqn is not None:
-            transform = self.ns_transform_fn(param_fqn, working_input)
+            logical_input = self._logical_ns_input(param, working_input)
+            transform = self.ns_transform_fn(param_fqn, logical_input)
             if transform is not None:
-                self._validate_ns_transform(transform, working_input)
-                return working_input, transform
+                self._validate_ns_transform(transform, logical_input)
+                return logical_input, transform
 
         _, reshaped_inputs = self._reshape_ns_input(param, working_input)
 
@@ -1302,6 +1459,18 @@ class Muon(BaseDistributedOptimizer):
             return self._compute_batched_ns_updates_fast(p_list, ns_inputs, group, no_shard)
         return self._compute_batched_ns_updates_with_transform(p_list, ns_inputs, group, no_shard)
 
+    @staticmethod
+    def _ns_storage_shape(
+            param: torch.nn.Parameter, no_shard: bool, local_shape: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[int, ...]:
+        """Select the physical shape for restoring the Newton-Schulz output."""
+        expert_shape = getattr(param, "logical_expert_shape", None)
+        if expert_shape is not None:
+            return (-1, expert_shape[-1])
+        if no_shard:
+            return tuple(to_local_if_dtensor(param.data).shape if local_shape is None else local_shape)
+        return tuple(param.shape)
+
     def _compute_batched_ns_updates_fast(
             self,
             p_list: List[torch.nn.Parameter],
@@ -1314,10 +1483,9 @@ class Muon(BaseDistributedOptimizer):
             return {}
         state = {"reshape_groups": defaultdict(list), "origin_shapes": {}, "working_inputs": {}, "restored": {}}
         for param in p_list:
-            local_shape = getattr(param, "local_shape", None)
-            if local_shape is None:
-                local_shape = to_local_if_dtensor(param.data).shape
-            state["origin_shapes"][param] = tuple(local_shape) if no_shard else tuple(param.shape)
+            state["origin_shapes"][param] = self._ns_storage_shape(
+                param, no_shard, getattr(param, "local_shape", None)
+            )
             working_input, reshaped_inputs = self._reshape_ns_input(
                 param, ns_inputs[param].view(state["origin_shapes"][param])
             )
@@ -1375,9 +1543,7 @@ class Muon(BaseDistributedOptimizer):
         }
 
         for p in p_list:
-            state["origin_shapes"][p] = (
-                tuple(to_local_if_dtensor(p.data).shape) if no_shard else tuple(p.shape)
-            )
+            state["origin_shapes"][p] = self._ns_storage_shape(p, no_shard)
             prepared = self._prepare_ns_transform(p, ns_inputs[p].view(state["origin_shapes"][p]))
             report_statistics("ns_inputs", self, parameter=p, tensors=prepared[1].tensors)
             state["working_inputs"][p] = prepared[0]
@@ -1420,7 +1586,7 @@ class Muon(BaseDistributedOptimizer):
         for p in p_list:
             reshaped_update = ns_inputs[p].view(state["origin_shapes"][p])
             if state["working_inputs"][p].untyped_storage() is not reshaped_update.untyped_storage():
-                reshaped_update.copy_(state["working_inputs"][p])
+                reshaped_update.copy_(state["working_inputs"][p].view_as(reshaped_update))
             state["restored"][p] = reshaped_update
 
         return state["restored"]
@@ -1444,8 +1610,8 @@ class Muon(BaseDistributedOptimizer):
             self._batched_relay_broadcast(packed, shard_pgs, shard_sizes, local_coords, overlap_work)
         self._apply_shard_updates(packed, group, hsdp_assign)
 
-    @staticmethod
     def _pack_shard_updates(
+            self,
             params: List[torch.nn.Parameter],
             my_updates: Dict[torch.nn.Parameter, torch.Tensor],
             param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]],
@@ -1465,7 +1631,8 @@ class Muon(BaseDistributedOptimizer):
             param_offsets = []
             total_padded_numel = 0
             for p in coord_params:
-                actual_numel = p.numel()
+                metadata = self._param_shard_metadata.get(p)
+                actual_numel = p.numel() if metadata is None else metadata.global_numel
                 padded_numel = ((actual_numel + alignment_elements - 1) // alignment_elements) * alignment_elements
                 param_offsets.append((p, total_padded_numel, actual_numel, padded_numel))
                 total_padded_numel += padded_numel
@@ -1495,19 +1662,14 @@ class Muon(BaseDistributedOptimizer):
             self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: HSDPGroupAssignment,
     ) -> None:
         """Apply the local shard of each update after its broadcast completes."""
-        lr = group["lr"]
-        weight_decay = group["weight_decay"]
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
         for pack_buffer, param_offsets in packed.values():
             for p, offset, actual_numel in param_offsets:
-                full_update = pack_buffer[offset:offset + actual_numel].view(tuple(p.shape))
-                update_to_apply = chunk_update_by_layout(
-                    full_update,
-                    p,
-                    hsdp_assign.layout_spec,
-                    self._param_shard_metadata.get(p),
-                )
+                metadata = self._param_shard_metadata.get(p)
+                gather_shape = tuple(p.shape) if metadata is None else metadata.global_shape
+                full_update = pack_buffer[offset:offset + actual_numel].view(gather_shape)
+                update_to_apply = chunk_update_by_layout(full_update, p, hsdp_assign.layout_spec, metadata)
 
                 local_param = to_local_if_dtensor(p.data)
                 all_local_params.append(local_param)
@@ -1517,18 +1679,24 @@ class Muon(BaseDistributedOptimizer):
                     update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
-        if not all_local_params:
-            return
+        self._apply_local_shard_updates(all_local_params, all_update_shards, group)
 
+    @staticmethod
+    def _apply_local_shard_updates(local_params, update_shards, group) -> None:
+        """Apply the local updates from either shard transport."""
+        if not local_params:
+            return
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
         if weight_decay != 0.0:
             coeff = 1.0 - lr * weight_decay
             # pylint: disable=protected-access
-            torch._foreach_mul_(all_local_params, coeff)
+            torch._foreach_mul_(local_params, coeff)
 
         # Slice-wise Muon scaling has already been applied during NS postprocess.
         # pylint: disable=protected-access
         apply_alpha = 1.0 if group["apply_lr_in_update"] else -lr
-        torch._foreach_add_(all_local_params, all_update_shards, alpha=apply_alpha)
+        torch._foreach_add_(local_params, update_shards, alpha=apply_alpha)
 
     def _build_param_shard_metadata(self) -> None:
         """Build shard metadata once during optimizer init."""

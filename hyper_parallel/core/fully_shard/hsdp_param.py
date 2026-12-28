@@ -190,6 +190,8 @@ class HSDPParamV2:
         self.device = device
         self.orig_dtype = None
         self.param_dtype = None
+        self._bf16_gather_shadow = None
+        self._shadow_gathers_left = None
         self.reduce_dtype = None
         self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
@@ -242,6 +244,7 @@ class HSDPParamV2:
         # micro-step performs the optional replicate all-reduce.
         self._reduce_partial_output = None
         self.gradient_scaling_factor = None
+        self.reduced_gradient_scaling_factor = None
 
     def _get_base_spmd_placements(self) -> tuple:
         if self.source_shard_info is not None:
@@ -524,6 +527,7 @@ class HSDPParamV2:
             .narrow(0, 0, self.sharded_size.numel())
             .view(self.sharded_size)
         )
+        apply_gradient_scaling_factor(reduced_grad, self.reduced_gradient_scaling_factor)
         if (
             not self.apply_grad_on_fp32_main_grad
             and reduced_grad.dtype != self.orig_dtype
@@ -947,6 +951,14 @@ class HSDPParamV2:
             )
             return [self._extension_gather_input_ref]
         self._assert_in_states(ShardedState.SHARDED)
+        if self._shadow_gathers_left == 0:
+            raise RuntimeError("Expert shadow retired before an unexpected extra all-gather")
+        if self._bf16_gather_shadow is not None:
+            shadow = self._bf16_gather_shadow
+            if self._shadow_gathers_left is not None and shadow.device.type == "npu":
+                # Fused gathers may copy the input on a prefetch stream.
+                shadow.record_stream(torch.npu.current_stream(shadow.device))
+            return [shadow]
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
             sharded_param_data = sharded_param_data.to(
@@ -1223,6 +1235,12 @@ class HSDPParamV2:
         self._extension_gather_input_ref = None
         self._extension_gather_metadata = None
         self.to_unsharded()
+        # Both fused and individual gathers have completed their wait here.
+        # Count completed gathers, never metadata queries or prefetch requests.
+        if self._shadow_gathers_left is not None:
+            self._shadow_gathers_left -= 1
+            if self._shadow_gathers_left == 0:
+                self._bf16_gather_shadow = None
 
     def shard(self) -> None:
         """

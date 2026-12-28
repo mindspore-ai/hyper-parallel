@@ -177,6 +177,37 @@ class TestSequenceLoadBalancingLoss(unittest.TestCase):
                 sequence_load_balancing_loss(scores, indices, ids, samples, mask)
 
 
+class TestPackedSequenceStats(unittest.TestCase):
+    """Check that packing changes only the forward collective schedule."""
+
+    def test_packed_gradient_and_collective_shapes(self):
+        """Simulate two independent axes with identical peers, masks and empty shards."""
+        module = "hyper_parallel.components.losses.aux_loss"
+        groups = (object(), object())
+        for n in (0, 3):
+            with self.subTest(tokens=n):
+                scores = torch.tensor([[5., 3., 1.], [2., 1., 4.], [1., 2., 2.]])[:n].requires_grad_()
+                indices = scores.topk(2, dim=-1).indices
+                ids = torch.tensor([0, 0, 1])[:n]
+                mask = torch.tensor([True, False, True])[:n]
+                expected = sequence_load_balancing_loss(scores, indices, ids, 2, mask)
+                expected_grad = torch.autograd.grad(expected, scores)[0]
+                with patch(f"{module}.dist.all_reduce", side_effect=lambda x, group: x.mul_(2)) as forward, patch(
+                        f"{module}.differentiable_all_reduce", side_effect=lambda x, op, group: x * 2,
+                ) as backward:
+                    actual = sequence_load_balancing_loss(scores, indices, ids, 2, mask, groups, pack_statistics=True)
+                    self.assertEqual(backward.call_count, 0)
+                    actual_grad = torch.autograd.grad(actual, scores)[0]
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(actual_grad, expected_grad)
+                self.assertEqual([c.kwargs["group"] for c in forward.call_args_list], list(groups))
+                self.assertEqual([c.args[2] for c in backward.call_args_list], list(reversed(groups)))
+                for call in forward.call_args_list:
+                    self.assertEqual(tuple(call.args[0].shape), (2, 2, 3))
+                for call in backward.call_args_list:
+                    self.assertEqual(tuple(call.args[0].shape), (2, 3))
+
+
 class TestModalityLoad(unittest.TestCase):
     """Keep V4.1 modality counts separate from standard router state."""
 

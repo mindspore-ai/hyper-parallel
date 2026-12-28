@@ -174,6 +174,26 @@ def router_batch_rows(
     return rows, max(1, batch_size)
 
 
+class _PackedSequenceStats(torch.autograd.Function):
+    """Reduce FP32 counts and probability sums together, differentiating only the latter."""
+
+    @staticmethod
+    def forward(ctx, counts, probability_sum, group):
+        """Use one SUM per partition axis with no in-place writes to the inputs."""
+        ctx.group = group
+        packed = torch.stack((counts, probability_sum))
+        dist.all_reduce(packed, group=group)
+        reduced_counts, reduced_sum = packed.unbind(0)
+        ctx.mark_non_differentiable(reduced_counts)
+        ctx.set_materialize_grads(False)
+        return reduced_counts, reduced_sum
+
+    @staticmethod
+    def backward(ctx, _grad_counts, grad_sum):
+        """Keep the original probability-only backward payload."""
+        return None, differentiable_all_reduce(grad_sum, "sum", ctx.group), None
+
+
 def sequence_load_balancing_loss(
         scores: torch.Tensor,
         selected_experts: torch.Tensor,
@@ -183,6 +203,7 @@ def sequence_load_balancing_loss(
         sequence_partition_groups: tuple[Any, ...] = (),
         *,
         return_local_partial: bool = False,
+        pack_statistics: bool = False,
 ) -> torch.Tensor:
     """Compute Megatron seq_aux_loss with one shared, floored sequence length.
 
@@ -200,6 +221,7 @@ def sequence_load_balancing_loss(
             counts and return this rank's linear contribution without a
             differentiable probability all-reduce. Pair with
             ``aux_loss_auto_scale(..., scale_reduce_groups=sequence_partition_groups)``.
+        pack_statistics: Pack counts and probabilities when a full loss is requested.
 
     Returns:
         Unweighted sum of sequence terms divided by the batch size, or its
@@ -219,9 +241,13 @@ def sequence_load_balancing_loss(
     probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
-    counts, probability_sum = _reduce_partition_stats(
-        counts, probability_sum, sequence_partition_groups, return_local_partial,
-    )
+    if pack_statistics and not return_local_partial and not _is_tracing_or_compiling():
+        for group in sequence_partition_groups:
+            counts, probability_sum = _PackedSequenceStats.apply(counts, probability_sum, group)
+    else:
+        counts, probability_sum = _reduce_partition_stats(
+            counts, probability_sum, sequence_partition_groups, return_local_partial,
+        )
     # Packed graph inputs pad the row capacity. Count represented rows before
     # masking so fully masked samples still contribute to Megatron's batch size.
     batch_size = num_sequences

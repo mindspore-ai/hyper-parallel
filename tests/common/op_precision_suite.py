@@ -34,6 +34,7 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "pooled_indexer_kl": pooled_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
+    "clipped_swiglu": pointwise_cases,
     "situ": situ_cases,
     "block_attention_residuals": block_residual_cases,
     "gated_residual": gated_residual_cases,
@@ -55,7 +56,9 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
 }
 
 
-def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ...]:
+def backend_precision_dtypes(
+    family: str, backend: str, *, variant: str,
+) -> tuple[torch.dtype, ...]:
     """Return the explicit training dtype scope of the hardware precision gate.
 
     DSA and optional linear-attention/expert kernels retain BF16 acceptance
@@ -63,6 +66,8 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
     The built-in Torch NPU pointwise, attention and grouped kernels cover all
     three training dtypes. CUDA grouped_mm only accepts BF16.
     """
+    if family == "rope" and variant == "trailing_interleaved":
+        return (torch.bfloat16, torch.float32) if backend == "cann" else (torch.bfloat16,)
     if family in ("pooled_indexer", "block_sparse_attention",
                   "block_sparse_mla", "pooled_indexer_kl"):
         return (torch.float16, torch.bfloat16) if backend == "cann" else (

@@ -19,6 +19,7 @@ from .impl.attention import (
 )
 from .impl.block_attention_residuals import BLOCK_ATTENTION_RESIDUALS
 from .impl.causal_conv1d import CAUSAL_CONV1D
+from .impl.clipped_swiglu import CLIPPED_SWIGLU
 from .impl.dsa.indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa.indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
 from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
@@ -36,7 +37,7 @@ from .impl.moe_router import MOE_ROUTER
 from .impl.moe_token_permute import MOE_TOKEN_PERMUTE
 from .impl.moe_token_unpermute import MOE_TOKEN_UNPERMUTE
 from .impl.rms_norm import RMS_NORM, RMS_NORM_FP32_AFFINE
-from .impl.rope import ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE
+from .impl.rope import ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE, ROPE_TRAILING_INTERLEAVED
 from .impl.sinkhorn import SINKHORN
 from .impl.situ import SITU, SITU_PACKED
 from .impl.swiglu import SWIGLU, SWIGLU_CLAMPED
@@ -52,6 +53,8 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         registry.set_auto_order(spec, device="npu", candidates=("torch_npu",))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))
         registry.set_auto_order(spec, device="cpu", candidates=("native",))
+    for device in ("cpu", "cuda", "npu"):
+        registry.set_auto_order(CLIPPED_SWIGLU, device=device, candidates=("native",))
     registry.set_auto_order(MHC_POST, device="npu", candidates=("cann", "omni", "native"))
     registry.set_auto_order(MHC_POST, device="cuda", candidates=("native",))
     registry.set_auto_order(MHC_POST, device="cpu", candidates=("native",))
@@ -73,6 +76,7 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         (SITU, "ascendc"), (SITU_PACKED, "ascendc"),
         (BLOCK_ATTENTION_RESIDUALS, "ascendc"), (GATED_RESIDUAL, "ascendc"),
         (ROPE, "torch_npu"), (ROPE_INTERLEAVED, "torch_npu"), (ROPE_INTERLEAVED_SINGLE, "torch_npu"),
+        (ROPE_TRAILING_INTERLEAVED, "torch_npu"),
         (SINKHORN, "omni"), (MOE_ROUTER, "megagate"),
         (MOE_TOKEN_PERMUTE, "torch_npu"), (MOE_TOKEN_UNPERMUTE, "torch_npu"),
         (DSA_COMPRESSED_BANKS, "cann"), (DSA_INDEXER, "cann"), (DSA_INDEXER_KL, "cann"),

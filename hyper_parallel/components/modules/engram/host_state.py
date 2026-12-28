@@ -85,6 +85,7 @@ class HostEngramState:
         self.model = model
         self.tables = dict(sorted(tables.items()))
         self.mesh_context = mesh_context
+        self.global_sharding = False
         digest = _asset_digest(self) if self.tables else ""
         for table in self.tables.values():
             table.assets_digest = digest
@@ -156,6 +157,8 @@ class HostEngramState:
 
     def recovery_replica_ranks(self, rank: int) -> set[int]:
         """Derive same-owner replicas from the mesh used to synchronize sparse gradients."""
+        if self.global_sharding:
+            return {rank}
         mesh = self.mesh_context
         if mesh is None or mesh.device_mesh is None:
             return {rank}
@@ -211,6 +214,8 @@ class HostEngramState:
 
     def is_sparse_norm_representative(self) -> bool:
         """Count each owner's synchronized row gradient on one VDP replica."""
+        if self.global_sharding:
+            return True
         mesh = self.mesh_context
         if mesh is None or mesh.device_mesh is None or not dist.is_initialized():
             return True
@@ -240,7 +245,8 @@ class HostEngramState:
             if stage_check(local_bad, mesh):
                 failed = True
                 break
-            synced = sparse_sum_same_vp(local, mesh, table.width)
+            # World routing has already delivered every contribution to its sole owner.
+            synced = local.coalesce() if self.global_sharding else sparse_sum_same_vp(local, mesh, table.width)
             synced_nnz = synced._nnz()  # pylint: disable=protected-access
             table.max_synced_nnz = max(table.max_synced_nnz, synced_nnz)
             if stage_check(synced_nnz > table.max_sparse_rows_per_step or
@@ -346,6 +352,32 @@ def _validate_host_model_mode(model: nn.Module, tables: Mapping[str, HostEngramT
     return True
 
 
+def _bind_global_tables(model, tables, context, vp_size: int) -> None:
+    """Repartition meta rows before materialization, preserving planner parameter identities."""
+    mesh = context.mesh_context
+    if mesh is None or not dist.is_initialized():
+        raise ValueError("Global Host Engram requires an initialized distributed mesh")
+    world = dist.get_world_size()
+    if mesh.pp_size != 1 or mesh.tp_size != 1 or mesh.dp_size * mesh.cp_size != world:
+        raise ValueError("Global Host Engram requires PP1, TP1 and DP * CP equal to world size")
+    for fqn, table in tables.items():
+        weight = table.weight
+        if (not weight.is_meta or weight.dtype != torch.float32 or weight.ndim != 2
+                or weight.size(0) * vp_size != table.physical_rows or weight.size(1) != table.width):
+            raise ValueError(f"Expected a VP-sharded FP32 meta table for {fqn}")
+    for fqn, table in tables.items():
+        rows = (table.logical_rows + world - 1) // world
+        shard = nn.Parameter(table.weight.new_empty((rows, table.width)), requires_grad=table.weight.requires_grad)
+        torch.utils.swap_tensors(table.weight, shard)
+        table.physical_rows = rows * world
+        parent = model.get_submodule(fqn.rpartition(".")[0])
+        if hasattr(parent, "padded_num_embeddings"):
+            parent.padded_num_embeddings = table.physical_rows
+        # This table has a single owner per row across WORLD. The job VP mesh may be smaller.
+        table.bind_planned_shard(vp_rank=dist.get_rank(), vp_size=world, vp_group=dist.group.WORLD,
+                                 compute_dtype=context.model_init_dtype)
+
+
 def build_engram_external_state(model: nn.Module,
                                      context: ExternalBuildContext) -> HostEngramState | None:
     """Bind every Host table to the VP row interval selected by the planner.
@@ -358,7 +390,12 @@ def build_engram_external_state(model: nn.Module,
         fqn: module for fqn, module in model.named_modules()
         if isinstance(module, HostEngramTable)
     }
+    global_sharding = getattr(getattr(model, "config", None), "engram_global_sharding", False)
+    if not isinstance(global_sharding, bool):
+        raise ValueError("engram_global_sharding must be a boolean")
     if not _validate_host_model_mode(model, tables, context):
+        if global_sharding:
+            raise ValueError("Global Host Engram requires engram_storage_backend='host'")
         return None
     mesh = context.mesh_context
     vp_size = getattr(mesh, "vp_size", 1)
@@ -366,6 +403,15 @@ def build_engram_external_state(model: nn.Module,
     if vp_size > 1 and vp_mesh is None:
         raise ValueError("Host Engram requires a prebuilt VP mesh")
     vp_rank = vp_mesh.get_local_rank() if vp_size > 1 else 0
+    if global_sharding:
+        for fqn in tables:
+            target = f"{fqn}.weight"
+            layout = (context.source_shard_info or {}).get(target)
+            _validate_host_source_layout(target, layout, vp_size)
+        _bind_global_tables(model, tables, context, vp_size)
+        state = HostEngramState(model, tables, mesh)
+        state.global_sharding = True
+        return state
     for fqn, table in tables.items():
         target = f"{fqn}.weight"
         layout = (context.source_shard_info or {}).get(target)

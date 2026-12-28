@@ -953,9 +953,8 @@ def _project_activation_checkpoint(
     """Project the trainer AC section onto graph-mode AC fields.
 
     Recompute, save-exclusion, and swap targets are projected verbatim so
-    graph mode can reuse the eager region resolver. ``swap_inputs`` and
-    ``allow_cache_entry_mutation`` are not part of the eager AC plan surface;
-    they are reported for visibility but not projected.
+    graph mode can reuse the eager region resolver. ``full.swap_inputs`` is eager-only.
+    It and ``allow_cache_entry_mutation`` are reported but not projected.
     """
     if ac_config is None or getattr(ac_config, "mode", None) in (None, "off"):
         return _ProjectedActivationCheckpoint(mode="off")
@@ -1008,10 +1007,10 @@ def _project_activation_checkpoint(
             # See the full-domain note: defaults are carried only for a warning.
             selective_group_swap = bool(getattr(selective_config, "group_swap", False))
             selective_cpu_pool_mb = getattr(selective_config, "cpu_pool_mb", None)
-    if getattr(ac_config, "swap_inputs", False):
-        _LOG.info(
-            "activation_checkpoint.swap_inputs is not consumed by the eager "
-            "AC plan and has no graph counterpart; ignoring it."
+    if getattr(getattr(ac_config, "full", None), "swap_inputs", False) or getattr(ac_config, "swap_inputs", False):
+        _LOG.warning(
+            "activation_checkpoint.full.swap_inputs is not supported in graph "
+            "mode; input swapping will be disabled."
         )
     if getattr(ac_config, "allow_cache_entry_mutation", False):
         _LOG.info(
@@ -1372,8 +1371,8 @@ def build_pass_config_from_trainer_config(
     their ``group_swap`` / ``cpu_pool`` options), so graph offload follows the
     user's eager swap configuration. The original normalized config is kept on
     ``ac_config`` so graph mode can reuse the eager region resolver verbatim.
-    ``swap_inputs`` and ``allow_cache_entry_mutation`` are not consumed by the
-    eager AC plan either; they are ignored.
+    ``full.swap_inputs`` is available only in eager mode. The graph projection
+    ignores it and ``allow_cache_entry_mutation``.
     ``compile.dvm`` selects the DVM Inductor backend and upgrades the terminal
     pass to ``regional`` mode; see ``PassConfig.inductor_backend``.
 

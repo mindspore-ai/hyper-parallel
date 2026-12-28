@@ -48,9 +48,10 @@ logger = logging.getLogger(__name__)
 def make_param_shard_meta(
         param: torch.Tensor,
         stage_metas: List[ParamShardStageMeta],
+        gathered_shape: Optional[Tuple[int, ...]] = None,
 ) -> ParamShardMeta:
     """Construct shard metadata from real local-shape plans."""
-    global_shape = tuple(param.shape)
+    global_shape = tuple(param.shape) if gathered_shape is None else gathered_shape
     local_shape = tuple(to_local_if_dtensor(param.data).shape)
     return ParamShardMeta(
         global_shape=global_shape,
@@ -217,8 +218,10 @@ def build_param_shard_metadata_for_group(
         current_shapes = next_shapes
 
     param_to_meta: Dict[torch.Tensor, ParamShardMeta] = {}
-    for record, stage_metas in zip(hsdp_group.records, stage_metas_per_param):
-        shard_meta = make_param_shard_meta(record.param, stage_metas)
+    for record, stage_metas, gathered_shape in zip(hsdp_group.records, stage_metas_per_param, current_shapes):
+        # A row-sharded expert is assembled within its EP lane only.
+        expert_shape = gathered_shape if hasattr(record.param, "logical_expert_shape") else None
+        shard_meta = make_param_shard_meta(record.param, stage_metas, expert_shape)
         record.shard_meta = shard_meta
         param_to_meta[record.param] = shard_meta
     return param_to_meta

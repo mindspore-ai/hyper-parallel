@@ -49,6 +49,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.placement_types import Partial
+from hyper_parallel.core.utils import communication
 
 if TYPE_CHECKING:
     from hyper_parallel.core.dtensor.layout import Layout
@@ -73,6 +74,8 @@ class NormShardPlan:
 
     representatives: dict[str, bool]
     replica_ranks: dict[str, tuple[int, ...]]
+    # Zero preserves object exchange for callers that construct a plan without WORLD metadata.
+    presence_bytes: int = 0
 
 
 def _norm_coverage(param: torch.nn.Parameter) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
@@ -137,9 +140,13 @@ def build_norm_shard_plan(model: torch.nn.Module, excluded_params: Iterable[torc
         gathered = [None] * dist.get_world_size()
         dist.all_gather_object(gathered, local)
         rank = dist.get_rank()
+        # PP stages can own different FQNs. Use one WORLD width even on empty stages,
+        # reserving byte zero to report a stale plan to every peer.
+        presence_bytes = 1 + (max(map(len, gathered)) + 7) // 8
     else:
         gathered = [local]
         rank = 0
+        presence_bytes = 0
     mesh = getattr(mesh_context, "device_mesh", None)
     stage_ranks = (tuple(mesh.rank_list) if mesh is not None and hasattr(mesh, "rank_list")
                    else tuple(range(len(gathered))))
@@ -153,10 +160,12 @@ def build_norm_shard_plan(model: torch.nn.Module, excluded_params: Iterable[torc
         representatives[fqn], replica_ranks[fqn] = _norm_representative(
             fqn, local[fqn][0], stage_data, rank, local[fqn][1],
         )
-    return NormShardPlan(representatives, replica_ranks)
+    return NormShardPlan(representatives, replica_ranks, presence_bytes)
 
 
-def _effective_dense_grads(parameters: list[tuple[str, torch.nn.Parameter]]) -> tuple[list, dict]:
+def _effective_dense_grads(parameters: list[tuple[str, torch.nn.Parameter]],
+                           plan: Optional[NormShardPlan] = None,
+                           device: Optional[torch.device] = None) -> tuple[list, dict]:
     """Collect local gradients and reduce partial placements once."""
     infos = []
     mesh_cache = {}
@@ -166,7 +175,41 @@ def _effective_dense_grads(parameters: list[tuple[str, torch.nn.Parameter]]) -> 
             mesh_cache[id(mesh)] = mesh
         infos.append((param, _get_local_grad(param), mesh, partial_info,
                       (id(mesh) if mesh is not None else None, shard_dims)))
+    if plan is not None and dist.is_initialized():
+        # Check the plan before any layout-dependent reduction or representative lookup.
+        present = {name: info[1] is not None for (name, _), info in zip(parameters, infos)}
+        _check_planned_presence(present, plan, device)
     return infos, _coalesce_partial_reduce(infos, mesh_cache)
+
+
+def _check_planned_presence(present: dict[str, bool], plan: NormShardPlan, device: Optional[torch.device]) -> None:
+    """Exchange one bit per dense FQN and compare only copies of the same shard."""
+    if not plan.presence_bytes:
+        _check_dense_grad_presence(present, plan.replica_ranks)
+        return
+
+    packed = bytearray(plan.presence_bytes)
+    packed[0] = int(present.keys() != plan.replica_ranks.keys())
+    # Plans insert FQNs in stage-local sorted order, independent of module registration order.
+    for index, name in enumerate(plan.replica_ranks):
+        if present.get(name, False):
+            packed[1 + index // 8] |= 1 << (index % 8)
+
+    backend = dist.get_backend()
+    device_type = "cpu" if backend == "gloo" else communication.comm_device_type(backend)
+    if device_type and (device is None or device.type != device_type):
+        device = torch.device(device_type)
+    mask = torch.frombuffer(packed, dtype=torch.uint8).to(device=device)
+    rows = communication.gather_counts_via_all_gather(mask, None, dist.get_world_size()).cpu().tolist()
+    if any(row[0] for row in rows):
+        raise ValueError("Dense parameter names changed after norm shard planning")
+    for index, (name, ranks) in enumerate(plan.replica_ranks.items()):
+        if len(ranks) <= 1:
+            continue
+        column, bit = 1 + index // 8, 1 << (index % 8)
+        expected = rows[ranks[0]][column] & bit
+        if any((rows[member][column] & bit) != expected for member in ranks[1:]):
+            raise ValueError(f"Norm shard gradient presence differs across replicas: {name}")
 
 
 def _check_dense_grad_presence(present: dict[str, bool], replica_ranks: dict[str, tuple[int, ...]]) -> None:
@@ -209,20 +252,17 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
     ]
     device = next(((_param_device(param)) for _, param in parameters), None)
     device = _norm_scalar_device(device, mesh_context)
-    infos, reduced = _effective_dense_grads(parameters)
+    infos, reduced = _effective_dense_grads(parameters, norm_shard_plan, device)
     refs = []
     local_sq = torch.zeros((), device=device, dtype=torch.float32)
-    present = {}
     for index, (fqn, _) in enumerate(parameters):
         grad = infos[index][1]
-        present[fqn] = grad is not None
         if grad is None:
             continue
         refs.append(grad)
         if norm_shard_plan.representatives[fqn]:
             view = reduced.get(index, grad)
             local_sq.add_(view.float().square().sum().to(device))
-    _check_dense_grad_presence(present, norm_shard_plan.replica_ranks)
     for name in getattr(getattr(mesh_context, "device_mesh", None), "mesh_dim_names", ()) or ():
         axis = mesh_context.device_mesh[name]
         if axis.size() > 1:

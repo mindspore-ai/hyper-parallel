@@ -522,7 +522,7 @@ def _attention_input_error(
     topk = 0 if topk_indices is None else topk_indices.shape[-1]
     expected = global_sequence_length // max(1, ratio) if global_key_length is None else global_key_length
     if (layout.head_sharded or layout.candidate_pool or layout.segments is None
-            or (topk_indices is not None and topk != min(512, expected))
+            or (topk_indices is not None and topk != min(layout.attention_topk, expected))
             or not supports_fused_attention_inputs(x, ratio, window, topk)):
         return "Sparse Flash MLA requires supported BF16 NPU inputs, document segments and ordinary TopK"
     return None
@@ -542,6 +542,8 @@ def _cann_attention(
     output = sparse_flash_mla(
         x, raw_key, compressed_key, topk_indices, sinks, scale, layout.compress_ratio, window,
         layout.query_offset, layout.segments, raw_key_offset, main_key_offset, layout.raw_document_starts(),
+        **({"pad_96_heads": True} if layout.pad_96_heads else {}),
+        **({"native_96_heads": True} if layout.native_96_heads else {}),
     )
     if compressed_key is not None and all(end == start for _, _, start, end, _ in layout.segments):
         # Keep the shared bank's collective backward active on empty-prefix ranks.

@@ -44,6 +44,10 @@ class DsaQueryLayout:
     causal_upper: torch.Tensor | None = None
     head_sharded: bool = False
     candidate_pool: bool = False
+    attention_topk: int = 512
+    native_kl_topk: int = 512
+    pad_96_heads: bool = False
+    native_96_heads: bool = False
     # Original document ranges and global width when CP compacts the physical key bank.
     output_layout: tuple[tuple[Segment, ...], int] | None = None
     key_global_positions: Callable[[torch.device], torch.Tensor] | None = None

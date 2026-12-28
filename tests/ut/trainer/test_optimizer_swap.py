@@ -126,6 +126,17 @@ def _materialize_adam_state(optimizer: torch.optim.Optimizer, param: torch.nn.Pa
 class TestOptimizerSwapConfig(unittest.TestCase):
     """Defaults, validation and YAML shape of ``OptimizerSwapConfig``."""
 
+    def test_momentum_packing_limit_reaches_core(self):
+        """Keep an explicit zero distinct from the unrestricted default."""
+        for limit in (None, 0, 524288):
+            config = OptimizerSwapConfig(enabled=True, packed_max_numel=limit)
+            core = _to_swap_optimizer_config(config)
+            self.assertTrue(core.packed_swap)
+            self.assertEqual(core.packed_max_numel, limit)
+        for invalid in (-1, 1.5, True):
+            with self.assertRaisesRegex(ValueError, "packed_max_numel"):
+                OptimizerSwapConfig(packed_max_numel=invalid)
+
     def test_defaults_match_the_swap_runtime(self):
         """Feature: optimizer.swap defaults.
         Description: an omitted YAML section constructs ``OptimizerSwapConfig()``.
@@ -199,6 +210,8 @@ class TestOptimizerSwapConfig(unittest.TestCase):
 
         self.assertEqual(config.optimizer.swap, OptimizerSwapConfig(**swap_node))
         self.assertEqual(config.optimizer.to_dict()["swap"], swap_node)
+        config.optimizer.swap.packed_max_numel = 0
+        self.assertEqual(config.optimizer.to_dict()["swap"]["packed_max_numel"], 0)
 
     def test_rejects_invalid_yaml_swap_values(self):
         """Feature: optimizer.swap YAML validation.

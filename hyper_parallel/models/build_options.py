@@ -309,7 +309,10 @@ class FSDP2Config:
 
     ``wrapper_class`` selects child units by exact runtime class name. An empty
     list retains automatic decoder discovery; expert units are discovered in
-    either mode.
+    either mode. Explicit wrapper FQNs select disjoint child units in
+    forward execution order. Root parameter FQNs assign selected dense
+    parameters to the root. Root backward prefetch targets are eager FSDP
+    child-unit FQNs listed in the order in which to start their prefetches.
 
     ``comm_fusion_modules`` enables fusion for existing units selected by
     ``root``, a bare class name or ``fqn:<path>``. Global fusion still enables
@@ -335,6 +338,12 @@ class FSDP2Config:
     comm_fusion_zero_copy: Optional[bool] = None
     # Exact runtime class names; empty preserves automatic decoder discovery.
     wrapper_class: list[str] = field(default_factory=list)
+    wrapper_fqns: list[str] = field(default_factory=list)
+    root_param_fqns: list[str] = field(default_factory=list)
+    root_replicate: bool = False
+    gradient_scaling_after_reduce: bool = False
+    root_comm_fusion: Optional[bool] = None
+    root_backward_prefetch_fqns: list[str] = field(default_factory=list)
     vdp_shard_size: int = 1
     comm_fusion_modules: list[str] = field(default_factory=list)
     reduce_comm_interval: Optional[int] = None
@@ -348,6 +357,22 @@ class FSDP2Config:
             not isinstance(name, str) or not name.isidentifier() for name in self.wrapper_class
         ):
             raise ValueError("wrapper_class must be a list of module class names")
+        for field_name in ("wrapper_fqns", "root_param_fqns", "root_backward_prefetch_fqns"):
+            fqns = getattr(self, field_name)
+            if not isinstance(fqns, list) or any(
+                not isinstance(fqn, str) or not all(part.strip() for part in fqn.split(".")) for fqn in fqns
+            ) or len(set(fqns)) != len(fqns):
+                raise ValueError(f"{field_name} must be a list of unique nonempty FQNs")
+        if self.wrapper_fqns and self.wrapper_class:
+            raise ValueError("wrapper_fqns and wrapper_class are mutually exclusive")
+        if not isinstance(self.gradient_scaling_after_reduce, bool):
+            raise TypeError("gradient_scaling_after_reduce must be a bool")
+        if not isinstance(self.root_replicate, bool):
+            raise TypeError("root_replicate must be a bool")
+        if self.root_comm_fusion is not None and not isinstance(self.root_comm_fusion, bool):
+            raise TypeError("root_comm_fusion must be a bool or None")
+        if self.root_param_fqns and not self.wrapper_fqns:
+            raise ValueError("root_param_fqns requires wrapper_fqns")
         # Mesh construction requires a plain int, excluding bool and enum members.
         # pylint: disable-next=unidiomatic-typecheck
         if type(self.vdp_shard_size) is not int or self.vdp_shard_size < 1:

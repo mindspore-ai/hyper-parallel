@@ -22,6 +22,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
+from hyper_parallel.components.ops.impl.dsa import sparse_attention as sparse_impl
 from torch import nn
 
 from hyper_parallel.components.modules.linear import LowPrecisionLinear
@@ -421,6 +423,30 @@ class TestNaturalDocumentCompression(unittest.TestCase):
         torch.testing.assert_close(native_main[:, 0], main[0], rtol=0, atol=0)
         torch.testing.assert_close(output, query.transpose(1, 2), rtol=0, atol=0)
 
+    def test_fused_attention_uses_configured_top1024_width(self) -> None:
+        """Use configured TopK and the global logical bank for a compact CP prefix."""
+        source = _source(True)
+        source.config.index_topk = 1024
+        source.config.csa2_native_96_heads = True
+        source.compress_ratio = 2
+        module = CompressedSparseAttention2(module=source)
+        query = torch.ones(1, 96, 2, 512)
+        bank = torch.ones(1, 2, 512)
+        indices = torch.full((1, 2, 1024), -1, dtype=torch.int32)
+        with (
+            patch.object(sparse_impl, "supports_fused_attention_inputs", return_value=True) as contract,
+            patch.object(sparse_impl, "sparse_flash_mla", return_value=query.transpose(1, 2)) as native,
+            patch.object(attention_impl, "deepseek_sparse_attention_compressed_banks",
+                         side_effect=sparse_impl._cann_attention),
+        ):
+            output = module._run_sparse_attention(  # pylint: disable=protected-access
+                query, query, bank, indices, 0, 4096, None, ((0, 2, 0, 2, 0),), global_key_length=2048,
+            )
+        contract.assert_called_once_with(query, 2, module.sliding_window, 1024)
+        native.assert_called_once()
+        self.assertTrue(native.call_args.kwargs["native_96_heads"])
+        torch.testing.assert_close(output, query.transpose(1, 2), rtol=0, atol=0)
+
     def test_fused_topk_width_uses_global_compact_key_count(self):
         """Logical K is three for documents 3/3/2, even when this rank stores only two keys."""
         source = _source(True)
@@ -550,8 +576,8 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
             del raw_bank
             return q.transpose(1, 2) + bank.mean(dim=1).view(1, 1, 1, 32)
 
-        def teacher_stub(index_q, index_key, merge_weight, teacher_query, bank, *_args):
-            del index_key, merge_weight, teacher_query
+        def teacher_stub(index_q, index_key, merge_weight, teacher_query, bank, *_args, native_topk=512):
+            del index_key, merge_weight, teacher_query, native_topk
             return index_q.sum() * bank.float().sum()
 
         with (
