@@ -20,7 +20,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from threading import RLock
 from typing import Any
 
@@ -55,15 +55,15 @@ class SequenceDispatchRoute:
     needs_exchange: bool
     send_ranges: tuple[tuple[int, int], ...] = ()
     accumulate_fp32: bool = False
-    _cached_hash: int = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        """Keep complete route equality while hashing immutable intervals only once."""
-        object.__setattr__(self, "_cached_hash", hash((
+    @cached_property
+    def _cached_hash(self) -> int:
+        """Hash only cached eager routes. Trace-local routes can contain unhashable SymInts."""
+        return hash((
             self.local_length, self.global_start, self.global_end, self.local_output_start,
             self.send_offsets, self.input_splits, self.output_splits, self.needs_exchange,
             self.send_ranges, self.accumulate_fp32,
-        )))
+        ))
 
     def __hash__(self) -> int:
         """Return a stable hash without revisiting fragmented document demands."""
@@ -422,9 +422,8 @@ def launch_differentiable_sequence_dispatch(tensor: torch.Tensor, sequence_dim: 
     return AsyncSequenceDispatch(local, send, received, None, route, group, sequence_dim)
 
 
-@lru_cache(maxsize=128)
-def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: int,
-                         rank: int, window: int) -> SequenceDispatchRoute:
+def _build_sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: int,
+                                rank: int, window: int) -> SequenceDispatchRoute:
     """Plan the same-document left halo; every rank agrees whether to exchange."""
     if local_length <= 0 or size <= 0 or not 0 <= rank < size or window <= 0:
         raise ValueError("SWA dispatch requires positive dimensions and a valid CP rank")
@@ -437,6 +436,17 @@ def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: i
         for peer in range(size)
     )
     return interval_route(local_length, rank, intervals)
+
+
+_cached_sliding_window_route = lru_cache(maxsize=128)(_build_sliding_window_route)
+
+
+def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: int,
+                         rank: int, window: int) -> SequenceDispatchRoute:
+    """Keep symbolic lengths in the current graph and reuse concrete routes across batches."""
+    symbolic = isinstance(local_length, torch.SymInt) or any(isinstance(x, torch.SymInt) for x in boundaries)
+    build = _build_sliding_window_route if symbolic else _cached_sliding_window_route
+    return build(boundaries, local_length, size, rank, window)
 
 
 @lru_cache(maxsize=128)

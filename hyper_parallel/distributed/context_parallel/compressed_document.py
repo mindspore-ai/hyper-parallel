@@ -149,6 +149,8 @@ class _CompactBank(torch.autograd.Function):
         """Select only the unique valid rows of each owner container."""
         ctx.input_shape = tensor.shape
         ctx.counts = counts
+        if isinstance(tensor.shape[1], torch.SymInt):
+            ctx.save_for_backward(slots)
         return tensor.index_select(1, slots)
 
     @staticmethod
@@ -156,6 +158,10 @@ class _CompactBank(torch.autograd.Function):
         """Copy each owner gradient into its padded range without reduction."""
         # Each compact row occurs once: index_add would perform an unnecessary
         # reduction and may allocate full-bank FP32 workspaces for BF16 inputs.
+        if ctx.saved_tensors:
+            # Dynamic slice copies can require data-dependent equality guards.
+            slots, = ctx.saved_tensors
+            return grad_output.new_zeros(ctx.input_shape).index_copy(1, slots, grad_output), None, None
         grad_input = grad_output.new_empty(ctx.input_shape)
         capacity = max(ctx.counts)
         cursor = 0
@@ -167,6 +173,23 @@ class _CompactBank(torch.autograd.Function):
                 grad_input[:, start + count:start + capacity].zero_()
             cursor += count
         return grad_input, None, None
+
+
+def aligned_compression_plan(ratio: int, local_length: int, size: int, rank: int) -> DocumentCompressionPlan:
+    """Plan a single aligned block grid without hashing or enumerating symbolic token lengths.
+
+    The rank containing the last token owns the block. A nonempty owner only
+    needs the prefix from its first block start to the local shard boundary.
+    """
+    offsets = tuple(peer * local_length // ratio for peer in range(size + 1))
+    counts = tuple(end - start for start, end in zip(offsets, offsets[1:]))
+    intervals = tuple(
+        (offsets[peer] * ratio if count else peer * local_length, (peer + 1) * local_length)
+        for peer, count in enumerate(counts)
+    )
+    blocks = ((offsets[rank] * ratio, counts[rank]),) if counts[rank] else ()
+    return DocumentCompressionPlan(ratio, local_length, rank, counts, blocks,
+                                   _boundary_route(local_length, rank, intervals))
 
 
 @lru_cache(maxsize=128)
@@ -227,7 +250,7 @@ def _compression_indices(plan: DocumentCompressionPlan, device: torch.device) ->
 
 def _build_bank_slots(counts: tuple[int, ...], device: torch.device) -> torch.Tensor | None:
     """Materialize global padding maps only for the all-gather reference path."""
-    if len(set(counts)) == 1:
+    if all(count == counts[0] for count in counts):
         return None
     capacity = max(counts)
     return torch.cat([torch.arange(peer*capacity, peer*capacity+count, device=device)

@@ -21,6 +21,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from hyper_parallel.distributed.context_parallel import sequence_dispatch
 
@@ -240,6 +241,27 @@ class TestSequenceDispatch(unittest.TestCase):
             for rank in range(boundaries[-1] // local_length):
                 with self.subTest(boundaries=boundaries, local_length=local_length, ratio=ratio, rank=rank):
                     self._check_dispatch_gradients(boundaries, local_length, ratio, rank, public=True)
+
+    def test_symbolic_window_route_replays_different_shard_lengths(self):
+        """Feature: CP sliding-window dispatch.
+        Description: Trace a two-rank halo once and replay with different local sequence lengths.
+        Expectation: The send slice and receiver offset track the current shard, and eager routes stay cached.
+        """
+        def halo(local):
+            length = local.shape[0]
+            boundaries = (0, 2 * length)
+            owner = sequence_dispatch.sliding_window_route(boundaries, length, 2, 0, 8)
+            peer = sequence_dispatch.sliding_window_route(boundaries, length, 2, 1, 8)
+            return (local.narrow(0, owner.send_offsets[1], owner.input_splits[1]),
+                    local.narrow(0, peer.global_start, peer.output_splits[0]))
+
+        traced = make_fx(halo, tracing_mode="symbolic")(torch.arange(64))
+        for length in (64, 48, 56):
+            local = torch.arange(length)
+            for rows in traced(local):
+                torch.testing.assert_close(rows, local[-7:])
+        route = sequence_dispatch.sliding_window_route((0, 128), 64, 2, 0, 8)
+        self.assertIs(route, sequence_dispatch.sliding_window_route((0, 128), 64, 2, 0, 8))
 
     def test_raw_halo_uses_raw_document_boundaries(self):
         """A raw halo remains distinct from compact key IDs for odd-length documents."""
