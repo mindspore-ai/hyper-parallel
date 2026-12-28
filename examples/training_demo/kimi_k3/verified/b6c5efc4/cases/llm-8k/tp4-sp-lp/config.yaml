@@ -1,0 +1,178 @@
+# Kimi K3 · TP4 + SP + LP · 4 张 910B3 · scripts/train_lm.py
+# 离线文本，序列 8192，GBS 2，MBS 1。全局第 27–51 步。
+# 先运行 four-layer/llm-8k/baseline/config.yaml。恢复第 26 步的模型、双优化器、训练进度及数据游标。
+# 同卡性能对照为 cases/llm-8k/tp4-sp/config.yaml。
+
+# 使用可信的本地 K3 配置、代码、词表及处理器。裁剪模型从预热权重或训练断点初始化。
+model:
+  _target_: hyper_parallel.models.kimi_k3.modeling_kimi_k3.load_model
+  pretrained_model_name_or_path: ./models/Kimi-K3
+  revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  trust_remote_code: true
+  load_base_model: false
+  torch_dtype: float32
+  attn_implementation: eager
+  config_overrides:
+    quantization_config: null
+    text_config:
+      quantization_config: null
+      use_cache: false
+      moonep: false
+      num_nextn_predict_layers: 0
+      mtp_loss_scaling_factor: 0.3
+      num_hidden_layers: 4
+      attn_res_block_size: 2
+      hidden_size: 2048
+      intermediate_size: 2048
+      num_attention_heads: 4
+      num_key_value_heads: 4
+      q_lora_rank: 192
+      kv_lora_rank: 64
+      # KDA 和 MLA 的层号从 1 开始，两组共同覆盖全部解码层。
+      linear_attn_config:
+        num_heads: 4
+        kda_layers:
+        - 1
+        - 3
+        full_attn_layers:
+        - 2
+        - 4
+        head_dim: 128
+        short_conv_kernel_size: 4
+        gate_lower_bound: -5.0
+        use_full_rank_gate: true
+      routed_expert_hidden_size: 256
+      moe_intermediate_size: 256
+      num_experts: 16
+      num_experts_per_token: 4
+    vision_config:
+      attn_implementation: sdpa
+      vt_num_hidden_layers: 3
+      vt_num_attention_heads: 2
+      vt_hidden_size: 128
+      vt_intermediate_size: 512
+      qkv_hidden_size: 192
+      mm_hidden_size: 128
+      text_hidden_size: 2048
+  # 纯文本仍构建视觉塔和投影层。冻结两者以便恢复双优化器状态。
+  freeze_config:
+  - vision_tower
+  - mm_projector
+model_init_dtype: float32
+
+# AttnRes 反向使用 AscendC，隐藏宽度至少为 2048。
+ops:
+  block_attention_residuals: ascendc
+  kda: ascendc
+  causal_conv1d: ascendc
+  situ: ascendc
+  attention: torch_npu
+  rms_norm: torch_npu
+  grouped_matmul: torch_npu
+  moe_token_permute: torch_npu
+  moe_token_unpermute: torch_npu
+
+# 每次更新每个 DP 副本处理 2 个微批。总步数包含已完成的更新。
+training:
+  global_batch_size: 2
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 99173
+  enable_full_determinism: true
+  logging_steps: 1
+  train_iters: 51
+
+# 4 个进程 = DP 1 × TP 4 × CP 1 × PP 1。EP 复用同一流水线阶段的进程。
+accelerator:
+  tp_size: 4
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: true
+  # 交叉熵复用 TP 组，每卡词表宽度 40960。K3 要求关闭独立视觉编码器并行。
+  loss_parallel: true
+  encoder_parallel:
+    enabled: false
+    encoder_cp_size: 1
+    projector_mode: leader
+
+# 稠密与专家参数分别配置分片度。BF16 计算参数，FP32 梯度规约。
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 4
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+model_integration:
+  mode: build
+
+# 离线索引的 .bin 和 .idx 共用下方前缀，文本数据已提供移位标签。
+dataset:
+  _target_: hyper_parallel.data.text.build_dataset.build_indexed_text_dataset
+  data_path: ./data/wiki/k3_text
+  model_assets:
+    tokenizer:
+      _target_: hyper_parallel.data.text.build_tokenizer.AutoTokenizer.from_pretrained
+      pretrained_model_name_or_path: ./models/Kimi-K3
+      tokenizer_type: pretokenized
+      vocab_size: 163840
+      eod_token_id: 163585
+      pad_token_id: 163839
+  data_config:
+    max_seq_len: 8192
+    split: 1, 0, 0
+    simple_blend: 'no'
+    mock_data: false
+    labels_are_shifted: true
+    create_attention_mask_in_dataloader: false
+    create_ltor_fields_in_dataloader: false
+    low_level_dataset:
+      _target_: hyper_parallel.data.offline.dataset.GPTDataset
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_indexed_collate_fn
+  get_batch:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3TextBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.data.packed_runtime.KimiK3PackedRuntime
+    source_type: offline
+    attention_mode: dense
+  sampler_type: single
+
+# 逐头 Muon 与 AdamW 使用 FP32 主参数。恢复时需保持优化器结构一致。
+optimizer:
+  _target_: hyper_parallel.models.kimi_k3.components.headwise_muon.build_per_head_muon
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.0
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-05
+    min_lr: 0.0
+    lr_warmup_steps: 0
+
+# 相对路径以导出的验证目录为根。候选单独写入各自的目录。
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./cases/llm-8k/tp4-sp-lp/checkpoints
+  save_steps: 0
+  save_epochs: 0
+  restore_from: ./four-layer/llm-8k/baseline/checkpoints/global_step_26
+  restore_optimizer: true
+  restore_train_state: true
+  restore_dataloader_state: true

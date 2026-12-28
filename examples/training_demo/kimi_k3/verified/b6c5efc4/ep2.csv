@@ -1,0 +1,7 @@
+reference,candidate,first,last,steps,bad,first_bad,max_loss_abs,max_norm_pct
+four-layer/llm-4k/dp2,four-layer/llm-4k/ep2,27,51,25,0,,0.0011730194091796875,0.8761002972798907
+four-layer/llm-8k/dp2,four-layer/llm-8k/ep2,27,51,25,0,,0.00095367431640625,1.119001274631966
+four-layer/vlm-4k/dp2,four-layer/vlm-4k/ep2,27,51,25,0,,0.0010287102761141753,1.0001830090007153
+four-layer/vlm-8k/dp2,four-layer/vlm-8k/ep2,27,51,25,0,,0.0007935603594217966,1.282592640371908
+four-layer/llm-4k/fsdp2-long,four-layer/llm-4k/ep2-long,27,151,125,0,,0.0014510154724121094,1.0427869539130337
+four-layer/llm-4k/single-long,four-layer/llm-4k/ep2-long,27,151,125,0,,0.0019335746765136719,1.486395786147416

@@ -1,0 +1,162 @@
+# Kimi K3 · four-layer/vlm-4k/warmup · 1 张 910B3 · scripts/train_vl.py
+# 在线图文预训练，序列 4096，GBS 2，MBS 1。训练窗口为全局第 1–210 步。
+# 随机初始化。第 210 步保存权重，供同形状的正式基线初始化。
+
+# 模型目录需同时包含 K3 的配置、源码、词表和处理器。仅使用可信的模型版本。
+model:
+  _target_: hyper_parallel.models.kimi_k3.modeling_kimi_k3.load_model
+  pretrained_model_name_or_path: ./models/Kimi-K3
+  revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  trust_remote_code: true
+  load_base_model: false
+  torch_dtype: float32
+  attn_implementation: eager
+  config_overrides:
+    quantization_config: null
+    text_config:
+      quantization_config: null
+      use_cache: false
+      moonep: false
+      num_nextn_predict_layers: 0
+      mtp_loss_scaling_factor: 0.3
+      num_hidden_layers: 4
+      attn_res_block_size: 2
+      hidden_size: 2048
+      intermediate_size: 2048
+      num_attention_heads: 4
+      num_key_value_heads: 4
+      q_lora_rank: 192
+      kv_lora_rank: 64
+      # KDA 和 MLA 的层号从 1 开始，两组需覆盖所有解码层。
+      linear_attn_config:
+        num_heads: 4
+        kda_layers:
+        - 1
+        - 3
+        full_attn_layers:
+        - 2
+        - 4
+        head_dim: 128
+        short_conv_kernel_size: 4
+        gate_lower_bound: -5.0
+        use_full_rank_gate: true
+      routed_expert_hidden_size: 256
+      moe_intermediate_size: 256
+      num_experts: 16
+      num_experts_per_token: 4
+    vision_config:
+      attn_implementation: sdpa
+      vt_num_hidden_layers: 3
+      vt_num_attention_heads: 2
+      vt_hidden_size: 128
+      vt_intermediate_size: 512
+      qkv_hidden_size: 192
+      mm_hidden_size: 128
+      text_hidden_size: 2048
+model_init_dtype: float32
+
+# AttnRes 反向使用 AscendC，隐藏宽度须至少为 2048。
+ops:
+  block_attention_residuals: ascendc
+  kda: ascendc
+  causal_conv1d: ascendc
+  situ: ascendc
+  attention: torch_npu
+  rms_norm: torch_npu
+  grouped_matmul: torch_npu
+  moe_token_permute: torch_npu
+  moe_token_unpermute: torch_npu
+
+# 批量须满足 GBS 能被 DP × MBS 整除，步数上限包含已完成的更新。
+training:
+  global_batch_size: 2
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 99173
+  enable_full_determinism: true
+  logging_steps: 1
+  epochs: 1
+  max_steps: 210
+
+# 进程数为 DP × TP × CP × PP。EP 在已有进程上分组。
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    enabled: false
+    encoder_cp_size: 1
+    projector_mode: leader
+
+# 同时核对稠密和专家参数的分片度。参数按 BF16 计算，梯度按 FP32 规约。
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 1
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+mixed_precision:
+  enabled: false
+
+# 重算和 swap 使用从 0 开始的解码层下标。
+activation_checkpoint:
+  mode: 'off'
+model_integration:
+  mode: build
+
+# 每行一段 messages 对话。图像展开计入序列长度，图像位置不参与文本损失。
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: pretrain
+  data_path: ./data/vlm/warmup.jsonl
+  data_config:
+    max_seq_len: 4096
+    repeat: true
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: ./models/Kimi-K3
+    revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  data_transform:
+    _target_: hyper_parallel.models.kimi_k3.data.omni_transform.KimiK3OmniTransform
+    sample_format: messages
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniCollator
+  get_batch:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.data.packed_runtime.KimiK3PackedRuntime
+  sampler_type: single
+
+# 逐头 Muon 与 AdamW 共用默认学习率。修改时同步检查 lr_scheduler。
+optimizer:
+  _target_: hyper_parallel.models.kimi_k3.components.headwise_muon.build_per_head_muon
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 5.0e-05
+    adamw_weight_decay: 0.0
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 5.0e-05
+    min_lr: 0.0
+    lr_warmup_steps: 0
+
+# 相对路径均以运行包根目录为准。保留基线和候选各自的输出目录。
+checkpoint:
+  save_ckpt: true
+  checkpoint_dir: ./four-layer/vlm-4k/warmup/checkpoints
+  save_steps: 210
+  save_epochs: 0
