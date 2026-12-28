@@ -54,6 +54,33 @@ accelerator:
 
 外层字段的类型注解确定嵌套 mapping 对应的 dataclass。因此根 YAML 只接受 `TrainerConfig` 声明的字段，嵌套配置也只接受对应 dataclass 声明的字段。
 
+### 按训练步调度 Python 垃圾回收
+
+如果不同 rank 在不同训练步触发 Python 自动循环垃圾回收（GC），导致其他 rank 等待，可在所有 rank 上使用相同配置。
+
+```yaml
+training:
+  manual_gc: true
+  gc_steps: 100
+  minor_gc_steps: 5  # 可选，默认为 0，表示关闭。
+```
+
+开启 `manual_gc` 后，`train()` 会暂停训练进程的自动循环 GC，在入口执行一次全量回收，
+并在正常返回或异常退出时恢复原来的 GC 状态。回收周期以已完成的全局优化器步数为准，
+从检查点恢复后沿用全局步数，不增加跨 rank 的同步屏障。
+
+- `gc_steps` 指定全量回收间隔，开启手动模式时必须为正整数。
+- `minor_gc_steps` 为非负整数。只有手动模式可以设为正数，用于在两次全量回收之间回收第 0 代对象。
+  如果两个周期在同一步命中，仅执行一次全量回收。
+
+例如，使用上述配置从全局步 150 恢复训练，下一次第 0 代回收在第 155 步结束时执行，下一次全量回收在第 200 步。
+上述间隔仅为示例。建议先只开启全量回收。如果短命引用环在两次全量回收之间占用较多内存，可尝试设置更短的第 0 代回收间隔。
+涉及老年代对象的引用环仍可能保留张量直到下次全量回收。调优时请观察主机内存、设备显存和最慢步耗时。
+
+`empty_cache_before_backward` 等选项触发的显式回收仍然执行。`empty_cache_steps` 独立控制设备缓存清理。
+
+默认的 `manual_gc: false` 保留 Python 原有的自动 GC 设置。单独配置 `gc_steps` 只会增加定期全量回收，默认值 `0` 关闭定期回收。
+
 ### NPU 算子级在线压测
 
 通过与 `training` 并列的 [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py)

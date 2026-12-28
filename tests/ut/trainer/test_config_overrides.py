@@ -75,6 +75,20 @@ class TestConfigOverrides(unittest.TestCase):
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
             return parse_training_args([str(yaml_path), *overrides])
 
+    def test_manual_gc_overrides_in_either_order(self) -> None:
+        """Feature: Manual GC configuration.
+        Description: Supply the switch and both intervals in either CLI order.
+        Expectation: Both commands resolve to the same valid policy.
+        """
+        options = ("--training.manual_gc=true", "--training.gc_steps=100", "--training.minor_gc_steps=5")
+        for tokens in (options, options[::-1]):
+            with self.subTest(tokens=tokens):
+                training = self._parse(*tokens).training
+                training.validate_gc()
+                self.assertIs(training.manual_gc, True)
+                self.assertEqual(training.gc_steps, 100)
+                self.assertEqual(training.minor_gc_steps, 5)
+
     def test_dry_run_overrides_merge_before_validating(self) -> None:
         """Feature: Dry-run CLI override merge. Description: Apply rank/world overrides together.
         Expectation: Order-independent; no intermediate validation failure.

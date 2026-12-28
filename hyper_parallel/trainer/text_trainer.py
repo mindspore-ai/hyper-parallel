@@ -38,6 +38,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_step,
 )
 from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.callbacks import GarbageCollectionCallback
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
 
@@ -396,6 +397,7 @@ class TextTrainer:
         )
 
     @recovery_train_loop
+    @GarbageCollectionCallback.manage_gc
     def train(self) -> None:
         """Run the configured global optimizer steps by Dataset epoch."""
         try:

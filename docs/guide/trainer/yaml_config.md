@@ -54,6 +54,36 @@ The two mappings above become `TrainingConfig` and `AcceleratorConfig`. Followin
 
 The outer field's type annotation determines the dataclass for each nested mapping. The root YAML therefore accepts only fields declared by `TrainerConfig`; nested configurations accept only fields declared by the corresponding dataclass.
 
+### Scheduling Python garbage collection
+
+If automatic cyclic garbage collection (GC) pauses different ranks at different steps, use the same settings on all ranks:
+
+```yaml
+training:
+  manual_gc: true
+  gc_steps: 100
+  minor_gc_steps: 5  # Optional. Defaults to 0 (off).
+```
+
+With `manual_gc: true`, `train()` suspends automatic cyclic GC for the training process and runs a full collection
+at entry. It restores the previous GC setting on return or error. The schedule uses completed global optimizer
+steps, including after a checkpoint resume. It adds no rank barrier.
+
+- `gc_steps` must be a positive integer in manual mode. It sets the full collection interval.
+- `minor_gc_steps` is a non-negative integer. A positive value requires manual mode and schedules
+  generation-zero collections between full collections. If both are due, only the full collection runs.
+
+For example, resuming at step 150 with the settings above schedules the next minor collection at step 155
+and the next full collection at step 200. The intervals above are examples. Start with full collections alone.
+If short-lived cycles retain memory between them, try a shorter minor interval. Cycles involving older objects
+can still retain tensors until a full collection. Monitor host and device memory and the slowest steps.
+
+Explicit collections such as those requested by
+`empty_cache_before_backward` still run. `empty_cache_steps` controls device cache cleanup independently.
+
+By default, `manual_gc: false` leaves Python's automatic GC setting unchanged.
+Setting only `gc_steps` adds periodic full collections. Its default of `0` disables periodic collection.
+
 ### Online NPU Operator Stress Testing
 
 Configure stress testing through [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py),
