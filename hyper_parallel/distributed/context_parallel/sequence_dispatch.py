@@ -422,20 +422,43 @@ def launch_differentiable_sequence_dispatch(tensor: torch.Tensor, sequence_dim: 
     return AsyncSequenceDispatch(local, send, received, None, route, group, sequence_dim)
 
 
-@lru_cache(maxsize=128)
-def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: int,
-                         rank: int, window: int) -> SequenceDispatchRoute:
-    """Plan the same-document left halo; every rank agrees whether to exchange."""
-    if local_length <= 0 or size <= 0 or not 0 <= rank < size or window <= 0:
-        raise ValueError("SWA dispatch requires positive dimensions and a valid CP rank")
+@lru_cache(maxsize=128, typed=True)
+def sliding_window_halos(boundaries: tuple[int, ...], local_length: int, size: int,
+                         window: int) -> tuple[int, ...]:
+    """Count missing same-document rows per shard, including a terminal zero for the last sender.
+
+    Args:
+        boundaries: Document offsets from zero through the global sequence length.
+        local_length: Tokens per shard.
+        size: Number of consecutive shards.
+        window: Causal width including the current token.
+    """
+    if local_length <= 0 or size <= 0 or not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        raise ValueError("SWA dispatch requires positive dimensions and a positive integer window")
     if (len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != local_length * size
             or any(end <= start for start, end in zip(boundaries, boundaries[1:]))):
         raise ValueError("SWA document boundaries must span the full contiguous CP sequence")
-    intervals = tuple(
-        (max(boundaries[bisect_right(boundaries, peer * local_length) - 1], peer * local_length - window + 1),
-         (peer + 1) * local_length)
-        for peer in range(size)
-    )
+    return tuple(min(window - 1, cut - boundaries[bisect_right(boundaries, cut) - 1])
+                 for cut in range(0, local_length * size + 1, local_length))
+
+
+@lru_cache(maxsize=128, typed=True)
+def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: int,
+                         rank: int, window: int) -> SequenceDispatchRoute:
+    """Plan the same-document left halo; every rank agrees whether to exchange.
+
+    Args:
+        boundaries: Document offsets from zero through the global sequence length.
+        local_length: Tokens per shard.
+        size: Number of consecutive shards.
+        rank: Sequence coordinate of this shard.
+        window: Causal width including the current token.
+    """
+    if not 0 <= rank < size:
+        raise ValueError("SWA dispatch requires a valid CP rank")
+    halos = sliding_window_halos(boundaries, local_length, size, window)
+    intervals = tuple((peer * local_length - halos[peer], (peer + 1) * local_length)
+                      for peer in range(size))
     return interval_route(local_length, rank, intervals)
 
 

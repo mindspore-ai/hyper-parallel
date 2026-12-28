@@ -27,6 +27,13 @@ plan_overrides:
 strategy、ulysses_degree、overlap 和 kv_exchange 的选择及默认值见 [MLA 配置](../multi_latent_attention/README.md#yaml-配置)。
 CP1 使用 local 成员，仍执行 gate；overlap 开关只改变调度，不决定是否有 gate。
 
+## 因果滑窗
+
+CP>1 下，模型本身指定正整数 `sliding_window` 时，可设置 `ulysses_degree: 1` 和
+`kv_exchange: window_p2p` 或 `window_a2av`。沿用 [MLA 窗口计划](../multi_latent_attention/README.md#因果滑窗)，
+只传递同一文档的历史。NoPE 保留原始共享 K 分量，输出恢复到本地 token 后才乘 sigmoid gate。
+邻卡模式支持 TP，要求头数能被 TP 整除。每个 TP rank 只与相同 TP 坐标的 CP 邻居交换。
+
 ## 文件职责
 
 | 文件 | 作用 |
@@ -52,7 +59,7 @@ latent/混合的 U>1 路径利用 O 返回通信窗口计算 gate。
 
 - 支持 TP 单轴和 TP＋纯 Ulysses CP；头数必须能被 `TP × ulysses_degree` 整除。
 - `q_b_proj`、`kv_b_proj` 和 `g_proj` 按输出维切分，`o_proj` 按输入维切分；低秩输入投影和归一化参数复制。输出归并和梯度通信由共享 MLA 布局及框架边界负责。
-- KV AllGather/混合 CP（`ulysses_degree < cp_size`）仍要求 TP1。
+- 常规 KV AllGather 和混合 CP 仍要求 TP1，显式邻卡模式单独校验。
 - packed CP 要求 B1，非 packed 支持 B>1，CP 要求 dropout=0。
 - 文档边界、mask、KV 交换及 cache 限制沿用 [MLA 支持范围](../multi_latent_attention/README.md#支持范围)。
 - TP1 纯 Ulysses 支持已实现的配对输入/输出反向；TP>1 保留前向 overlap，反向沿用框架通信，不启用 TP1 专用联合输出反向。AG/混合不具备同样的完整输入反向调度。

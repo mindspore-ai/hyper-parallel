@@ -29,6 +29,9 @@ from hyper_parallel.components.attention_layout import (
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.context_parallel.ring_attention import ring_attention
+from hyper_parallel.distributed.context_parallel.window_attention import (
+    WINDOW_EXCHANGES, NeighborGroup, WindowExchange, WindowInputs, launch_window, plan_window_inputs,
+)
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule, _prepare_attention_mask
 from .grouped_query_attention_family import _gqa_cp_options, _gqa_member_config, validate_gqa_layout
@@ -72,6 +75,14 @@ def _select_document_keys(tensor: torch.Tensor, ranges: tuple) -> torch.Tensor:
         return flat.unsqueeze(0)
     pieces = [flat.narrow(0, begin, end - begin) for begin, end in ranges]
     return (pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)).unsqueeze(0)
+
+
+def _global_gqa_mask(attention_mask, batch, global_length, mask_kind):
+    """Normalize a broadcast padding mask before computing valid query rows."""
+    if (mask_kind == "padding" and attention_mask is not None and attention_mask.dtype == torch.bool
+            and attention_mask.shape == (batch, 1, 1, global_length)):
+        attention_mask = attention_mask[:, 0, 0, :]
+    return _prepare_attention_mask(attention_mask, global_length, global_length, mask_kind)
 
 
 def _local_mask(mask: torch.Tensor, global_length: int, query_length: int,
@@ -123,6 +134,13 @@ class CPGQAPreparedInputs:
     attention_mask: torch.Tensor | None
     lengths: tuple[int, ...] | None
     options: dict[str, Any]
+    output_state: Any
+
+
+@dataclass(frozen=True)
+class _PreparedWindow:
+    query: torch.Tensor
+    exchange: WindowExchange
     output_state: Any
 
 
@@ -199,9 +217,8 @@ def _ring_document_lengths(cumulative_lengths: Any, options: dict[str, Any]) -> 
     return explicit_lengths
 
 
-def _validate_ring_options(module: torch.nn.Module, attention_mask: torch.Tensor | None,
-                           options: dict[str, Any]) -> bool:
-    """Validate Ring's supported GQA options and return the causal setting."""
+def _validate_ring_inputs(module, attention_mask):
+    """Validate the mask and fixed scaling expected by Ring GQA."""
     if attention_mask is not None:
         raise ValueError("Ring GQA does not support an explicit attention mask")
     if module.training and module.attention_dropout != 0:
@@ -211,6 +228,12 @@ def _validate_ring_options(module: torch.nn.Module, attention_mask: torch.Tensor
     if (not isinstance(module.scaling, (int, float)) or isinstance(module.scaling, bool)
             or not math.isclose(module.scaling, module.qk_head_dim ** -0.5, rel_tol=1e-12)):
         raise ValueError("Ring GQA requires the default inverse-square-root attention scaling")
+
+
+def _validate_ring_options(module: torch.nn.Module, attention_mask: torch.Tensor | None,
+                           options: dict[str, Any]) -> bool:
+    """Validate Ring's supported GQA options and return the causal setting."""
+    _validate_ring_inputs(module, attention_mask)
     for name in ("sliding_window", "window_size", "softcap", "alibi_slopes", "attention_bias"):
         if options.get(name) is not None:
             raise ValueError(f"Ring GQA does not support {name}")
@@ -267,7 +290,11 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
         self.ring_cp_size = options["ring_cp_size"]
         self.ring_cp_strategy = options["ring_cp_strategy"]
         self.cp_comm_overlap = options["cp_comm_overlap"]
+        self.swa_align_kv = getattr(self.config, "swa_align_kv", False)
+        if not isinstance(self.swa_align_kv, bool):
+            raise TypeError("swa_align_kv must be boolean")
         self.kv_head_repeats = 1
+        self.neighbors = None
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Request borrowed CP resources in addition to the shared TP boundary."""
@@ -293,6 +320,11 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
                 f"{self.ulysses_cp_size} × {self.kv_cp_size} × {self.ring_cp_size} "
                 f"!= {self.cp_context.size}"
             )
+        if self.kv_cp_strategy in WINDOW_EXCHANGES:
+            self.neighbors = NeighborGroup(self.cp_context.mesh,
+                                           native_a2av=getattr(self.config, "swa_a2av_native", False))
+            self.kv_context = self.cp_context
+            return
         # The row-major rank order is [ring, kv, ulysses]. Ring and KV are
         # mutually exclusive domains; when present, Ulysses ranks own adjacent
         # source chunks within their Ring or KV group.
@@ -345,12 +377,68 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
 
 
 class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
-    """GQA CP member for Ulysses and KV AllGather execution."""
+    """GQA CP member for Ulysses, KV AllGather and contiguous neighbor SWA."""
 
     def bind_parallel(self, binding: Any) -> None:
         """Bind ordinary CP and identify the KV rank that owns local queries."""
         super().bind_parallel(binding)
         self.query_context = self.kv_context
+
+    def _window_plan(self, hidden_states, mask, lengths, options):
+        """Validate model options and resolve all neighbors before the first transfer."""
+        window = options.pop("sliding_window", self.sliding_window)
+        if options.pop("is_causal", self.is_causal) is not True or (self.training and self.attention_dropout):
+            raise ValueError("Neighbor SWA requires causal attention and zero dropout")
+        plan = plan_window_inputs(self.cp_context, hidden_states.shape[:2], lengths, window, mask, options)
+        if self.swa_align_kv and hidden_states.device.type == "npu":
+            plan = plan.align_full_window()
+        if options.pop("output_attentions", False) or options.pop("use_cache", False):
+            raise ValueError("Neighbor SWA does not support attention weights or a KV cache")
+        ignored = {"position_ids", "cache_position", "output_router_logits", "shift_labels"}
+        unknown = sorted(name for name, value in options.items() if value is not None and name not in ignored)
+        if unknown:
+            raise ValueError(f"Unsupported neighbor SWA options: {unknown}")
+        return plan
+
+    def _prepare_window(self, hidden_states, positions, mask, lengths, options):
+        plan = self._window_plan(hidden_states, mask, lengths, options)
+        original = tuple(hidden_states.shape[:2])
+        # Compact before the projection to avoid computing padded rows. Keep a
+        # physical input on empty ranks for kernels that reject zero-length QKV.
+        compact = not plan.full and bool(plan.query_ends)
+        if compact:
+            hidden_states = plan.compact(hidden_states)
+            if positions is not None:
+                positions = tuple(plan.compact(table.expand(*original, -1)) for table in positions)
+        if self.fuse_qkv:
+            query, key, value, projection = self.split_projection(hidden_states)
+            key = self.normalize_position(key, self.k_norm, positions)
+        else:
+            key = self.project_key(hidden_states, positions)
+            value = self.project_value(hidden_states)
+            projection = None
+        banks = (key, value)
+        pending = None
+        if self.cp_comm_overlap:
+            pending = launch_window(plan, banks, self.neighbors, self.kv_cp_strategy, compact=compact)
+        query = (self.normalize_position(query, self.q_norm, positions) if self.fuse_qkv
+                 else self.project_query(hidden_states, positions))
+        if pending is None:
+            pending = launch_window(plan, banks, self.neighbors, self.kv_cp_strategy, compact=compact)
+        if compact and projection is not None:
+            projection = plan.restore(projection.unsqueeze(2)).squeeze(2)
+        output = CPGQAOutputState(original, None, projection)
+        return _PreparedWindow(query if compact else plan.compact(query), pending, output)
+
+    def run_attention(self, inputs: GQAInputs | WindowInputs) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run compact causal FA and restore padded rows before the normal gate/output stages.
+
+        Args:
+            inputs: Local attention operands or compact SWA operands and their restoration plan.
+        """
+        if isinstance(inputs, WindowInputs):
+            return inputs.run(super().run_attention)
+        return super().run_attention(inputs)
 
     def _transfer_input(self, tensor: torch.Tensor, *, is_query: bool) -> tuple[torch.Tensor, Any]:
         """Keep Q local for KV AllGather; exchange operands for Ulysses."""
@@ -392,10 +480,7 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         window = options.pop("sliding_window", self.sliding_window)
         packed_options = {}
         mask_kind = options.pop("attention_mask_kind", "auto")
-        if (mask_kind == "padding" and attention_mask is not None and attention_mask.dtype == torch.bool
-                and attention_mask.shape == (batch, 1, 1, global_length)):
-            attention_mask = attention_mask[:, 0, 0, :]
-        attention_mask = _prepare_attention_mask(attention_mask, global_length, global_length, mask_kind)
+        attention_mask = _global_gqa_mask(attention_mask, batch, global_length, mask_kind)
         valid_queries = _valid_query_rows(attention_mask, batch, global_length, query_length, query_rank)
         if lengths is not None and self.kv_cp_size == 1:
             # Pure Ulysses already owns the complete sequence. Do not repack KV
@@ -428,7 +513,7 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
 
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, positions: Any,
                                  attention_mask: torch.Tensor | None = None, past_key_values: Any = None,
-                                 actual_seq_len: Any = None, **kwargs: Any) -> CPGQAPreparedInputs:
+                                 actual_seq_len: Any = None, **kwargs: Any) -> CPGQAPreparedInputs | _PreparedWindow:
         """Project inputs and submit ready transfers without completing the exchange.
 
         The same algorithm methods serve local and CP members. Early submission
@@ -450,6 +535,8 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         q_lengths, options = _prepare_cp_attention_metadata(
             self, hidden_states, attention_mask, past_key_values, actual_seq_len, kwargs,
         )
+        if self.kv_cp_strategy in WINDOW_EXCHANGES:
+            return self._prepare_window(hidden_states, positions, attention_mask, q_lengths, options)
         if self.fuse_qkv:
             query, key, value, output_state = self.split_projection(hidden_states)
             query = self.normalize_position(query, self.q_norm, positions)
@@ -469,7 +556,7 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
             query, key, value, query_pending, key_pending, value_pending,
             attention_mask, q_lengths, options, output_state)
 
-    def exchange_attention(self, prepared: CPGQAPreparedInputs) -> GQAInputs:
+    def exchange_attention(self, prepared: CPGQAPreparedInputs | _PreparedWindow) -> GQAInputs | WindowInputs:
         """Complete this invocation's transfers and produce ready FA operands.
 
         Args:
@@ -479,6 +566,10 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         Returns:
             Ready BNSD inputs with local document coordinates and output state.
         """
+        if isinstance(prepared, _PreparedWindow):
+            key, value = prepared.exchange.wait()
+            return WindowInputs(prepared.query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
+                                prepared.exchange.plan, prepared.output_state)
         query, key, value = self._finish_input_transfers(
             prepared.query, prepared.key, prepared.value,
             prepared.query_pending, prepared.key_pending, prepared.value_pending)

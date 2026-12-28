@@ -46,6 +46,17 @@ def test_mla_tp_cp_npu_8_cards() -> None:
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_mla_window_tp_cp_npu_4_cards() -> None:
+    """
+    Feature: Sliding-window MLA under TP2 CP2 on four NPUs.
+    Description: Exercise latent and expanded KV with P2P and AllToAllV on packed documents.
+    Expectation: Outputs and reconstructed gradients agree with the unsharded causal window.
+    """
+    torchrun_case(_WORKER, "test_mla_window_tp_cp_npu_bfloat16", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
           card_mark="onecard", essential_mark="essential")
 def test_mla_npu_reference() -> None:
     """

@@ -290,6 +290,49 @@ class TestMLAContextParallel(unittest.TestCase):
                     query_partition(inputs, **options)
             collective.assert_not_called()
 
+    def test_window_mla_tp_contract(self) -> None:
+        """Feature: Window MLA construction.
+        Description: Request two tensor shards with each window transport.
+        Expectation: Both MLA variants assign the correct number of local heads.
+        """
+        config = SimpleNamespace(num_attention_heads=4, hidden_size=16, q_lora_rank=8, kv_lora_rank=8,
+                                 qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=8, sliding_window=4)
+        for backend in ("window_a2av", "window_p2p"):
+            for factory in (MultiLatentAttention, GatedMultiLatentAttention):
+                layer = factory(config=config, context={"tp_size": 2, "cp_size": 2},
+                                ulysses_degree=1, kv_exchange=backend)
+                self.assertEqual(layer.cp_plan.local_heads, 2)
+
+    def test_window_gather_selects_the_union_of_visible_keys(self) -> None:
+        """Feature: MLA latent up-projection.
+        Description: Enumerate visible keys for document fragments and multiple window widths.
+        Expectation: Selected rows, offsets and gradient multiplicities agree with the enumerated keys.
+        """
+        for ends in ((16,), (3, 9, 10, 16), (2, 4, 8, 12, 16)):
+            for width in (1, 2, 4, 5, 7, 16, 19):
+                source = torch.arange(16, dtype=torch.float64, requires_grad=True)
+                expected = torch.zeros_like(source)
+                for rank in range(4):
+                    start = rank * 4
+                    fragment = _causal_partition(ends, 4, rank, 1, window=width)
+                    selected = fragment.select(source, 0)
+                    visible = set()
+                    for query in range(start, start + 4):
+                        first = max(cut for cut in (0, *ends) if cut <= query)
+                        visible.update(range(max(first, query - width + 1), query + 1))
+                    self.assertEqual(selected.tolist(), sorted(visible))
+                    self.assertEqual(fragment.key_lengths[-1], len(visible))
+                    self.assertEqual(fragment.query_lengths[-1], 4)
+                    self.assertTrue(all(k - q == len(visible) - 4 for k, q in
+                                        zip(fragment.key_lengths, fragment.query_lengths)))
+                    expected[sorted(visible)] += 1
+                    selected.sum().backward()
+                torch.testing.assert_close(source.grad, expected)
+        batch = _causal_partition((16,), 4, 2, 2, window=3)
+        self.assertEqual((batch.key_begin, batch.key_end), (6, 12))
+        self.assertEqual(batch.key_lengths, (6, 12))
+        self.assertEqual(batch.query_lengths, (4, 8))
+
     def test_plan_and_member_fail_fast(self) -> None:
         """
         Feature: MLA CP plan and class construction contracts.

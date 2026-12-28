@@ -67,15 +67,20 @@ def _dense_attention(module, query, key, value, attention_mask, dropout=0.0, sca
     if dropout:
         raise ValueError("Strict attention precision fixtures require dropout=0")
     lengths = kwargs.get("actual_seq_len")
-    if lengths is not None:
-        outputs, start = [], 0
-        for end in lengths:
+    query_ends = kwargs.get("actual_seq_qlen", lengths)
+    key_ends = kwargs.get("actual_seq_kvlen", lengths)
+    if query_ends is not None:
+        if len(query_ends) != len(key_ends) or attention_mask is not None:
+            raise ValueError("Packed precision cases require paired document ends and no external mask")
+        flat = [tensor.transpose(1, 2).flatten(0, 1).transpose(0, 1)[None] for tensor in (query, key, value)]
+        outputs, qs, ks = [], 0, 0
+        for qe, ke in zip(query_ends, key_ends):
             outputs.append(_dense_attention(
-                module, query[:, :, start:end], key[:, :, start:end], value[:, :, start:end], None,
-                scaling=scaling,
+                module, flat[0][:, :, qs:qe], flat[1][:, :, ks:ke], flat[2][:, :, ks:ke], None,
+                scaling=scaling, sliding_window=kwargs.get("sliding_window"),
             )[0])
-            start = end
-        return torch.cat(outputs, dim=1), None
+            qs, ks = qe, ke
+        return torch.cat(outputs, dim=1).reshape(query.shape[0], query.shape[2], query.shape[1], value.shape[3]), None
     q_pos = torch.arange(query.shape[2], device=query.device) + key.shape[2] - query.shape[2]
     k_pos = torch.arange(key.shape[2], device=query.device)
     mask = k_pos[None] <= q_pos[:, None] if getattr(module, "is_causal", True) else None
@@ -147,7 +152,12 @@ def _delta_rule(x, key, value, gate, beta, *, chunk_size=64, normalize_qk=True, 
 
 
 def attention_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
-    """Cover dense, grouped-query, unequal-value and document-packed attention."""
+    """Cover dense, grouped-query, unequal-value and document-packed attention.
+
+    Args:
+        dtype: Precision of the inputs to check.
+        hardware: Whether to use accelerator head dimensions.
+    """
     inputs = Inputs(dtype)
     width = 128 if hardware else 8
     query, key, value = (inputs.tensor(1, 4, 5, width) for _ in range(3))
@@ -158,7 +168,8 @@ def attention_cases(dtype: torch.dtype, hardware: bool = False) -> list[Precisio
         key = inputs.tensor(1, 2 if variant == "gqa" else 4, 5, width)
         value = inputs.tensor(1, key.shape[1], 5, width if variant == "gqa" else width // 2)
         for name, kwargs in (("causal", {}), ("packed_documents", {"actual_seq_len": [2, 5]}),
-                             ("sliding_window", {"sliding_window": 2})):
+                             ("sliding_window", {"sliding_window": 2}),
+                             ("packed_window", {"actual_seq_len": [2, 5], "sliding_window": 2})):
             cases.append(PrecisionCase("attention", variant, name, operation, _dense_attention,
                                        (module, query, key, value, None), kwargs, dtype))
     ends = torch.tensor([2, 5], dtype=torch.int32)

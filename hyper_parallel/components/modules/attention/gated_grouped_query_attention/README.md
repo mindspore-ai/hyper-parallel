@@ -31,6 +31,8 @@ Gated GQA 在 module replacement 中配置与 [GQA 配置](../grouped_query_atte
 `ulysses_cp_size`、`kv_cp_size` 和 `ring_cp_size` 的乘积须等于 `accelerator.cp_size`。
 `cp_comm_overlap` 默认关闭。支持纯 Ulysses、KV AllGather、两者混合、纯 Ring 和 Ulysses+Ring；
 KV AllGather 与 Ring 不能同时使用多 rank 域。CP1 选择 local 成员。gate 始终存在，不需要额外开关。
+对已启用因果滑窗的层，还可使用 [GQA 邻卡配置](../grouped_query_attention/README.md#neighbor-sliding-windows)。
+`window_a2av` 和 `window_p2p` 保留本地 gate，在恢复各行有效位置后应用门控。
 Qwen3.5 MoE 应使用其对应的 source_type；完整示例见
 [稠密模型配方](../../../../models/qwen3_8/recipes/train_online_p2p_kv_allgather.yaml) 和
 [MoE 配方](../../../../models/qwen3_6_moe/recipes/train_online_p2p_kv_allgather.yaml)。

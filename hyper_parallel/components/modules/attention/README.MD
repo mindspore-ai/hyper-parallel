@@ -9,7 +9,7 @@ Ascend C 的 KDA/GDN 共用状态传输和 CP mesh 划分，算子阶段及梯�
 
 | 算法 | 说明 |
 | --- | --- |
-| [Grouped Query Attention](grouped_query_attention/README.md) | 分组查询注意力；支持 Ulysses、KV AllGather 和 Ring attention |
+| [Grouped Query Attention](grouped_query_attention/README.md) | 分组查询注意力，支持 Ulysses、KV AllGather、邻卡滑窗和 Ring attention |
 | [Gated Grouped Query Attention](gated_grouped_query_attention/README.md) | 带输出门控的分组查询注意力 |
 | [Multi-head Latent Attention](multi_latent_attention/README.md) | 多头潜变量注意力 |
 | [Gated Multi-head Latent Attention](gated_multi_latent_attention/README.md) | 不使用位置编码、带输出门控的多头潜变量注意力 |
