@@ -152,6 +152,31 @@ class TestTextTrainer(unittest.TestCase):
                 self._train_until(loader, limit, state, epoch_ends=expected[0])
                 self.assertEqual((state.epoch, state.global_step), expected)
 
+    def test_eager_reads_losses_before_the_next_microbatch(self) -> None:
+        """The eager loop must consume scalars even if a later microbatch overwrites their storage."""
+        trainer = TextTrainer.__new__(TextTrainer)
+        base = trainer.base = Mock(graph_compiler=None, graph_pipeline_enabled=False, num_micro_batches=2)
+        base.model = torch.nn.Linear(1, 1)
+        base.state.global_step = 0
+        base.prepare_optimizer_step.return_value = (3.0, 0.5)
+        trainer.on_step_begin = Mock()
+        trainer.on_step_end = Mock()
+        loss = torch.zeros(())
+        metric = torch.zeros(())
+
+        def run_micro(iterator):
+            value = next(iterator)
+            return loss.fill_(value), {"aux": metric.fill_(2 * value)}
+
+        trainer.forward_backward_step = run_micro
+        with patch("hyper_parallel.trainer.text_trainer.synchronize"), \
+                patch("hyper_parallel.trainer.text_trainer.memory_profiler.step"), \
+                patch("hyper_parallel.trainer.text_trainer._read_step_losses") as deferred:
+            result = trainer.train_step(iter([1.0, 2.0]))
+        deferred.assert_not_called()
+        base.prepare_optimizer_step.assert_called_once_with(3.0, {"aux": 6.0})
+        self.assertEqual(result, {"loss": 3.0, "grad_norm": 0.5})
+
     def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
         """Feature: Online mapping data with native sampler balancing.
         Description: Collate a full row and a short row without document boundaries.

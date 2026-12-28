@@ -513,6 +513,24 @@ class TestACLGraphPass(unittest.TestCase):
         keys = passes._scratch_input_keys(module, set(), set())
         self.assertNotIn(0, keys, f"Storage rebinding into external state must retain ownership, got {keys}")
 
+    def test_accumulation_capture_bounds_static_tensor_sizes(self):
+        """Keep oversized tensors and their direct consumers outside a native capture."""
+        graph = torch.fx.Graph()
+        source = graph.placeholder("source")
+        large = graph.call_function(torch.neg, (source,))
+        reduced = graph.call_function(torch.sum, (large,))
+        small = graph.call_function(torch.neg, (reduced,))
+        graph.output(small)
+        large.meta["val"] = (torch.empty(1024, 1024, device="meta"),)
+        reduced.meta["val"] = torch.empty((), device="meta")
+        module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        passes._mark_large_tensor_boundaries(module, 4)
+        self.assertFalse(large.meta.get("aclgraph_eager"))
+        passes._mark_large_tensor_boundaries(module, 1)
+        self.assertTrue(large.meta["aclgraph_eager"])
+        self.assertTrue(reduced.meta["aclgraph_eager"])
+        self.assertFalse(small.meta.get("aclgraph_eager"))
+
     def test_capture_budget_prefers_larger_regions(self):
         """A later larger region wins over an earlier smaller candidate."""
         source = self._graph()

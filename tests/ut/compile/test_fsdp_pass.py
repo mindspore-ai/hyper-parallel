@@ -43,6 +43,7 @@ No real distributed communication happens at pass time: collectives are
 inserted as FX nodes only, so ``torch.distributed`` is mocked throughout.
 """
 
+import operator
 import unittest
 from contextlib import contextmanager
 from typing import Iterator
@@ -53,7 +54,10 @@ import torch
 from torch import fx, nn
 from torch._subclasses import FakeTensorMode
 
-from hyper_parallel.compile.compiler import GraphCompiler
+from hyper_parallel.compile.compiler import GraphCompiler, _reusable_shard_slots
+from hyper_parallel.compile.gradient_accumulation import (
+    GradientSchedule, _fuse_weight_gradient, _owns_gradient_storage,
+)
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
@@ -66,10 +70,11 @@ from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass, FsdpParamSpec, FsdpPlan, SourceGradientReductionPass,
     _GradReductionInfo, _PaddedParam,
 )
-from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
+from hyper_parallel.compile.tracer.graph_tracer import _build_accumulation_graph, trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
+from tests.common.mark_utils import arg_mark
 
 _DIST_PATH = "hyper_parallel.compile.passes.parallel.fsdp_pass.dist"
 _RESOLVE_PG_PATH = (
@@ -362,6 +367,21 @@ class TestFSDPPassRunGuards(unittest.TestCase):
         )
 
 
+def _mock_gather(x, degree, group):
+    del group
+    return torch.cat([x] * degree, dim=0)
+
+
+def _mock_scatter(x, op, degree, group):
+    del group
+    return x.chunk(degree)[0] * (degree if op == "sum" else 1)
+
+
+def _mock_source(x, op, group):
+    del op, group
+    return x * 2
+
+
 class TestFSDPPassRunSharding(unittest.TestCase):
     """``FSDPPass.run`` shards the live model and inserts collectives."""
 
@@ -633,6 +653,392 @@ class TestFSDPPassRunSharding(unittest.TestCase):
             bridge.meta.get("fsdp_grad_reduction_prepare"),
             "the source bridge must let PpPass reach the primary reduce_scatter",
         )
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_accumulation_uses_final_wait_after_shard_and_source_reduction(self) -> None:
+        """
+        Feature: In-graph FSDP gradient accumulation.
+        Description: Apply both FSDP and source gradient reductions to a linear layer.
+        Expectation: Each add follows its final wait without reordering collectives.
+        """
+        model = nn.Linear(4, 3)
+        joint = trace_model_graph(model, lambda m, x: m(x).sum(), {"x": torch.randn(2, 4)})
+        with _patch_dist():
+            FSDPPass().run(
+                joint.graph_module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                gradient_reductions={"bias": GradientReduction("sum", 2)}, source_gradient_groups={"bias": "tp"},
+            )
+        variant = _build_accumulation_graph(joint)
+        original = list(joint.graph_module.graph.nodes)
+        nodes = list(variant.graph.nodes)
+        adds = [n for n in nodes if n.target == torch.ops.aten.add_.Tensor]
+        self.assertEqual(len(adds), 2)
+        self.assertEqual(len(nodes[-1].args[0]), 1)
+        self.assertEqual(len(original[-1].args[0]), 3)
+        self.assertEqual(
+            [n.target for n in nodes if n.op == "call_function" and n not in adds],
+            [n.target for n in original if n.op == "call_function"],
+        )
+        self.assertEqual([n.args[1].name for n in adds], [n.name for n in original[-1].args[0][1:]])
+        for add in adds:
+            self.assertIn("wait_tensor", str(add.args[1].target))
+            self.assertIs(add.prev, add.args[1])
+        self.assertEqual(adds[0].args[1].args[0].meta["comm_type"], "fsdp_reduce_scatter")
+        self.assertEqual(adds[1].args[1].args[0].meta["comm_type"], "source_all_reduce")
+
+    def test_first_microbatch_adopts_only_final_owned_shards(self) -> None:
+        """
+        Feature: Reuse of optimizer-ready shards.
+        Description: Exercise RS and source AR outputs with new, shared and incompatible storage.
+        Expectation: First-step buffers are adopted only when safe and are never replaced by a later gradient.
+        """
+        model = nn.Linear(4, 4)
+        compiler = GraphCompiler(model, lambda m, x: m(x).sum(), PassConfig(), device=torch.device("cpu"))
+        joint = trace_model_graph(model, compiler.train_fn, {"x": torch.randn(2, 4)})
+        with _patch_dist():
+            FSDPPass().run(
+                joint.graph_module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                gradient_reductions={"bias": GradientReduction("sum", 2)}, source_gradient_groups={"bias": "tp"},
+            )
+        compiler._joint_graph = joint
+        compiler._reusable_grad_slots = _reusable_shard_slots(joint)
+        self.assertEqual(compiler._reusable_grad_slots, {0, 1})
+        compiler.set_requires_replica_sync(None, new_step=True)
+        weight, bias = torch.ones_like(model.weight), torch.ones_like(model.bias)
+        compiler._accumulate_grads([weight, bias])
+        self.assertIs(model.weight.grad, weight)
+        self.assertIs(model.bias.grad, bias)
+        model.bias.grad = None
+        compiler.set_requires_replica_sync(None, new_step=False)
+        next_bias = torch.ones_like(bias)
+        compiler._accumulate_grads([torch.ones_like(weight), next_bias])
+        self.assertIs(model.weight.grad, weight)
+        torch.testing.assert_close(weight, torch.full_like(weight, 2))
+        self.assertIsNot(model.bias.grad, next_bias)
+
+        model.zero_grad(set_to_none=True)
+        compiler.set_requires_replica_sync(None, new_step=True)
+        transposed = torch.empty_strided((2, 4), (1, 2)).normal_()
+        bucket_view = torch.ones(6)[:2]
+        compiler._accumulate_grads([transposed, bucket_view])
+        self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+        torch.testing.assert_close(model.weight.grad, transposed)
+        bucket_view.zero_()
+        torch.testing.assert_close(model.bias.grad, torch.ones_like(bias))
+
+        output = joint.graph_module.graph.find_nodes(op="output")[0]
+        loss, weight_wait, bias_wait = output.args[0]
+        output.args = ((loss, weight_wait, bias_wait, weight_wait),)
+        self.assertEqual(_reusable_shard_slots(joint), {1})
+        with joint.graph_module.graph.inserting_before(output):
+            joint.graph_module.graph.call_function(torch.ops.aten.alias.default, (bias_wait,))
+        self.assertFalse(_reusable_shard_slots(joint))
+
+    def test_delayed_reduction_schedule(self) -> None:
+        """
+        Feature: Step-local FSDP gradient accumulation.
+        Description: Execute four microbatches with mock collectives, a padded parameter and a source reduction.
+        Expectation: Respect parameter lifetime and reduce once while preserving metrics and step boundaries.
+        """
+        for reshard in (False, True):
+            with self.subTest(reshard=reshard):
+                self._check_delayed_schedule(reshard)
+
+    def _check_delayed_schedule(self, reshard: bool) -> None:
+        """Compare delayed gradients with a reference step for the selected parameter lifetime."""
+        model = nn.Linear(4, 3)
+        x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+
+        def _train(module, x):
+            # mHC initializes the first stream through a view. Its write has
+            # no direct users, but every microbatch must see the initialized mix.
+            mix = torch.zeros((x.shape[0], 2), dtype=x.dtype, device=x.device)
+            mix[:, 0].fill_(1.0)
+            loss = module(x * mix[:, :1]).sum()
+            return loss, {"metric": loss + 1}
+
+        joint = trace_model_graph(model, _train, {"x": x})
+        config = PassConfig(
+            fsdp_degree=2, fsdp_reshard_after_forward=False,
+            defer_shard_reduction=True, fsdp_reshard_after_backward=reshard,
+        )
+        with _patch_dist():
+            FSDPPass().run(
+                joint.graph_module, config, model=model, fsdp_group_name="fsdp",
+                gradient_reductions={"bias": GradientReduction("sum", 2)}, source_gradient_groups={"bias": "tp"},
+            )
+        plan = GradientSchedule(joint, config)
+        self._mock_delayed_collectives(plan)
+        with torch.no_grad():
+            for count in (1, 2, 4):
+                expected = []
+                for index in range(count):
+                    inputs = [model.weight, model.bias, x + index]
+                    reference = joint.graph_module(*inputs)
+                    expected.append(reference[1:3])
+                    state = plan._state
+                    outputs, publish = plan.run(inputs, index, count)
+                    if count > 1 and 0 < index < count - 1:
+                        self.assertIs(state, plan._state)
+                        self.assertEqual(len(state), 2 if reshard else 4)
+                    if index == count - 1:
+                        self.assertFalse(state)
+                    self.assertEqual(publish, index == count - 1)
+                    torch.testing.assert_close(outputs[0], reference[0], rtol=0, atol=0)
+                    torch.testing.assert_close(outputs[-1], reference[-1], rtol=0, atol=0)
+                for grad, values in zip(outputs[1:-1], zip(*expected)):
+                    torch.testing.assert_close(grad, sum(values), rtol=0, atol=0)
+                self.assertFalse(plan._state)
+            plan.run(inputs, 0, 4)
+            with self.assertRaisesRegex(ValueError, "Out-of-order"):
+                plan.run(inputs, 2, 4)
+            self.assertFalse(plan._state)
+
+    def _mock_delayed_collectives(self, plan: GradientSchedule) -> None:
+        """Check collective placement in all phases before replacing communication with CPU ops."""
+        c10d = torch.ops._c10d_functional
+        for phase in ("first", "repeat", "last"):
+            plan.graphs[phase] = plan._build(phase)
+        for phase, module in plan.graphs.items():
+            targets = [node.target for node in module.graph.nodes]
+            self.assertIn(torch.ops.aten.fill_.Scalar, targets)
+            gathers = 2 if plan.config.fsdp_reshard_after_backward or phase == "first" else 0
+            self.assertEqual(targets.count(c10d.all_gather_into_tensor), gathers)
+            self.assertEqual(targets.count(c10d.reduce_scatter_tensor), 2 if phase == "last" else 0)
+            self.assertEqual(targets.count(c10d.all_reduce), int(phase == "last"))
+        for module in [plan.module, *plan.graphs.values()]:
+            self._replace_collectives(module)
+
+    @staticmethod
+    def _replace_collectives(module: fx.GraphModule) -> None:
+        """Simulate identical peers for an FSDP graph on CPU."""
+        c10d = torch.ops._c10d_functional
+        replacements = {
+            c10d.all_gather_into_tensor: _mock_gather,
+            c10d.reduce_scatter_tensor: _mock_scatter,
+            c10d.all_reduce: _mock_source,
+            c10d.wait_tensor: torch.clone,
+        }
+        for node in module.graph.nodes:
+            node.target = replacements.get(node.target, node.target)
+        module.recompile()
+
+    def test_fp32_pair_reduces_promoted_weight_and_bias(self) -> None:
+        """Preserve small BF16 contributions when the last graph promotes and reduces both gradients."""
+        model = nn.Linear(4, 4)
+        module = _linear_joint_graph()
+        config = PassConfig(
+            fsdp_degree=2, defer_shard_reduction=True, gradient_accumulation={"accumulation_dtype": "float32"},
+        )
+        with _patch_dist():
+            FSDPPass().run(module, config, model=model, fsdp_group_name="fsdp")
+        joint = MagicMock(graph_module=module, param_names=module.state_fqns, example_inputs=())
+        plan = GradientSchedule(joint, config)
+        self._replace_collectives(module)
+        inputs = [model.weight, model.bias, torch.ones(4)]
+        weight = torch.full((4, 4), 256, dtype=torch.bfloat16)
+        bias = torch.full((4,), 512, dtype=torch.bfloat16)
+        with torch.no_grad():
+            first, publish = plan.run([*inputs, weight, bias], 0, 2)
+            self.assertFalse(publish)
+            self.assertEqual(len(first), 1)
+            self.assertEqual([g.dtype for g in plan._state.values()], [torch.bfloat16, torch.bfloat16])
+            result, publish = plan.run([*inputs, torch.ones_like(weight), torch.full_like(bias, 2)], 1, 2)
+        self.assertTrue(publish)
+        torch.testing.assert_close(result[1], torch.full((2, 4), 257.0), rtol=0, atol=0)
+        torch.testing.assert_close(result[2], torch.full((2,), 514.0), rtol=0, atol=0)
+        self.assertFalse(plan._state)
+
+    def test_first_gradient_reuse_isolates_aliases(self) -> None:
+        """Adopt a private transpose, but protect inputs, gathered parameters, metrics and sibling views."""
+        aten = torch.ops.aten
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        gather = graph.call_function(aten.clone.default, (x,))
+        gather.meta["comm_type"] = "fsdp_all_gather"
+        param = graph.call_function(torch.ops._c10d_functional.wait_tensor, (gather,))
+        private = graph.call_function(aten.clone.default, (x,))
+        owned = graph.call_function(aten.t.default, (private,))
+        shared = graph.call_function(aten.clone.default, (x,))
+        sibling = graph.call_function(aten.t.default, (shared,))
+        metric = graph.call_function(aten.clone.default, (x,))
+        metric_view = graph.call_function(aten.view.default, (metric, [3, 3]))
+        scalar = graph.call_function(aten.sum.dim_IntList, (x, [0, 1]))
+        expanded = graph.call_function(aten.expand.default, (scalar, [3, 3]))
+        raw = (owned, x, param, shared, sibling, metric_view, expanded)
+        reduced = [graph.call_function(aten.mul.Tensor, (value, 1.0)) for value in raw]
+        for node in reduced:
+            node.meta["fsdp_grad_reduction_prepare"] = True
+        graph.output((metric, *reduced))
+        joint = MagicMock(graph_module=fx.GraphModule({}, graph), param_names=range(len(raw)), example_inputs=())
+        config = PassConfig(fsdp_reshard_after_forward=False, fsdp_reshard_after_backward=False)
+        plan = GradientSchedule(joint, config)
+        data = torch.arange(9, dtype=torch.float32).view(3, 3)
+        original = data.clone()
+
+        first = plan._build("first")
+        outputs = first.graph.find_nodes(op="output")[0].args[0]
+        self.assertEqual(outputs[2].target, aten.t.default)
+        self.assertTrue(all(node.target == aten._to_copy.default for node in outputs[3:]))
+        for node in first.graph.nodes:
+            if node.target == torch.ops._c10d_functional.wait_tensor:
+                node.target = torch.clone
+        first.recompile()
+        plan.graphs["first"] = first
+        (loss,), _ = plan.run([data], 0, 3)
+        gathered_param = plan._state[0]
+        plan.run([data], 1, 3)
+        result, _ = plan.run([data], 2, 3)
+        for value in (data, loss, gathered_param):
+            torch.testing.assert_close(value, original, rtol=0, atol=0)
+        expected = (original.t(), original, original, original, original.t(), original, original.sum().expand(3, 3))
+        for actual, value in zip(result[1:], expected):
+            torch.testing.assert_close(actual, value * 3, rtol=0, atol=0)
+
+    def test_transposed_gradient_updates_producer_layout(self) -> None:
+        """Accumulate into the original dense buffer and transpose only the result view."""
+        graph = fx.Graph()
+        source, buffer = graph.placeholder("source"), graph.placeholder("buffer")
+        grad = graph.call_function(torch.ops.aten.transpose.int, (source, -2, -1))
+        plan = GradientSchedule.__new__(GradientSchedule)
+        plan.dtype = None
+        first = plan._accumulate(graph, grad, None, promote=False, owned=True)
+        self.assertIs(first, grad)
+        updated = plan._accumulate(graph, grad, buffer, promote=False, owned=True)
+        self.assertIs(updated.args[0].args[1], source)
+        plan.dtype = torch.float32
+        cast = plan._accumulate(graph, grad, None, promote=False, owned=True)
+        promoted = plan._accumulate(graph, grad, None, promote=True, owned=True)
+        graph.output((updated, cast, promoted))
+
+        data = torch.arange(24, dtype=torch.bfloat16).view(2, 3, 4)
+        dest = torch.ones_like(data).transpose(-2, -1)
+        output, wide, deferred = fx.GraphModule({}, graph)(data, dest)
+        self.assertEqual(output.data_ptr(), dest.data_ptr())
+        torch.testing.assert_close(dest, (data + 1).transpose(-2, -1), rtol=0, atol=0)
+        self.assertEqual(deferred.data_ptr(), data.data_ptr())
+        torch.testing.assert_close(wide, data.transpose(-2, -1).float(), rtol=0, atol=0)
+
+    def test_duplicate_weight_extraction_prevents_reuse(self) -> None:
+        """An independent dX is safe, but a second extraction of dW can escape."""
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        backward = graph.call_function(torch.ops.aten.matmul_backward.default, (x, x, x, [True, True]))
+        graph.call_function(operator.getitem, (backward, 0))
+        weight = graph.call_function(operator.getitem, (backward, 1))
+        grad = graph.call_function(torch.ops.aten.t.default, (weight,))
+        scale = graph.call_function(torch.ops.aten.mul.Tensor, (grad, 0.5))
+        self.assertTrue(_owns_gradient_storage(grad, {scale}))
+        graph.call_function(operator.getitem, (backward, 1))
+        self.assertFalse(_owns_gradient_storage(grad, {scale}))
+
+    def test_wgrad_fusion_preserves_accumulator_and_single_use(self) -> None:
+        """Only fuse a private rank-two matrix product and preserve its accumulation destination."""
+        graph = fx.Graph()
+        lhs, rhs, buffer = (graph.placeholder(name) for name in ("lhs", "rhs", "buffer"))
+        product = graph.call_function(torch.ops.aten.mm.default, (lhs, rhs))
+        sink = graph.call_function(torch.ops.aten.add_.Tensor, (buffer, product))
+        output = graph.output((sink, product))
+        x, y, z = torch.arange(6.).view(2, 3), torch.arange(12.).view(3, 4), torch.ones(2, 4)
+        for node, value in ((lhs, x), (rhs, y), (product, x @ y)):
+            node.meta["val"] = value
+        self.assertFalse(_fuse_weight_gradient(graph, sink))
+        output.args = (sink,)
+        self.assertTrue(_fuse_weight_gradient(graph, sink))
+        graph.lint()
+        expected = z + x @ y
+        result = fx.GraphModule(nn.Module(), graph)(x, y, z)
+        self.assertIs(result, z)
+        torch.testing.assert_close(z, expected, atol=0, rtol=0)
+
+    def test_linear_backward_fuses_only_the_weight_output(self) -> None:
+        """Replace dy.T @ x and leave the original input-gradient consumer and mask intact for dX."""
+        graph = fx.Graph()
+        dy, x, wt, buffer = (graph.placeholder(n) for n in ("dy", "x", "wt", "buffer"))
+        backward = graph.call_function(torch.ops.aten.matmul_backward.default, (dy, x, wt, [True, True]))
+        dx = graph.call_function(operator.getitem, (backward, 0))
+        dwt = graph.call_function(operator.getitem, (backward, 1))
+        grad = graph.call_function(torch.ops.aten.t.default, (dwt,))
+        sink = graph.call_function(torch.ops.aten.add_.Tensor, (buffer, grad))
+        graph.output((dx, sink))
+        for node, shape in ((dy, (2, 5, 3)), (x, (2, 5, 7)), (grad, (3, 7))):
+            node.meta["val"] = torch.empty(shape)
+        self.assertTrue(_fuse_weight_gradient(graph, sink))
+        graph.lint()
+        self.assertEqual(list(backward.args[-1]), [True, False])
+        self.assertEqual(list(backward.users), [dx])
+        self.assertEqual(sink.target, torch.ops.aten.addmm_.default)
+        self.assertIs(sink.args[0], buffer)
+        self.assertEqual(sink.args[1].target, torch.ops.aten.t.default)
+        for op, source in ((sink.args[1].args[0], dy), (sink.args[2], x)):
+            self.assertEqual(op.target, torch.ops.aten.flatten.using_ints)
+            self.assertEqual(op.args, (source, 0, -2))
+
+    def test_delayed_fp32_promotes_before_addition(self) -> None:
+        """At K=2, store only the original BF16 contribution and widen both operands at the addition."""
+        plan = GradientSchedule.__new__(GradientSchedule)
+        plan.dtype = torch.float32
+        graph = fx.Graph()
+        lhs, rhs = graph.placeholder("lhs"), graph.placeholder("rhs")
+        partial = plan._accumulate(graph, lhs, None, promote=True, owned=False)
+        total = plan._accumulate(graph, rhs, partial, promote=True, owned=False)
+        graph.output((partial, total))
+        graph.lint()
+        a, b = torch.tensor([256.], dtype=torch.bfloat16), torch.tensor([1.], dtype=torch.bfloat16)
+        first, final = fx.GraphModule(nn.Module(), graph)(a, b)
+        self.assertEqual(first.dtype, torch.bfloat16)
+        self.assertNotEqual(first.data_ptr(), a.data_ptr())
+        self.assertEqual(final.dtype, torch.float32)
+        self.assertEqual(final.item(), 257.)
+
+    def test_capture_region_limit_is_shared_by_microbatch_graphs(self) -> None:
+        """One native capture in the first graph exhausts a schedule-wide budget of one."""
+        plan = GradientSchedule.__new__(GradientSchedule)
+        plan.config = PassConfig(aclgraph_mode="dynamic", aclgraph_max_capture_regions=1)
+        first, last = _linear_joint_graph(), _linear_joint_graph()
+        first.meta["aclgraph_partition_stats"] = {"capture_regions": 1}
+        plan.graphs = {"first": first}
+        with patch("hyper_parallel.compile.gradient_accumulation.ACLGraphPass.run") as capture:
+            self.assertIs(plan._prepare(last), last)
+            capture.assert_not_called()
+
+    def test_capture_uses_remaining_budget_and_fake_step_state(self) -> None:
+        """Pass fake gradient buffers into the next capture and release the cached graphs on close."""
+        plan = GradientSchedule.__new__(GradientSchedule)
+        plan.config = PassConfig(aclgraph_mode="dynamic", aclgraph_max_capture_regions=3)
+        first, last = _linear_joint_graph(), _linear_joint_graph()
+        first.meta["aclgraph_partition_stats"] = {"capture_regions": 1}
+        plan.graphs = {"first": first}
+        plan.module, plan.model = first, None
+        mode = FakeTensorMode()
+        plan.examples = (mode.from_tensor(torch.ones(4)),)
+        grad = torch.ones(4, 4, dtype=torch.bfloat16)
+        plan._state = {0: grad}
+        with patch("hyper_parallel.compile.gradient_accumulation.ACLGraphPass.run", return_value=last) as capture:
+            plan.graphs["last"] = plan._prepare(last)
+        self.assertEqual(capture.call_args.args[1].aclgraph_max_capture_regions, 2)
+        fake = capture.call_args.kwargs["example_inputs"][-1][0]
+        self.assertIs(fake.fake_mode, mode)
+        self.assertEqual((fake.shape, fake.dtype), (grad.shape, grad.dtype))
+        self.assertIs(plan._state[0], grad)
+        with patch("hyper_parallel.compile.gradient_accumulation.teardown_aclgraph") as teardown:
+            plan.close()
+        self.assertEqual(teardown.call_args_list, [call(first), call(last)])
+        self.assertFalse(plan._state)
+        self.assertFalse(plan.graphs)
+
+    def test_invalid_accumulation_policies(self) -> None:
+        """Reject mismatched FSDP boundaries and incompatible fusion or dtype requests."""
+        for options in (
+            {"fuse_wgrad_accumulation": "auto"},
+            {"fuse_wgrad_accumulation": True},
+            {"accumulation_dtype": "float64"},
+            {"aclgraph_max_tensor_mib": -1},
+            {"aclgraph_max_tensor_mib": True},
+            {"unknown": True},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                PassConfig(gradient_accumulation=options)
 
     def test_unit_binding_overrides_default_group(self) -> None:
         """Bound parameters use their unit group; others retain the dense group."""

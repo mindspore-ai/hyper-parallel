@@ -34,8 +34,10 @@ __all__ = ["GraphCompiler"]
 import logging
 import math
 import random
+from collections import Counter
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -45,6 +47,7 @@ from torch.distributed.distributed_c10d import (
     _register_process_group,
     _resolve_process_group,
 )
+from torch.ops import _c10d_functional
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
@@ -56,6 +59,7 @@ from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
 
 from . import checkpoint_metadata, optimizer_state
+from .gradient_accumulation import GradientSchedule
 from .mixed_precision import GraphMixedPrecision
 from .replica_gradients import ReplicaGradients, ReplicaLayout
 from .pass_config import (
@@ -71,9 +75,45 @@ from .passes.parallel.pp_pass import PpPass
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .passes.aclgraph_runtime import teardown_aclgraph
 from .tracer.dynamic_shapes import has_dynamic_marks
-from .tracer.graph_tracer import logical_parameter_shapes, run_traced_graph, trace_model_graph
+from .tracer.graph_tracer import JointGraph, logical_parameter_shapes, run_traced_graph, trace_model_graph
 
 _LOG = logging.getLogger(__name__)
+
+
+def _reusable_shard_slots(joint: JointGraph) -> frozenset[int]:
+    """Find exclusive, out-of-place collective results in the final FX graph."""
+    module = joint.graph_module
+    output = module.graph.find_nodes(op="output")[0]
+    values = output.args[0]
+    uses = Counter(value for value in values if isinstance(value, torch.fx.Node))
+    slots = set()
+    for index, name in enumerate(joint.param_names):
+        if name not in module.fsdp_sharded_param_names or name in joint.unused_params:
+            continue
+        wait = values[1 + index]
+        if not isinstance(wait, torch.fx.Node) or wait.target != _c10d_functional.wait_tensor:
+            continue
+        # A source-layout all-reduce can follow RS. Only take the last wait,
+        # never a bucket slice, intermediate result or another returned alias.
+        if wait.meta.get("param_name") != name or len(wait.users) != 1 or uses[wait] != 1:
+            continue
+        launch = wait.args[0]
+        if len(launch.users) == 1 and launch.target in (
+            _c10d_functional.reduce_scatter_tensor, _c10d_functional.all_reduce
+        ):
+            slots.add(index)
+    return frozenset(slots)
+
+
+def _matches_grad_layout(param: torch.Tensor, grad: torch.Tensor) -> bool:
+    """Require standalone storage with the same layout as the optimizer parameter."""
+    return (
+        # A tensor subclass without view metadata cannot prove exclusive ownership.
+        not grad.requires_grad and not grad.is_inference() and getattr(grad, "_base", grad) is None
+        and grad.dtype == param.dtype and grad.device == param.device
+        and grad.shape == param.shape and grad.stride() == param.stride()
+        and grad.storage_offset() == 0 and grad.untyped_storage().nbytes() == grad.numel() * grad.element_size()
+    )
 
 
 @contextmanager
@@ -206,6 +246,10 @@ class GraphCompiler:
         self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
         self._mixed_precision: Optional[GraphMixedPrecision] = None
         self._requires_replica_sync: Optional[bool] = None
+        self._first_microbatch: Optional[bool] = None
+        self._microbatch = (0, 1)
+        self._gradient_schedule: Optional[GradientSchedule] = None
+        self._reusable_grad_slots: frozenset[int] = frozenset()
         self._replica_sync_prepared = False
         self._replica_gradients: Optional[ReplicaGradients] = None
         self._parameter_meshes = {}
@@ -259,6 +303,7 @@ class GraphCompiler:
             )
             return build_pass_config_from_trainer_config(
                 trainer_config, fsdp_enabled=True if replica_sync else None,
+                dp_size=getattr(mesh_context, "dp_size", None),
             )
         return PassConfig()
 
@@ -423,7 +468,7 @@ class GraphCompiler:
         # still needs a different sync schedule.
         if mesh.cp_size > 1:
             raise ValueError("Graph FSDP mixed precision requires CP=1")
-        if not config.requires_grad_sync or config.replicate_params:
+        if self.pass_config.defer_shard_reduction or config.replicate_params:
             raise ValueError(
                 "Graph FSDP mixed precision does not support deferred gradient sync or replicate_params"
             )
@@ -519,7 +564,13 @@ class GraphCompiler:
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
 
-        pipeline = PassPipeline.from_config(self.pass_config)
+        config = self.pass_config
+        if config.defer_shard_reduction:
+            if self._mixed_precision is not None:
+                raise ValueError("Deferred reduction does not support separate mixed-precision writeback")
+            # Capture only after the microbatch graphs have been specialized.
+            config = replace(config, aclgraph_mode="off")
+        pipeline = PassPipeline.from_config(config)
 
         pass_kwargs = self._build_pass_kwargs()
         # Backend compilation and capture passes use fake inputs to refresh
@@ -538,7 +589,17 @@ class GraphCompiler:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
-        self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
+        self._run_post_compile_hooks([self._init_replica_gradients, *hooks, self._init_accumulation])
+
+    def _init_accumulation(self) -> None:
+        """Specialize the final graph after parallel layout and replica setup."""
+        joint_graph = self._joint_graph
+        if self.pass_config.defer_shard_reduction:
+            if self._replica_gradients is not None:
+                raise ValueError("Cannot defer both shard and replica reductions")
+            self._gradient_schedule = GradientSchedule(joint_graph, self.pass_config, self.model)
+        elif self._can_accumulate_shards():
+            self._reusable_grad_slots = _reusable_shard_slots(joint_graph)
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
         """Keep a failed initialization from exposing a partially restored graph."""
@@ -638,12 +699,25 @@ class GraphCompiler:
             reductions, layouts, comm_fusion=getattr(self._fsdp_config, "comm_fusion", False)
         )
 
+    def set_microbatch(self, index: int, count: int) -> None:
+        """Select the next joint graph for a step with deferred FSDP reduction.
+
+        Args:
+            index: Zero-based microbatch index in the current optimizer step.
+            count: Number of microbatches in this step.
+        """
+        if not 0 <= index < count:
+            raise ValueError(f"Invalid microbatch {index} of {count}")
+        self._microbatch = (index, count)
+        if index == 0 and self._gradient_schedule is not None:
+            self._gradient_schedule.reset()
+
     def set_requires_replica_sync(self, required: Optional[bool], *, new_step: bool = False) -> None:
         """Set the replica synchronization policy for the next microbatch.
 
         Args:
             required: Whether to reduce now. None uses the default immediate sync.
-            new_step: Whether to discard partial gradients from a previous step.
+            new_step: Mark the first microbatch and discard stale replica gradients.
 
         Raises:
             ValueError: If PP is asked to defer stage-local replica synchronization.
@@ -657,6 +731,7 @@ class GraphCompiler:
         if required is not None and self.is_compiled and not self._replica_sync_prepared:
             raise RuntimeError("Call set_requires_replica_sync before compiling the graph")
         self._requires_replica_sync = required
+        self._first_microbatch = new_step
         if new_step and self._replica_gradients is not None:
             self._replica_gradients.reset()
 
@@ -707,8 +782,8 @@ class GraphCompiler:
                 )
 
         loss, grads, loss_dict = self._run_graph(**inputs)
-
-        self._accumulate_grads(grads)
+        if grads is not None:
+            self._accumulate_grads(grads)
 
         return loss, loss_dict
 
@@ -1125,6 +1200,8 @@ class GraphCompiler:
         """Release captured graphs before distributed process-group teardown."""
         if self._replica_gradients is not None:
             self._replica_gradients.reset()
+        if self._gradient_schedule is not None:
+            self._gradient_schedule.close()
         if self._joint_graph is not None:
             teardown_aclgraph(self._joint_graph.graph_module)
 
@@ -2156,7 +2233,29 @@ class GraphCompiler:
             self.model,
             inputs,
             validate_inputs=validate_inputs,
+            accumulate_grads=self._can_accumulate_shards(),
+            schedule=self._gradient_schedule,
+            microbatch=self._microbatch,
         )
+
+    def _can_accumulate_shards(self) -> bool:
+        """Only an unwrapped FX graph exposes optimizer-ready shards."""
+        return (
+            bool(getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", ()))
+            and not self.pass_config.pp_enabled
+            and self.pass_config.inductor_mode == "off"
+            and self.pass_config.aclgraph_mode == "off"
+            and self._replica_gradients is None
+            and self._mixed_precision is None
+        )
+
+    def _reusable_slots_for_step(self, trainable: List[torch.nn.Parameter]) -> frozenset[int]:
+        """Only adopt owned output shards at the start of an accumulation step."""
+        # Direct forward_backward callers need not signal microbatch boundaries.
+        first = self._first_microbatch
+        if first is None and self._reusable_grad_slots:
+            first = all(p.grad is None for p in trainable)
+        return self._reusable_grad_slots if first else frozenset()
 
     def _accumulate_grads(self, grads: List[Optional[torch.Tensor]]) -> None:
         """Accumulate graph-computed gradients into the live model's parameters.
@@ -2194,9 +2293,10 @@ class GraphCompiler:
             self._replica_gradients.accumulate(grads, self._requires_replica_sync is not False)
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
         attribute = "main_grad" if use_main else "grad"
+        reusable = self._reusable_slots_for_step(trainable)
         # Keep the FQN order while releasing each output in constant time.
         grads.reverse()
-        for param in trainable:
+        for index, param in enumerate(trainable):
             grad = grads.pop()
             if grad is None:
                 continue
@@ -2205,6 +2305,9 @@ class GraphCompiler:
                 grad = grad.to(param.dtype)
             accumulated = getattr(param, attribute, None)
             if accumulated is None:
+                if index in reusable and _matches_grad_layout(param, grad):
+                    param.grad = grad
+                    continue
                 # Match eager's gradient layout so optimizer kernels see the
                 # parameter's strides rather than a backward matmul's view.
                 accumulated = torch.empty_like(param, dtype=grad.dtype if use_main else param.dtype)

@@ -96,6 +96,11 @@ accelerator:
 fsdp_config:
   dp_shard_size: 4
   edp_shard_size: 4
+  # Both eager and graph reduce on the last microbatch with this setting.
+  # requires_grad_sync: false
+  # Also keep full parameters across microbatches if memory permits.
+  # reshard_after_forward: false
+  # reshard_after_backward: false
 ops:
   dsa_indexer: native
   deepseek_sparse_attention: native
@@ -118,6 +123,11 @@ activation_checkpoint:
 compile:
   enabled: true
   use_joint_graph: true
+  # Optional graph optimizations for deferred reduction.
+  # gradient_accumulation:
+  #   accumulation_dtype: parameter
+  #   fuse_wgrad_accumulation: false
+  #   aclgraph_max_tensor_mib: 0
   fsdp_allgather_prefetch: false
   fsdp_overlap_grad_reduce: false
   dynamic: true

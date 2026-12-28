@@ -448,10 +448,30 @@ def _select_capture_regions(sizes, min_capture_nodes, max_capture_regions):
     return selected, len(sizes) - len(eligible), len(eligible) - len(selected)
 
 
+def _mark_large_tensor_boundaries(gm, limit_mib):
+    """Keep large, statically sized intermediates out of persistent recording pools."""
+    threshold = limit_mib * 1024 ** 2
+    large = {
+        node for node in gm.graph.nodes
+        if any(isinstance(value, torch.Tensor) and all(isinstance(d, int) for d in value.shape)
+               and value.numel() * value.element_size() > threshold for value in tree_leaves(node.meta.get("val")))
+    }
+    for node in gm.graph.nodes:
+        if node in large or any(parent in large for parent in node.all_input_nodes):
+            node.meta["aclgraph_eager"] = True
+
+
+def _initial_node_hosts(gm):
+    """Keep writes to step-local accumulators and other eager nodes outside capture."""
+    return {
+        node: bool(node.meta.get("aclgraph_eager")) or _host_boundary(node)
+        for node in gm.graph.nodes if node.op not in ("placeholder", "get_attr", "output")
+    }
+
+
 def _partitions(gm, max_capture_regions=0, min_capture_nodes=0):
     """Select complete safe capture regions and record ownership and budget decisions."""
-    node_hosts = {node: _host_boundary(node) for node in gm.graph.nodes
-                  if node.op not in ("placeholder", "get_attr", "output")}
+    node_hosts = _initial_node_hosts(gm)
     partitions, host_partitions = _partition_hosts(node_hosts)
     strict_regions = len(set(partitions.values()) - host_partitions)
     helpers = [node for node in node_hosts if _storage_free_node(node)]
@@ -777,6 +797,9 @@ class ACLGraphPass(GraphPass):
         static_input_indices = set(static_input_indices)
         _validate_static_indices(static_input_indices, len(placeholders))
         prepare_aclgraph_runtime()
+        limit_mib = (pass_config.gradient_accumulation or {}).get("aclgraph_max_tensor_mib", 0)
+        if limit_mib:
+            _mark_large_tensor_boundaries(graph_module, limit_mib)
         result = _partition_graph(
             graph_module,
             static_input_indices=static_input_indices,
