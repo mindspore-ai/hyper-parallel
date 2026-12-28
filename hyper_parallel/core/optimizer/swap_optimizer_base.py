@@ -148,6 +148,8 @@ class PipelineSwapRuntime:
         self._copy_stream: Optional[Any] = None
         self._packed_enabled = bool(getattr(config, "packed_swap", True))
         self._host_buffers: Dict[Any, Any] = {}
+        # Never retain a failed or abandoned checkpoint's allocation.
+        self._load_storage = None
         self._host_layout_signature = ()
         self._packed_batch_plans: List[_PackedBatchPlan] = []
         self._staging_arenas: List[Optional[_StagingArena]] = [None, None]
@@ -868,6 +870,34 @@ class PipelineSwapRuntime:
         self._host_buffers = {}
         self._host_layout_signature = ()
 
+    def allocate_momentum_targets(self, numel: int) -> torch.Tensor:
+        """Reserve one packed FP32 destination, retaining zeros for partial restores."""
+        self._load_storage = None
+        buffer = torch.empty(numel, dtype=torch.float32, device="cpu", pin_memory=True)
+        buffer.zero_()
+        self._load_storage = weakref.ref(buffer.untyped_storage())
+        return buffer
+
+    def _loaded_buffer(self, slots: Sequence[SwapSlot], numel: int) -> Optional[torch.Tensor]:
+        """Adopt only our own DCP storage when all owner slices still match in order."""
+        reference, self._load_storage = self._load_storage, None
+        storage = reference() if reference is not None else None
+        if storage is None or not slots or not numel:
+            return None
+        offset = 0
+        for slot in slots:
+            source = slot.cpu_tensor
+            if (slot.state != "host" or source is None or source.dtype != torch.float32
+                    or not source.is_contiguous() or source.untyped_storage() is not storage
+                    or source.storage_offset() != offset or source.numel() != slot.numel
+                    or tuple(source.shape) != tuple(slot.shape)):
+                return None
+            offset += slot.numel
+        first = slots[0].cpu_tensor
+        if storage.nbytes() != numel * first.element_size():
+            return None
+        return first.detach().as_strided((numel,), (1,), storage_offset=0)
+
     def _pack_dtype_slots(self, dtype: Any, dtype_slots: Sequence[SwapSlot]) -> Any:
         """Pack every slot of one dtype into a single pinned host buffer.
 
@@ -877,15 +907,18 @@ class PipelineSwapRuntime:
         afterwards, because the host view now owns the only valid values.
         """
         total_numel = sum(slot.numel for slot in dtype_slots)
-        host_buffer = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=True)
+        loaded = self._loaded_buffer(dtype_slots, total_numel)
+        host_buffer = loaded if loaded is not None else torch.empty(
+            total_numel, dtype=dtype, device="cpu", pin_memory=True,
+        )
         host_offset = 0
         for slot in dtype_slots:
             flat_view = host_buffer.narrow(0, host_offset, slot.numel)
             host_view = flat_view.view(slot.shape)
             source = slot.tensor if slot.state == "device" else slot.checkpoint_tensor
-            if source is None:
+            if loaded is None and source is None:
                 host_view.zero_()
-            else:
+            elif loaded is None:
                 source_tensor = self._storage_tensor(source)
                 host_view.copy_(source_tensor.detach().reshape(-1).view(slot.shape), non_blocking=False)
                 if source_tensor.device.type != "cpu" and source is slot.tensor:
@@ -1545,6 +1578,8 @@ class StateSwapAdapter:
         self._checkpoint_active = False
         self._checkpoint_broadcasted = False
         self._checkpoint_state_bindings: List[Tuple[Any, str, Any]] = []
+        self._checkpoint_receiver_tensors: set[int] = set()
+        self._borrow_checkpoint_state = False
         self.runtime.set_packed_slot_bind_hook(self.on_packed_slot_bound)
 
     def iter_update_units(self, step_context: Dict[str, Any]) -> List[UpdateUnit]:
@@ -1656,7 +1691,9 @@ class StateSwapAdapter:
         """Allocate one host receiver matching the optimizer broadcast contract."""
         local_param = self.runtime._storage_tensor(param)
         try:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
+            return torch.empty_like(
+                local_param, dtype=torch.float32, device="cpu", pin_memory=getattr(self.config, "pin_memory", True),
+            )
         except RuntimeError:
             return torch.empty_like(local_param, dtype=torch.float32, device="cpu")
 
@@ -1671,6 +1708,7 @@ class StateSwapAdapter:
         state_keys = self._checkpoint_broadcast_state_keys()
         if not broadcast_info or not state_keys:
             return
+        self._checkpoint_receiver_tensors.clear()
 
         for param in broadcast_info:
             param_state = self.optimizer.state.get(param)
@@ -1687,6 +1725,7 @@ class StateSwapAdapter:
                     replacement = slot.cpu_tensor
                 elif key not in param_state:
                     replacement = self._make_checkpoint_cpu_tensor(param)
+                    self._checkpoint_receiver_tensors.add(id(replacement))
 
                 if replacement is None:
                     continue
@@ -1709,6 +1748,7 @@ class StateSwapAdapter:
             else:
                 param_state[key] = previous
         self._checkpoint_state_bindings.clear()
+        self._checkpoint_receiver_tensors.clear()
 
     def prepare_checkpoint(self) -> None:
         """Publish host-resident swap state for an optional HSDP broadcast."""
@@ -1958,7 +1998,12 @@ class StateSwapAdapter:
         exported state dict so checkpoints contain the real optimizer values.
         Non-swappable state, metadata, and tensors that are still resident on
         device are deep-copied from the original Torch state dict unchanged.
+
+        While ``_borrow_checkpoint_state`` is active, a synchronous checkpoint
+        consumer owns the swap window and may reference the existing CPU mirrors
+        directly; the caller defers swap cleanup until the consumer finishes.
         """
+        borrow = self._borrow_checkpoint_state
         exported = {
             key: self._copy_checkpoint_value(value)
             for key, value in state_dict.items()
@@ -1984,11 +2029,18 @@ class StateSwapAdapter:
             for key in swappable_keys:
                 slot = self._slots.get((id(param), key))
                 if key in saved_state and self.has_host_mirror(slot):
-                    local_copy = slot.cpu_tensor.detach().clone()
-                    exported_state[key] = _restore_dtensor_metadata(param, local_copy)
+                    if borrow:
+                        exported_state[key] = _restore_dtensor_metadata(param, slot.cpu_tensor.detach())
+                    else:
+                        local_copy = slot.cpu_tensor.detach().clone()
+                        exported_state[key] = _restore_dtensor_metadata(param, local_copy)
             for key, value in saved_state.items():
                 if key not in exported_state:
-                    copied_value = self._copy_checkpoint_value(value)
+                    if (borrow and key in swappable_keys and isinstance(value, torch.Tensor)
+                            and id(value) in self._checkpoint_receiver_tensors):
+                        copied_value = value.detach()
+                    else:
+                        copied_value = self._copy_checkpoint_value(value)
                     # Non-owner HSDP checkpoint receivers are plain local CPU tensors.
                     # Restore the parameter layout before DCP consumes their metadata.
                     if (key in swappable_keys and isinstance(copied_value, torch.Tensor)
@@ -2316,6 +2368,7 @@ class SwapOptimizer(torch.optim.Optimizer):
         self._reset_active = False
         self._reset_required = False
         self._export_active = False
+        self._host_load_targets = False
         self.runtime = PipelineSwapRuntime(config)
         self.adapter = adapter_factory(optimizer, config, self.runtime)
         self.adapter.validate()
@@ -2449,8 +2502,63 @@ class SwapOptimizer(torch.optim.Optimizer):
         finally:
             self._export_active = False
 
+    @contextlib.contextmanager
+    def host_momentum_targets(self) -> Iterable[None]:
+        """Expose temporary CPU destinations for an uninitialized FP32 Muon.
+
+        The caller checks the optimizer type. DCP owns the returned tensors
+        after state_dict export. Never run a priming step or broadcast an
+        owner's state over these empty destinations.
+        """
+        params = [p for group in self.param_groups for p in group["params"] if p.requires_grad]
+        if (not params or self.state or self.adapter._slots
+                or self.adapter._configured_state_keys() != ("momentum_buffer",)
+                or any(p.grad is not None for p in params)):
+            yield
+            return
+        local = [self.runtime._storage_tensor(p) for p in params]
+        if not all(t.dtype == torch.float32 and t.is_contiguous() for t in local):
+            yield
+            return
+        original = self.optimizer.state
+        targets = copy.copy(original)
+        # Lay out only locally owned, packable momenta in final slot order.
+        # Non-owners still need independent destinations for DCP resharding.
+        packed = set()
+        if self.runtime.packed_enabled:
+            packed = {id(p) for p in self.adapter._params_with_local_state(params)
+                      if self.runtime.is_packable_template(p, self.config.min_numel)}
+        size = sum(t.numel() for p, t in zip(params, local) if id(p) in packed)
+        buffer = self.runtime.allocate_momentum_targets(size) if size else None
+        offset = 0
+        for param, tensor in zip(params, local):
+            if buffer is not None and id(param) in packed:
+                buf = buffer.narrow(0, offset, tensor.numel()).view(tensor.shape)
+                offset += tensor.numel()
+            else:
+                buf = torch.zeros(tensor.shape, dtype=tensor.dtype, device="cpu")
+            targets[param] = {"momentum_buffer": _restore_dtensor_metadata(param, buf)}
+        missing = [group for group in self.param_groups if "step" not in group]
+        for group in missing:
+            group["step"] = 0
+        self.optimizer.state = targets
+        self._host_load_targets = True
+        try:
+            # Flattened DCP restore discovers fields from the live param groups.
+            # Keep the step placeholder until set_optimizer_state_dict consumes it.
+            yield
+        except BaseException:
+            for group in missing:
+                group.pop("step", None)
+            raise
+        finally:
+            self._host_load_targets = False
+            self.optimizer.state = original
+
     def _export_state_dict(self) -> Dict[str, Any]:
         """Reuse an outer chain checkpoint window or open a leaf-owned window."""
+        if self._host_load_targets:
+            return self.optimizer.state_dict()
         broadcast = getattr(self.optimizer, "_broadcast_state_fused_for_ckpt", None)
         if not callable(broadcast):
             return self.adapter.checkpoint_state_dict()
@@ -2468,10 +2576,27 @@ class SwapOptimizer(torch.optim.Optimizer):
 
     def _prepare_swap_checkpoint(self) -> None:
         """Publish CPU swap state needed by an HSDP checkpoint broadcast."""
+        if self._host_load_targets:
+            return
         self._check_reset_complete()
         broadcast = getattr(self.optimizer, "_broadcast_state_fused_for_ckpt", None)
         if callable(broadcast):
             self.adapter.prepare_checkpoint()
+
+    @contextlib.contextmanager
+    def borrow_checkpoint_state_scope(self) -> Iterable[None]:
+        """Expose host swap mirrors directly to a synchronous checkpoint consumer.
+
+        The returned optimizer state lives until the enclosing chain checkpoint
+        scope exits. Do not use this scope for an asynchronous save, whose
+        consumer can outlive the swap checkpoint window.
+        """
+        previous = self.adapter._borrow_checkpoint_state
+        self.adapter._borrow_checkpoint_state = True
+        try:
+            yield
+        finally:
+            self.adapter._borrow_checkpoint_state = previous
 
     @contextlib.contextmanager
     def _swap_checkpoint_load_context(self, state_dict: Dict[str, Any], flatten: bool) -> Iterable[None]:
@@ -2490,6 +2615,8 @@ class SwapOptimizer(torch.optim.Optimizer):
 
     def _broadcast_state_fused_for_ckpt(self) -> None:
         """Broadcast wrapped optimizer state through bounded device buffers."""
+        if self._host_load_targets:
+            return
         broadcast = getattr(self.optimizer, "_broadcast_state_fused_for_ckpt", None)
         if not callable(broadcast):
             return

@@ -24,6 +24,7 @@ import torch
 
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.optimizer.swap_optimizer_base import SwapOptimizer
 from hyper_parallel.high_availability.validation import validate_recovery_state_providers
 from hyper_parallel.models.external_state import get_model_external_state
@@ -74,10 +75,12 @@ class ModelOptimizerState:
         self.leaves = [self._swap_leaves[index].optimizer if index in self._swap_leaves else leaf
                        for index, leaf in enumerate(self.leaves)]
         sparse = self.external_state.sparse_optimizer if self.external_state is not None else None
-        if not self.leaves or any(not isinstance(leaf, (AdamW, Muon))
+        if not self.leaves or any(not isinstance(leaf, (AdamW, Muon, Sinkhorn))
                                   and not (leaf is sparse and isinstance(leaf, torch.optim.SparseAdam))
                                   for leaf in self.leaves):
-            raise ValueError("process recovery supports HyperParallel AdamW/Muon and Host Engram SparseAdam only")
+            raise ValueError(
+                "process recovery supports HyperParallel AdamW/Muon/Sinkhorn and Host Engram SparseAdam only"
+            )
         self.names = {}
         for name, parameter in self.parameters.items():
             self.names[id(parameter)] = name

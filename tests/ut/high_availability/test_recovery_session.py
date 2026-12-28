@@ -53,13 +53,26 @@ class TestRecoverySession(unittest.TestCase):
         self.session._running = True
         self.session._in_update = False
         self.session._stopped = False
+        self.session.failure_observer = None
         self.session._cleanup_callbacks = []
+        self.session._restart_callbacks = []
         self.model = torch.nn.Linear(2, 2)
         self.session.model_state = ModelOptimizerState(self.model, AdamW(self.model.parameters()))
         self.cursor = StatefulValue()
         self.session.train_state = TrainState(self.cursor, {})
         self.session.metadata_bank = DeviceMetadataBank(1, torch.device("cpu"))
         self.session._device_state_step = 0
+
+    def test_local_master_restore_follows_device_restart(self):
+        """A donor can restore parked weights only after its device is usable."""
+        events = []
+        self.session._stopped = True
+        self.session.model_adapter = MagicMock()
+        self.session.register_cleanup(lambda: events.append("cleanup"))
+        self.session.npu.restart_device.side_effect = lambda rank: events.append("restart")
+        self.session.register_device_restart(lambda: events.append("restore"))
+        self.session._clean(False, None, None)
+        self.assertEqual(events, ["cleanup", "restart", "restore"])
 
     def test_clean_resets_activation_swap_only_after_device_restart(self) -> None:
         """Feature: Activation buffers are recycled only after the stopped device restarts.
@@ -105,6 +118,57 @@ class TestRecoverySession(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "activation reset failed"):
             session._clean(False, None, None)
         self.assertTrue(session._stopped)
+
+    def test_independent_update_stages_only_before_writes(self) -> None:
+        """Feature: Independent replica updates.
+
+        Description: Observe the SDK boundary and capture a new provider step.
+        Expectation: All peer communication precedes writes and the new state is published once.
+        """
+        session = self.session
+        events = []
+        pending = DeviceMetadataBank(1, torch.device("cpu"))
+
+        def stage(step, local):
+            events.append("stage")
+            pending.store_rank_snapshot(1, step, local)
+            return pending
+
+        session.replica_transport.stage_metadata.side_effect = stage
+        session.sdk.tft_start_updating_os.side_effect = lambda: events.append("start")
+        session.sdk.tft_end_updating_os.side_effect = lambda step: events.append(("end", step))
+        session.enable_independent_updates(lambda: events.append("prepare"))
+        session.train_state.replica_providers["progress"] = StatefulValue()
+        with session.update(1):
+            events.append("write")
+            session.train_state.replica_providers["progress"].value = 1
+        self.assertEqual(events, ["prepare", "stage", "start", "write", ("end", 1)])
+        session.replica_transport.mirror_metadata.assert_not_called()
+        self.assertEqual(session.metadata_bank.get_replica_state(1)["progress"]["value"], 1)
+        self.assertIs(session.replica_transport.metadata_bank, pending)
+
+    def test_independent_update_rejects_mutated_cursor(self) -> None:
+        """Feature: Staged metadata validation.
+
+        Description: Mutate a rank-specific cursor after the last cross-replica exchange.
+        Expectation: No new step can be donated or published.
+        """
+        session = self.session
+        prior = session.metadata_bank
+        pending = DeviceMetadataBank(1, torch.device("cpu"))
+
+        def stage(step, local):
+            pending.store_rank_snapshot(1, step, local)
+            return pending
+
+        session.enable_independent_updates(lambda: None)
+        session.replica_transport.stage_metadata.side_effect = stage
+        with self.assertRaisesRegex(MetadataMirrorError, "rank_state"):
+            with session.update(1):
+                self.cursor.value += 1
+        self.assertIs(session.metadata_bank, prior)
+        self.assertIsNone(session._device_state_step)
+        session.sdk.tft_end_updating_os.assert_not_called()
 
     def test_update_reports_end_only_after_metadata_mirror(self):
         """Feature: Optimizer update publication ordering.
@@ -353,7 +417,10 @@ class TestRecoverySession(unittest.TestCase):
         events = []
         session.sdk.tft_destroy_processor.side_effect = lambda: events.append("processor")
         session.sdk.tft_destroy_controller.side_effect = lambda: events.append("controller")
+        observer = MagicMock(side_effect=OSError("report unavailable"))
+        session.failure_observer = observer
         error = ValueError("training failed")
+        self.addCleanup(observer.assert_called_once_with, error)
         with patch("hyper_parallel.high_availability.recovery_session.dist.barrier"):
             with self.assertRaises(ValueError) as caught:
                 session.run(MagicMock(side_effect=error))

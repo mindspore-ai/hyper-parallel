@@ -549,7 +549,9 @@ def _materialize_and_load_model(
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
     timers = get_timers()
+    timers("model_to_device").start()
     model = _move_model_to_device(model, is_meta_device, device)
+    timers("model_to_device").stop()
     if is_recovery_bootstrapping():
         # Peers are parked in MindIO. Only allocate persistent local shards;
         # repair installs their values before the first model collective.
@@ -562,11 +564,13 @@ def _materialize_and_load_model(
     external = get_model_external_state(model)
     external_result = None
     if external is not None:
+        timers("external_materialize").start()
         external_result = external.materialize(ExternalLoadContext(
             load_base_model=load_base_model,
             pretrained_path=pretrained_path,
             weights_mapping=weights_mapping,
         ))
+        timers("external_materialize").stop()
         if external_result.target_fqns != frozenset(external.parameters):
             raise RuntimeError("External materialization did not cover exactly its parameters")
     if load_base_model:
@@ -583,6 +587,10 @@ def _materialize_and_load_model(
         reason = "checkpoint_load"
     else:
         fingerprint = getattr(external, "weight_digests", None)
+        # The placeholder rows have no initialized values to protect. DCP checks
+        # required keys and overwrites them before the first training step.
+        if external_result is not None and getattr(external_result, "deferred_init", False) is True:
+            fingerprint = None
         before_init = fingerprint() if fingerprint is not None else None
         timers("weights_initialize").start()
         if getattr(model, "_graph_init_shards", None):

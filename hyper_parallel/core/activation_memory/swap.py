@@ -16,6 +16,7 @@
 # pylint: disable=W0212
 
 import functools
+import os
 import threading
 import warnings
 
@@ -113,6 +114,7 @@ class SwapTensor:
         self.group_swap = group_swap # opt-in for group copy fusion (MUST_SWAP tensors only)
         self.cpu_pool = cpu_pool
         self._cpu_pool_buffer = None
+        self._pageable = False
         if isinstance(val, _backend.Tensor) and str(val.device).lower() != 'cpu':
             self.ver = val._version
             self._state = self.STATE_DEVICE
@@ -206,9 +208,9 @@ class SwapTensor:
             raise ValueError("val_cpu must not be None during async_load")
         with _backend.preserve_version_counter(self.val):
             if self.cpu_pool is not None or self.is_slice_tensor:
-                self.val.data.copy_(self.val_cpu, non_blocking=True)
+                self.val.data.copy_(self.val_cpu, non_blocking=not self._pageable)
             else:
-                self.val.untyped_storage().copy_(self.val_cpu.untyped_storage(), non_blocking=True)
+                self.val.untyped_storage().copy_(self.val_cpu.untyped_storage(), non_blocking=not self._pageable)
         self._state = self.STATE_H2D
 
     def async_group_load(self, source):
@@ -259,13 +261,35 @@ class SwapTensor:
         if self.cpu_pool is None:
             self.val_cpu = None
 
+    def _allocate_cpu_buffer(self) -> None:
+        """Respect explicit host-memory policy on the individual, non-pooled path."""
+        threshold = int(os.getenv("HP_ACTIVATION_PAGEABLE_MIN_BYTES", "0"))
+        if threshold < 0:
+            raise ValueError("HP_ACTIVATION_PAGEABLE_MIN_BYTES must be nonnegative")
+        size = self.val.numel() * _backend.get_element_size(self.val)
+        self._pageable = 0 < threshold <= size
+        try:
+            self.val_cpu = _backend.empty_like(self.val, device="cpu", pin_memory=not self._pageable)
+        except RuntimeError as exc:
+            detail = (f"Activation host allocation failed: bytes={size}, pinned={not self._pageable}, "
+                      f"shape={tuple(self.val.shape)}, dtype={self.val.dtype}, source={self.funcname!r}")
+            # Device OOM and collective errors must never be retried as host allocations.
+            if (self._pageable or os.getenv("HP_ACTIVATION_PAGEABLE_ON_PIN_FAILURE") != "1"
+                    or "MallocHost" not in str(exc) or "207001" not in str(exc)):
+                if hasattr(exc, "add_note"):
+                    exc.add_note(detail)
+                raise
+            warnings.warn(f"{detail}. Retrying once with blocking pageable transfers.", RuntimeWarning)
+            self._pageable = True
+            self.val_cpu = _backend.empty_like(self.val, device="cpu", pin_memory=False)
+
     def _copy_to_host(self):
         """Copy the device tensor to its host buffer, releasing the pooled buffer on failure."""
         try:
             if self.cpu_pool is not None or self.is_slice_tensor:
-                self.val_cpu.copy_(self.val, non_blocking=True)
+                self.val_cpu.copy_(self.val, non_blocking=not self._pageable)
             else:
-                self.val_cpu.untyped_storage().copy_(self.val.untyped_storage(), non_blocking=True)
+                self.val_cpu.untyped_storage().copy_(self.val.untyped_storage(), non_blocking=not self._pageable)
         except Exception as exc:
             if self.cpu_pool is not None and self._cpu_pool_buffer is not None:
                 release_event = _backend.new_event()
@@ -308,9 +332,7 @@ class SwapTensor:
 
         if self.val_cpu is None:
             if self.cpu_pool is None:
-                self.val_cpu = _backend.empty_like(
-                    self.val, device="cpu", pin_memory=True
-                )
+                self._allocate_cpu_buffer()
             else:
                 logical_bytes = self.val.numel() * _backend.get_element_size(self.val)
                 self._cpu_pool_buffer = self.cpu_pool.acquire(logical_bytes)

@@ -38,6 +38,7 @@ from hyper_parallel.high_availability.group_registry import GroupRegistry
 from hyper_parallel.high_availability.replica_topology import ReplicaTopology, model_replica_candidates
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.optimizer.swap_optimizer import SwapOptimizerConfig, swap_optimizer
 from hyper_parallel.core.optimizer.sharding_category import (
     CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord,
@@ -87,6 +88,28 @@ class StatefulValue:
 
 class TestDeviceState(unittest.TestCase):
     """Device repair manifests contain no parameter or optimizer moment values."""
+
+    @torch.no_grad()
+    def test_sinkhorn_repairs_momentum_and_continues(self):
+        """Restore real Sinkhorn slots and group counters before the next update."""
+        donor = torch.nn.Linear(4, 3, bias=False)
+        receiver = torch.nn.Linear(4, 3, bias=False)
+        optimizers = [Sinkhorn(module.parameters()) for module in (donor, receiver)]
+        donor.weight.grad = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        optimizers[0].step()
+        source = ModelOptimizerState(donor, optimizers[0])
+        target = ModelOptimizerState(receiver, optimizers[1])
+        target.prepare_receive(source.metadata())
+        tensors = dict(source.tensor_items())
+        self.assertIn("state:0:weight:momentum_buffer", tensors)
+        for key, tensor in target.tensor_items():
+            tensor.copy_(tensors[key])
+        self.assertEqual(optimizers[1].param_groups[0]["step"], 1)
+        for module, optimizer in zip((donor, receiver), optimizers):
+            module.weight.grad = torch.ones_like(module.weight)
+            optimizer.step()
+        self.assertTrue(torch.equal(donor.weight, receiver.weight))
+        self.assertEqual(optimizers[1].param_groups[0]["step"], 2)
 
     def test_swap_repair_uses_receiver_slot_policy(self):
         """Recover both host and device slots from identical wire metadata."""

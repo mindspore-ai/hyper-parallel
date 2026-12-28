@@ -15,11 +15,32 @@
 """Model-independent lifecycle context for externally managed parameters."""
 # pylint: disable=unsupported-binary-operation
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import nn
+
+
+_DEFER_HOST_INIT = ContextVar("defer_host_init", default=False)
+
+
+@contextmanager
+def host_resume_scope(enabled: bool) -> Iterator[None]:
+    """Pass trainer restore intent through model factories without global configuration."""
+    token = _DEFER_HOST_INIT.set(enabled)
+    try:
+        yield
+    finally:
+        _DEFER_HOST_INIT.reset(token)
+
+
+def defer_host_init() -> bool:
+    """Return whether strict DCP loading will supply Host rows before training."""
+    return _DEFER_HOST_INIT.get()
 
 
 @dataclass(frozen=True)
@@ -48,6 +69,7 @@ class ExternalMaterializationResult:
 
     target_fqns: frozenset[str]
     source_keys: frozenset[str]
+    deferred_init: bool = False
 
 
 @dataclass(frozen=True)

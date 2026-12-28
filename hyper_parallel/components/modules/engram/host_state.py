@@ -142,9 +142,11 @@ class HostEngramState:
                     "(warning threshold %d GiB). These large tables may cause a host OOM and crash the node.",
                     estimated_bytes, local_workers, _HOST_WEIGHT_WARNING_GIB,
                 )
-        allocate_owner_rows(self.model, self.tables, context)
+        deferred = allocate_owner_rows(self.model, self.tables, context)
+        if deferred:
+            logger.info("Deferring Host Engram initialization to strict DCP restore")
         self.check_identities()
-        return ExternalMaterializationResult(frozenset(self.parameters), frozenset())
+        return ExternalMaterializationResult(frozenset(self.parameters), frozenset(), deferred_init=deferred)
 
     def materialize_for_recovery(self) -> None:
         """Allocate owner-local CPU receive storage without reading or initializing weights."""

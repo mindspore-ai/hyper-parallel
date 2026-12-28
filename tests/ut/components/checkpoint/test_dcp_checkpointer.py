@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock, patch
@@ -335,6 +336,39 @@ class TestDistributedCheckpointerPublish(unittest.TestCase):
     def _state() -> Dict[str, Any]:
         """Return a payload shaped like the trainer's, small enough to ignore."""
         return {"model": {"weight": 1}, "extra_state": {"global_step": 7}}
+
+    def test_recovery_retry_isolates_failed_attempt(self) -> None:
+        """Feature: Recovery save. Description: Interrupt a write after metadata is created.
+        Expectation: Resume ignores the partial directory and the retry publishes cleanly.
+        """
+        checkpointer = DistributedCheckpointer()
+        checkpointer.isolate_recovery_saves = True
+        attempts = []
+
+        def write(payload, *, checkpoint_id, **kwargs):
+            del payload, kwargs
+            folder = Path(checkpoint_id)
+            attempts.append(folder)
+            (folder / ".metadata").touch()
+            if len(attempts) == 1:
+                raise RuntimeError("worker lost")
+
+        with tempfile.TemporaryDirectory() as root, patch(f"{_CHECKPOINTER_MODULE}.dcp_save", write):
+            previous = Path(root) / f"{STEP_PREFIX}6"
+            previous.mkdir()
+            (previous / ".metadata").touch()
+            checkpointer._write_latest_pointer(root, 6)
+            target = os.path.join(root, f"{STEP_PREFIX}7")
+            with self.assertRaisesRegex(RuntimeError, "worker lost"):
+                checkpointer.save(target, self._state(), global_step=7)
+            self.assertFalse(checkpointer._is_complete(str(attempts[0])))
+            self.assertEqual(checkpointer.find_latest_checkpoint(root), str(previous))
+            checkpointer.save(target, self._state(), global_step=7)
+            self.assertNotEqual(attempts[0], attempts[1])
+            self.assertEqual(checkpointer.find_latest_checkpoint(root), target)
+            self.assertTrue(attempts[0].exists())
+            self.assertFalse(attempts[1].exists())
+            self.assertTrue((Path(target) / "extra_state" / "extra_state_rank_0.pt").is_file())
 
     def test_recovery_aborts_only_the_pending_save(self) -> None:
         """Feature: Recovery cleanup. Description: Drop a pending checkpoint, then
