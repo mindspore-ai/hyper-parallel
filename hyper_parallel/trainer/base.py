@@ -38,7 +38,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -219,6 +219,25 @@ def _add_model_extra_metrics(
                 loss_dict[name] = value.detach().float()
 
 
+def guard_router_step(function: Callable) -> Callable:
+    """Discard router state before error recovery can retry a failed optimizer step.
+
+    Args:
+        function: Complete training step, including all microbatches and optimizers.
+    """
+    @wraps(function)
+    def _guarded(trainer, *args, **kwargs):
+        try:
+            return function(trainer, *args, **kwargs)
+        except BaseException:
+            monitor = getattr(getattr(trainer, "base", trainer), "moe_monitor", None)
+            if monitor is not None:
+                monitor.abort_router_step()
+            raise
+
+    return _guarded
+
+
 class BaseTrainer(Stateful, ABC):
     """
     Base trainer class for distributed model training.
@@ -297,6 +316,7 @@ class BaseTrainer(Stateful, ABC):
     # Training context
     model_fwd_context: Any
     model_bwd_context: Any
+    _is_last_microbatch: bool = False
 
     # # Runtime metrics, controlled by trace_callback
     # environ_meter: helper.EnvironMeter  # see in trace_callback.EnvironMeterCallback
@@ -1125,7 +1145,7 @@ class BaseTrainer(Stateful, ABC):
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             # Every participating rank must enter collectives before rank-local logging.
-            moe_monitor.sync_aux_loss_metrics()
+            moe_monitor.after_forward(is_last_micro_batch=self._is_last_microbatch)
             aux_loss = moe_monitor.last_mean_aux_loss
             if aux_loss is not None:
                 loss_dict["router_aux_loss"] = aux_loss
@@ -1197,6 +1217,9 @@ class BaseTrainer(Stateful, ABC):
             loss_inputs: Optional[dict[str, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run forward and backward computation for one micro batch.
+
+        Custom loops that prepare router statistics outside train_step must call
+        moe_monitor.abort_router_step() if they abandon the optimizer step.
 
         Args:
             micro_batch: Inputs forwarded to the model.
@@ -1364,6 +1387,22 @@ class BaseTrainer(Stateful, ABC):
             prefetch()
         totals = {name: float(value.item()) for name, value in loss_dict.items()}
         return float(loss.item()), totals
+
+    def prepare_micro_step(self, micro_step: int, num_micro_steps: int) -> None:
+        """Prepare a microbatch before calling forward_backward_step.
+
+        Args:
+            micro_step: Zero-based index in this optimizer step.
+            num_micro_steps: Number of microbatches in this optimizer step.
+        """
+        self.model_reshard(micro_step, num_micro_steps)
+        self.configure_fsdp_gradient_sync(micro_step, num_micro_steps)
+        self.begin_fsdp_runtime_diagnostics(micro_step)
+        self._is_last_microbatch = micro_step == num_micro_steps - 1
+        monitor = getattr(self, "moe_monitor", None)
+        if (monitor is not None and self.loss_fn is not None and self.mesh.pp_size == 1
+                and self.graph_compiler is None and not self.config.compile.enabled):
+            monitor.begin_microbatch()
 
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Reshard model after backward pass; policy lives in ``runtime/fsdp.py``.
@@ -1582,6 +1621,7 @@ class BaseTrainer(Stateful, ABC):
         self.model_integration.end_step(resolved_metrics)
 
     @recovery_train_step
+    @guard_router_step
     def train_step(
         self,
         data_iterator: Any,
@@ -1617,9 +1657,7 @@ class BaseTrainer(Stateful, ABC):
         else:
             # forward and backward pass with gradient_accumulationsteps
             for micro_step, micro_batch in enumerate(micro_batches):
-                self.model_reshard(micro_step, num_micro_steps)
-                self._configure_fsdp_gradient_sync(micro_step, num_micro_steps)
-                self.begin_fsdp_runtime_diagnostics(micro_step)
+                self.prepare_micro_step(micro_step, num_micro_steps)
                 loss: torch.Tensor
                 loss_dict: Dict[str, torch.Tensor]
                 # token num for fixed_ce_loss in postforward

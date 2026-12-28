@@ -118,7 +118,7 @@ Gate 前向归约训练需要的专家计数，保留与计算图分离的局部
 有待归约项时，`gate.last_aux_loss` 暂为 `None`。同步后，`last_aux_losses` 按类型提供各自统计域的完整未加权指标，`last_aux_loss` 为它们的和。
 无分片时可直接读取。不需要监控的独立循环可省略指标同步。
 
-辅助梯度由 `aux_loss_auto_scale(weights, coeff * loss, scale_reduce_groups=...)` 注入，**不要将监控值再加到训练损失**。
+辅助梯度由 `aux_loss_auto_scale(weights, loss, coeff=coeff, scale_reduce_groups=...)` 注入，**不要将监控值再加到训练损失**。
 同一微步中，`aux_loss_scale_context` 按通信组组合缓存反向标量倍率，避免逐层重复归约。
 
 ### 激活重算与适用范围
@@ -144,8 +144,12 @@ Gate 前向归约训练需要的专家计数，保留与计算图分离的局部
 公共 Gate 使用 FP32 `bias[E]` 作为选择状态，不参与 optimizer 梯度。
 `tokens_per_expert[E]` 为 int64、非持久化计数。替换源提供 `[2,E]` 时，按 `image_mask` 分别记录文本和图像，
 并更新 `bias` 与可选 `bias_vl`；没有图像 mask 时计入文本行。
-计数挂在实际被消耗的 weights backward 上，checkpoint forward 重放不会多记一次。
-每个逻辑 optimizer step 后同步并执行：
+在公共 eager Trainer 管理的原始训练前向中，Gate 按最终 Top-K 专家 ID 和有效 token 掩码直接累计到计数器。
+每次选择记一次，权重大小、梯度是否为零以及后续是否使用该分支都不改变计数。推理、无梯度探测和 HP checkpoint 重放不重复计数。
+这里衡量路由选择次数，无法推断专家内核是否实际执行。例如自定义模型只用 logits 构造损失时，已选中的专家仍计入偏置统计，
+但挂在 weights 上的辅助梯度不会触发。普通 MoE 将 weights 和 indices 一起交给 experts，统计结果与原流程一致。
+没有调用 `begin_microbatch()` 的独立 Gate、PP 及编译路径仍在 weights 参与反向时累计。
+每个逻辑 optimizer step 完成后按以下公式更新偏置。
 
 ```text
 bias += rate * sign(total_assignments - E * expert_assignments)
@@ -168,6 +172,30 @@ update_modality_bias(bias, modality_counts, rate, vision_bias=bias_vl)  # V4.1�
 ```
 
 两个函数都只更新偏置；同步和 step 后计数清零仍由原调用流程负责。
+
+## 每个微批前向末尾的辅助损失计数
+
+Text/VLM Trainer 的 eager、PP=1 训练会自动应用以下优化，无须修改 YAML。
+流水线、编译模式以及单独执行反向的 DiT 保持原有路径。
+
+公共 Gate 和 MegaGate 会合并跨 rank 分区的
+`aux_loss`、`seq_aux_loss` 和 `global_aux_loss`。每层保留本地概率和、分派计数。
+每个微批前向结束时，按设备、有序通信域组合打包各层计数，每个通信轴做一次 SUM。
+例如 20 层共用 CP 时，20 次计数归约变为 1 次。若同时跨 CP 和 TP 分区，每个轴各做 1 次。
+全局损失含额外 DP 轴时单独打包。反向使用归约后的计数作为本地概率和的导数权重，
+已有的 `_AuxLossAutoScaler` 直接连接可导的本地概率和，按主损失倍率和配置系数注入梯度。
+日志使用独立的未加权数值。归约后，每层将多种目标求和，再对本微批有指标的层取平均。
+标准 Trainer 的 `training/router_aux_loss` 按本步有指标的微批取算术平均，零值参与计算，未调用的层不沿用上一微批的结果。
+该指标不加入主损失。指标归约与反向倍率的缓存归约独立保留。
+组为空时走原计算。所有 rank 的 Gate 调用次序和统计形状必须一致。
+
+HyperParallel checkpoint 已将路由主体排除在重算之外，输入转换仍可重算。
+旧模型自带的 router 和返回 router logits 后计算的整模型损失保持原有行为。
+计数完成前请勿读取分布式指标或在模型内部发起反向。
+
+辅助损失的计数在每个微批前向结束时归约，反向需要使用其结果。
+专家偏置使用实际分派，只在最后一个微批前向后提前发起归约，优化器更新后才等待并写回。
+两种统计独立启用，关闭其中一项不影响另一项。
 
 ## 与并行、FSDP 的组合
 
@@ -258,6 +286,18 @@ monitor.on_step_end()
 也可注册 optimizer post-hook，或手动调用 `sync_and_update_expert_bias(router)` 后再执行 `router.reset_global_aux_loss_tracker()`。
 三种步末调度方式只选一种。
 
+非流水线的 eager Trainer 会自动对已绑定统计组、启用偏置更新的公共 Gate 和 MegaGate 使用异步同步。
+最后一个微批先完成 Aux 计数和指标的同步归约，再打包各层已经累积完整的整步专家计数。
+相同通信域、设备和类型的各层共用一次归约，完整正交轴优先复用 WORLD 或已有的 DP×CP 组。
+其他布局保留逐轴依赖，最后一个轴异步发起。优化器更新后才等待并写回偏置。
+图模式、流水线、未绑定的路由器和自定义统计逻辑保留步末同步。
+
+异步通信只持有一份打包的计数缓冲区。所有桶等待成功后才更新偏置，失败时丢弃结果。
+`guard_router_step` 只包裹 Base、Text 和 VLM 的整步入口，在训练失败时排空通信并清零路由状态。
+独立调用 `prepare_micro_step()` 和 `forward_backward_step()` 的自定义循环需要在放弃本步时调用 `moe_monitor.abort_router_step()`。
+每个 Gate 实例在一个原始微批内只能调用一次。循环复用同一 Gate 的模型会在第二次调用时报错。
+请使用 HyperParallel 的 checkpoint。原生 `torch.utils.checkpoint(use_reentrant=True)` 的前向在 no_grad 下执行，不支持此优化。
+
 ## 共享专家的双阶段通信掩盖
 
 新专家族默认 `overlap_shared_expert=True`。开关传给 EPContext；MoonEPContext 直接继承 EPContext。
@@ -338,8 +378,8 @@ Gate 通过 `bind_parallel` 绑定并行信息。
 | `local_router_metadata` | 全局或本地 mask/sample IDs → 本地 token 元数据 | 将 TP 切片前的元数据与当前 router token 对齐 |
 | `router_sharding` | 最终 module → `ModuleShardingSpec` | 声明复制参数与非通信边界 |
 | `validate_router_layout` | module、最终 sharding → 校验结果 | 防止用户覆盖为不完整参数所有权或额外 token 边界 |
-| `_AccumulateRouterLoad` | weights、微批 counts、累加器 → 原 weights | backward 时计数，重计算 forward 不重复累计 |
-| `accumulate_router_load` | 实际 IDs、mask、weights → 保留梯度的 weights | 根据 fix-router 后的 IDs 累计标准 `[E]` 专家负载 |
+| `_AccumulateRouterLoad` | weights、微批 counts、累加器 → 原 weights | 非受管路径在反向时累计一次 |
+| `accumulate_router_load` | 实际 IDs、mask、weights → 保留梯度的 weights | 按最终 ID 累计 `[E]` 或 `[2,E]`，受管前向直接写入 |
 | `update_router_bias` | bias、全局整数 counts、rate → 原位更新 | 按低于/高于均值的符号更新选择偏置，兼容 DTensor |
 | `sync_and_update_expert_bias` | router、既有统计 group → 更新并清零 | optimizer step 后汇总唯一统计轴，调用 router 的更新方法 |
 

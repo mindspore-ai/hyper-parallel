@@ -37,7 +37,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_loop,
     recovery_train_step,
 )
-from hyper_parallel.trainer.base import BaseTrainer
+from hyper_parallel.trainer.base import BaseTrainer, guard_router_step
 from hyper_parallel.trainer.callbacks import GarbageCollectionCallback
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
@@ -300,6 +300,7 @@ class TextTrainer:
         return loss, loss_dict
 
     @recovery_train_step
+    @guard_router_step
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
         """Execute one text training step.
 
@@ -325,12 +326,7 @@ class TextTrainer:
             total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
         else:
             for micro_step in range(num_micro_steps):
-                self.base.model_reshard(micro_step, num_micro_steps)
-                self.base.configure_fsdp_gradient_sync(
-                    micro_step,
-                    num_micro_steps,
-                )
-                self.base.begin_fsdp_runtime_diagnostics(micro_step)
+                self.base.prepare_micro_step(micro_step, num_micro_steps)
                 loss, loss_dict = self.forward_backward_step(
                     data_iterator,
                 )
