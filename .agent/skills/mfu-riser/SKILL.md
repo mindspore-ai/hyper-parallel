@@ -53,6 +53,18 @@ Review useful lessons autonomously; users need not request consolidation again.
 Reuse existing experience, improve it in place when warranted, and keep
 deployment-specific facts outside the repository.
 
+## Optional evolution policy
+
+For bounded alternative branches, device-time reservations shared across linked
+series, fixed confirmations and cost-aware replay, follow the
+[evolution protocol](references/evolution.md). The host Agent proposes changes
+and selects branches. Keep the measured best as the comparison parent. A restored
+source, a screening result and a replay estimate cannot establish acceptance.
+
+[改进设计](references/improvement-design.md) 区分固定的实验契约与拟议的版本化研究策略，
+说明适配器、测量协议和匹配方法评估的后续方案。本文是设计路线图，
+其中规划的接口尚不属于当前可执行契约。
+
 ## Iteration workflow
 
 1. **Establish priors.** Use [parallel-strategy-analyzer](../parallel-strategy-analyzer/SKILL.md)

@@ -32,6 +32,7 @@ import tarfile
 import time
 import uuid
 
+import evolution
 from riser_contract import (PERFORMANCE_SCOPES, decide, digest_json, hash_file, read_json, require,
                             series_transition, step_time_budget, target_hfu_at_fixed_work_ratio,
                             validate_config, validate_measurement)
@@ -110,6 +111,8 @@ def initialize(root: Path, config: dict, parent_root: Path | None = None) -> dic
         parent_root: Existing run to link for capacity tuning or acceptance.
     """
     validate_config(config)
+    if "evolution" in config:
+        evolution.validate_policy(config)
     gates = validator_hashes(config)
     parent_series = None
     if parent_root is not None:
@@ -130,6 +133,9 @@ def initialize(root: Path, config: dict, parent_root: Path | None = None) -> dic
              "validators": gates, "started": now, "deadline": now + config["max_seconds"],
              "best": None, "baseline": None, "pending": None, "attempts": [],
              "result_hashes": {}, "target_confirmed": False}
+    if "evolution" in config:
+        state["budget_path"] = evolution.initialize_budget(root, config, parent_state if parent_series else None)
+        state["archive"] = []
     if parent_series is not None:
         state["parent_series"] = parent_series
     save(root / "controller.json", state)
@@ -179,6 +185,11 @@ def stop_reason(config: dict, state: dict) -> str | None:
         return "time_budget_exhausted"
     if len(state["attempts"]) >= config["max_trials"] + 1:
         return "trial_budget_exhausted"
+    if "evolution" in config:
+        policy = config["evolution"]
+        budget = evolution.budget_status(state, policy)
+        if budget["remaining"] < policy["trial_device_seconds"]:
+            return "budget_reserved" if budget["reserved"] else "device_budget_exhausted"
     return None
 
 
@@ -272,6 +283,11 @@ def complete_trial(root: Path, state: dict, result: dict) -> None:
         result: Validated result or failure record.
     """
     trial_id = result["id"]
+    if "budget_path" in state:
+        config = read_json(root / "config.json")
+        context = read_json(root / "trials" / trial_id / "context.json")
+        result["lesson_versions"] = context.get("lesson_versions", [])
+        evolution.record_confirmation(root, state, result, config["evolution"])
     save(root / "trials" / trial_id / "result.json", result)
     state["result_hashes"][trial_id] = hash_file(root / "trials" / trial_id / "result.json")
     state["pending"] = None
@@ -280,6 +296,8 @@ def complete_trial(root: Path, state: dict, result: dict) -> None:
         state["best"] = trial_id
         if result["decision"] == "baseline":
             state["baseline"] = trial_id
+    if "budget_path" in state:
+        evolution.update_archive(state, result, config["evolution"]["archive_size"])
     if result["decision"] == "confirmed":
         state["target_confirmed"] = result["target_met"]
     with (root / "history.jsonl").open("a") as handle:
@@ -290,11 +308,19 @@ def complete_trial(root: Path, state: dict, result: dict) -> None:
 
 
 def _prepare_trial(root: Path, config: dict, state: dict, plan: dict, best: dict | None) -> tuple[Path, dict]:
+    evolution.check_branch(root, state, plan)
     workspace = Path(plan["workspace"]).resolve()
     require(workspace.is_dir(), "workspace must exist")
     plan = {**plan, "workspace": str(workspace)}
     manifest = source_manifest(workspace, plan["source_paths"])
     digest = digest_json(manifest)
+    if "evolution" in config and plan["kind"] == "candidate":
+        require(digest not in state.get("rejected_sources", []), "Failed confirmation requires a changed source")
+    if "evolution" in config and plan["kind"] == "confirm":
+        require(best["id"] not in state.get("rejected_targets", []), "Target confirmation already failed")
+        require(best["metrics"]["mfu_percent"] >= config["target_mfu_percent"] and
+                config.get("performance_policy", {}).get("validation_level", "acceptance") == "acceptance",
+                "Only confirm an acceptance result at or above target")
     if plan["kind"] == "confirm":
         require(digest == best["source_digest"], "Confirmation source/config differs from best")
         plan["operator_scope"] = best["plan"].get("operator_scope", "compute_fusion")
@@ -302,6 +328,11 @@ def _prepare_trial(root: Path, config: dict, state: dict, plan: dict, best: dict
     if plan["kind"] == "baseline" and parent_series.get("kind") == "acceptance":
         require(digest == parent_series["source_digest"], "Acceptance baseline must replay the screened source")
         plan.update(actions=parent_series["actions"], operator_scope=parent_series["operator_scope"])
+    lessons = []
+    if plan.get("lesson_ids"):
+        require("evolution" in config and plan["kind"] == "candidate", "Lesson use requires an evolution candidate")
+        registry = Path(config.get("learning_repository", workspace)) / LEARNING.REGISTRY
+        lessons = evolution.lesson_versions(registry, plan["lesson_ids"])
     trial_id = f"{len(state['attempts']):03d}-{uuid.uuid4().hex[:8]}"
     directory = root / "trials" / trial_id
     directory.mkdir(parents=True)
@@ -309,6 +340,8 @@ def _prepare_trial(root: Path, config: dict, state: dict, plan: dict, best: dict
                "source_digest": digest, "source_manifest": manifest,
                "reference_trial": str(root / "trials" / state["best"]) if best else None,
                "parent_series": state.get("parent_series")}
+    if lessons:
+        context["lesson_versions"] = lessons
     context["proposal_evidence_sha256"] = {path: hash_file(Path(path))
                                           for key in ("evidence", "knowledge") for path in plan.get(key, [])}
     save(directory / "context.json", context)
@@ -318,6 +351,10 @@ def _prepare_trial(root: Path, config: dict, state: dict, plan: dict, best: dict
     state["pending"] = trial_id
     save(root / "controller.json", state)
     return directory, context
+
+
+class ScreenRejected(Exception):
+    """A screening-only exit that can never update the reference."""
 
 
 def run_trial(root: Path, plan: dict) -> dict:
@@ -339,12 +376,29 @@ def run_trial(root: Path, plan: dict) -> dict:
         result = {"id": directory.name, "plan": plan, "source_digest": context["source_digest"], "decision": "crash",
                   "reason": "", "metrics": None, "target_met": False, "validation_level": level,
                   "stage_seconds": {}}
+        admitted = "evolution" not in config
         try:
+            cutoff = None
+            if not admitted:
+                try:
+                    cutoff = evolution.reserve(state, context)
+                except ValueError:
+                    state["pending"] = None
+                    save(root / "controller.json", state)
+                    raise
+                admitted = True
             for phase in ("precheck", "benchmark", "profile", "validate"):
                 remaining = state["deadline"] - time.time()
+                if cutoff is not None:
+                    remaining = min(remaining, cutoff - time.monotonic())
                 require(remaining > 0, "Time budget exhausted during trial")
                 execute(config["commands"][phase], directory, context, phase,
                         min(config["command_timeout_seconds"], remaining), result["stage_seconds"])
+                if phase == "benchmark":
+                    rejection = evolution.screen_rejection(directory, context, best)
+                    if rejection:
+                        result["screen_sha256"] = hash_file(directory / "screen.json")
+                        raise ScreenRejected(rejection)
             require(source_manifest(Path(plan["workspace"]), plan["source_paths"]) == context["source_manifest"],
                     "Measured source changed during trial")
             require(validator_hashes(config) == state["validators"], "Acceptance scripts changed during trial")
@@ -357,13 +411,18 @@ def run_trial(root: Path, plan: dict) -> dict:
             result["target_met"] = (level == "acceptance" and metrics["mfu_percent"] >= config["target_mfu_percent"]
                                     and best is not None
                                     and best["metrics"]["mfu_percent"] >= config["target_mfu_percent"])
+        except ScreenRejected as exc:
+            result.update(decision="defer", reason=str(exc))
         except (OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.TimeoutExpired,
                 KeyboardInterrupt) as exc:
+            if not admitted:
+                raise
             result["decision"] = "crash"
             result["reason"] = f"{type(exc).__name__}: {exc}"
         finally:
             try:
-                execute(config["commands"]["cleanup"], directory, context, "cleanup", 30, result["stage_seconds"])
+                if admitted:
+                    execute(config["commands"]["cleanup"], directory, context, "cleanup", 30, result["stage_seconds"])
                 result["cleanup"] = "PASS"
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 result.update(decision="crash", cleanup="FAIL", metrics=None, reason=f"Cleanup failed: {exc}")
@@ -371,8 +430,11 @@ def run_trial(root: Path, plan: dict) -> dict:
         if result["cleanup"] == "FAIL":
             save(directory / "result.json", result)
             return result
+        if "evolution" in config:
+            evolution.settle(state, context, result)
         complete_trial(root, state, result)
-        learning_checkpoint(root, "acceptance" if stop_reason(config, state) else "iteration")
+        stopped = stop_reason(config, state)
+        learning_checkpoint(root, "acceptance" if stopped and stopped != "budget_reserved" else "iteration")
         return result
 
 
@@ -397,6 +459,8 @@ def recover(root: Path) -> dict:
                   "decision": "crash", "reason": "Interrupted trial recovered; measurements not promoted",
                   "metrics": None, "target_met": False, "cleanup": "PASS", "stage_seconds": stage_seconds,
                   "finished_utc": datetime.now(timezone.utc).isoformat()}
+        if "evolution" in config:
+            evolution.settle(state, context, result, recovered=True)
         complete_trial(root, state, result)
         return result
 
@@ -423,9 +487,21 @@ def status(root: Path) -> dict:
     now = time.time()
     learning_path = root / "rsi/report.json"
     learning = read_json(learning_path) if learning_path.exists() else {"complete": False, "state": "REVIEW_REQUIRED"}
-    if reason and not state["pending"] and not learning["complete"]:
+    extra = {}
+    if "evolution" in config:
+        policy = config["evolution"]
+        extra = {"archive": state["archive"], "device_seconds": evolution.budget_status(state, policy),
+                 "confirmations_needed": policy["confirmations"],
+                 "confirmations_run": state.get("confirmation_counts", {}).get(state["best"], 0),
+                 "rejected_targets": state.get("rejected_targets", []),
+                 "lesson_usage": evolution.feedback(root, state)}
+        if not reason and state["best"] in extra["rejected_targets"]:
+            next_action = "replan_after_failed_confirmation"
+        if reason == "budget_reserved":
+            next_action = "wait_for_budget"
+    if reason and reason != "budget_reserved" and not state["pending"] and not learning["complete"]:
         next_action = "finalize_learning"
-    return {"next_action": next_action, "stop_reason": reason, "best": state["best"],
+    return {**extra, "next_action": next_action, "stop_reason": reason, "best": state["best"],
             "rsi_learning": {key: learning[key] for key in ("state", "complete")},
             "best_metrics": best_metrics, "target_mfu_percent": target_mfu,
             "target_step_budget_seconds": budget, "required_step_savings_seconds": savings,
@@ -457,7 +533,8 @@ def report(root: Path) -> Path:
     config, state = load_run(root)
     summary = status(root)
     learning = (summary["rsi_learning"] if state["pending"] else
-                learning_checkpoint(root, "acceptance" if summary["stop_reason"] else "iteration"))
+                learning_checkpoint(root, "iteration" if summary["stop_reason"] in (None, "budget_reserved")
+                                     else "acceptance"))
     summary = status(root)
     lines = ["# MFU Riser experiment record", "", f"Next action: {summary['next_action']}",
              f"Stop reason: {summary['stop_reason']}", f"Best trial: {summary['best']}",
@@ -485,6 +562,10 @@ def report(root: Path) -> Path:
     if stage_totals:
         lines += ["", "| Stage | Recorded wall seconds |", "|---|---:|"]
         lines += [f"| {phase} | {seconds:.3f} |" for phase, seconds in stage_totals.items()]
+    if "evolution" in config:
+        lines += ["", "## Exploration and cost", "", "Shared device seconds (including failures and reservations)",
+                  "", json.dumps(summary["device_seconds"]), "", "Lesson use by version (associations only)",
+                  "", json.dumps(summary["lesson_usage"]), "", "Alternative parents", "", json.dumps(summary["archive"])]
     path = root / "REPORT.md"
     path.write_text("\n".join(lines) + "\n")
     return path
