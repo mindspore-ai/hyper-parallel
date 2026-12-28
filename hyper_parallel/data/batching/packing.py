@@ -24,6 +24,7 @@ import torch
 
 from hyper_parallel.data.constants import DEFAULT_FIELD_PACK_DIMS, PACKING_METADATA_FIELDS
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.sample_layout import BatchLayout, RowLayout, TokenData, token_length
 
 logger = get_dataset_logger(__name__)
 
@@ -94,19 +95,7 @@ class FirstFitPackingSelector(PackingSelector):
         if "input_ids" not in sample:
             raise ValueError("Packing samples must provide packing_length or input_ids")
 
-        input_ids = sample["input_ids"]
-        input_shape = getattr(input_ids, "shape", None)
-        if input_shape is not None:
-            input_length = int(input_shape[-1])
-            return input_length
-
-        if not isinstance(input_ids, Sequence) or isinstance(input_ids, (str, bytes)):
-            raise TypeError("Packing input_ids must be a tensor or sequence")
-
-        input_length = len(input_ids)
-        if input_ids and isinstance(input_ids[0], Sequence):
-            input_length = len(input_ids[0])
-        return input_length
+        return token_length(sample["input_ids"])
 
 
 class SamplePacker:
@@ -131,6 +120,8 @@ class SamplePacker:
         if not samples:
             raise ValueError("samples must contain at least one encoded model sample")
 
+        row, starts = RowLayout.pack(samples)
+        layout = BatchLayout((row,), row.documents[-1])
         packed_sample = {}
         sample_fields = set()
         for sample in samples:
@@ -141,7 +132,7 @@ class SamplePacker:
                 continue
 
             if field.endswith("_token_starts"):
-                packed_sample[field] = self._pack_token_starts(field, samples)
+                packed_sample[field] = self._pack_token_starts(field, samples, starts)
                 continue
 
             field_values = []
@@ -152,8 +143,8 @@ class SamplePacker:
             packed_value = self._pack_field(field, field_values)
             packed_sample[field] = packed_value
 
-        packed_sample["cu_seq_lens"] = self._build_sequence_boundaries(samples)
-        return packed_sample
+        packed_sample["cu_seq_lens"] = layout.boundaries(packed_sample["input_ids"].device)
+        return TokenData(packed_sample, layout=layout)
 
     def _pack_field(self, field: str, values: Sequence[Any]) -> Any:
         """Pack one field using its configured or inferred leading dimension."""
@@ -187,73 +178,13 @@ class SamplePacker:
     def _pack_token_starts(
             field: str,
             samples: Sequence[Mapping[str, Any]],
+            starts: Sequence[int],
     ) -> torch.Tensor:
-        """Move sample-local modality starts into the packed token coordinate."""
-        packed_starts = []
-        sequence_offset = 0
-        for sample in samples:
-            if field in sample:
-                token_starts = torch.as_tensor(sample[field])
-                packed_starts.append(token_starts + sequence_offset)
-
-            input_ids = sample.get("input_ids")
-
-            if input_ids is None:
-                raise ValueError(f"Packing {field!r} requires input_ids in every sample")
-
-            sequence_offset += int(torch.as_tensor(input_ids).shape[-1])
-
-        if not packed_starts:
-            raise ValueError(f"Cannot pack empty field {field!r}")
-
-        packed_token_starts = torch.cat(packed_starts, dim=0)
-        return packed_token_starts
-
-    @staticmethod
-    def _build_sequence_boundaries(
-            samples: Sequence[Mapping[str, Any]],
-    ) -> torch.Tensor:
-        """Build cumulative text boundaries for packed attention isolation."""
-        cumulative_lengths = [0]
-        input_ids_reference = None
-        for sample in samples:
-            if "input_ids" not in sample:
-                raise ValueError("Every packed sample must contain input_ids")
-
-            input_ids = sample["input_ids"]
-
-            if input_ids_reference is None and isinstance(input_ids, torch.Tensor):
-                input_ids_reference = input_ids
-
-            input_shape = getattr(input_ids, "shape", None)
-
-            if input_shape is not None:
-                sequence_length = int(input_shape[-1])
-            else:
-                sequence_length = len(input_ids)
-
-            if sequence_length <= 0:
-                raise ValueError("Packed samples must contain at least one token")
-
-            sample_boundaries = sample.get("cu_seq_lens")
-            local_boundaries = ([0, sequence_length] if sample_boundaries is None
-                                else torch.as_tensor(sample_boundaries).reshape(-1).tolist())
-
-            if not local_boundaries or local_boundaries[0] != 0 or local_boundaries[-1] != sequence_length:
-                raise ValueError("Sample cu_seq_lens must cover the complete input_ids")
-
-            sequence_offset = cumulative_lengths[-1]
-            cumulative_lengths.extend(sequence_offset + boundary for boundary in local_boundaries[1:])
-
-        if input_ids_reference is None:
-            sequence_boundaries = torch.tensor(cumulative_lengths, dtype=torch.int32)
-        else:
-            sequence_boundaries = input_ids_reference.new_tensor(
-                cumulative_lengths,
-                dtype=torch.int32,
-            )
-
-        return sequence_boundaries
+        """Translate media starts with the same offsets used for document boundaries."""
+        return torch.cat([
+            torch.as_tensor(sample[field]) + start
+            for sample, start in zip(samples, starts) if field in sample
+        ])
 
 
 __all__ = ["FirstFitPackingSelector", "PackingSelector", "SamplePacker"]

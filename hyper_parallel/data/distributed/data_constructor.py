@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from hyper_parallel.data.sample_layout import bind_sample_keys
 from hyper_parallel.data.distributed.schema import PackingBinPlan, SampleKey
 
 
@@ -117,7 +118,8 @@ class PackingDataConstructor:
                     f"exceeding seq_len={self._seq_len}."
                 )
             raw_samples = [payloads[key] for key in packing_bin.sample_keys]
-            packed_sequences.append(self._pack_fn(raw_samples, self._seq_len))
+            packed = self._pack_fn(raw_samples, self._seq_len)
+            packed_sequences.append(bind_sample_keys(packed, packing_bin.sample_keys))
         return self._collate_fn(packed_sequences)
 
 

@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Any
 
+from hyper_parallel.data.sample_layout import bind_sample_keys
 from hyper_parallel.data.distributed.schema import DistributedPackingPlan, SampleKey, SampleMetadata, WorkloadCost
 from hyper_parallel.data.distributed.transport import DataPlaneTransport, PayloadExchangeWork
 
@@ -149,7 +150,10 @@ class ExternalStepProducer:
             received.update(pending.payload_work.wait())
         target = pending.plan.local_batch_for(self._data_rank)
         host_batch = self._collate_fn([
-            self._pack_fn([received[key] for key in packing_bin.sample_keys], self.config.seq_len)
+            bind_sample_keys(
+                self._pack_fn([received[key] for key in packing_bin.sample_keys], self.config.seq_len),
+                packing_bin.sample_keys,
+            )
             for packing_bin in target
         ])
         return LocalBatch(host_batch, pending.stats, host_batch)

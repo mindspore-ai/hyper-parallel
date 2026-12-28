@@ -18,9 +18,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
+
+from hyper_parallel.data.sample_layout import BatchLayout, RowLayout, TokenData, row_layout, sample_ref
 
 _IGNORE_INDEX = -100
 
@@ -77,8 +80,11 @@ def split_packed_text_sample(
         if not non_padding.numel():
             raise ValueError("Packed record must contain at least one non-padding token")
         valid_length = int(non_padding[-1]) + 1
+    ref = sample_ref(sample)
     return tuple(
-        {"input_ids": input_ids[start:min(end, valid_length)], "labels": labels[start:min(end, valid_length)]}
+        TokenData({"input_ids": input_ids[start:min(end, valid_length)],
+                   "labels": labels[start:min(end, valid_length)]},
+                  ref=replace(ref, offset=ref.offset + start))
         for start, end in zip(offsets[:-1], offsets[1:])
         if start < valid_length
     )
@@ -106,7 +112,7 @@ def pack_indexed_text_samples(
 
     input_parts = []
     label_parts = []
-    sample_lengths = []
+    rows = []
     for sample in samples:
         if not isinstance(sample, Mapping):
             raise ValueError(f"Indexed text samples must be mappings, but got {type(sample)}")
@@ -119,9 +125,11 @@ def pack_indexed_text_samples(
             raise ValueError("Indexed text input_ids and labels must have identical shapes")
         input_parts.append(input_ids)
         label_parts.append(labels)
-        sample_lengths.append(input_ids.numel())
+        # This callback receives already split independent sequences.
+        rows.append(RowLayout.single(sample_ref(sample), input_ids.numel()))
 
-    packed_length = sum(sample_lengths)
+    row, _ = RowLayout.combine(rows)
+    packed_length = row.documents[-1]
     if packed_length > seq_len:
         raise ValueError(f"Indexed text bin has {packed_length} tokens, exceeding seq_len={seq_len}")
     input_ids = torch.cat(input_parts)
@@ -131,15 +139,9 @@ def pack_indexed_text_samples(
         input_ids = torch.cat((input_ids, input_ids.new_full((padding_length,), pad_token_id)))
         labels = torch.cat((labels, labels.new_full((padding_length,), _IGNORE_INDEX)))
 
-    sequence_ends = torch.tensor(sample_lengths, dtype=torch.int32).cumsum(dim=0, dtype=torch.int32)
-    if padding_length:
-        sequence_ends = torch.cat((sequence_ends, sequence_ends.new_tensor([seq_len])))
-    cu_seq_lens = torch.cat((sequence_ends.new_zeros(1), sequence_ends))
-    return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "cu_seq_lens": cu_seq_lens,
-    }
+    layout = BatchLayout((row,), seq_len)
+    return TokenData({"input_ids": input_ids, "labels": labels,
+                      "cu_seq_lens": layout.boundaries(input_ids.device)}, layout=layout)
 
 
 def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str, torch.Tensor]:
@@ -162,8 +164,8 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
         raise ValueError("Indexed packed input_ids and labels must form equal two-dimensional batches")
 
     seq_len = input_ids.shape[1]
-    boundary_parts = [input_ids.new_zeros(1, dtype=torch.int32)]
-    for row_index, sequence in enumerate(packed_sequences):
+    rows = []
+    for sequence in packed_sequences:
         cu_seq_lens = sequence["cu_seq_lens"]
         if not isinstance(cu_seq_lens, torch.Tensor) or cu_seq_lens.dtype != torch.int32:
             raise ValueError("Indexed packed cu_seq_lens must be an int32 tensor")
@@ -171,12 +173,10 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
             raise ValueError("Indexed packed cu_seq_lens must be a leading-zero boundary vector")
         if int(cu_seq_lens[-1]) != seq_len:
             raise ValueError("Indexed packed cu_seq_lens must cover the complete padded row")
-        boundary_parts.append(cu_seq_lens[1:] + row_index * seq_len)
-    return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "cu_seq_lens": torch.cat(boundary_parts),
-    }
+        rows.append(row_layout(sequence, seq_len))
+    layout = BatchLayout(tuple(rows), seq_len)
+    return TokenData({"input_ids": input_ids, "labels": labels,
+                      "cu_seq_lens": layout.boundaries(input_ids.device)}, layout=layout)
 
 
 __all__ = ["collate_indexed_text_sequences", "pack_indexed_text_samples", "split_packed_text_sample"]

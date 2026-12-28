@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -34,6 +34,7 @@ from hyper_parallel.data.constants import (
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.batching.packing import SamplePacker
+from hyper_parallel.data.sample_layout import BatchLayout, RowLayout, TokenData, row_layout, sample_ref
 
 logger = get_dataset_logger(__name__)
 
@@ -90,35 +91,6 @@ def _pad_packed_token_field(
         output[batch_index, :length] = value
 
     return output
-
-
-def _collate_packed_boundaries(
-        packed_samples: Sequence[Mapping[str, Any]],
-        sequence_lengths: Sequence[int],
-        target_length: int,
-) -> torch.Tensor:
-    """Flatten document coordinates and isolate each packed row's padding tail."""
-    reference = packed_samples[0]["input_ids"]
-    boundary_parts = [reference.new_zeros(1, dtype=torch.int32)]
-
-    for batch_index, (sample, length) in enumerate(zip(packed_samples, sequence_lengths)):
-        boundaries = sample.get("cu_seq_lens")
-
-        if boundaries is None:
-            boundaries = reference.new_tensor([0, length], dtype=torch.int32)
-
-        boundaries = boundaries.reshape(-1).to(torch.int32)
-
-        if (boundaries.numel() < 2 or int(boundaries[0]) != 0 or int(boundaries[-1]) != length
-                or bool(torch.any(boundaries[1:] <= boundaries[:-1]))):
-            raise ValueError("cu_seq_lens must cover each complete packed row with increasing boundaries")
-
-        boundary_parts.append(boundaries[1:] + batch_index * target_length)
-
-        if length < target_length:
-            boundary_parts.append(boundaries.new_tensor([(batch_index + 1) * target_length]))
-
-    return torch.cat(boundary_parts)
 
 
 def _collate_packed_samples(
@@ -178,7 +150,9 @@ def _collate_packed_samples(
         else:
             batch[name] = default_collate(values)
 
-    batch["cu_seq_lens"] = _collate_packed_boundaries(packed_samples, sequence_lengths, target_length)
+    rows = tuple(row_layout(sample, length) for sample, length in zip(packed_samples, sequence_lengths))
+    layout = BatchLayout(rows, target_length)
+    batch["cu_seq_lens"] = layout.boundaries(batch["input_ids"].device)
 
     if "image_patch_lengths" in fields:
         batch["image_batch_indices"] = torch.cat([
@@ -186,7 +160,7 @@ def _collate_packed_samples(
             for batch_index, sample in enumerate(packed_samples) if "image_patch_lengths" in sample
         ])
 
-    return batch
+    return TokenData(batch, layout=layout)
 
 
 @dataclass
@@ -308,15 +282,26 @@ class OmniCollator:
             logger.warning("Omni collate batch contains no supervised tokens")
 
 
+def collate_prepared_samples(samples: list[Any]) -> Any:
+    """Stack prepared records without inheriting only the first record's identity."""
+    if not any(isinstance(sample, TokenData) for sample in samples):
+        return default_collate(samples)
+    fields = default_collate([dict(sample) for sample in samples])
+    tokens = fields.get("input_ids")
+    if not isinstance(tokens, torch.Tensor) or tokens.ndim != 2:
+        return fields
+    width = tokens.shape[1]
+    layout = BatchLayout(tuple(row_layout(sample, width) for sample in samples), width)
+    return TokenData(fields, layout=layout)
+
+
 def build_default_collate_fn() -> Callable[[list[Any]], Any]:
     """Build ordinary PyTorch collation for already prepared samples.
 
     Returns:
         PyTorch default collation.
     """
-    collate_fn = default_collate
-
-    return collate_fn
+    return collate_prepared_samples
 
 
 # Indexed samples are already prepared and use the same ordinary collation.
@@ -347,9 +332,9 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
     """
 
     if not isinstance(batch[0], Mapping) or "cu_seq_lens" not in batch[0]:
-        return default_collate(batch)
+        return collate_prepared_samples(batch)
 
-    token_rows, label_rows, boundary_rows = [], [], []
+    token_rows, label_rows, layouts = [], [], []
 
     for sample in batch:
         tokens, labels = torch.as_tensor(sample["input_ids"]), torch.as_tensor(sample["labels"])
@@ -365,8 +350,12 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
         if len(boundaries) != len(tokens):
             raise ValueError("cu_seq_lens must have one boundary array per token row")
 
-        for row in boundaries:
-            boundary_rows.append(_sft_row_boundaries(row, tokens.shape[-1]))
+        for index, row in enumerate(boundaries):
+            ref = sample_ref(sample)
+            if len(boundaries) > 1:
+                ref = replace(ref, part=index)
+            offsets = _sft_row_boundaries(row, tokens.shape[-1])
+            layouts.append(RowLayout.single(ref, tokens.shape[-1], offsets))
         token_rows.extend(tokens.unbind(0))
         label_rows.extend(labels.unbind(0))
 
@@ -382,13 +371,9 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
             torch.nn.functional.pad(row, (0, sequence_length - row.numel()), value=value) for row in rows
         ])
 
-    for row in boundary_rows:
-        if row[-1] < sequence_length:
-            # Isolate ignored tail padding from every real document.
-            row.append(sequence_length)
-
-    result["cu_seq_lens"] = boundary_rows
-    return result
+    layout = BatchLayout(tuple(layouts), sequence_length)
+    result["cu_seq_lens"] = [list(row.padded_offsets(sequence_length)) for row in layouts]
+    return TokenData(result, layout=layout)
 
 
 def build_sft_collate_fn(mesh_context: Any | None = None) -> Callable[[list[Any]], Any]:

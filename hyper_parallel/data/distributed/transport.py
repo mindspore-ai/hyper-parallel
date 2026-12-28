@@ -30,6 +30,7 @@ import torch.distributed as dist
 from hyper_parallel.data.distributed.model_batch import ModelBatchLayout
 from hyper_parallel.data.distributed.schema import SampleKey
 from hyper_parallel.data.distributed.topology import DataTopology
+from hyper_parallel.data.sample_layout import TokenData, carry_layout
 
 
 @dataclass
@@ -575,6 +576,8 @@ def _encode_payload_value(
         for key, child in value.items():
             encoded_child, binary_offset = _encode_payload_value(child, binary_chunks, binary_offset)
             encoded_items.append((key, encoded_child))
+        if isinstance(value, TokenData):
+            return ("__hp_tokens__", tuple(encoded_items), value.ref, value.layout), binary_offset
         return ("__hp_mapping__", tuple(encoded_items)), binary_offset
     if isinstance(value, (tuple, list)):
         encoded_items = []
@@ -600,11 +603,11 @@ def _decode_payload_value(schema: Any, binary: bytearray) -> Any:
         return _decode_tensor_payload(schema, binary)
     if tag in (_BYTES_TAG, _BYTEARRAY_TAG):
         return _decode_bytes_payload(schema, binary)
-    if tag == "__hp_mapping__":
-        return {
-            key: _decode_payload_value(child, binary)
-            for key, child in schema[1]
-        }
+    if tag in ("__hp_mapping__", "__hp_tokens__"):
+        fields = {key: _decode_payload_value(child, binary) for key, child in schema[1]}
+        if tag == "__hp_tokens__":
+            return TokenData(fields, ref=schema[2], layout=schema[3])
+        return fields
     if tag == "__hp_tuple__":
         return tuple(_decode_payload_value(child, binary) for child in schema[1])
     if tag == "__hp_list__":
@@ -1015,7 +1018,7 @@ class ModelParallelTransport:
             raise ValueError("Invalid model batch status header.")
         shapes = self._layout.shapes(values[1:])
         received = self._broadcast_tensors(shapes, tensors)
-        return self._layout.rebuild(received)
+        return carry_layout(batch, self._layout.rebuild(received))
 
     def _broadcast_tensors(self, shapes: list[tuple[int, ...]], sources: list[torch.Tensor]) -> list[torch.Tensor]:
         """Coalesce fields with the same dtype and destination placement."""

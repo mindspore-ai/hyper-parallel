@@ -34,6 +34,7 @@ from hyper_parallel.data.constants import (
     OMNI_INTERNAL_FIELDS,
     OMNI_LOSS_INPUT_FIELDS,
 )
+from hyper_parallel.data.sample_layout import BatchLayout, local_layout
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.offline.data_config import resolve_dataset_type
 from hyper_parallel.data.offline.dataset import SFTFromMRDataset
@@ -98,6 +99,7 @@ class OmniParallelBatch:
         self.device = device
         self.statistics_callback = None
         self.sequence_parallel = bool(mesh_context.sequence_parallel)
+        self.last_layout: BatchLayout | None = None
         self.runtime_input_adapter = runtime_input_adapter
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=OMNI_CP_TOKEN_FIELDS)
         self.tp_broadcaster = TPBatchBroadcaster(self.parallel_context, device)
@@ -112,6 +114,9 @@ class OmniParallelBatch:
             mpipe_owner: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read on source owners, slice for CP, and distribute only if needed."""
+        self.last_layout = None
+        source_batch = None
+        flattened = False
         self._batch_index += 1
         local_batch = None
 
@@ -137,6 +142,7 @@ class OmniParallelBatch:
             adapter = self.runtime_input_adapter
             if (adapter is not None and adapter.requires_flattened_packed_batch
                     and normalized_batch["input_ids"].shape[0] > 1):
+                flattened = True
                 normalized_batch = flatten_packed_batch(
                     adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
                     reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
@@ -173,6 +179,7 @@ class OmniParallelBatch:
             list(runtime_inputs), enabled=True,
         )
 
+        self.last_layout = local_layout(source_batch, self.parallel_context, flattened, False)
         return model_inputs, loss_inputs
 
     @staticmethod
@@ -292,6 +299,7 @@ class TextParallelBatch:
         ):
             raise TypeError("TextParallelBatch runtime_input_adapter must be a RuntimeInputAdapter")
 
+        self.last_layout: BatchLayout | None = None
         self.runtime_input_adapter = runtime_input_adapter
         self._batch_flow_logged = False
 
@@ -371,6 +379,7 @@ class TextParallelBatch:
         Returns:
             Model inputs and loss inputs for one forward-backward step.
         """
+        self.last_layout = None
         canonical_batch = self._read_source_batch(data_iterator)
         cu_seq_lens = self._resolve_sequence_boundaries(canonical_batch)
         if canonical_batch is not None:
@@ -410,6 +419,10 @@ class TextParallelBatch:
             runtime_inputs,
         )
 
+        self.last_layout = local_layout(
+            canonical_batch, self.parallel_context, cp_input is not canonical_batch, self.labels_are_shifted,
+            resolved=cu_seq_lens,
+        )
         return model_inputs, loss_inputs
 
     def _build_runtime_inputs(

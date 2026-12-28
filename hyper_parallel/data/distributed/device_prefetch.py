@@ -22,6 +22,8 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.data.sample_layout import carry_layout
+
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 
@@ -44,7 +46,7 @@ def _move_to_device(value: Any, device: torch.device) -> Any:
     if callable(to_device):
         return to_device(device, non_blocking=True)
     if isinstance(value, Mapping):
-        return {key: _move_to_device(item, device) for key, item in value.items()}
+        return carry_layout(value, {key: _move_to_device(item, device) for key, item in value.items()})
     if isinstance(value, tuple):
         moved = tuple(_move_to_device(item, device) for item in value)
         if hasattr(value, "_fields"):
@@ -94,7 +96,7 @@ def _pin_memory(value: Any) -> Any:
             return value.pin_memory()
         return value
     if isinstance(value, Mapping):
-        return {key: _pin_memory(item) for key, item in value.items()}
+        return carry_layout(value, {key: _pin_memory(item) for key, item in value.items()})
     if isinstance(value, tuple):
         pinned = tuple(_pin_memory(item) for item in value)
         return type(value)(*pinned) if hasattr(value, "_fields") else pinned

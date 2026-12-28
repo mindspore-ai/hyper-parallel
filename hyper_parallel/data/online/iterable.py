@@ -24,7 +24,8 @@ from typing import Any
 
 from torch.utils.data import IterableDataset
 
-from hyper_parallel.data.constants import ONLINE_BLEND_STRATEGIES
+from hyper_parallel.data.sample_layout import SampleRef, attach_ref
+from hyper_parallel.data.constants import ONLINE_BLEND_STRATEGIES, ONLINE_SOURCE_PATH_KEY
 from hyper_parallel.data.online.source import OnlineDataPath, _OnlineSourceBuilder
 from hyper_parallel.data.parallel import (
     DataLoaderParallelContext,
@@ -130,8 +131,7 @@ class IterableTransformDataset(IterableDataset):
             raise AttributeError("The upstream iterable does not support get_item")
 
         raw_sample = self.source_dataset.get_item(output_index)
-        transformed_samples = self._transform_sample(raw_sample)
-        return transformed_samples
+        return self._transform_sample(raw_sample, output_index)
 
     def __iter__(self) -> Any:
         """Transform source records lazily while preserving source order."""
@@ -145,7 +145,7 @@ class IterableTransformDataset(IterableDataset):
             else:
                 raw_sample = source_item
 
-            transformed_samples = self._transform_sample(raw_sample)
+            transformed_samples = self._transform_sample(raw_sample, output_index if output_index_enabled else None)
             if not transformed_samples:
                 continue
             if output_index_enabled:
@@ -185,13 +185,17 @@ class IterableTransformDataset(IterableDataset):
         if callable(epoch_setter):
             epoch_setter(epoch)
 
-    def _transform_sample(self, raw_sample: Any) -> list[Any]:
+    def _transform_sample(self, raw_sample: Any, output_index: Any = None) -> list[Any]:
         """Transform one RawSample and enforce the zero/one/many contract."""
         transformed_samples = self.transform(raw_sample)
         if not isinstance(transformed_samples, list):
             raise TypeError("Online Iterable sample transform must return a list")
 
-        return transformed_samples
+        if output_index is None and isinstance(raw_sample, Mapping):
+            output_index = raw_sample.get("id")
+        source = raw_sample.get(ONLINE_SOURCE_PATH_KEY) if isinstance(raw_sample, Mapping) else None
+        return [attach_ref(item, SampleRef(output_index, part, source))
+                for part, item in enumerate(transformed_samples)]
 
 
 class _LocalWeightedIterableDataset(IterableDataset):

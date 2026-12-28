@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from hyper_parallel.data.sample_layout import BatchLayout
+
 if TYPE_CHECKING:
     from hyper_parallel.models.build_options import CompileConfig
 
@@ -52,6 +54,10 @@ class IndexedBoundaryResolver:
         batch_size, seq_len = input_ids.shape
 
         if "cu_seq_lens" in canonical_batch:
+            layout = getattr(canonical_batch, "layout", None)
+            if (isinstance(layout, BatchLayout) and len(layout.rows) == batch_size and layout.width == seq_len
+                    and getattr(canonical_batch["cu_seq_lens"], "ndim", None) != 1):
+                return layout.boundaries()
             cu_seq_lens = self._merge_cu_seqlens_across_micro_batch(
                 canonical_batch["cu_seq_lens"], batch_size, seq_len
             )

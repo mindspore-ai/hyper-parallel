@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 from numpy.random import RandomState
 
+from hyper_parallel.data.sample_layout import SampleRef, attach_ref
 from hyper_parallel.data.constants import ONLINE_SOURCE_PATH_KEY, ONLINE_SPLIT_COUNT, ONLINE_SPLIT_NAMES
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.online.source import (
@@ -128,7 +129,8 @@ class MappingTransformDataset:
         if not isinstance(transformed_samples, list):
             raise TypeError("Online Mapping sample transform must return a list")
 
-        return transformed_samples
+        source = raw_sample.get(ONLINE_SOURCE_PATH_KEY)
+        return [attach_ref(item, SampleRef(index, part, source)) for part, item in enumerate(transformed_samples)]
 
     def __getitem__(self, index: int) -> Any:
         """Return exactly one sample for fixed-size DataLoader consumers."""

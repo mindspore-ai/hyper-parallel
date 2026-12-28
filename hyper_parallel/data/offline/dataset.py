@@ -29,6 +29,7 @@ import numpy as np
 from numpy.random import RandomState
 
 from hyper_parallel.data.constants import IGNORE_INDEX, PAD_TOKEN_ID
+from hyper_parallel.data.sample_layout import BatchLayout, RowLayout, SampleRef, TokenData
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.offline.data_config import GPTDatasetConfig
 from hyper_parallel.data.offline.data_reader import ArrowDataReader, IndexedDataReader
@@ -335,7 +336,8 @@ class MockGPTDataset(_MockDataset):
         }
         raw_sample.update(ltor_fields)
 
-        return raw_sample
+        row = RowLayout.single(SampleRef(index), tokens.size, valid_length=min(int(length) + 2, tokens.size))
+        return TokenData(raw_sample, layout=BatchLayout((row,), tokens.size))
 
 
 class GPTDataset(_IndexedPretrainDataset):
@@ -510,6 +512,7 @@ class GPTDataset(_IndexedPretrainDataset):
             labels = np.roll(text, shift=-1)
             labels[-1] = self._pad_token_id
 
+        valid_length = min(tokens.size, sum(document_lengths))
         document_boundaries = None
         if self.config.inter_document_masking:
             document_lengths = [length for length in document_lengths if length > 0]
@@ -555,7 +558,9 @@ class GPTDataset(_IndexedPretrainDataset):
             boundaries[:document_boundaries.size] = document_boundaries
             raw_sample["cu_seq_lens"] = boundaries
 
-        return raw_sample
+        ref = SampleRef(int(index), source=self.dataset_path)
+        row = RowLayout.single(ref, tokens.size, document_boundaries, valid_length=valid_length)
+        return TokenData(raw_sample, layout=BatchLayout((row,), tokens.size))
 
     def _query_document_sample_shuffle_indices(
         self,
@@ -718,7 +723,7 @@ class GPTFromMRDataset(_IndexedPretrainDataset):
         }
         raw_sample.update(ltor_fields)
 
-        return raw_sample
+        return TokenData(raw_sample, ref=SampleRef(sequence_id, source=self.dataset_path))
 
 
 def _get_ltor_masks_and_position_ids_from_eod(
@@ -874,8 +879,9 @@ class SFTFromMRDataset:
             labels[mask == 0] = IGNORE_INDEX
         if not np.any(labels != IGNORE_INDEX):
             raise ValueError("Prepared record has no effective targets")
-        return {"input_ids": tokens.astype(np.int64), "labels": labels,
-                "cu_seq_lens": boundaries.astype(np.int32)}
+        ref = SampleRef(int(self.indices[index]), source=self.unique_identifiers.get("dataset_path"))
+        return TokenData({"input_ids": tokens.astype(np.int64), "labels": labels,
+                          "cu_seq_lens": boundaries.astype(np.int32)}, ref=ref)
 
     def _validate_record_layout(
         self, tokens: np.ndarray, labels: np.ndarray, boundaries: np.ndarray, record_index: int,
