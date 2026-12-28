@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch.nn import functional
 
+from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
 from hyper_parallel.components.losses import _vocab_parallel_cross_entropy as loss_module
 
 
@@ -57,6 +58,39 @@ class TestVocabParallelCrossEntropy(unittest.TestCase):
         actual.backward(scale.reshape(actual.shape))
         reference.backward(scale.reshape(reference.shape))
         torch.testing.assert_close(local_logits.grad, reference_logits.grad, equal_nan=True)
+
+    def test_joint_graph_replays_different_target_ownership(self) -> None:
+        """Feature: Vocab-parallel CE in the joint training graph.
+        Description: Replay mixed, non-local and ignored targets on the same rank.
+        Expectation: The loss and the projection gradient match eager execution exactly.
+        """
+        model = torch.nn.Linear(3, 5, bias=False)
+        hidden = torch.randn(6, 3, generator=torch.Generator().manual_seed(29))
+        mesh = _mesh(size=2, rank=0)
+
+        def objective(module: torch.nn.Module, features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+            """Isolate the local contribution on a two-shard vocabulary."""
+            return loss_module.vocab_parallel_cross_entropy_local(
+                module(features), labels, vocab_size=10, mesh=mesh, reduction="sum",
+            ).squeeze(0)
+
+        batches = (
+            torch.tensor([0, 5, -100, 4, 7, 1]),
+            torch.tensor([8, 7, 6, 9, -100, 5]),
+            torch.full((6,), -100),
+            torch.tensor([4, 2, 1, 3, 3, 0]),
+        )
+        with patch.object(loss_module, "_differentiable_all_reduce", side_effect=_identity_reduce):
+            for dynamic, dtype in ((False, torch.int32), (True, torch.int64)):
+                inputs = {"features": hidden, "labels": batches[0].to(dtype)}
+                joint = trace_model_graph(model, objective, inputs, dynamic=dynamic)
+                for labels in (batch.to(dtype) for batch in batches):
+                    inputs = {"features": hidden, "labels": labels}
+                    expected = objective(model, **inputs)
+                    grad, = torch.autograd.grad(expected, model.weight)
+                    loss, grads, _ = run_traced_graph(joint, model, inputs)
+                    torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(grads[0], grad, rtol=0, atol=0)
 
     def test_all_reductions_and_class_weights(self) -> None:
         """Preserve ignored targets, weighted normalization, and upstream gradient scaling."""
@@ -203,3 +237,49 @@ class TestVocabParallelCrossEntropy(unittest.TestCase):
                 retained = sum(tensor.numel() for tensor in saved)
                 limit = logits.numel() + logits.shape[0]
                 self.assertLessEqual(retained, limit, f"entropy retained {retained} elements, limit={limit}")
+
+    def test_repeated_backward_preserves_inputs_and_zeros_ignored_rows(self) -> None:
+        """Feature: Repeated backward on a retained vocab-parallel CE graph.
+        Description: Apply two upstream gradients with an ignored NaN row.
+        Expectation: Both gradients match native CE and all caller tensors remain unchanged.
+        """
+        logits_before = torch.tensor([[2.0, 2.0], [float("nan"), 0.0], [-1.0, -1.0]])
+        target_before = torch.tensor([1, -100, 0])
+        logits = logits_before.clone().requires_grad_()
+        target = target_before.clone()
+        with patch.object(loss_module, "_differentiable_all_reduce", side_effect=_identity_reduce):
+            loss = loss_module.vocab_parallel_cross_entropy_local(
+                logits, target, vocab_size=logits.shape[-1], mesh=_mesh(), reduction="sum",
+            )
+
+        # Exclude ignored NaNs before native log-softmax to obtain a finite reference gradient.
+        valid = target_before != -100
+        reference_logits = logits_before.clone().requires_grad_()
+        reference_loss = functional.cross_entropy(reference_logits[valid], target_before[valid], reduction="sum")
+        reference_grad, = torch.autograd.grad(reference_loss, reference_logits)
+
+        for scale, retain_graph in ((2.0, True), (-0.5, False)):
+            grad_output = torch.full_like(loss, scale)
+            grad_before = grad_output.clone()
+            grad, = torch.autograd.grad(loss, logits, grad_outputs=grad_output, retain_graph=retain_graph)
+            torch.testing.assert_close(loss, reference_loss.reshape(1), rtol=0, atol=0)
+            torch.testing.assert_close(grad, reference_grad * scale, rtol=0, atol=0)
+            torch.testing.assert_close(logits, logits_before, rtol=0, atol=0, equal_nan=True)
+            torch.testing.assert_close(target, target_before, rtol=0, atol=0)
+            torch.testing.assert_close(grad_output, grad_before, rtol=0, atol=0)
+
+    def test_backward_supports_differentiable_grad_output(self) -> None:
+        """Feature: Differentiable upstream gradients in vocab-parallel CE.
+        Description: Differentiate the target logit gradient for unbatched logits and a scalar label.
+        Expectation: The derivative equals the target probability minus one.
+        """
+        logits = torch.zeros(2, requires_grad=True)
+        with patch.object(loss_module, "_differentiable_all_reduce", side_effect=_identity_reduce):
+            loss = loss_module.vocab_parallel_cross_entropy_local(
+                logits, torch.tensor(0), vocab_size=2, mesh=_mesh(), reduction="sum",
+            )
+        scale = torch.ones_like(loss, requires_grad=True)
+        grad, = torch.autograd.grad(loss, logits, grad_outputs=scale, create_graph=True)
+        torch.testing.assert_close(grad, torch.tensor([-0.5, 0.5]), rtol=0, atol=0)
+        derivative, = torch.autograd.grad(grad[0], scale)
+        torch.testing.assert_close(derivative, torch.full_like(scale, -0.5), rtol=0, atol=0)
