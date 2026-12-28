@@ -26,6 +26,9 @@ from hyper_parallel.platform.mindspore.custom_ops.custom_op_impl import (
     NpuFlashAttentionVarLenV4DFunction,
     NpuDenseLightningIndexerGradKlLossDFunction,
     NpuDenseLightningIndexerSoftmaxLseDFunction,
+    NpuIndexPoolDenseKLTeacherBlockDFunction,
+    NpuIndexPoolSparseTeacherDFunction,
+    NpuPoolKeyIndexerDFunction,
     NpuLightningIndexerDFunction,
     NpuLightningIndexerEnhanceDFunction,
     NpuMhcPostDFunction,
@@ -55,6 +58,21 @@ def _chunk_kda_optional_stage_outputs(outputs):
 
 class MindSporeCustomOps:
     """Delegates custom operator calls to DFunction-based implementations."""
+
+    @staticmethod
+    def npu_pool_key_indexer(*args: Any) -> Any:
+        """Select complete key pools."""
+        return NpuPoolKeyIndexerDFunction.apply(*args)
+
+    @staticmethod
+    def npu_index_pool_dense_kl_teacher_block(*args: Any) -> Any:
+        """Compute the dense Teacher and KL gradients for a query block."""
+        return NpuIndexPoolDenseKLTeacherBlockDFunction.apply(*args)
+
+    @staticmethod
+    def npu_index_pool_sparse_teacher(*args: Any) -> Any:
+        """Compute the detached sparse Teacher."""
+        return NpuIndexPoolSparseTeacherDFunction.apply(*args)
 
     @staticmethod
     def npu_flash_attention_varlen_v4(*args, **kwargs):

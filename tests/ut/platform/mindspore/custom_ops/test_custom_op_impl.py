@@ -13,9 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Unit tests for custom_ops module loading logic."""
+import importlib
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "mindspore"
@@ -62,6 +64,51 @@ class TestCustomOpsLoading(unittest.TestCase):
         expected_suffix = os.path.join("custom_ops", "build", "lib")
         build_lib_paths = [p for p in sys.path if expected_suffix in p]
         self.assertTrue(build_lib_paths, f"build/lib not found in sys.path: {sys.path[:5]}")
+
+    def _load_prebuilt(self, **symbols):
+        """Load a real wrapper module with a pre-IndexPool extension."""
+        extension = SimpleNamespace(npu_situ_glu=MagicMock(), npu_lightning_indexer_enhance=MagicMock(), **symbols)
+        with patch.dict(sys.modules, {_MODULE_NAME: extension}):
+            impl = importlib.import_module(_PKG)
+        self._mock_ms.ops.CustomOpBuilder.assert_not_called()
+        return impl
+
+    @patch.dict(os.environ, {"HP_CUSTOM_OPS_NO_AUTO_REBUILD": "0"})
+    def test_indexpool_checks_only_requested_binding(self) -> None:
+        """Existing dense calls work until the first sparse call needs a newer extension."""
+        dense = MagicMock()
+        impl = self._load_prebuilt(npu_index_pool_dense_kl_teacher_block=dense)
+        query = MagicMock(shape=(3, 16, 576))
+        key = MagicMock(shape=(8, 1, 576))
+        updated = MagicMock()
+        with patch.object(impl, "_build_custom_ops", return_value=updated) as build:
+            impl.npu_index_pool_dense_kl_teacher_block(*([None] * 7), 4, 0.125, 512)
+            dense.assert_called_once()
+            build.assert_not_called()
+            for _ in range(2):
+                impl.npu_index_pool_sparse_teacher(query, key, key, key, key, None, None, 0.125, 8)
+            build.assert_called_once()
+            self.assertEqual(updated.npu_index_pool_sparse_teacher.call_count, 2)
+
+    @patch.dict(os.environ, {"HP_CUSTOM_OPS_NO_AUTO_REBUILD": "1"})
+    def test_indexpool_disabled_rebuild_rejects_cached_selector(self) -> None:
+        """The unsafe cached selector must never be used as a fallback."""
+        cached = MagicMock()
+        impl = self._load_prebuilt(npu_pool_key_indexer=cached)
+        query = MagicMock(ndim=4, shape=(1, 16, 8, 128))
+        with self.assertRaisesRegex(RuntimeError, "npu_pool_key_indexer_uncached.*NO_AUTO_REBUILD"):
+            impl.npu_pool_key_indexer(query, query, MagicMock(shape=query.shape[:3]), 0, 2048, 4)
+        cached.assert_not_called()
+        self._mock_ms.ops.CustomOpBuilder.assert_not_called()
+
+    @patch.dict(os.environ, {"HP_CUSTOM_OPS_NO_AUTO_REBUILD": "0"})
+    def test_indexpool_rechecks_symbol_after_build(self) -> None:
+        """Report an incompatible rebuild without retrying in a loop."""
+        impl = self._load_prebuilt()
+        with patch.object(impl, "_build_custom_ops", return_value=SimpleNamespace()) as build:
+            with self.assertRaisesRegex(RuntimeError, "still lacks npu_index_pool_dense_kl_teacher_block"):
+                impl.npu_index_pool_dense_kl_teacher_block(*([None] * 7), 4, 0.125, 512)
+            build.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -64,6 +64,7 @@ __all__ = [
     'dsa_cp_fold_requester',
     'compact_pair_grad',
     'fold_pairing',
+    'with_tensor_pairing',
     'validate_fold_pairs',
     'check_fold_shapes',
     "set_dsa_cp_fold",
@@ -169,6 +170,10 @@ def _with_tensor_pairing(function: Callable) -> Callable:
         finally:
             _COMPACT_ENDS.reset(token)
     return wrapped
+
+
+# Expose the same per-call metadata scope to context-parallel styles.
+with_tensor_pairing = _with_tensor_pairing
 
 
 def build_fold_order(seq_shards: int) -> list:

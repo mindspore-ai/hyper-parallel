@@ -65,3 +65,9 @@ def test_context_parallel_group2_msrun():
         ("test_async_context_parallel_hybrid_forward", 13440, 4, 4),
         ("test_p2p_exchange_forward_backward", 13460, 2, 2),
     )
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_index_pool_prefix_backward_msrun() -> None:
+    """Validate IndexPool CP prefix values and gradients on two ranks."""
+    _run_group(("test_index_pool_prefix_backward", 13480, 2, 2))

@@ -23,6 +23,7 @@ after summing the ranks, and the loss after summing the ranks.
 import importlib
 import os
 from collections import namedtuple
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -37,6 +38,7 @@ os.environ["HYPER_PARALLEL_PLATFORM"] = "mindspore"
 ensure_mindspore_platform_for_context_parallel()
 # Bind fold ops only after the optional backend and its cached globals are reset.
 fold = importlib.import_module("hyper_parallel.core.shard.ops.dsa_cp_fold")
+index_pool = importlib.import_module("hyper_parallel.core.context_parallel.dsa_index_pool_context_parallel")
 Tensor, ops = ms.Tensor, ms.ops
 
 
@@ -564,3 +566,34 @@ def test_compact_prefix_pair_mindspore_backward(intervals):
     grad = ms.grad(loss)(Tensor(folded)).asnumpy()
     for chunk, slot in enumerate(order):
         np.testing.assert_allclose(grad[slot*3:(slot+1)*3], expected[chunk*3:(chunk+1)*3])
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_index_pool_shared_mla_key(monkeypatch: Any, folded: bool) -> None:
+    """A Shared layer gathers one packed K and uses the same latent for V on every replay."""
+    mesh = SimpleNamespace(ndim=1, get_local_rank=lambda: 0, size=lambda: 2, get_group=lambda: "cp")
+    style = index_pool.DSAIndexPoolContextParallel(mesh, "TND", sparse=True, load_balance=folded)
+    gathers = []
+
+    def gather(tensor: Any, group: str, size: int, dim: int) -> Any:
+        """Simulate a remote shard with a distinct token range."""
+        gathers.append((group, size, dim))
+        return ops.cat((tensor, tensor + 4), axis=dim)
+
+    def attention(query: Any, key: Any, value: Any, *_args: Any, **_kwargs: Any) -> Any:
+        """Check the alias after each prefix permutation."""
+        assert key is value
+        return key[-query.shape[0]:]
+
+    monkeypatch.setattr(index_pool.platform, "differentiable_all_gather_concat", gather)
+    handoff = ms.nn.Identity()
+    boundary = SimpleNamespace(sparse_flash_attention=attention)
+    style.apply_attention(boundary, handoff)
+    ends = Tensor([8], ms.int32)
+    for offset in (0, 11):
+        q = Tensor(np.arange(4, dtype=np.float32).reshape(4, 1, 1) + offset)
+        key = handoff(q)
+        result = boundary.sparse_flash_attention(q, key, None, q, 1., actual_seq_lengths_query=ends,
+                                                 actual_seq_lengths_kv=ends)
+        np.testing.assert_array_equal(result.asnumpy(), q.asnumpy())
+    assert gathers == [("cp", 2, 0)] * 2
