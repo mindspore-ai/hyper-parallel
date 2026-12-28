@@ -141,6 +141,47 @@ def _merge_vision_rows(embeddings: torch.Tensor, plan: EncoderParallelPlan,
     return embeddings + anchor.to(embeddings)
 
 
+def _zero_embedding_padding_row(module: nn.Embedding, padding_idx: int) -> None:
+    """Zero the local shard row holding the global padding token id."""
+    weight = module.weight
+    num_embeddings = getattr(module, "num_embeddings", weight.shape[0])
+    if padding_idx < 0:
+        padding_idx += num_embeddings
+    if padding_idx < 0 or padding_idx >= num_embeddings:
+        return
+    local_weight = weight.to_local() if hasattr(weight, "to_local") else weight
+    if local_weight.ndim == 0 or local_weight.shape[0] == 0:
+        return
+    global_rows = weight.shape[0] if hasattr(weight, "shape") and len(weight.shape) > 0 else num_embeddings
+    local_offset = 0
+    mesh = getattr(weight, "device_mesh", None)
+    placements = getattr(weight, "placements", None)
+    if hasattr(weight, "to_local") and mesh is not None and placements is not None:
+        for axis, placement in enumerate(placements):
+            is_shard_dim0 = getattr(placement, "is_shard", lambda *_args: False)(0)
+            if not is_shard_dim0 or getattr(placement, "dim", None) != 0:
+                continue
+            try:
+                shard_count = mesh.get_device_num_along_axis(axis)
+                shard_rank = mesh.get_local_rank(axis)
+                if hasattr(placement, "local_range"):
+                    local_start, _ = placement.local_range(shard_rank)
+                elif getattr(placement, "uneven_shard", False):
+                    from hyper_parallel.core.dtensor.layout import infer_ceil_chunk_range
+                    local_start, _ = infer_ceil_chunk_range(global_rows, shard_count, shard_rank)
+                else:
+                    from hyper_parallel.core.dtensor.layout import infer_balanced_chunk_range
+                    local_start, _ = infer_balanced_chunk_range(global_rows, shard_count, shard_rank)
+                local_offset = local_start
+                break
+            except (AttributeError, RuntimeError, ValueError):
+                local_offset = 0
+                break
+    local_row = padding_idx - local_offset
+    if 0 <= local_row < local_weight.shape[0]:
+        local_weight[local_row].fill_(0)
+
+
 class Glm5NextTextModel(HFGlm5NextTextModel):
     """Keep the HF decoder and forward document boundaries to the attention family."""
 
@@ -179,6 +220,17 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         """Preserve HF's decay initialization after sharded meta materialization."""
+        if isinstance(module, nn.Embedding):
+            padding_idx = getattr(module, "_hp_padding_idx", module.padding_idx)
+            if padding_idx is not None:
+                saved_padding_idx = module.padding_idx
+                module.padding_idx = None
+                try:
+                    super()._init_weights(module)
+                finally:
+                    module.padding_idx = saved_padding_idx
+                _zero_embedding_padding_row(module, int(padding_idx))
+                return
         if isinstance(module, KPoolIndexer):
             module.index_kpool_compress_ape.zero_()
             module.index_kpool_compress_gate.fill_(1)
