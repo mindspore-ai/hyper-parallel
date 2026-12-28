@@ -81,6 +81,30 @@ tensors on the model's parameter device. Pass `device` to choose the input devic
 whose state advances across sampling calls. `Predictor` does not create or move the model, configure
 parallelism or restore a training checkpoint.
 
+## Standalone prediction from a training recipe
+
+Load the YAML with `load_training_config`. The `build_predictor` factory builds the model, tokenizer and
+batch runtime in the prediction process, using the model target's
+base weight loader. To restore a complete DCP model, specify a checkpoint directory or `LATEST`. The
+latter searches `checkpoint.checkpoint_dir` and raises if no checkpoint exists. The factory constructs
+no training dataset or optimizer.
+
+```python
+from hyper_parallel.trainer.config.parser import load_training_config
+from hyper_parallel.trainer.predict import build_predictor
+
+config = load_training_config("train.yaml", ["--checkpoint.restore_from=/path/to/checkpoint"])
+predictor = build_predictor(config, batch_size=2)
+results = predictor.predict(["Describe Beijing", "Describe Shanghai"], max_new_tokens=32)
+```
+
+The default builds a complete single-device model with compatible operator and storage settings.
+For multiple devices, initialize the process group first, then call `build_predictor(config, parallel=True)`.
+All ranks in a replica submit the same requests and generation settings.
+Recipe prediction requires `use_cache=False` and rebuilds the full prefix at each step. Only equal-length
+requests share a batch. Online text treats each request as one document and indexed text retains its EOD
+policy. The configured batch runtime supplies attention masks, position IDs and model-specific fields.
+
 ## Results and multiple processes
 
 Each call returns one dictionary per input, in that call's original input order:
@@ -163,7 +187,7 @@ Batching is static: the whole batch completes before the next starts. Requests t
 the batch and are not replaced by new requests. Continuous batching is not implemented. Whether padding is
 needed also depends on the execution backend's support for variable-length sequences.
 
-`use_cache=True` reuses Key/Value states within one generation call; it can be disabled.
+The original generation path can reuse Key/Value states within one call with `use_cache=True`.
 Separate predict calls do not share a KV cache. For multi-turn conversation, maintain a `messages` list,
 append a user message, call `predictor.predict({"messages": messages})`, then append the returned
 `generated_text` as an assistant message. The loaded model can be reused, but each turn prefills the complete
