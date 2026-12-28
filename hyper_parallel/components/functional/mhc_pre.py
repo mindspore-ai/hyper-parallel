@@ -25,6 +25,33 @@ from hyper_parallel.tools.logging import get_logger
 logger = get_logger()
 
 
+def _import_cann_mhc_extension(module_name: str) -> None:
+    """Import the CANN mHC extension module across legacy and canonical layouts.
+
+    Older ops-transformer wheels expose ``cann_ops_transformer.ops.<module>`` while
+    CANN 9.2.1 registers the same modules under ``cann_ops_transformer.ops.mhc``.
+    Prefer the legacy path for backward compatibility and fall back to the
+    canonical namespace; missing optional dependencies raise a clear ImportError.
+    """
+    legacy_name = f"cann_ops_transformer.ops.{module_name}"
+    canonical_name = f"cann_ops_transformer.ops.mhc.{module_name}"
+    for candidate in (legacy_name, canonical_name):
+        try:
+            importlib.import_module(candidate)
+            return
+        except ModuleNotFoundError as error:
+            missing = error.name or ""
+            if missing in (candidate, "cann_ops_transformer", "cann_ops_transformer.ops",
+                           "cann_ops_transformer.ops.mhc"):
+                continue
+            raise
+    raise ImportError(
+        f"CANN mHC backend requires ops-transformer PyTorch extension '{module_name}'. "
+        f"Tried importing '{legacy_name}' and '{canonical_name}'. Install a matching "
+        "cann_ops_transformer wheel with the mhc operators."
+    ) from None
+
+
 def _mhc_pre_backward(ctx, dh_in, dh_post, dh_res, dh_x):
     """Invoke the legacy omni MHC gradient operator with the saved forward state."""
     x, phi, alpha, gamma, h_post, inv_rms, h_mix, h_pre = ctx.saved_tensors
@@ -111,7 +138,7 @@ class _CannMhcPre(torch.autograd.Function):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Invoke the registered CANN mhc_pre_sinkhorn dispatcher op."""
         # Keep the optional CANN extension out of CPU/non-CANN imports.
-        importlib.import_module("cann_ops_transformer.ops.mhc_pre_sinkhorn")
+        _import_cann_mhc_extension("mhc_pre_sinkhorn")
 
         hin, h_post, h_res, h_pre, hc_before_norm, inv_rms, sum_out, norm_out = (
             torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
@@ -133,7 +160,7 @@ class _CannMhcPre(torch.autograd.Function):
     ) -> tuple:
         """Invoke the registered CANN mhc_pre_sinkhorn_backward dispatcher op."""
         # Keep the optional CANN extension out of CPU/non-CANN imports.
-        importlib.import_module("cann_ops_transformer.ops.mhc_pre_sinkhorn_backward")
+        _import_cann_mhc_extension("mhc_pre_sinkhorn_backward")
 
         x, phi, alpha, bias, h_pre, hc_before_norm, inv_rms, sum_out, norm_out = (
             ctx.saved_tensors

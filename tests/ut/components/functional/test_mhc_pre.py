@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional.mhc_pre import mhc_pre
+from hyper_parallel.components.functional.mhc_pre import _import_cann_mhc_extension, mhc_pre
 
 B, S, N, C = 2, 3, 4, 128
 
@@ -146,3 +146,57 @@ class TestMhcPre(unittest.TestCase):
                 torch.randn(B, S, N * C), torch.randn(N * N + 2 * N, N * C),
                 torch.randn(3), torch.randn(N * N + 2 * N), N, backend="eager",
             )
+
+class TestCannMhcExtensionImport(unittest.TestCase):
+    """Check legacy/canonical ops-transformer module layout compatibility."""
+
+    def test_canonical_path_fallback_when_legacy_layout_is_absent(self):
+        """
+        Feature: CANN mHC extension import compatibility.
+        Description: Simulate a CANN 9.2.1 wheel that only exposes the canonical ops.mhc layout.
+        Expectation: Legacy import is tried first, then the canonical path succeeds.
+        """
+        calls = []
+
+        def fake_import(name):
+            calls.append(name)
+            if name == "cann_ops_transformer.ops.mhc_pre_sinkhorn":
+                raise ModuleNotFoundError("No module named legacy", name=name)
+            return ModuleType(name)
+
+        with patch("hyper_parallel.components.functional.mhc_pre.importlib.import_module",
+                   side_effect=fake_import):
+            _import_cann_mhc_extension("mhc_pre_sinkhorn")
+        self.assertEqual(calls, [
+            "cann_ops_transformer.ops.mhc_pre_sinkhorn",
+            "cann_ops_transformer.ops.mhc.mhc_pre_sinkhorn",
+        ])
+
+    def test_missing_extension_has_actionable_error(self):
+        """
+        Feature: CANN mHC extension import errors.
+        Description: Simulate neither legacy nor canonical extension modules being installed.
+        Expectation: Raise ImportError mentioning both layouts and the missing operator.
+        """
+        def fake_import(name):
+            raise ModuleNotFoundError(f"No module named {name}", name=name)
+
+        with patch("hyper_parallel.components.functional.mhc_pre.importlib.import_module",
+                   side_effect=fake_import):
+            with self.assertRaisesRegex(ImportError, "mhc_pre_sinkhorn_backward"):
+                _import_cann_mhc_extension("mhc_pre_sinkhorn_backward")
+
+    def test_internal_import_error_is_not_hidden(self):
+        """
+        Feature: CANN mHC extension import error propagation.
+        Description: Simulate the legacy module failing because an internal dependency is missing.
+        Expectation: Propagate the original ModuleNotFoundError instead of masking it.
+        """
+        def fake_import(name):
+            raise ModuleNotFoundError("No module named internal_dep", name="internal_dep")
+
+        with patch("hyper_parallel.components.functional.mhc_pre.importlib.import_module",
+                   side_effect=fake_import):
+            with self.assertRaises(ModuleNotFoundError):
+                _import_cann_mhc_extension("mhc_pre_sinkhorn")
+
