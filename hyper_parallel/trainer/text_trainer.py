@@ -83,9 +83,11 @@ class TextTrainer:
         self.base._compute_train_iters()
         timers("data_build").stop()
 
+        timers("optimizer_build").start()
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
         self.base._build_lr_scheduler()
+        timers("optimizer_build").stop()
         self.base._build_training_context()
         self.base._build_graph_compiler()
         self.base._init_callbacks()
@@ -221,6 +223,7 @@ class TextTrainer:
     def on_train_begin(self) -> None:
         """Dispatch the training-begin lifecycle hook."""
         self.base.on_train_begin()
+        self._startup_steps = 2 if get_timers().enabled else 0
 
     def on_train_end(self) -> None:
         """Dispatch the training-end lifecycle hook."""
@@ -317,6 +320,11 @@ class TextTrainer:
         self.base.model_integration.begin_step(self.base.state.global_step + 1)
         synchronize()
 
+        # Host wall times include existing loss reads. Avoid extra device fences.
+        timing = getattr(self, "_startup_steps", 0) > 0
+        if timing:
+            timers = get_timers()
+            timers("startup_batch_forward_backward").start()
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
@@ -339,8 +347,17 @@ class TextTrainer:
                 for loss_name, loss_value in loss_dict.items():
                     total_loss_dict[loss_name] += loss_value.item()
 
+        if timing:
+            timers("startup_batch_forward_backward").stop()
+            timers("startup_prepare_optimizer").start()
         total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
+        if timing:
+            timers("startup_prepare_optimizer").stop()
+            timers("startup_optimizer").start()
         self.base.step_optimizers_and_schedulers()
+        if timing:
+            timers("startup_optimizer").stop()
+            self._startup_steps -= 1
 
         # Checkpoint and logging callbacks observe the number of completed
         # optimizer updates.

@@ -24,6 +24,8 @@ __all__ = [
 import gc
 import logging
 import os
+import tempfile
+import uuid
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -74,6 +76,7 @@ def _empty_cache() -> None:
 # ``finalize_checkpoint`` only writes it after every rank's shard writes have
 # been collected, so a directory carrying it holds a fully persisted checkpoint
 # and one missing it was interrupted mid-save.
+_PENDING_PREFIX = ".pending-global_step_"
 STEP_PREFIX = "global_step_"
 LATEST_CHECKPOINT_FILE = "latest_checkpoint_iteration.txt"
 _EXTRA_STATE_DIR = "extra_state"
@@ -373,6 +376,7 @@ class DistributedCheckpointer(CheckpointerBase):
         self.use_gloo = use_gloo
         self.enable_consistency_check = enable_consistency_check
         self._async_save_response: Optional[Any] = None
+        self.isolate_recovery_saves = False
 
     # ------------------------------------------------------------------
     # Layout helpers
@@ -394,6 +398,8 @@ class DistributedCheckpointer(CheckpointerBase):
         ``{rank}.metadata`` instead of a single shared ``.metadata``, so both
         spellings count.
         """
+        if Path(checkpoint_path).name.startswith(_PENDING_PREFIX):
+            return False
         if not os.path.isdir(checkpoint_path):
             return False
         if os.path.isfile(os.path.join(checkpoint_path, _DCP_METADATA_FILE)):
@@ -415,8 +421,11 @@ class DistributedCheckpointer(CheckpointerBase):
         anything configurable, so writing it down would just be a second copy of
         a value the reader already has.
         """
-        with open(self._latest_pointer_path(checkpoint_dir), "w", encoding="utf-8") as handle:
-            handle.write(f"{global_step}\n")
+        target = self._latest_pointer_path(checkpoint_dir)
+        with tempfile.TemporaryDirectory(dir=checkpoint_dir) as tmp:
+            pointer = Path(tmp) / "latest"
+            pointer.write_text(f"{global_step}\n", encoding="utf-8")
+            os.replace(pointer, target)
 
     def _read_latest_pointer(self, checkpoint_dir: str) -> Optional[str]:
         """Resolve the pointer file to a usable checkpoint directory.
@@ -555,6 +564,20 @@ class DistributedCheckpointer(CheckpointerBase):
         self._async_save_response = None
         response.persist_completion.result()
 
+    def _prepare_recovery_save(self, destination: str, step: int) -> str:
+        """Allocate a fresh, undiscoverable sibling for all components of one save.
+
+        The step alone cannot identify an attempt after worker replacement. A
+        delayed writer must never share files with a subsequent attempt.
+        """
+        target = Path(destination)
+        if target.name != f"{STEP_PREFIX}{step}":
+            raise ValueError("Unexpected checkpoint destination")
+        token = [uuid.uuid4().hex if _get_rank() == 0 else None]
+        if dist.is_available() and dist.is_initialized():
+            dist.broadcast_object_list(token, src=0)
+        return str(target.with_name(f"{_PENDING_PREFIX}{step}-{token[0]}"))
+
     def _publish_latest(self, save_dir: str, step: int) -> None:
         """Point the latest-checkpoint file at a checkpoint that is fully on disk.
 
@@ -567,6 +590,14 @@ class DistributedCheckpointer(CheckpointerBase):
         shared ``.metadata`` have landed.
         """
         if _get_rank() == 0:
+            source = Path(save_dir)
+            if source.name.startswith(_PENDING_PREFIX):
+                if (not source.name.startswith(f"{_PENDING_PREFIX}{step}-")
+                        or not (source / _DCP_METADATA_FILE).is_file()):
+                    raise RuntimeError(f"Incomplete or mismatched checkpoint: {source}")
+                target = source.with_name(f"{STEP_PREFIX}{step}")
+                source.rename(target)
+                save_dir = str(target)
             self._write_latest_pointer(os.path.dirname(save_dir), step)
 
         logger.info(
@@ -603,6 +634,8 @@ class DistributedCheckpointer(CheckpointerBase):
         # in async mode, race on the checkpoint directory.
         self.maybe_wait_for_async_save()
 
+        if self.isolate_recovery_saves:
+            path = self._prepare_recovery_save(path, global_step)
         payload = dict(state)
         extra_state = payload.pop("extra_state", None)
 
@@ -644,6 +677,8 @@ class DistributedCheckpointer(CheckpointerBase):
 
         if not save_async:
             self._finalize_checkpoint(path, global_step)
+            if self.isolate_recovery_saves:
+                _barrier()
 
     # ------------------------------------------------------------------
     # Load

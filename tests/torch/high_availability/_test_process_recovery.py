@@ -178,6 +178,9 @@ def worker(options: argparse.Namespace) -> None:
     torch.manual_seed(100 + rank)
     torch.npu.manual_seed(100 + rank)
     session.attach(model, optimizer, TrainState(loader, replica_providers=schedulers, device=torch.npu))
+    if os.getenv("HP_RECOVERY_TEST_INDEPENDENT") == "1":
+        # This tiny model has no auxiliary rank-local updates after gradient clipping.
+        session.enable_independent_updates(lambda: None)
     rebuild_count = 0
     verified_rebuild_count = 0
     original_rebuild = session.groups.rebuild

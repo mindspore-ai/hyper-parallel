@@ -91,3 +91,13 @@ class CheckpointingConfig:
     save_consolidated: Literal["none", "final", "every"] = "final"
     staging_dir: Optional[str] = None
     best_metric_key: str = "default"
+    # Skip Host Engram row seeding only for explicit, strict training resumes.
+    fast_host_resume: bool = False
+
+    def can_defer_host_init(self) -> bool:
+        """Require a restore that fails closed if the requested checkpoint is absent."""
+        return bool(
+            self.fast_host_resume and self.restore_from and str(self.restore_from).upper() != "LATEST"
+            and self.partial_load_mode == "none" and not self.is_peft
+            and self.restore_optimizer and self.restore_train_state and self.restore_dataloader_state
+        )

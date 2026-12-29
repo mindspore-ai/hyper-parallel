@@ -18,7 +18,7 @@
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 import logging
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -75,6 +75,8 @@ class ChainedOptimizer:
         self.optimizer_param_by_model_param: Dict[
             torch.nn.Parameter, torch.nn.Parameter
         ] = {}
+        self._checkpoint_state_dict_deferred = False
+        self._deferred_checkpoint_cleanups: List[Callable[[], None]] = []
 
         self._rebind_param_attrs()
 
@@ -230,6 +232,8 @@ class ChainedOptimizer:
         In HSDP, optimizer state is only populated on the owner rank for replicated
         parameters. This method first broadcasts state to all replicate-group peers,
         then clones exported values while preserving every DTensor layout.
+        Inside :meth:`checkpoint_state_dict_scope`, swap host mirrors are borrowed
+        and cleanup is deferred instead of cloning them.
         """
         if self.parameter_views is not None:
             self.parameter_views.require_bound()
@@ -251,12 +255,19 @@ class ChainedOptimizer:
             merged: Dict[str, Any] = {}
             for name, optimizer in self.optimizers_dict.items():
                 with self._optimizer_parameter_view():
-                    sd = get_optimizer_state_dict(
-                        self.model,
-                        optimizer,
-                        options=StateDictOptions(flatten_optimizer_state_dict=self.flatten)
-                    )
-                if optimizer in prepared:
+                    borrow_scope = nullcontext()
+                    if self._checkpoint_state_dict_deferred and optimizer in prepared:
+                        borrow = getattr(optimizer, "borrow_checkpoint_state_scope", None)
+                        if callable(borrow):
+                            borrow_scope = borrow()
+                    with borrow_scope:
+                        sd = get_optimizer_state_dict(
+                            self.model,
+                            optimizer,
+                            options=StateDictOptions(flatten_optimizer_state_dict=self.flatten)
+                        )
+                if (optimizer in prepared and not self._checkpoint_state_dict_deferred
+                        and not getattr(optimizer, "_host_load_targets", False)):
                     # The swap lifecycle releases device storage once the
                     # checkpoint window closes, so the exported values must own
                     # their memory instead of aliasing the slot tensors.
@@ -271,14 +282,46 @@ class ChainedOptimizer:
 
             return merged
         finally:
-            for opt in reversed(prepared):
-                cleanup = getattr(opt, "cleanup_synced_state", None)
-                if callable(cleanup):
+            def _release_prepared() -> None:
+                """Return swap state to its normal host-resident form."""
+                for opt in reversed(prepared):
+                    cleanup = getattr(opt, "cleanup_synced_state", None)
+                    if callable(cleanup):
+                        cleanup()
+                        continue
+                    finish = getattr(opt, "_finish_swap_checkpoint", None)
+                    if callable(finish):
+                        finish()
+
+            if self._checkpoint_state_dict_deferred:
+                if prepared:
+                    self._deferred_checkpoint_cleanups.append(_release_prepared)
+            else:
+                _release_prepared()
+
+    @contextmanager
+    def checkpoint_state_dict_scope(self) -> Iterator[None]:
+        """Keep swap CPU mirrors bound until a synchronous checkpoint save ends.
+
+        ``state_dict`` normally clones swap-managed tensors and releases the
+        checkpoint window immediately, because the returned state dict may
+        outlive the window (for example, an asynchronous save). A synchronous
+        checkpoint consumer can instead keep the existing host mirrors alive
+        while it writes them, avoiding the extra host-memory copy. The scope
+        defers cleanup until the caller exits it. Async persistence must
+        take an independent snapshot before leaving the scope.
+        """
+        previous = self._checkpoint_state_dict_deferred
+        self._checkpoint_state_dict_deferred = True
+        try:
+            yield
+        finally:
+            self._checkpoint_state_dict_deferred = previous
+            if not previous:
+                pending = self._deferred_checkpoint_cleanups
+                self._deferred_checkpoint_cleanups = []
+                for cleanup in reversed(pending):
                     cleanup()
-                    continue
-                finish = getattr(opt, "_finish_swap_checkpoint", None)
-                if callable(finish):
-                    finish()
 
     @staticmethod
     def _localize_state_dict_tensors(state_dict: Dict[str, Any]) -> None:
@@ -588,7 +631,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             self,
             max_batch_numel: Optional[int] = None,
     ) -> None:
-        """Split HSDP groups into memory-capped batches for compute-broadcast overlap."""
+        """Split HSDP groups for compute-broadcast overlap. Zero disables splitting."""
         if max_batch_numel is None:
             broadcast_max_bytes = getattr(
                 self, "replicate_broadcast_max_bytes", 512 * 1024 * 1024,
@@ -629,7 +672,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
 
                     # Soft limit: allow the bucket to slightly exceed the cap
                     # so that symmetric structures stay together and fragmentation is reduced.
-                    if current_numel >= max_batch_numel:
+                    if max_batch_numel > 0 and current_numel >= max_batch_numel:
                         sub_batches.append(current_batch)
                         current_batch = []
                         current_numel = 0
@@ -876,7 +919,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
         """
 
         for dim_idx, pg in enumerate(replicate_pgs):
-            if pg is None:
+            if pg is None or dist.get_world_size(pg) == 1:
                 continue
 
             participate = True
@@ -910,7 +953,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
         broadcast_ops: List[Tuple[dist.ProcessGroup, int]] = []
 
         for dim_idx, pg in enumerate(replicate_pgs):
-            if pg is None:
+            if pg is None or dist.get_world_size(pg) == 1:
                 continue
 
             participate = True

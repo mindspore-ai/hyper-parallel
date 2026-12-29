@@ -26,6 +26,7 @@ import torch
 from hyper_parallel.core.optimizer import SwapOptimizerConfig, swap_optimizer
 from hyper_parallel.core.optimizer import swap_adam, swap_optimizer_base
 from hyper_parallel.core.optimizer.adamw import AdamW as NewAdamW
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.optimizer.swap_optimizer import SwapOptimizer, is_swap_optimizer
 
 
@@ -346,6 +347,46 @@ class TestSwapOptimizerCheckpoint(unittest.TestCase):
             # slot must own the optimizer state tensor that was just loaded.
             self.assertIs(new_wrapped.state[new_param][slot.name], slot.tensor)
             self.assertTrue(torch.count_nonzero(slot.checkpoint_tensor).item() > 0)
+
+    def test_chained_scope_borrows_host_mirrors_and_defers_cleanup(self):
+        """A synchronous chain save reuses host swap mirrors until the save ends."""
+        model = torch.nn.Linear(4, 4, bias=False)
+        param = next(model.parameters())
+        wrapped = self._wrapped(param, swap_times=2, min_numel=1)
+        mirrors = {}
+        for slot in wrapped.adapter.all_slots():
+            mirror = torch.full_like(slot.tensor, 7.0, device="cpu")
+            slot.cpu_tensor = mirror
+            slot.state = "host"
+            mirrors[slot.name] = mirror
+        chain = ChainedOptimizer(model, {"adamw": wrapped}, flatten=True)
+
+        outside = chain.state_dict()
+        outside_tensors = _named_tensors(outside)
+        for name, mirror in mirrors.items():
+            key = next(key for key in outside_tensors if key.endswith(f".{name}"))
+            self.assertNotEqual(outside_tensors[key].data_ptr(), mirror.data_ptr())
+
+        with chain.checkpoint_state_dict_scope():
+            inside = chain.state_dict()
+            inside_tensors = _named_tensors(inside)
+            for name, mirror in mirrors.items():
+                key = next(key for key in inside_tensors if key.endswith(f".{name}"))
+                self.assertEqual(inside_tensors[key].data_ptr(), mirror.data_ptr())
+            self.assertEqual(len(chain._deferred_checkpoint_cleanups), 1)
+        self.assertEqual(chain._deferred_checkpoint_cleanups, [])
+
+
+def _named_tensors(value, prefix=""):
+    """Flatten one optimizer state dict into FQN-to-tensor entries for assertions."""
+    if torch.is_tensor(value):
+        return {prefix: value}
+    if isinstance(value, dict):
+        found = {}
+        for key, item in value.items():
+            found.update(_named_tensors(item, f"{prefix}.{key}" if prefix else str(key)))
+        return found
+    return {}
 
 
 if __name__ == "__main__":

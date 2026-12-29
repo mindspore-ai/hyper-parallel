@@ -14,12 +14,18 @@
 # ============================================================================
 """Host Engram owner inference, sparse-state repair and interrupted-step cleanup."""
 
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from hyper_parallel import Replicate, Shard
+from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
+from hyper_parallel.models.external_state import defer_host_init, host_resume_scope
+from hyper_parallel.distributed.mesh import MeshContext, ParallelTopologySpec, resolve_parallel_layout
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.optimizer.adamw import AdamW
@@ -31,6 +37,7 @@ from hyper_parallel.high_availability.replica_transport import DeviceMetadataBan
 from hyper_parallel.high_availability.validation import validate_recovery_model
 from hyper_parallel.models._transformers.model_builder import _materialize_and_load_model
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
+from hyper_parallel.trainer.base import BaseTrainer
 from tests.common.engram_family import mock_vp_group
 
 
@@ -80,6 +87,80 @@ class TestHostEngramRecovery(unittest.TestCase):
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         torch.manual_seed(13)
 
+    def test_fast_resume_requires_explicit_strict_checkpoint(self):
+        """Keep seeded rows whenever restore can be partial or fall back to a fresh run."""
+        options = dict(restore_from="/step10", fast_host_resume=True)
+        self.assertTrue(CheckpointingConfig(**options).can_defer_host_init())
+        for override in (dict(restore_from=None), dict(restore_from="latest"), dict(restore_from=""),
+                         dict(fast_host_resume=False), dict(partial_load_mode="model"), dict(is_peft=True),
+                         dict(restore_train_state=False), dict(restore_optimizer=False),
+                         dict(restore_dataloader_state=False)):
+            with self.subTest(override=override):
+                self.assertFalse(CheckpointingConfig(**(options | override)).can_defer_host_init())
+        with self.assertRaises(ValueError), host_resume_scope(True):
+            raise ValueError("model build failed")
+        self.assertFalse(defer_host_init())
+
+    def test_trainer_limits_fast_resume_to_eager_unpartitioned_model_build(self):
+        """Only a compatible model factory sees the scoped strict-restore setting."""
+        checkpoint = CheckpointingConfig(restore_from="/step10", fast_host_resume=True)
+        config = SimpleNamespace(
+            checkpoint=checkpoint, peft=None, model=SimpleNamespace(build=lambda **kwargs: defer_host_init()),
+            activation_checkpoint=None, compile=SimpleNamespace(selects_graph_compiler=lambda: False),
+            model_init_dtype=None, accelerator=SimpleNamespace(pp_size=1),
+        )
+        results = []
+        trainer = SimpleNamespace(config=config, _finalize_model_build=lambda build: results.append(build()))
+        with patch("hyper_parallel.trainer.base.ops.set_backends"):
+            BaseTrainer._build_model(trainer)
+            config.accelerator.pp_size = 2
+            BaseTrainer._build_model(trainer)
+            config.accelerator.pp_size = 1
+            config.compile.selects_graph_compiler = lambda: True
+            BaseTrainer._build_model(trainer)
+            config.compile.selects_graph_compiler = lambda: False
+            config.peft = object()
+            BaseTrainer._build_model(trainer)
+        self.assertEqual(results, [True, False, False, False])
+        self.assertFalse(defer_host_init())
+
+    def test_fast_resume_loads_real_owner_rows_and_rejects_missing_weight(self):
+        """Restore CPU DCP rows into the optimizer's parameter and reject incomplete checkpoints."""
+        source, _, _ = _build_host_model()
+        model, external, _ = _build_host_model(materialize=False)
+        parameter = model.embed.weight
+        with host_resume_scope(True), patch.object(external, "weight_digests") as digest, patch(
+            "hyper_parallel.components.modules.engram.host_source._seed_owner_rows"
+        ) as seed:
+            _materialize_and_load_model(
+                model, is_meta_device=True, device="cpu", load_base_model=False,
+                pretrained_path=None, weights_mapping=None,
+            )
+            seed.assert_not_called()
+            digest.assert_not_called()
+        self.assertEqual(parameter.count_nonzero().item(), 0)
+        checkpointer = DistributedCheckpointer()
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("torch.distributed.get_rank", return_value=0),
+              patch("torch.distributed.get_world_size", return_value=1),
+              patch("torch.distributed.barrier"),
+              patch("torch.distributed.all_gather_object", side_effect=lambda out, obj: out.__setitem__(0, obj))):
+            path = directory + "/global_step_10"
+            checkpointer.save(path, {"model": source.state_dict()}, global_step=10)
+            state = {"model": model.state_dict()}
+            checkpointer.load(path, state)
+            model.load_state_dict(state["model"])
+            self.assertIs(model.embed.weight, parameter)
+            self.assertTrue(torch.equal(parameter[:7], source.embed.weight[:7]))
+            self.assertEqual(parameter[7].count_nonzero().item(), 0)
+            self.assertTrue(torch.equal(model.dense.weight, source.dense.weight))
+            incomplete = source.state_dict()
+            del incomplete["embed.weight"]
+            path = directory + "/global_step_11"
+            checkpointer.save(path, {"model": incomplete}, global_step=11)
+            with self.assertRaisesRegex(RuntimeError, "embed.weight"):
+                checkpointer.load(path, {"model": model.state_dict()})
+
     def test_replacement_materializes_host_rows_without_loading_or_initializing(self):
         """Feature: Collective-free replacement initialization.
 
@@ -126,6 +207,39 @@ class TestHostEngramRecovery(unittest.TestCase):
         )
         state = SimpleNamespace(parameters={"dense": dense, **external.parameters}, external_state=external)
         self.assertEqual(model_replica_candidates(state, 1, 8), (1, 5))
+
+    def test_two_replicas_with_expert_and_vocab_shards(self):
+        """Intersect dense, EP and Host rows for every rank, including node loss."""
+        spec = ParallelTopologySpec(tp_size=1, pp_size=1, cp_size=8, ep_size=32, dp_shard_size=64,
+                                    edp_shard_size=2, sequence_parallel=True, loss_parallel=False, vp_size=64)
+        layout = resolve_parallel_layout(spec, 128)
+        context = MeshContext.from_layout(layout)
+        names, shape = context.vocab_mesh_dimensions()
+        self.assertEqual(shape, (2, 1, 64))
+        ranks = tuple(range(128))
+        vocab = SimpleNamespace(mesh_shape=shape, mesh_dim_names=names, rank_list=ranks)
+        mesh = SimpleNamespace(device_mesh=vocab, fsdp_vocab_mesh=vocab)
+        _, external, _ = _build_host_model(mesh=mesh)
+        dense = SimpleNamespace(device_mesh=SimpleNamespace(mesh_shape=(2, 64), rank_list=ranks),
+                                placements=(Replicate(), Shard(0)))
+        expert = SimpleNamespace(device_mesh=SimpleNamespace(mesh_shape=(2, 2, 32), rank_list=ranks),
+                                 placements=(Replicate(), Shard(1), Shard(0)))
+        state = SimpleNamespace(parameters={"dense": dense, "expert": expert, **external.parameters},
+                                external_state=external)
+        profiles = []
+        for rank in ranks:
+            peers = model_replica_candidates(state, rank, 128)
+            self.assertEqual(peers, (rank % 64, rank % 64 + 64))
+            profiles.append(dict(candidates=peers, schema="same", optimizer_ownership=rank % 64))
+        topology = ReplicaTopology.from_profiles(profiles)
+        for rank in ranks:
+            survivors = [peer for peer in topology.members(rank) if peer // 8 != rank // 8]
+            self.assertEqual(survivors, [rank ^ 64])
+        profiles[64]["optimizer_ownership"] = 128
+        with self.assertRaisesRegex(ValueError, "no complete device replica"):
+            ReplicaTopology.from_profiles(profiles)
+        external.mesh_context = None  # Without a vocabulary mesh, fail closed.
+        self.assertEqual(model_replica_candidates(state, 0, 128), (0,))
 
     def test_unique_host_owners_fail_before_registration(self):
         """Feature: Recovery requires an existing complete replica.

@@ -85,7 +85,7 @@ from hyper_parallel.components.ops import ops
 from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
 from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_parallel
 from hyper_parallel.models._transformers.model_builder import _validate_optimize_dtype
-from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.models.external_state import get_model_external_state, host_resume_scope
 from hyper_parallel.models.registry import resolve_model_adapter
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
 from hyper_parallel.core.optimizer import (
@@ -404,7 +404,9 @@ class BaseTrainer(Stateful, ABC):
 
         # init distributed environment
         device_str = f"{get_device_type()}:{self.local_rank}"
+        timers("device_setup").start()
         get_torch_device().set_device(device_str)
+        timers("device_setup").stop()
         self.device = torch.device(device_str)
 
         logger.info("Process rank: %s, world size: %s", self.global_rank, self.world_size)
@@ -463,7 +465,14 @@ class BaseTrainer(Stateful, ABC):
             # item 5); the Trainer no longer patches it afterwards.
             model_init_dtype=self.config.model_init_dtype,
         )
-        self._finalize_model_build(build)
+        checkpoint = getattr(self.config, "checkpoint", None)
+        defer = (
+            getattr(checkpoint, "fast_host_resume", False) is True
+            and checkpoint.can_defer_host_init() and self.peft_config is None
+            and self.config.accelerator.pp_size == 1 and not self.config.compile.selects_graph_compiler()
+        )
+        with host_resume_scope(defer):
+            self._finalize_model_build(build)
 
     def _finalize_model_build(self, build: Callable) -> None:
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""

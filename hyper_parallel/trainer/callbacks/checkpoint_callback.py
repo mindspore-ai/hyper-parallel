@@ -22,6 +22,7 @@ import random
 import shutil
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -31,6 +32,8 @@ from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
+    DistributedCheckpointer,
+    _leaf_optimizers,
     initialize_optimizer_state,
 )
 from hyper_parallel.components.optim.quantized_parameters import refresh_quantized_parameters
@@ -42,6 +45,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.swap_optimizer_base import SwapOptimizer
 from hyper_parallel.data.batching.elastic_online import online_state
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
@@ -452,31 +456,41 @@ class CheckpointerCallback(Callback):
 
         checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
         optimizers = _as_list(self.trainer.optimizer) if self._save_optimizer else []
-        if self._save_optimizer:
-            checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
-        if getattr(self.trainer, "graph_compiler", None) is not None:
-            # Graph tracing dependencies are optional for eager checkpointing.
-            from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
-                prepare_graph_checkpoint_for_save,
-            )
-            checkpoint_state = prepare_graph_checkpoint_for_save(checkpoint_state)
-        if self._save_train_state:
-            checkpoint_state["extra_state"] = self._collect_extra_state(state)
+        # DCP stages async payloads synchronously before returning. Hold
+        # borrowed mirrors only through that copy or a synchronous write.
+        with ExitStack() as scopes:
+            for optimizer in optimizers:
+                dense = getattr(optimizer, "dense", optimizer)
+                inner = dense.optimizer if isinstance(dense, MixedPrecisionOptimizer) else dense
+                if isinstance(inner, ChainedOptimizer):
+                    scopes.enter_context(inner.checkpoint_state_dict_scope())
+            if self._save_optimizer:
+                checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
+            if getattr(self.trainer, "graph_compiler", None) is not None:
+                # Graph tracing dependencies are optional for eager checkpointing.
+                from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
+                    prepare_graph_checkpoint_for_save,
+                )
+                checkpoint_state = prepare_graph_checkpoint_for_save(checkpoint_state)
+            if self._save_train_state:
+                checkpoint_state["extra_state"] = self._collect_extra_state(state)
 
-        model_integration = getattr(self.trainer, "model_integration", None)
-        if model_integration is not None:
-            model_integration.capture_checkpoint_payload(
-                "before_save",
+            model_integration = getattr(self.trainer, "model_integration", None)
+            if model_integration is not None:
+                model_integration.capture_checkpoint_payload(
+                    "before_save",
+                    save_dir,
+                    checkpoint_state,
+                )
+
+            if isinstance(self.checkpointer, DistributedCheckpointer):
+                self.checkpointer.isolate_recovery_saves = getattr(self.trainer, "recovery", None) is not None
+            self.checkpointer.save(
                 save_dir,
                 checkpoint_state,
+                global_step=state.global_step,
+                save_async=save_async,
             )
-
-        self.checkpointer.save(
-            save_dir,
-            checkpoint_state,
-            global_step=state.global_step,
-            save_async=save_async,
-        )
 
         # Bookkeeping reflects the dispatched step immediately, including in async
         # mode: otherwise on_epoch_end would queue the same step again while the
@@ -703,25 +717,30 @@ class CheckpointerCallback(Callback):
                                 *, defer_optimizer: bool = False) -> tuple[Dict[str, Any], List[Any]]:
         """Initialize lazy dense moments and create the DCP load skeleton."""
         optimizers = _as_list(self.trainer.optimizer) if self._restore_optimizer and not defer_optimizer else []
-        for optimizer in optimizers:
-            if not initialize_optimizer_state(optimizer):
-                logger.warning(
-                    "Could not materialize optimizer state before loading; "
-                    "optimizer moments may not be restored from %s.",
-                    restore_path,
-                )
+        with ExitStack() as targets:
+            for optimizer in optimizers:
+                for leaf in _leaf_optimizers(optimizer):
+                    if isinstance(leaf, SwapOptimizer) and type(leaf.optimizer) is Muon:
+                        targets.enter_context(leaf.host_momentum_targets())
+            for optimizer in optimizers:
+                if not initialize_optimizer_state(optimizer):
+                    logger.warning(
+                        "Could not materialize optimizer state before loading; "
+                        "optimizer moments may not be restored from %s.",
+                        restore_path,
+                    )
 
-        checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
-        if optimizers:
-            checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
-            if any(is_fsdp_local_tensor_extension(getattr(param, "_local_tensor", param))
-                   for param in self.trainer.model.parameters()):
-                for state in _as_list(checkpoint_state["optimizer"]):
-                    if MIXED_PRECISION_OPTIMIZER_STATE_KEY in state:
-                        # Model loading writes into main weights; loaded masters must not alias them.
-                        state[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = build_staged_state_dict(
-                            state[MIXED_PRECISION_OPTIMIZER_STATE_KEY],
-                        )
+            checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
+            if optimizers:
+                checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
+                if any(is_fsdp_local_tensor_extension(getattr(param, "_local_tensor", param))
+                       for param in self.trainer.model.parameters()):
+                    for state in _as_list(checkpoint_state["optimizer"]):
+                        if MIXED_PRECISION_OPTIMIZER_STATE_KEY in state:
+                            # Model loading writes into main weights; loaded masters must not alias them.
+                            state[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = build_staged_state_dict(
+                                state[MIXED_PRECISION_OPTIMIZER_STATE_KEY],
+                            )
         return checkpoint_state, optimizers
 
     def _uses_graph_parameter_views(self) -> bool:

@@ -101,6 +101,45 @@ def _adapter(optimizer, **config):
 class TestMuonSwapDispatch(unittest.TestCase):
     """Public entry point dispatch and configuration validation."""
 
+    def test_host_load_targets_are_temporary_and_skip_priming(self):
+        """Load skeletons retain the CPU buffers after their temporary binding ends."""
+        model = torch.nn.Linear(8, 8, bias=False)
+        leaf = swap_optimizer(_muon(model.parameters()), _swap_config())
+        original = leaf.state
+        with leaf.host_momentum_targets():
+            state = leaf.state_dict()
+            buf = next(iter(state["state"].values()))["momentum_buffer"]
+            self.assertEqual(buf.device.type, "cpu")
+            self.assertEqual(buf.shape, model.weight.shape)
+            self.assertEqual(buf.data_ptr(), leaf.state[model.weight]["momentum_buffer"].data_ptr())
+        self.assertIs(leaf.state, original)
+        self.assertFalse(leaf.state)
+        self.assertEqual(torch.count_nonzero(buf).item(), 0)
+        with self.assertRaisesRegex(RuntimeError, "read failed"):
+            with leaf.host_momentum_targets():
+                raise RuntimeError("read failed")
+        self.assertIs(leaf.state, original)
+        model.weight.grad = torch.ones_like(model.weight)
+        with leaf.host_momentum_targets():
+            self.assertIs(leaf.state, original)
+
+    def test_flat_host_load_restores_nonzero_step(self):
+        """A flattened checkpoint discovers the group step from the live optimizer."""
+        model = torch.nn.Linear(8, 8, bias=False)
+        leaf = swap_optimizer(_muon(model.parameters()), _swap_config())
+        chain = ChainedOptimizer(model, {"muon": leaf}, flatten=True)
+        with leaf.host_momentum_targets():
+            state = chain.state_dict()
+            target = leaf.state[model.weight]["momentum_buffer"]
+            self.assertEqual(state["state.weight.momentum_buffer"].data_ptr(), target.data_ptr())
+        self.assertIn("param_groups.weight.step", state)
+        state["param_groups.weight.step"] = 3
+        state["state.weight.momentum_buffer"].fill_(7)
+        chain.load_state_dict(state)
+        self.assertEqual(leaf.param_groups[0]["step"], 3)
+        momentum = chain.state_dict()["state.weight.momentum_buffer"]
+        torch.testing.assert_close(momentum, torch.full_like(momentum, 7))
+
     def test_muon_is_dispatched_to_the_muon_family(self):
         """``swap_optimizer`` recognizes a Muon leaf and returns the core wrapper."""
         param = torch.nn.Parameter(torch.ones(8, 8))
@@ -438,6 +477,33 @@ class TestMuonPackedSwap(unittest.TestCase):
         patcher = mock.patch.object(torch, "empty", side_effect=_cpu_empty)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_direct_momentum_load_reuses_only_the_original_owner_layout(self):
+        """Adopt DCP views exactly once and fall back when a slice was replaced."""
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                model = torch.nn.Sequential(torch.nn.Linear(4, 8, bias=False), torch.nn.Linear(8, 2, bias=False))
+                leaf = swap_optimizer(_muon(model.parameters()), _swap_config(packed_swap=True))
+                leaf.runtime.is_swappable_tensor = mock.Mock(return_value=True)
+                chain = ChainedOptimizer(model, {"muon": leaf}, flatten=True)
+                with leaf.host_momentum_targets():
+                    state = chain.state_dict()
+                left = state["state.0.weight.momentum_buffer"]
+                right = state["state.1.weight.momentum_buffer"]
+                self.assertIs(left.untyped_storage(), right.untyped_storage())
+                self.assertEqual(torch.count_nonzero(right).item(), 0)
+                left.fill_(7)
+                if replace:
+                    state["state.1.weight.momentum_buffer"] = torch.full_like(right, 9)
+                state["param_groups.0.weight.step"] = 3
+                state["param_groups.1.weight.step"] = 3
+                chain.load_state_dict(state)
+                host = leaf.runtime._host_buffers[torch.float32]
+                self.assertEqual(host.data_ptr() == left.data_ptr(), not replace)
+                self.assertTrue(torch.all(host[:32] == 7))
+                self.assertTrue(torch.all(host[32:] == (9 if replace else 0)))
+                self.assertEqual(leaf.param_groups[0]["step"], 3)
+                self.assertIsNone(leaf.runtime._load_storage)
 
     @staticmethod
     def _prepare(params, gradients=None, swap_times=2):

@@ -16,6 +16,7 @@
 import contextlib
 import copy
 import importlib
+import os
 import threading
 import unittest
 import warnings
@@ -648,6 +649,60 @@ class TestSwapTensor(unittest.TestCase):
             t += 1
             with self.assertRaises(RuntimeError):
                 st.async_offload()
+
+    def test_pageable_threshold_controls_both_copy_directions(self):
+        """Use blocking copies only at the requested byte threshold."""
+        for threshold, pinned in ((0, True), (41, True), (40, False), (1, False)):
+            with self.subTest(threshold=threshold), _swap_plat_patch() as backend, patch.dict(
+                    os.environ, HP_ACTIVATION_PAGEABLE_MIN_BYTES=str(threshold)):
+                backend.Tensor = torch.Tensor
+                backend.get_element_size.return_value = 4
+                backend.preserve_version_counter.return_value = contextlib.nullcontext()
+                item = SwapTensor(self._make_tensor(10), "test")
+                item.val = MagicMock()
+                item.val.numel.return_value = 10
+                item.val._version = item.ver
+                item.val.untyped_storage.return_value.size.return_value = item.storage_size
+                item.is_slice_tensor = True
+                item.async_offload()
+                backend.empty_like.assert_called_once_with(item.val, device="cpu", pin_memory=pinned)
+                item.val_cpu.copy_.assert_called_once_with(item.val, non_blocking=pinned)
+                item._state = SwapTensor.STATE_HOST
+                item.async_load()
+                item.val.data.copy_.assert_called_once_with(item.val_cpu, non_blocking=pinned)
+
+    def test_host_allocation_error_preserves_cause(self):
+        """Allocation failure leaves the device tensor available for recovery."""
+        with _swap_plat_patch() as backend, patch.dict(os.environ, HP_ACTIVATION_PAGEABLE_MIN_BYTES="0"):
+            backend.Tensor = torch.Tensor
+            backend.get_element_size.return_value = 4
+            backend.empty_like.side_effect = RuntimeError("207001")
+            item = SwapTensor(self._make_tensor(10), "test")
+            with self.assertRaisesRegex(RuntimeError, "207001") as caught:
+                item.async_offload()
+            self.assertIs(caught.exception, backend.empty_like.side_effect)
+            self.assertEqual(item._state, SwapTensor.STATE_DEVICE)
+            self.assertIsNone(item.val_cpu)
+
+    @patch.dict(os.environ, HP_ACTIVATION_PAGEABLE_ON_PIN_FAILURE="1", HP_ACTIVATION_PAGEABLE_MIN_BYTES="0")
+    def test_pageable_fallback_only_on_host_pin_failure(self):
+        """Retry a rejected pinned allocation once, keeping unrelated device errors fatal."""
+        with _swap_plat_patch() as backend:
+            backend.Tensor = torch.Tensor
+            backend.get_element_size.return_value = 4
+            item = SwapTensor(self._make_tensor(10), "test")
+            host = MagicMock()
+            backend.empty_like.side_effect = [RuntimeError("MallocHost failed 207001"), host]
+            with self.assertWarnsRegex(RuntimeWarning, "bytes=40"):
+                item._allocate_cpu_buffer()
+            self.assertTrue(item._pageable)
+            self.assertIs(item.val_cpu, host)
+            backend.empty_like.assert_called_with(item.val, device="cpu", pin_memory=False)
+            backend.empty_like.reset_mock()
+            backend.empty_like.side_effect = RuntimeError("507014 timeout")
+            with self.assertRaisesRegex(RuntimeError, "507014"):
+                SwapTensor(self._make_tensor(10), "test")._allocate_cpu_buffer()
+            self.assertEqual(backend.empty_like.call_count, 1)
 
     def test_async_offload_success_regular_tensor(self):
         """Test async_offload copies to CPU for regular tensor."""

@@ -127,6 +127,15 @@ class ReplicaTransport:
         except RuntimeError as error:
             raise RuntimeError("SUSPECT REMOTE ERROR: training metadata communication failed") from error
 
+    def stage_metadata(self, step: int, local: dict[str, Any]) -> DeviceMetadataBank:
+        """Mirror rank-owned state without replacing the committed recovery point."""
+        if not self._mirror_metadata:
+            raise ValueError("independent updates require peer metadata")
+        pending = DeviceMetadataBank(self.metadata_bank.rank, self.device)
+        pending.store_rank_snapshot(pending.rank, step, local)
+        self._exchange_metadata(step, pending)
+        return pending
+
     def mirror_metadata(self, step: int) -> None:
         """Mirror RNG/cursor and rank-local buffers; never mirror parameter or moment values.
 
@@ -135,7 +144,11 @@ class ReplicaTransport:
         """
         if not self._mirror_metadata:
             return
-        rank_metadata = self.metadata_bank.get_rank_metadata(self.metadata_bank.rank, step)
+        self._exchange_metadata(step, self.metadata_bank)
+
+    def _exchange_metadata(self, step: int, bank: DeviceMetadataBank) -> None:
+        """Exchange peer snapshots into the specified generation."""
+        rank_metadata = bank.get_rank_metadata(bank.rank, step)
         training_metadata = {name: value for name, value in rank_metadata.items() if name != "buffers"}
         encoded_metadata = metadata_to_device(training_metadata, self.device)
         size = torch.tensor([encoded_metadata.numel()], dtype=torch.int64, device=self.device)
@@ -155,13 +168,13 @@ class ReplicaTransport:
             values = [torch.empty_like(communication_tensor) for _ in self.ranks]
             self._wait(dist.all_gather(values, communication_tensor, group=self.group, async_op=True))
             for owner, saved, value in zip(self.ranks, buffers, values):
-                if owner != self.metadata_bank.rank:
+                if owner != bank.rank:
                     saved[name] = value.cpu()
         for owner, length, value, saved in zip(self.ranks, lengths, gathered_metadata, buffers):
-            if owner != self.metadata_bank.rank:
+            if owner != bank.rank:
                 peer_metadata = deserialize_metadata(value[:length])
                 peer_metadata["buffers"] = saved
-                self.metadata_bank.store_rank_snapshot(owner, step, peer_metadata)
+                bank.store_rank_snapshot(owner, step, peer_metadata)
         self._wait(dist.barrier(group=self.group, async_op=True))
 
     def _send_tensor(self, tensor: torch.Tensor, destination: int, group: Any = None) -> None:

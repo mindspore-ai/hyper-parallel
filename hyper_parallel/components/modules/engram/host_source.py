@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
-from hyper_parallel.models.external_state import ExternalLoadContext
+from hyper_parallel.models.external_state import ExternalLoadContext, defer_host_init
 
 
 def _seed_owner_rows(fqn: str, table: HostEngramTable) -> torch.Tensor:
@@ -36,7 +36,7 @@ def _seed_owner_rows(fqn: str, table: HostEngramTable) -> torch.Tensor:
 
 
 def allocate_owner_rows(model: nn.Module, tables: Mapping[str, HostEngramTable],
-                        context: ExternalLoadContext) -> None:
+                        context: ExternalLoadContext) -> bool:
     """Allocate CPU FP32 owner rows without performing checkpoint reads.
 
     Args:
@@ -45,8 +45,10 @@ def allocate_owner_rows(model: nn.Module, tables: Mapping[str, HostEngramTable],
         context: Whether the shared HF loader will fill the allocated storage.
     """
     del model
+    deferred = not context.load_base_model and defer_host_init()
     for fqn, table in tables.items():
         rows = (torch.zeros((table.rows_per_owner, table.width), dtype=torch.float32)
-                if context.load_base_model else _seed_owner_rows(fqn, table))
+                if context.load_base_model or deferred else _seed_owner_rows(fqn, table))
         torch.utils.swap_tensors(table.weight, nn.Parameter(rows.contiguous()))
         table.weight._is_hf_initialized = not context.load_base_model  # pylint: disable=protected-access
+    return deferred

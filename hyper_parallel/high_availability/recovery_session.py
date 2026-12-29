@@ -20,6 +20,7 @@ import os
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -38,6 +39,21 @@ class MetadataMirrorError(Exception):
     """Terminate training when required recovery metadata cannot be mirrored."""
 
 
+def _unchanged(before: Any, after: Any) -> bool:
+    """Check rank-specific data that must be final before independent writes."""
+    if type(before) is not type(after):
+        return False
+    if isinstance(before, torch.Tensor):
+        return before.dtype == after.dtype and torch.equal(before, after)
+    if isinstance(before, np.ndarray):
+        return before.dtype == after.dtype and np.array_equal(before, after)
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(_unchanged(v, after[k]) for k, v in before.items())
+    if isinstance(before, (tuple, list)):
+        return len(before) == len(after) and all(_unchanged(a, b) for a, b in zip(before, after))
+    return bool(before == after)
+
+
 class RecoverySession:
     """Protect an explicit training body with MindIO Processor callbacks.
 
@@ -51,6 +67,20 @@ class RecoverySession:
     Rank zero hosts the explicitly configured Controller; otherwise TaskD does.
     Worker restart remains owned by the existing launcher/TaskD Agent.
     """
+
+    _prepare_independent: Callable[[], None] | None = None
+
+    def enable_independent_updates(self, prepare: Callable[[], None]) -> None:
+        """Stage peer cursors, RNG and buffers before independent optimizer updates.
+
+        Args:
+            prepare: Complete global reductions and finalize rank-specific buffers.
+                All subsequent writes must be replica-equivalent. This mode requires
+                a mirrored peer and cannot repair a partially updated surviving rank.
+        """
+        if self._in_update or not self.config.mirror_metadata or not callable(prepare):
+            raise ValueError("invalid independent update preparation")
+        self._prepare_independent = prepare
 
     def __init__(self, config: WorkerRecoveryConfig) -> None:
         """Validate the Ascend runtime and allocate process-local recovery bookkeeping."""
@@ -88,6 +118,16 @@ class RecoverySession:
         self._running = False
         self._controller_initialized = False
         self._cleanup_callbacks = []
+        self._restart_callbacks = []
+        self.failure_observer: Callable[[Exception], None] | None = None
+
+    def register_device_restart(self, callback: Callable[[], None]) -> None:
+        """Restore local offloaded storage after restart, before any replica transfer.
+
+        Args:
+            callback: Collective-free restoration that fences its device copies before returning.
+        """
+        self._restart_callbacks.append(callback)
 
     def register_cleanup(self, callback: Callable[[], None]) -> None:
         """Register local resource cleanup after the training thread has stopped.
@@ -250,6 +290,12 @@ class RecoverySession:
         """
         if not self._running or self._in_update or step != self.step + 1:
             raise RuntimeError("updates must be consecutive transactions inside session.run")
+        pending = None
+        if self._prepare_independent is not None:
+            self._prepare_independent()
+            local = self.model_state.rank_state()
+            local["rank_state"] = self.train_state.capture()["rank_state"]
+            pending = self.replica_transport.stage_metadata(step, local)
         # HCCL's synchronous barrier also fences the local device. Align ranks
         # outside the SDK update window without a duplicate device synchronize.
         if dist.is_initialized():
@@ -260,14 +306,32 @@ class RecoverySession:
         try:
             yield
             self._sync()
-            self._device_state_step = step
-            self._capture_metadata(step)
-            self._mirror_metadata(step)
+            if pending is None:
+                self._device_state_step = step
+                self._capture_metadata(step)
+                self._mirror_metadata(step)
+            else:
+                # A peer may already be dead. No cross-replica collective is safe here.
+                self._finish_independent(step, pending)
+                self._device_state_step = step
             self.sdk.tft_end_updating_os(step)
             self.step = step
             self.pause()
         finally:
             self._in_update = False
+
+    def _finish_independent(self, step: int, pending: DeviceMetadataBank) -> None:
+        """Publish only after local optimizer, scheduler and asynchronous writes finish."""
+        training = self.train_state.capture()
+        current = self.model_state.rank_state()
+        current["rank_state"] = training["rank_state"]
+        staged = pending.get_rank_metadata(self.rank, step)
+        for key, value in current.items():
+            if not _unchanged(value, staged[key]):
+                raise MetadataMirrorError(f"rank-local {key} changed during independent update at step {step}")
+        pending.put_snapshot(step, current, training["replica_state"])
+        self.metadata_bank = pending
+        self.replica_transport.metadata_bank = pending
 
     def _mirror_metadata(self, step: int) -> None:
         """Require a complete metadata mirror before publishing a recoverable step."""
@@ -318,7 +382,15 @@ class RecoverySession:
             if session.reboot:
                 session.reboot = False
                 raise RuntimeError("ARF FINISH")
-            return body()
+            try:
+                return body()
+            except Exception as error:
+                if session.failure_observer is not None:
+                    try:
+                        session.failure_observer(error)
+                    except Exception:
+                        logger.exception("Could not report training failure")
+                raise
 
         self._running = True
         self._initial_progress_pending = not self.reboot
@@ -366,6 +438,8 @@ class RecoverySession:
         self.model_adapter.abort_iteration()
         self.npu.restart_device(self.local_rank)
         self.model_adapter.reset_after_device_restart(self.npu.synchronize)
+        for callback in self._restart_callbacks:
+            callback()
         self._stopped = False
         logger.info("Recovery device cleaned: rank=%s", self.rank)
         return 0
@@ -407,6 +481,7 @@ class RecoverySession:
             if sending:
                 for destination in repair_info["dst"]:
                     self.replica_transport.send(destination, step, group)
+                    logger.info("Recovery state sent: rank=%s destination=%s step=%s", self.rank, destination, step)
             else:
                 self.replica_transport.receive(sources[0], step, group)
                 self._device_state_step = step
