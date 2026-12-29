@@ -15,6 +15,7 @@
 """Torch execution and P2P transport for MPipe Transpose."""
 import logging
 import os
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import torch
@@ -484,7 +485,10 @@ class MPipeTransposeExecutor:
             step (MetaStep): The ``MPIPE_GRAD_REDUCE`` step (unused).
             ctx (PipelineContext): The pipeline run context (unused).
         """
-        self._reduce_grads(self._mpipe_group, self._grad_snapshot)
+        # A globally idle prefix must keep missing gradients absent. Only idle
+        # owners of an active prefix contribute zeros to the PP reduction.
+        if getattr(self._preprocess, "mpipe_active", True):
+            self._reduce_grads(self._mpipe_group, self._grad_snapshot)
         # Dead once the delta is reduced: drop the clone rather than hold it
         # across the optimizer step; the next reset() takes a fresh one.
         self._grad_snapshot = None
@@ -507,7 +511,7 @@ class MPipeTransposeExecutor:
         """
         micro = step.micro_index
         grads = [getattr(tensor, "grad", None) for tensor in self._keep_grad[micro]]
-        if all(grad is None for grad in grads):
+        if not getattr(self._preprocess, "mpipe_active", True) or all(grad is None for grad in grads):
             self._inputs_for_explicit_forward.pop(micro, None)
             del self._keep_grad[micro]
             return
@@ -593,11 +597,28 @@ class MPipeTransposeExecutor:
         else:
             logger.debug("[mpipe] owner backward skipped: no retained output requires grad.")
 
+    @cached_property
+    def _fp32_main_grad_params(self) -> set[int]:
+        """Identify FP32 gradient buffers even on owners that skipped visual backward."""
+        params = set()
+        for module in self._preprocess.modules():
+            scheduler = getattr(module, "hsdp_scheduler", None)
+            if scheduler is not None:
+                params.update(id(p.sharded_param) for p in scheduler.hsdp_state.hsdp_params
+                              if p.apply_grad_on_fp32_main_grad)
+        return params
+
+    @staticmethod
+    def _tower_grad(param):
+        # Match the optimizer: FSDP with fp32_main_params accumulates into main_grad.
+        main_grad = getattr(param, "main_grad", None)
+        return main_grad if main_grad is not None else param.grad
+
     def _snapshot_tower_grads(self):
         # Clone each trainable tower grad's LOCAL shard (None where absent) so
         # _reduce_grads reduces only this run's contribution.
-        return [None if p.grad is None else self._local(p.grad).detach().clone()
-                for p in self._preprocess.parameters() if p.requires_grad]
+        grads = (self._tower_grad(p) for p in self._preprocess.parameters() if p.requires_grad)
+        return [None if grad is None else self._local(grad).detach().clone() for grad in grads]
 
     def _reduce_grads(self, group, snapshot) -> None:
         """SUM-reduce each trainable tower param's this-run contribution
@@ -612,9 +633,13 @@ class MPipeTransposeExecutor:
         if snapshot is None:  # first run (no prior accumulation) -> reduce full grad
             snapshot = [None] * len(params)
         for param, snap in zip(params, snapshot):
-            if param.grad is None:
-                param.grad = torch.zeros_like(param)
-            g_local = self._local(param.grad)
+            grad = self._tower_grad(param)
+            if grad is None:
+                if id(param) in self._fp32_main_grad_params:
+                    grad = param.main_grad = torch.zeros_like(param, dtype=torch.float32)
+                else:
+                    grad = param.grad = torch.zeros_like(param)
+            g_local = self._local(grad)
             delta = g_local if snap is None else (g_local - snap)
             reduced = delta.contiguous()
             dist.all_reduce(reduced, group=group)

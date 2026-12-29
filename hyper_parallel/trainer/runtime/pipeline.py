@@ -28,6 +28,7 @@ from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCall
 from hyper_parallel.core.pipeline_parallel import (
     MetaStepType, PipelineStage, Schedule1F1B, ScheduleGPipe, ScheduleInterleaved1F1B, ScheduleMPipeTranspose,
 )
+from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.trainer.runtime.memory import empty_cache
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 
@@ -148,10 +149,22 @@ class TrainerPipeline:
         self.trainer = trainer
         self.partition = trainer.model._hp_pipeline_partition  # pylint: disable=protected-access
         self.stages = [_TrainerStage(self, part) for part in getattr(trainer.model, "parts", (trainer.model,))]
+        self.activation_swap = any(stage.has_activation_swap for stage in self.stages)
         self.preprocess = None
         self.visual_inputs = {}
+        self.visual_plans = {}
         if self.partition.mpipe:
-            self.preprocess = trainer.model.build_mpipe_preprocess()
+            transport = getattr(getattr(trainer, "get_batch", None), "batch_transport", None)
+            if isinstance(transport, EncoderParallelBatchTransport):
+                self.preprocess = transport.runtime.model
+            else:
+                self.preprocess = trainer.model.build_mpipe_preprocess()
+                if (trainer.mesh.tp_size > 1 or trainer.mesh.cp_size > 1) and not getattr(
+                    self.preprocess, "supports_mpipe_replicated_vision", False
+                ):
+                    raise ValueError("MPipe with TP or CP requires encoder_parallel.enabled=true for this model")
+            if trainer.mesh.dp_size > 1 and not getattr(self.preprocess, "supports_mpipe_dp", False):
+                raise ValueError("MPipe requires DP1 unless the visual adapter supports data parallelism")
             # Frozen weights can differ after scratch init or checkpoint restore.
             group = trainer.mesh.pp_mesh.get_group()
             for tensor in (*self.preprocess.parameters(), *self.preprocess.buffers()):
@@ -193,6 +206,11 @@ class TrainerPipeline:
         return self.batch_cache[micro_index]
 
     def _load_visual_input(self, step, context):
+        # Install local plans on the first load, including remote micros replayed on stage zero.
+        # MPipe sends only positional tensors across PP.
+        for index, plan in self.visual_plans.items():
+            context.kwarg_mbs[index]["encoder_parallel_plan"] = plan
+        self.visual_plans.clear()
         context.arg_mbs[step.micro_index] = self.visual_inputs.pop(step.micro_index)
 
     def _finish_step(self, losses: list, count: int) -> tuple[float, dict[str, float]]:
@@ -235,13 +253,16 @@ class TrainerPipeline:
             raise ValueError("a pipeline optimizer step needs at least one microbatch")
         if self.schedule is None or self.schedule.micro_batch_num != count:
             if self.preprocess is not None:
-                self.schedule = ScheduleMPipeTranspose(self.stages, count, self.preprocess, num_transpose_layers=1)
+                self.schedule = ScheduleMPipeTranspose(
+                    self.stages, count, self.preprocess, num_transpose_layers=1, swap=self.activation_swap,
+                    owner_backward=self.trainer.config.pipeline.owner_backward,
+                )
                 self.schedule.register_custom_function(MetaStepType.DATA_LOAD, self._load_visual_input)
             else:
                 schedule_type = {
                     "1f1b": Schedule1F1B, "gpipe": ScheduleGPipe, "interleaved_1f1b": ScheduleInterleaved1F1B,
                 }[self.trainer.config.pipeline.schedule]
-                self.schedule = schedule_type(self.stages, count)
+                self.schedule = schedule_type(self.stages, count, swap=self.activation_swap)
         self.batches = iter(batches)
         self.router_stats = torch.zeros((count, 2), device=self.trainer.device, dtype=torch.float32)
         try:
@@ -250,15 +271,28 @@ class TrainerPipeline:
                 for index in range(count):
                     inputs, loss_inputs = next(self.batches)
                     inputs = inputs.copy()
+                    if "encoder_parallel_plan" in inputs:
+                        self.visual_plans[index] = inputs["encoder_parallel_plan"]
                     if self.schedule.owner_of(index) == self.trainer.mesh.pp_rank:
                         self.visual_inputs[index] = self.preprocess.take_inputs(inputs)
                     prepared.append((inputs, loss_inputs))
+                prepare_step = getattr(self.preprocess, "prepare_mpipe_step", None)
+                if prepare_step is not None:
+                    prepare_step([inputs for inputs, _ in prepared], self.trainer.mesh)
                 self.batches = iter(prepared)
             return self._finish_step(self.schedule.run(), count)
         finally:
             for stage in self.stages:
                 stage.clear_cache()
+            # Only stage zero owns the visual optimizer. Other replicas must not carry
+            # reduced gradients into the next step's accumulation snapshot.
+            if self.preprocess is not None and self.schedule.owner_backward and self.trainer.mesh.pp_rank != 0:
+                for param in self.preprocess.parameters():
+                    param.grad = None
+                    if hasattr(param, "main_grad"):
+                        param.main_grad = None
             self.visual_inputs.clear()
+            self.visual_plans.clear()
             self.batch_cache.clear()
             self.batches = None
             self.router_stats = None

@@ -32,15 +32,20 @@ class PipelineConfig:
             An empty list selects an even contiguous partition.
         virtual_stages_per_rank: Number of round-robin chunks on each physical stage.
             Defaults to two for interleaved 1F1B and MPipe, and one for 1F1B and GPipe.
+        owner_backward: Run the trainable MPipe prefix backward on each microbatch's
+            owner and sum its gradients across the pipeline.
     """
 
     schedule: Literal["1f1b", "gpipe", "interleaved_1f1b", "mpipe"] = "1f1b"
     split_points: list[int] = field(default_factory=list)
     virtual_stages_per_rank: Optional[int] = None
+    owner_backward: bool = False
 
     def __post_init__(self) -> None:
         if self.schedule not in ("1f1b", "gpipe", "interleaved_1f1b", "mpipe"):
             raise ValueError("pipeline.schedule must be '1f1b', 'gpipe', 'interleaved_1f1b' or 'mpipe'")
+        if self.owner_backward and self.schedule != "mpipe":
+            raise ValueError("pipeline.owner_backward requires pipeline.schedule='mpipe'")
         count = self.local_stage_count
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError("pipeline.virtual_stages_per_rank must be a positive integer")

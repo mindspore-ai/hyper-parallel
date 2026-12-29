@@ -34,7 +34,27 @@ from hyper_parallel.components.ops import vision_attention
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment
 from hyper_parallel.models.kimi_k3.components.vision_attention import kimi_k3_vision_attention
 from hyper_parallel.models.kimi_k3.components.spatial_patch_projection import replicated_sharding
+from hyper_parallel.models.kimi_k3.data.packed_runtime import pooled_image_lengths, validate_patches
 from hyper_parallel.models.materialization import register_rebuildable_buffer
+
+
+def prepare_media_inputs(
+    tower: nn.Module, reference: torch.Tensor, pixels: torch.Tensor | None, grid: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use one masked patch group for text-only microbatches to keep visual FSDP calls aligned."""
+    if (pixels is None) != (grid is None):
+        raise ValueError("K3 requires pixel_values and image_grid_thw together")
+    if pixels is not None:
+        return pixels, grid
+    height, width = tower.merge_kernel_size
+    dtype = reference.dtype if reference.is_floating_point() else torch.float32
+    pixels = reference.new_zeros((height * width, 3, *tower.patch_embed.patch_size), dtype=dtype)
+    return pixels, torch.tensor([[1, height, width]], device="cpu")
+
+
+def project_media(tower: nn.Module, projector: nn.Module, pixels: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Return pooled rows in the same media order used by the K3 token indices."""
+    return torch.cat(projector(tower(pixels, grid.cpu())), dim=0).contiguous()
 
 
 def eager_attention(
@@ -563,15 +583,8 @@ class TemporalVisionTransformerModule(nn.Module):
                 raise ValueError("K3 local pixels do not match planned patch counts")
             hidden = self.patch_embed(pixel_values, grid_thws, segments)
             return self.encoder(hidden, grid_thws, segments)
-        if grid_thws.ndim != 2 or grid_thws.shape[1] != 3 or grid_thws.shape[0] == 0:
-            raise ValueError("K3 vision geometry must have nonempty shape [clips, 3]")
-        if grid_thws.dtype not in (torch.int32, torch.int64) or (grid_thws <= 0).any():
-            raise ValueError("K3 vision geometry requires positive integer time/height/width")
-        if int(grid_thws.prod(-1).sum()) != pixel_values.shape[0]:
-            raise ValueError("K3 vision patch count differs from the declared media geometry")
-        if any(int(grid_thws[:, axis].remainder(size).count_nonzero()) for axis, size in
-               zip((1, 2), self.merge_kernel_size)):
-            raise ValueError("K3 vision spatial grids must be divisible by the patch merge kernel")
+        validate_patches(pixel_values, grid_thws, self.patch_embed.patch_size)
+        pooled_image_lengths(grid_thws, self.merge_kernel_size)
         hidden_states = self.patch_embed(pixel_values, grid_thws)
         hidden_states = self.encoder(hidden_states, grid_thws)
         if self.merge_type == "sd2_tpool":

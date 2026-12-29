@@ -13,16 +13,20 @@
 # limitations under the License.
 # ============================================================================
 """Regression tests for K3 encoder boundaries, checkpoint keys and routing."""
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderWorkItem
-from hyper_parallel.distributed.encoder_parallel.planning import build_segments
+from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout, build_segments
 from hyper_parallel.distributed.encoder_parallel.runtime import (
     validate_attention_replacement, validate_ulysses_head_divisibility,
 )
-from hyper_parallel.models.kimi_k3.components.encoder_parallel import merge_encoder_features
+from hyper_parallel.models.kimi_k3.components.encoder_parallel import (
+    merge_encoder_features, merge_mpipe_features, pack_mpipe_features,
+)
 from hyper_parallel.models.kimi_k3.components.vision import TemporalVisionTransformer
 from hyper_parallel.models.kimi_k3.kimi_k3_spec import MODEL_SPEC
 
@@ -97,3 +101,32 @@ def test_partial_features_and_zero_dependency():
     dependency.grad = None
     merge_encoder_features(text, [], 32, dependency.sum() * 0.0).sum().backward()
     torch.testing.assert_close(dependency.grad, torch.zeros_like(dependency))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_mpipe_decoder_rows_and_backward(rank):
+    """Compare compact PP payloads with direct fusion, including a send-only CP participant."""
+    mesh = SimpleNamespace(cp_size=2, cp_rank=rank, tp_size=1, tp_rank=0, sequence_parallel=False)
+    layout = DecoderSequenceLayout.build(mesh_context=mesh, cp_local_length=8)
+    image = EncoderWorkItem(0, 0, 16, 4, 6, 4, 0, 16, {"thw": (1, 4, 4)})
+    features = torch.randn(4, 3, requires_grad=True)
+    text = torch.randn(1, 8, 3)
+    anchor = torch.zeros((), requires_grad=True)
+    plan = SimpleNamespace(decoder_layout=layout, buckets=((image,),),
+                           encode_and_route=lambda _: ([(image, features)], anchor))
+    packed = pack_mpipe_features(plan, torch.empty(0), 3)
+    assert packed.shape == (2, 3)
+    actual = merge_mpipe_features(text, plan, packed)
+    expected = merge_encoder_features(text, [(image, features)], layout.global_start, anchor)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    torch.testing.assert_close(features.grad, torch.ones_like(features) * (torch.arange(4)[:, None] // 2 == rank))
+
+    anchor.grad = None
+    plan.buckets = ((),)
+    plan.encode_and_route = lambda _: ([], anchor)
+    empty = pack_mpipe_features(plan, torch.empty(0), 3)
+    fused = merge_mpipe_features(text, plan, empty)
+    torch.testing.assert_close(fused, text)
+    fused.sum().backward()
+    torch.testing.assert_close(anchor.grad, torch.zeros_like(anchor))

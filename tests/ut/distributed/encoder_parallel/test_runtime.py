@@ -176,6 +176,14 @@ class TestEncoderRuntime(unittest.TestCase):
                                          mesh_context=self.context, model=self.model, spec=spec,
                                          execution_options=dict(options, micro_batch_size=3))
         self.assertIsNotNone(runtime)
+        with self.assertRaisesRegex(ValueError, "encoder_cp_size must divide"):
+            EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True, encoder_cp_size=2),
+                                   mesh_context=self.context, model=self.model, spec=spec, execution_options=options)
+        pp_context = SimpleNamespace(**{**vars(self.context), "pp_size": 2, "pp_rank": 1})
+        for mpipe, message in ((False, "supported input stage"), (True, "does not support encoder parallelism")):
+            with self.subTest(mpipe=mpipe), self.assertRaisesRegex(NotImplementedError, message):
+                EncoderParallelRuntime(config=runtime.config, mesh_context=pp_context, model=self.model,
+                                       spec=spec, execution_options=options, mpipe=mpipe)
         invalid_context = SimpleNamespace(**{**vars(self.context), "loss_parallel": True})
         with self.assertRaisesRegex(NotImplementedError, "unsupported encoder loss layout"):
             EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),

@@ -62,6 +62,10 @@ def test_vision_backends(k3_config, monkeypatch):
     assert not hasattr(vision, "hidden_size"), "Vision config mutated"
     pixels = torch.randn(64, 3, 2, 2, requires_grad=True)
     grid = torch.tensor([[3, 4, 4], [1, 4, 4]])
+    with pytest.raises(ValueError, match="patch size"):
+        tower(pixels[:, :, :1], grid)
+    with pytest.raises(ValueError, match="patch count"):
+        tower(pixels[:-1], grid)
     calls = []
     attention = vision_module.vision_attention
 

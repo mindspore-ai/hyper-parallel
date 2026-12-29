@@ -32,6 +32,7 @@ from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.optim import AdamW, Muon, Sinkhorn
 from hyper_parallel.core.optimizer.optimizer import DEFER_REPLICA_PLANNING
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
+from hyper_parallel.trainer.runtime import pipeline
 from tests.common.mark_utils import arg_mark
 
 base_module = importlib.import_module("hyper_parallel.trainer.base")
@@ -453,6 +454,84 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         scale = (2.5 / (5. + 1.e-6)) / 4
         torch.testing.assert_close(model.dense.grad, torch.tensor([12. * scale]))
         torch.testing.assert_close(table.pending.values(), torch.tensor([[16. * scale]]))
+
+
+class TestEagerPipelineRouting(unittest.TestCase):
+    """Check swap propagation through the eager Trainer entry point."""
+
+    def test_mpipe_replicated_vision_requires_adapter_support(self):
+        """A model must handle full-image features on a sharded decoder sequence."""
+        trainer = MagicMock()
+        trainer.mesh = SimpleNamespace(dp_size=1, tp_size=2, cp_size=1, pp_mesh=MagicMock())
+        trainer.model.parts = ()
+        trainer.model.configure_mock(_hp_pipeline_partition=SimpleNamespace(mpipe=True))
+        prefix = trainer.model.build_mpipe_preprocess.return_value = torch.nn.Identity()
+        with self.assertRaisesRegex(ValueError, "encoder_parallel.enabled=true"):
+            pipeline.TrainerPipeline(trainer)
+        prefix.supports_mpipe_replicated_vision = True
+        self.assertIs(pipeline.TrainerPipeline(trainer).preprocess, prefix)
+        trainer.mesh.dp_size = 2
+        with self.assertRaisesRegex(ValueError, "MPipe requires DP1"):
+            pipeline.TrainerPipeline(trainer)
+
+    @patch.object(pipeline.TrainerPipeline, "_finish_step")
+    @patch.object(pipeline, "ScheduleMPipeTranspose")
+    def test_mpipe_encoder_owner(self, schedule, finish_step):
+        """Route both local and replay plans, then discard replica gradients after owner backward."""
+        trainer = MagicMock(device="cpu")
+        trainer.mesh = SimpleNamespace(pp_rank=1, dp_size=1, pp_mesh=MagicMock())
+        trainer.model.configure_mock(parts=(), _hp_pipeline_partition=SimpleNamespace(mpipe=True))
+        prefix = torch.nn.Linear(2, 2)
+        prefix.prepare_mpipe_step = MagicMock()
+        pixels = torch.ones(1, 2)
+        prefix.take_inputs = MagicMock(return_value=(pixels,))
+        runtime = SimpleNamespace(model=prefix)
+        trainer.get_batch.batch_transport = pipeline.EncoderParallelBatchTransport(runtime=runtime)
+        runner = schedule.return_value
+        runner.owner_of.side_effect = [0, 1]
+        runner.owner_backward = trainer.config.pipeline.owner_backward = True
+        context = SimpleNamespace(arg_mbs=[(), ()], kwarg_mbs=[{}, {}])
+        plans = [{"encoder_parallel_plan": object()} for _ in range(2)]
+
+        def run():
+            load = runner.register_custom_function.call_args.args[1]
+            load(SimpleNamespace(micro_index=1), context)
+            prefix(context.arg_mbs[1][0]).sum().backward()
+            prefix.bias.main_grad, prefix.bias.grad = prefix.bias.grad, None
+            return []
+
+        runner.run.side_effect = run
+        pipeline.TrainerPipeline(trainer).run(iter((plan, {}) for plan in plans), 2)
+        finish_step.assert_called_once_with([], 2)
+        prefix.prepare_mpipe_step.assert_called_once_with(plans, trainer.mesh)
+        prefix.take_inputs.assert_called_once_with(plans[1])
+        self.assertEqual(context.kwarg_mbs, plans)
+        self.assertIs(context.arg_mbs[1][0], pixels)
+        self.assertIsNone(prefix.weight.grad)
+        self.assertIsNone(prefix.bias.main_grad)
+
+    @patch.object(pipeline.TrainerPipeline, "_finish_step")
+    @patch.object(pipeline, "_TrainerStage")
+    def test_pipeline_swap(self, stage, finish_step):
+        """One swapped chunk enables activation swap for the schedule."""
+        trainer = MagicMock(device="cpu", graph_pipeline_enabled=False)
+        trainer.mesh.dp_size = trainer.mesh.tp_size = trainer.mesh.cp_size = 1
+        trainer.model.build_mpipe_preprocess.return_value = torch.nn.Identity()
+        for name, constructor, flags in (
+            ("1f1b", "Schedule1F1B", [True]),
+            ("interleaved_1f1b", "ScheduleInterleaved1F1B", [False, True]),
+            ("mpipe", "ScheduleMPipeTranspose", [True]),
+            ("mpipe", "ScheduleMPipeTranspose", [False]),
+        ):
+            with self.subTest(schedule=name, swap=flags), patch.object(pipeline, constructor) as schedule:
+                trainer.pipeline_runtime = None
+                trainer.config.pipeline.schedule = name
+                trainer.model.configure_mock(_hp_pipeline_partition=SimpleNamespace(mpipe=name == "mpipe"))
+                trainer.model.parts = [MagicMock() for _ in flags]
+                stage.side_effect = [MagicMock(has_activation_swap=flag) for flag in flags]
+                base_module.BaseTrainer.pipeline_forward_backward(trainer, iter([({}, {})]), 1)
+                self.assertIs(schedule.call_args.kwargs["swap"], any(flags))
+                finish_step.assert_called_with(schedule.return_value.run.return_value, 1)
 
 
 class TestGraphPipelineRouting(unittest.TestCase):
