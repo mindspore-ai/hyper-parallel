@@ -48,10 +48,56 @@ class LoggingCallback(Callback):
         self._initial_step = 0
 
     def on_train_begin(self, state: TrainerState, **kwargs: Any) -> None:
-        """Estimate remaining time using only steps executed since this start or restore."""
+        """Estimate remaining time and dump the model structure once per training run."""
         self._start_time = time.monotonic()
         self._initial_step = state.global_step
         self._last_logged_step = None
+        self._log_model_structure()
+
+    def _report_rank(self) -> int:
+        """Return the rank that owns console logging for this trainer."""
+        monitor = getattr(self.trainer, "monitor", None)
+        if monitor is not None and monitor.enabled:
+            return monitor.report_rank
+        return int(getattr(self.trainer, "world_size", 1)) - 1
+
+    def _log_model_structure(self) -> None:
+        """Log the model structure on the reporting rank before the first step.
+
+        Prints per-top-level-module parameter counts plus the full module tree
+        (``repr``) so each run log records exactly which modules were built and
+        wrapped -- the submit-tree counterpart of the LlamaFactory duplex
+        launcher's ``_print_model_structure`` dump. The counts are whatever
+        this rank's parameters report at train start (full sizes before the
+        first shard, or global numel under HSDP); the world size is printed
+        alongside for context. Best-effort by design: any failure logs a
+        warning and never blocks the training start.
+        """
+        model = getattr(self.trainer, "model", None)
+        if model is None:
+            return
+        if int(getattr(self.trainer, "global_rank", 0)) != self._report_rank():
+            return
+        try:
+            world_size = int(getattr(self.trainer, "world_size", 1))
+            total = sum(p.numel() for p in model.parameters())
+            trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            bases = [base.__name__ for base in type(model).__bases__]
+            logger.info(
+                "[Model structure] %s (bases=%s): %s params total, %s trainable "
+                "(world_size=%d; counts are what this rank sees at train start)",
+                type(model).__name__, bases, f"{total:,}", f"{trainable:,}", world_size,
+            )
+            for name, child in model.named_children():
+                child_total = sum(p.numel() for p in child.parameters())
+                child_train = sum(p.numel() for p in child.parameters() if p.requires_grad)
+                logger.info(
+                    "[Model structure]   %-24s %18s params, %s trainable",
+                    name, f"{child_total:,}", f"{child_train:,}",
+                )
+            logger.info("[Model structure]\n%s", model)
+        except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            logger.warning("[Model structure] dump failed: %s: %s", type(error).__name__, error)
 
     @staticmethod
     def _format_value(value: Any) -> str:
@@ -104,8 +150,7 @@ class LoggingCallback(Callback):
             return
 
         monitor = getattr(self.trainer, "monitor", None)
-        report_rank = (monitor.report_rank if monitor is not None and monitor.enabled
-                       else getattr(self.trainer, "world_size", 1) - 1)
+        report_rank = self._report_rank()
         metrics = {}
         if getattr(self.trainer, "global_rank", 0) == report_rank:
             metrics = dict(getattr(self.trainer, "step_env_metrics", {}))

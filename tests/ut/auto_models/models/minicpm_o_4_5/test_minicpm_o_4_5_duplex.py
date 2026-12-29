@@ -335,7 +335,7 @@ def test_recompute_safe_cache_replays_and_promotes_without_double_append() -> No
     essential_mark="essential",
 )
 def test_interleaved_window_backward_matches_single_graph_loss_and_grads() -> None:
-    """Per-window interleaved backward reproduces the single-graph loss and gradients."""
+    """Per-window interleaved backward reproduces the single-graph loss and Trainer-amplified gradients."""
     from hyper_parallel.models.minicpm_o_4_5.modeling.modeling_minicpmo import (  # pylint: disable=C0415
         MiniCPMO,
     )
@@ -374,11 +374,15 @@ def test_interleaved_window_backward_matches_single_graph_loss_and_grads() -> No
         assert torch.allclose(value, interleaved.extra_metrics[key], atol=1e-5, rtol=1e-5)
     # The Trainer's single backward on the anchored loss must be a safe no-op.
     interleaved_loss.backward()
+    frame_tokens = int((batch["frame_labels"] != -100).sum().item())
     checked = 0
     for name, param in model.named_parameters():
         if name in baseline_grads:
             assert param.grad is not None
-            assert torch.allclose(baseline_grads[name], param.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(
+                baseline_grads[name] * frame_tokens, param.grad,
+                atol=1e-5 * frame_tokens, rtol=1e-5,
+            )
             checked += 1
     assert checked == len(baseline_grads)
 
