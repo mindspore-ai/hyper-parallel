@@ -111,6 +111,7 @@ if ((PREPARE_ONLY)); then
     exit 0
 fi
 
+source scripts/torchrun_host_affinity.sh
 "${PYTHON_BIN}" -m torch.distributed.run \
     --nnodes="${NNODES}" --nproc_per_node="${NPROC_PER_NODE}" \
     --node_rank="${NODE_RANK}" \

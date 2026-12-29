@@ -282,7 +282,11 @@ class DiTTrainer:
         return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        """Consume micro-batches, accumulate gradients, and apply one optimizer update."""
+        """Consume micro-batches, accumulate gradients, and apply one optimizer update.
+
+        Args:
+            data_iterator: Source of micro-batches for this step.
+        """
         config = self.base.config
         num_micro_steps = self.base.num_micro_batches
         micro_batches = [self.base.get_batch(data_iterator)]

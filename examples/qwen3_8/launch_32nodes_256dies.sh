@@ -37,6 +37,7 @@ export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-1800}
 
 cd "${PROJECT_ROOT}"
 # CP=4 leaves 64 DP groups; batch 64 runs one micro-batch per optimizer step.
+source scripts/torchrun_host_affinity.sh
 torchrun \
     --nnodes=32 \
     --nproc_per_node=8 \

@@ -30,6 +30,7 @@ export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-1800}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-1800}
 
 cd "${PROJECT_ROOT}"
+source scripts/torchrun_host_affinity.sh
 torchrun \
     --nproc_per_node=8 \
     --rdzv_id="${RDZV_ID}" \

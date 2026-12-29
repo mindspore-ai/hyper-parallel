@@ -49,6 +49,7 @@ fi
 
 cd "${PROJECT_ROOT}"
 mkdir -p "${OUTPUT_DIR}"
+source scripts/torchrun_host_affinity.sh
 torchrun \
     --standalone \
     --nproc_per_node=8 \

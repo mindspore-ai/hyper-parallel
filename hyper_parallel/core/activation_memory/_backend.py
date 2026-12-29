@@ -14,6 +14,8 @@
 # ============================================================================
 """PyTorch device primitives used by the activation-swap implementation."""
 
+from __future__ import annotations
+
 __all__ = [
     "Tensor",
     "get_device_handle",
@@ -39,6 +41,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from hyper_parallel.core.host_affinity.host_memory_allocator import allocate_host_memory, allocate_host_memory_like
 from hyper_parallel.core.utils.communication import get_device_handle
 from hyper_parallel.tools.dryrun.simulation import (
     hold_for_simulated_stream,
@@ -113,7 +116,10 @@ def cat(tensors, dim=0):
     return torch.cat(tensors, dim=dim)
 
 
-def empty_like(tensor, *, dtype=None, device=None, pin_memory=False):
+def empty_like(
+    tensor: Tensor, *, dtype: torch.dtype | None = None,
+    device: str | torch.device | None = None, pin_memory: bool = False,
+) -> Tensor:
     """Allocate an uninitialized tensor shaped like *tensor*.
 
     Args:
@@ -122,6 +128,9 @@ def empty_like(tensor, *, dtype=None, device=None, pin_memory=False):
         device: Optional override of the result device.
         pin_memory: Request pinned host memory.
     """
+    target = tensor.device if device is None else torch.device(device)
+    if target.type == "cpu":
+        return allocate_host_memory_like(tensor, dtype=dtype, pin_memory=pin_memory)
     return torch.empty_like(tensor, dtype=dtype, device=device, pin_memory=pin_memory)
 
 
@@ -140,7 +149,9 @@ def get_element_size(tensor) -> int:
     return tensor.element_size()
 
 
-def alloc_tensor_buffer(numel: int, dtype, device="cpu", pin_memory: bool = False):
+def alloc_tensor_buffer(
+    numel: int, dtype: torch.dtype, device: str | torch.device | None = "cpu", pin_memory: bool = False,
+) -> Tensor:
     """Allocate an uninitialized 1-D tensor buffer.
 
     Args:
@@ -149,9 +160,10 @@ def alloc_tensor_buffer(numel: int, dtype, device="cpu", pin_memory: bool = Fals
         device: Device to allocate on.
         pin_memory: Request pinned host memory.
     """
-    if pin_memory:
-        return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True)
-    return torch.empty(numel, dtype=dtype, device=device)
+    target = torch.get_default_device() if device is None else torch.device(device)
+    if target.type == "cpu":
+        return allocate_host_memory(numel, dtype, pin_memory=pin_memory)
+    return torch.empty(numel, dtype=dtype, device=device, pin_memory=pin_memory)
 
 
 def register_forward_pre_hook(module, hook, prepend=False, with_kwargs=False):

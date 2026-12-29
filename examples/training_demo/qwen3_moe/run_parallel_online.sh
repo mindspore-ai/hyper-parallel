@@ -45,6 +45,7 @@ if [[ ! -s "${DATA_ROOT}/parallel_online.jsonl" ]]; then
         --seq-length 128
 fi
 
+source scripts/torchrun_host_affinity.sh
 torchrun \
     --standalone \
     --nproc_per_node=8 \
