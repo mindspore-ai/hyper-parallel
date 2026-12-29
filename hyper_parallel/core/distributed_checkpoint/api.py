@@ -69,6 +69,7 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
 # Names the gloo persist process of each async save, so several in one job stay apart.
 _async_save_counter = itertools.count()
 
+print("test")
 
 @dcp_timer_decorator
 def _save_impl(
