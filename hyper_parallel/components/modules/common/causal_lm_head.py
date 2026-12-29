@@ -73,7 +73,15 @@ class CausalLMHeadModule(nn.Linear):
         """Project to logits or compute summed CE from already aligned targets.
 
         Targets are pre-shifted by the data owner; this component never shifts a
-        locally sharded sequence. Chunked mode never creates full-sequence logits.
+        locally sharded sequence. Training returns a scalar loss. An explicit
+        Ascend C projection cache may retain logits for backward.
+
+        Args:
+            input: Local hidden states.
+            targets: Optional next-token labels aligned with the hidden states.
+            loss_mask: Optional mask selecting contributing tokens.
+            chunk_size: Sequence block size for the native implementation.
+            ignore_index: Label to exclude from the loss.
         """
         if targets is None:
             if loss_mask is not None:

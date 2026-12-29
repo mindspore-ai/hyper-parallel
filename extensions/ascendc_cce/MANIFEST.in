@@ -1,0 +1,2 @@
+recursive-include csrc CMakeLists.txt *.cpp *.h *.asc
+include README.md

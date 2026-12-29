@@ -26,7 +26,7 @@ from torch import nn
 
 from hyper_parallel.components.losses.chunked_cross_entropy import (
     ChunkedCausalLMOutput,
-    chunked_cross_entropy,
+    chunked_head_loss,
 )
 from hyper_parallel.distributed._builder.forward_rewriter import (  # pylint: disable=protected-access
     _ForwardRewriteRequest,
@@ -42,7 +42,7 @@ def _align_chunk_loss_inputs(
     ignore_index: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate pre-shifted targets and apply the optional loss mask."""
-    if targets.dim() != 2 or hidden_states.shape[:2] != targets.shape:
+    if targets.dim() != 2 or hidden_states.size(0) != targets.size(0):
         raise ValueError(
             "Kimi-K2.6 Chunk Loss targets must match final hidden batch/sequence "
             f"dimensions, got hidden={tuple(hidden_states.shape)} and "
@@ -107,13 +107,10 @@ def _kimi_k26_chunk_loss_forward(
         chunk_loss_mask,
         chunk_loss_ignore_index,
     )
-    # The LM head is not vocabulary sharded: ChunkedCausalLMLoss gates
-    # tp_size != 1 out at bind time, so no tensor-parallel mesh is threaded
-    # through here.
-    loss_sum = chunked_cross_entropy(
+    loss_sum = chunked_head_loss(
         aligned_hidden,
         aligned_targets,
-        model.lm_head.weight,
+        model.lm_head,
         chunk_size=chunk_loss_chunk_size,
         ignore_index=chunk_loss_ignore_index,
     )

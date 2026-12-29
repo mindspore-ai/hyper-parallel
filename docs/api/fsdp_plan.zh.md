@@ -69,7 +69,7 @@ G 和 W 分别表示设备端 Engram 嵌入和 wkv。Engram 的计算可掩盖�
 
 ### 分块损失与输出头
 
-Trainer 先构建和包装模型，再绑定损失。使用 `ChunkedCausalLMLoss` 或继承它的 Kimi 损失时，DistributedSetup 在建模前读取损失类的 `reads_lm_head_weight` 标记。Qwen3-MoE、Qwen3.5 系列文本及视觉适配器和 Kimi K2.6 会直接将 `model.lm_head.weight` 传给 `chunked_cross_entropy`。分块内调用 `functional.linear`，不会进入 Head 的前向钩子，因此计划把这个权重交给 root。GLM5 Next 开启 MTP 时也保留输出头在 root。
+Trainer 先构建和包装模型，再绑定损失。使用 `ChunkedCausalLMLoss` 或继承它的 Kimi 损失时，DistributedSetup 在建模前读取损失类的 `reads_lm_head_weight` 标记。TP 为 1 时，Qwen3-MoE、Qwen3.5 系列文本及视觉适配器和 Kimi K2.6 会直接将 `model.lm_head.weight` 传给 `chunked_cross_entropy`。直接传权重会绕过输出头前向钩子，因此计划将该权重交给 root。开启词表并行后，这些适配器会携带标签调用输出头模块，权重仍由原计划管理。FSDP 还原本卡的词表分片后再计算损失。GLM5 Next 开启 MTP 时也保留输出头在 root。
 
 ## 各模型的包装策略
 

@@ -416,10 +416,20 @@ def _wrap_production_forward(
     """
     original_forward = module.forward
 
+    # A target-bearing head produces a scalar instead of logits. Expose
+    # its actual entry placement so the loss can own the SP collectives.
+    if keep_output_dtensor and spec is not None and spec.in_src and spec.params.get("weight", {}).get("tp") == Shard(0):
+        source = next(iter(spec.in_src.values())).get("tp")
+        module._hp_vocab_input = source
+
     @functools.wraps(original_forward)
     def production_forward(*args: Any, **kwargs: Any) -> Any:
         """Production boundary forward: precompiled entry communication,
         local computation, exit redistribution, then D-22 deferred biases."""
+        if keep_output_dtensor and kwargs.get("targets") is not None:
+            loss_forward = getattr(module, "_hp_vocab_loss", None)
+            if loss_forward is not None:
+                return loss_forward(module, *args, **kwargs)
         args, kwargs = boundary.redistribute_inputs(args, kwargs)
         outputs = original_forward(*args, **kwargs)
         outputs = boundary.redistribute_outputs(
@@ -1083,7 +1093,14 @@ def _wrap_vocab_parallel_embedding(module, tp_mesh):
     to_local = getattr(weight, "to_local", None)
     local_weight = to_local() if callable(to_local) else weight
     v_local = local_weight.shape[0]
-    lo = tp_mesh.get_local_rank() * v_local
+    # The final torch.chunk slice can be shorter. Its offset must still use
+    # the width of the preceding shards, just like the tied LM head.
+    vocab = getattr(module, "num_embeddings", None)
+    width = v_local
+    if isinstance(vocab, int) and vocab > v_local:
+        size = tp_mesh.size()
+        width = (vocab + size - 1) // size
+    lo = tp_mesh.get_local_rank() * width
     hi = lo + v_local
     # Only the shard owning the padding token should suppress its embedding gradient.
     padding_idx = module.padding_idx

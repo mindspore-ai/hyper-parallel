@@ -71,7 +71,7 @@ The root owns tied embedding and head weights, head weights read directly by chu
 
 ### Chunked loss and the output head
 
-The Trainer builds and wraps the model before binding the loss. For `ChunkedCausalLMLoss` and its Kimi subclasses, `DistributedSetup` reads the loss class's `reads_lm_head_weight` flag before model construction. The Qwen3-MoE, Qwen3.5 text and vision, and Kimi K2.6 adapters pass `model.lm_head.weight` directly to `chunked_cross_entropy`. Each chunk calls `functional.linear`, bypassing the head's forward hooks. The plan therefore leaves this weight with the root. GLM5 Next also keeps the head at the root when MTP is enabled.
+The Trainer builds and wraps the model before binding the loss. For `ChunkedCausalLMLoss` and its Kimi subclasses, `DistributedSetup` reads the loss class's `reads_lm_head_weight` flag before model construction. With a single TP rank the Qwen3-MoE, Qwen3.5 text and vision, and Kimi K2.6 adapters pass `model.lm_head.weight` directly to `chunked_cross_entropy`. The plan keeps this weight at the root because those calls bypass the head's hooks. With vocabulary parallelism the adapters call the head module with targets. The sharding plan still owns the weight and the loss runs after FSDP gathers the TP-local shard. GLM5 Next also keeps the head at the root when MTP is enabled.
 
 ## Wrapping strategies by model
 

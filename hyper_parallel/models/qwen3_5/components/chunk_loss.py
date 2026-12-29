@@ -21,7 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput, chunked_cross_entropy
+from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput, chunked_head_loss
 from hyper_parallel.distributed._builder.forward_rewriter import (
     _ForwardRewriteRequest,
     _commit_forward_rewrite,
@@ -100,10 +100,10 @@ def _chunk_loss_forward(
         targets = targets.masked_fill(~chunk_loss_mask.bool(), chunk_loss_ignore_index)
     # Targets have already been shifted globally before CP slicing. Never shift
     # again at either a CP boundary or a loss-chunk boundary.
-    loss_sum = chunked_cross_entropy(
+    loss_sum = chunked_head_loss(
         outputs.last_hidden_state,
         targets,
-        model.lm_head.weight,
+        model.lm_head,
         chunk_size=chunk_loss_chunk_size,
         ignore_index=chunk_loss_ignore_index,
     )

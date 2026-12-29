@@ -89,6 +89,28 @@ class TestConfigOverrides(unittest.TestCase):
                 self.assertEqual(training.gc_steps, 100)
                 self.assertEqual(training.minor_gc_steps, 5)
 
+    def test_cce_recipe(self) -> None:
+        """Feature: Chunked cross entropy
+        Description: Resolve optional CCE settings, serialize them and reject invalid combinations.
+        Expectation: The trainer preserves valid policies and rejects an incompatible backend.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cce.yaml"
+            base = _SAMPLE_YAML.format(module=__name__)
+            options = "ops:\n  chunked_cross_entropy: ascendc\ncce:\n"
+            path.write_text(base + options + "  cache: 256MiB\n", encoding="utf-8")
+            config = parse_training_args([str(path)])
+            self.assertEqual(config.cce.projection(), (256 * 2**20, False))
+            self.assertEqual(config.to_dict()["cce"], {"cache": "256MiB"})
+            path.write_text(base + options + "  cache: full\n", encoding="utf-8")
+            self.assertEqual(parse_training_args([str(path)]).cce.projection(), (0, True))
+            for bad in ("cce:\n  cache: full\n", options + "  typo: 1\n", options + "  stage_weights: true\n",
+                        options + "  cache: 0MiB\n", options + "  cache: 256MB\n", options + "  extended_grid: true\n"):
+                with self.subTest(recipe=bad), self.assertRaises((ValueError, ConfigResolutionError)):
+                    path.write_text(base + bad, encoding="utf-8")
+                    parse_training_args([str(path)])
+        self.assertEqual(self._parse().cce.projection(), (0, False))
+
     def test_dry_run_overrides_merge_before_validating(self) -> None:
         """Feature: Dry-run CLI override merge. Description: Apply rank/world overrides together.
         Expectation: Order-independent; no intermediate validation failure.

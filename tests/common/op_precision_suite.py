@@ -21,7 +21,9 @@ import torch
 
 from hyper_parallel.components.ops.catalog import builtin_registry
 from tests.common.op_precision import PrecisionCase
-from tests.common.op_precision_basic import block_residual_cases, gated_residual_cases, pointwise_cases, situ_cases
+from tests.common.op_precision_basic import (
+    block_residual_cases, chunk_loss_cases, gated_residual_cases, pointwise_cases, situ_cases,
+)
 from tests.common.op_precision_experts import expert_cases
 from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 from tests.common.op_precision_dsa import dsa_cases
@@ -34,6 +36,7 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "pooled_indexer_kl": pooled_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
+    "chunked_cross_entropy": chunk_loss_cases,
     "situ": situ_cases,
     "block_attention_residuals": block_residual_cases,
     "gated_residual": gated_residual_cases,
