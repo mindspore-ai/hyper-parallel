@@ -41,12 +41,10 @@ from hyper_parallel.core.optimizer.swap_optimizer_base import (
 )
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.optimizer.sharding_category import (
-    HSDPGroupAssignment,
+    ParamLayoutSpec,
     ParamRecord,
-    build_owner_by_size,
-    select_owned_records,
+    ShardAssignment,
 )
-from tests.common.mark_utils import arg_mark
 
 
 def _muon(params, **kwargs):
@@ -61,33 +59,17 @@ def _swap_config(**overrides):
     return SwapOptimizerConfig(**values)
 
 
-def _make_assignment(params, is_shard, owners=None, rank=0):
-    """Build real assignment metadata while leaving process groups uninitialized."""
+def _make_assignment(params, is_shard):
+    """Build shard metadata without initializing process groups."""
     records = [ParamRecord(index, param) for index, param in enumerate(params)]
-    owner_by_index = dict(enumerate(owners if owners is not None else [(0,)] * len(records)))
-    return HSDPGroupAssignment(
-        owned_records=[record for record in records if owner_by_index[record.index] == (rank,)],
-        all_records=records,
-        owner_by_index=owner_by_index,
-        replicate_group_ranks=(rank,),
-        replicate_sizes=(3,),
-        is_shard=is_shard,
-    )
+    layout = ParamLayoutSpec(2 if is_shard else 3, ((0, 0),))
+    return ShardAssignment(records, layout)
 
 
 def _install_schedule(optimizer, assignments=None, no_comm=None):
-    """Install Muon's private schedule metadata layout on ``optimizer``.
-
-    Muon builds ``_hsdp_assignment_batches[group]`` as ``{"no_comm": [...],
-    "batch_groups": [{"sub_batches": [...]}]}``; the adapter reads that shape
-    directly, so tests drive it the same way instead of stubbing adapter code.
-    """
-    optimizer._hsdp_assignment_batches = {
-        0: {
-            "no_comm": list(no_comm or []),
-            "batch_groups": [{"sub_batches": list(assignments or [])}],
-        }
-    }
+    """Install the same shard and local schedules consumed by Muon and swap."""
+    optimizer._hsdp_grouping = {0: (list(no_comm or []), [])}
+    optimizer._shard_batches = {0: list(assignments or [])}
 
 
 def _adapter(optimizer, **config):
@@ -370,8 +352,8 @@ class TestMuonSwapAdapter(unittest.TestCase):
         self.assertEqual(units[0].kind, "hsdp")
         self.assertIs(units[0].hsdp_assign, assignment)
 
-    def test_hsdp_assignment_without_local_owner_still_occupies_the_schedule(self):
-        """A rank with nothing owned keeps the assignment slot, so collectives align."""
+    def test_empty_shard_batch_still_occupies_the_schedule(self):
+        """An empty shard batch keeps its schedule slot so collectives align."""
         param = torch.nn.Parameter(torch.ones(8, 8))
         optimizer = _muon([param])
         adapter, _ = _adapter(optimizer)
@@ -385,8 +367,6 @@ class TestMuonSwapAdapter(unittest.TestCase):
         self.assertEqual(len(units), 1)
         self.assertEqual(units[0].params, [])
         self.assertEqual(units[0].slots, [])
-        # the empty unit still owns the assignment's broadcast flush
-        self.assertTrue(units[0].flushes_broadcast)
 
     def test_unsharded_assignment_uses_the_inner_ns_batch_boundaries(self):
         """An unsharded assignment splits into the same batches NS would use."""
@@ -406,8 +386,6 @@ class TestMuonSwapAdapter(unittest.TestCase):
 
         self.assertEqual([[p.shape for p in unit.params] for unit in units], [[(8, 8)], [(8, 8), (8, 8)]])
         self.assertEqual([unit.post_update_params for unit in units], [(), tuple(params)])
-        # exactly one broadcast flush, at the assignment boundary
-        self.assertEqual([unit.flushes_broadcast for unit in units], [False, True])
 
     def test_repeated_prepare_steps_reuse_the_same_slot(self):
         """A second step reuses the registered slot instead of rebuilding it."""
@@ -566,7 +544,7 @@ class TestMuonPackedSwap(unittest.TestCase):
             slot_counts.append(sum(len(region.slots) for plan in plans for region in plan.regions.values()))
         self.assertEqual(signatures[0], signatures[1])
         self.assertEqual(signatures[0], signatures[2])
-        self.assertEqual(slot_counts, [4, 1, 0])
+        self.assertEqual(slot_counts, [5, 4, 4])
 
     def test_layout_follows_logical_batches_and_separates_dtypes(self):
         """Local offsets follow batch/unit order independently for each dtype."""
@@ -692,7 +670,7 @@ class TestMuonSwapUnitContract(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(ValueError, "Unknown Muon swap unit kind"):
-            adapter._run_unit(unit, mock.Mock())
+            adapter._run_unit(unit)
 
     def test_generic_update_unit_is_still_constructible(self):
         """The legacy generic unit keeps its shape for optimizers that need it."""
@@ -704,11 +682,11 @@ class TestMuonSwapUnitContract(unittest.TestCase):
 
 
 class TestMuonLogicalSchedule(unittest.TestCase):
-    """Rank-independent planning over real HSDP ownership metadata."""
+    """Rank-independent planning over Muon shard metadata."""
 
     @staticmethod
     def _rank_view(rank, is_shard=False, swap_times=2, packed_swap=False):
-        """Use unequal owner workloads plus a gradient-dependent no-comm prefix."""
+        """Use all local matrices plus a gradient-dependent no-comm prefix."""
         params = [
             torch.nn.Parameter(torch.ones(8, 8)),
             torch.nn.Parameter(torch.ones(8, 8)),
@@ -721,7 +699,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             param.grad = torch.ones_like(param)
         if rank == 0:
             no_comm.grad = torch.ones_like(no_comm)
-        assignment = _make_assignment(params, is_shard, owners=[(0,), (1,), (0,), (0,)], rank=rank)
+        assignment = _make_assignment(params, is_shard)
         _install_schedule(optimizer, assignments=[assignment], no_comm=[no_comm])
         wrapped = swap_muon(optimizer, _swap_config(
             swap_times=swap_times, min_numel=rank + 1, packed_swap=packed_swap,
@@ -736,13 +714,13 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         costs = wrapped.adapter.partition_costs(units, context)
         batches = wrapped.runtime.partition(units, unit_costs=costs)
         signature = (
-            [(unit.schedule_key, unit.logical_nbytes, unit.flushes_broadcast) for unit in units],
+            [(unit.schedule_key, unit.logical_nbytes) for unit in units],
             [[unit.schedule_key for unit in batch] for batch in batches],
         )
         return signature, units
 
     def test_rank_views_keep_identical_units_costs_and_partitions(self):
-        """Owner imbalance, mixed dtype and empty owners never alter the plan."""
+        """Missing gradients and mixed dtypes never alter the plan."""
         for is_shard in (False, True):
             for swap_times in (1, 2, 16):
                 with self.subTest(is_shard=is_shard, swap_times=swap_times):
@@ -755,56 +733,45 @@ class TestMuonLogicalSchedule(unittest.TestCase):
                         local_counts.append(sum(len(unit.slots) for unit in units))
                         self.assertEqual(sum(unit.logical_nbytes for unit in units), 984)
                         self.assertEqual(len(units), 2 if is_shard else 4)
-                        self.assertEqual(sum(unit.flushes_broadcast for unit in units), 1)
-                        self.assertTrue(units[-1].flushes_broadcast)
                         self.assertEqual(
                             {id(param) for unit in units[1:] for param in unit.params},
-                            {id(param) for param in assignment.owned_params},
+                            {id(param) for param in assignment.trainable_params},
                         )
                     self.assertEqual(snapshots[0], snapshots[1])
                     self.assertEqual(snapshots[0], snapshots[2])
-                    self.assertEqual(local_counts, [4, 1, 0])
+                    self.assertEqual(local_counts, [5, 4, 4])
 
     def test_gradient_changes_and_lazy_state_keep_plan_stable(self):
         """Slot discovery and missing gradients only affect the local projection."""
         wrapped, assignment, no_comm = self._rank_view(0)
         before, _ = self._snapshot(wrapped)
-        assignment.owned_params[0].grad = None
+        assignment.trainable_params[0].grad = None
         no_comm.grad = None
         after, units = self._snapshot(wrapped)
         self.assertEqual(before, after)
         self.assertEqual(len(units[0].slots), 0)
-        self.assertEqual(len(units[1].slots), 0)
-        self.assertEqual(sum(len(unit.params) for unit in units), 2)
+        self.assertEqual(len(units[1].slots), 1)
+        self.assertEqual(sum(len(unit.params) for unit in units), 3)
 
     def test_unshard_memory_batches_use_full_metadata_without_allocating_state(self):
         """Large logical matrices split without allocating their momentum buffers."""
         params = [torch.nn.Parameter(torch.empty(20000, 20000, device="meta")) for _ in range(4)]
-        signatures = []
-        for rank in range(3):
-            optimizer = _muon(params)
-            assignment = _make_assignment(params, False, owners=[(0,), (1,), (0,), (0,)], rank=rank)
-            _install_schedule(optimizer, assignments=[assignment])
-            wrapped = swap_muon(optimizer, _swap_config())
-            signature, units = self._snapshot(wrapped)
-            signatures.append(signature)
-            self.assertEqual(len(units), 3)
-            self.assertEqual([unit.logical_nbytes for unit in units], [3200000000, 1600000000, 1600000000])
-            self.assertEqual(dict(optimizer.state), {})
-        self.assertEqual(signatures[0], signatures[1])
-        self.assertEqual(signatures[0], signatures[2])
+        optimizer = _muon(params)
+        _install_schedule(optimizer, assignments=[_make_assignment(params, False)])
+        wrapped = swap_muon(optimizer, _swap_config())
+        _, units = self._snapshot(wrapped)
+        self.assertEqual(len(units), 4)
+        self.assertEqual([unit.logical_nbytes for unit in units], [1600000000] * 4)
+        self.assertEqual(dict(optimizer.state), {})
 
     def test_multiple_groups_keep_original_assignment_interleave(self):
         """Stable keys preserve no-comm prefixes and batch-index/group-index order."""
         params = [torch.nn.Parameter(torch.ones(2, 2)) for _ in range(5)]
         optimizer = _muon([{"params": params[:3]}, {"params": params[3:]}])
-        optimizer._hsdp_assignment_batches = {
-            0: {"no_comm": params[:1], "batch_groups": [{"sub_batches": [
-                _make_assignment(params[1:2], True), _make_assignment(params[2:3], True)
-            ]}]},
-            1: {"no_comm": params[3:4], "batch_groups": [{"sub_batches": [
-                _make_assignment(params[4:], True)
-            ]}]},
+        optimizer._hsdp_grouping = {0: (params[:1], []), 1: (params[3:4], [])}
+        optimizer._shard_batches = {
+            0: [_make_assignment(params[1:2], True), _make_assignment(params[2:3], True)],
+            1: [_make_assignment(params[4:], True)],
         }
         wrapped = swap_muon(optimizer, _swap_config())
         _, units = self._snapshot(wrapped)
@@ -813,26 +780,6 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             (0, "hsdp", 0, 0), (1, "hsdp", 0, 0), (0, "hsdp", 1, 0),
         ])
 
-    def test_empty_owner_executes_final_flush_after_other_ranks_local_batches(self):
-        """A rank with fewer NS batches still flushes at the global final unit."""
-        for rank in range(3):
-            with self.subTest(rank=rank):
-                wrapped, assignment, _ = self._rank_view(rank)
-                context = wrapped.adapter.prepare_step()
-                context["broadcaster"] = mock.Mock()
-                position = []
-                context["broadcaster"].flush_group.side_effect = (
-                    lambda _, position=position: position.append(current_key)
-                )
-                units = context["units"]
-                with torch.no_grad():
-                    for unit in units:
-                        current_key = unit.schedule_key
-                        wrapped.adapter.step_batch([unit], context)
-                wrapped.adapter.finish_step(context)
-                self.assertEqual(position, [(0, "hsdp", 0, 2)])
-                context["broadcaster"].flush_group.assert_called_once_with(assignment)
-                context["broadcaster"].wait_all.assert_called_once_with()
 
     def test_sharded_executor_keeps_the_original_assignment_even_with_no_local_state(self):
         """The shard entry is called once and owns its collective membership."""
@@ -854,8 +801,11 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             wrapped.step()
         self.assertEqual([len(batch) for batch in pipeline.call_args.args[0]], [1, 3])
 
-    def test_hsdp_callback_changes_are_included_in_broadcast(self):
-        """Flush sees the owner callback result, including the last logical unit."""
+    def test_shard_callback_runs_before_step_returns(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Fill the updated local parameter from a callback.
+        Expectation: The local weight includes the post-update callback result.
+        """
         param = torch.nn.Parameter(torch.ones(2, 2))
         optimizer = _muon([param], post_update_fn=lambda _, tensor, __: tensor.fill_(7))
         assignment = _make_assignment([param], False)
@@ -863,12 +813,9 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         wrapped = swap_muon(optimizer, _swap_config())
         param.grad = torch.ones_like(param)
         context = wrapped.adapter.prepare_step()
-        context["broadcaster"] = mock.Mock()
-        seen = []
-        context["broadcaster"].flush_group.side_effect = lambda _: seen.append(torch.clone(param))
         with torch.no_grad():
             wrapped.adapter.step_batch(context["units"], context)
-        torch.testing.assert_close(seen[0], torch.full_like(param, 7))
+        torch.testing.assert_close(param, torch.full_like(param, 7))
 
     def test_overlap_routes_consecutive_shards_through_muon_pipeline(self):
         """Route eligible resident shard units through Muon's communication pipeline.
@@ -928,9 +875,9 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             """Return one logical shard batch per assignment for window planning."""
             return iter(SimpleNamespace(group_idx=unit.group_index) for unit in entries)
 
-        def _run_pipeline(batches, device, broadcaster, local_batches, quotas):
+        def _run_pipeline(batches, device, local_batches, quotas):
             """Record and consume local work as the native pipeline would."""
-            del batches, device, broadcaster, quotas
+            del batches, device, quotas
             queue = local_batches[(0, torch.device("cpu"))]
             observed_local_batches.extend(list(queue))
             queue.clear()
@@ -994,7 +941,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
     def test_overlap_pipeline_stays_continuous_across_swap_batches(self):
         """The next partition's gather drives the previous partition's NS."""
         trace = []
-        assignment = SimpleNamespace(shard_pgs=(mock.sentinel.shard_group,), is_replicated=False)
+        assignment = SimpleNamespace(shard_pgs=(mock.sentinel.shard_group,))
         optimizer = SimpleNamespace(param_groups=[{}])
 
         def _prepare(batch, buffers, while_gathering):
@@ -1016,8 +963,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             trace.append(f"broadcast:{params[0]}")
             return params[0]
 
-        def _apply(pending, broadcaster):
-            del broadcaster
+        def _apply(pending):
             trace.append(f"apply:{pending.batch.params[0]}")
 
         optimizer._prepare_shard_batch = _prepare
@@ -1034,10 +980,10 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         def _iter_shards(units):
             unit = next(iter(units))
             name = unit.schedule_key[-1]
-            return iter([_ShardBatch(0, assignment, [name], True)])
+            return iter([_ShardBatch(0, assignment, [name])])
 
         adapter._iter_shard_batches = _iter_shards
-        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock())
+        pipeline = _MuonCrossPartitionPipeline(adapter)
         units = [
             MuonSwapUnit([], [], (0, "hsdp", 0, name), 1)
             for name in ("first", "second")
@@ -1142,98 +1088,81 @@ class TestMuonLogicalSchedule(unittest.TestCase):
 
 
 class TestMuonFrozenUnshardSchedule(unittest.TestCase):
-    """Frozen records retain assignment positions without requiring an owner."""
-
-    @staticmethod
-    def _assignment(params, rank_coord=(0,), replicate_sizes=(3,)):
-        """Use production ownership rules, including frozen-record filtering."""
-        records = [ParamRecord(index, param) for index, param in enumerate(params)]
-        owners = build_owner_by_size(records, replicate_sizes)
-        return HSDPGroupAssignment(
-            owned_records=select_owned_records(records, owners, rank_coord),
-            all_records=records, owner_by_index=owners,
-            replicate_group_ranks=rank_coord, replicate_sizes=replicate_sizes,
-            is_shard=False,
-        )
+    """Frozen records retain their positions in the shard schedule."""
 
     def test_mixed_frozen_records_match_bare_muon_and_keep_global_plan(self):
-        """All rank views plan identically and only owned trainable params update."""
+        """Only trainable parameters update and the schedule is stable across steps."""
         for swap_times in (1, 2, 16):
             signatures = []
-            for rank in range(3):
-                with self.subTest(swap_times=swap_times, rank=rank):
-                    bare_params = [
-                        torch.nn.Parameter(torch.ones(4, 4)),
-                        torch.nn.Parameter(torch.ones(3, 3), requires_grad=False),
-                        torch.nn.Parameter(torch.ones(2, 4)),
-                    ]
-                    swap_params = [
-                        torch.nn.Parameter(torch.detach(param).clone(), requires_grad=param.requires_grad)
-                        for param in bare_params
-                    ]
-                    bare, swapped = _muon(bare_params), _muon(swap_params)
-                    bare_assignment = self._assignment(bare_params, (rank,))
-                    assignment = self._assignment(swap_params, (rank,))
-                    self.assertNotIn(1, assignment.owner_by_index)
-                    _install_schedule(bare, assignments=[bare_assignment])
-                    _install_schedule(swapped, assignments=[assignment])
-                    wrapped = swap_muon(swapped, _swap_config(swap_times=swap_times))
-                    for step in range(3):
-                        for param in bare_params + swap_params:
-                            if param.requires_grad:
-                                param.grad = torch.full_like(param, step + 1)
-                        bare.step()
-                        with mock.patch.object(wrapped.runtime, "run_pipeline",
-                                               wraps=wrapped.runtime.run_pipeline) as pipeline:
-                            wrapped.step()
-                        batches = pipeline.call_args.args[0]
-                        signatures.append([[(unit.schedule_key, unit.logical_nbytes) for unit in batch]
-                                           for batch in batches])
-                        self.assertEqual(sum(unit.logical_nbytes for batch in batches for unit in batch), 96)
-                        for expected, actual in zip(bare_params, swap_params):
-                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                        for expected, actual in zip(bare_assignment.owned_params, assignment.owned_params):
-                            torch.testing.assert_close(
-                                wrapped.state[actual]["momentum_buffer"],
-                                bare.state[expected]["momentum_buffer"], rtol=0, atol=0,
-                            )
-                    torch.testing.assert_close(swap_params[1], torch.ones(3, 3), rtol=0, atol=0)
-                    self.assertEqual(set(wrapped.state), set(assignment.owned_params))
-                    self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots},
-                                     {id(param) for param in assignment.owned_params})
+            with self.subTest(swap_times=swap_times):
+                bare_params = [
+                    torch.nn.Parameter(torch.ones(4, 4)),
+                    torch.nn.Parameter(torch.ones(3, 3), requires_grad=False),
+                    torch.nn.Parameter(torch.ones(2, 4)),
+                ]
+                swap_params = [
+                    torch.nn.Parameter(torch.detach(param).clone(), requires_grad=param.requires_grad)
+                    for param in bare_params
+                ]
+                bare, swapped = _muon(bare_params), _muon(swap_params)
+                bare_assignment = _make_assignment(bare_params, False)
+                assignment = _make_assignment(swap_params, False)
+                self.assertEqual([r.index for r in assignment.trainable_records], [0, 2])
+                _install_schedule(bare, assignments=[bare_assignment])
+                _install_schedule(swapped, assignments=[assignment])
+                wrapped = swap_muon(swapped, _swap_config(swap_times=swap_times))
+                for step in range(3):
+                    for param in bare_params + swap_params:
+                        if param.requires_grad:
+                            param.grad = torch.full_like(param, step + 1)
+                    bare.step()
+                    with mock.patch.object(wrapped.runtime, "run_pipeline",
+                                           wraps=wrapped.runtime.run_pipeline) as pipeline:
+                        wrapped.step()
+                    batches = pipeline.call_args.args[0]
+                    signatures.append([[(unit.schedule_key, unit.logical_nbytes) for unit in batch]
+                                       for batch in batches])
+                    self.assertEqual(sum(unit.logical_nbytes for batch in batches for unit in batch), 96)
+                    for expected, actual in zip(bare_params, swap_params):
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    for expected, actual in zip(bare_assignment.trainable_params, assignment.trainable_params):
+                        torch.testing.assert_close(
+                            wrapped.state[actual]["momentum_buffer"],
+                            bare.state[expected]["momentum_buffer"], rtol=0, atol=0,
+                        )
+                torch.testing.assert_close(swap_params[1], torch.ones(3, 3), rtol=0, atol=0)
+                self.assertEqual(set(wrapped.state), set(assignment.trainable_params))
+                self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots},
+                                 {id(param) for param in assignment.trainable_params})
             self.assertTrue(all(signature == signatures[0] for signature in signatures))
 
-    def test_all_frozen_assignment_keeps_empty_unit_and_single_flush(self):
-        """A zero-byte assignment still reaches its logical execution and flush."""
-        for rank in range(3):
-            with self.subTest(rank=rank):
-                param = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
-                optimizer = _muon([param])
-                assignment = self._assignment([param], (rank,))
-                _install_schedule(optimizer, assignments=[assignment])
-                wrapped = swap_muon(optimizer, _swap_config())
-                with mock.patch("hyper_parallel.core.optimizer.swap_muon.AsyncReplicateBroadcaster") as broadcaster, \
-                        mock.patch.object(wrapped.adapter, "step_batch", wraps=wrapped.adapter.step_batch) as execute:
-                    wrapped.step()
-                execute.assert_called_once()
-                units = execute.call_args.args[0]
-                self.assertEqual(len(units), 1)
-                self.assertEqual(units[0].schedule_key, (0, "hsdp", 0, 0))
-                self.assertEqual(units[0].logical_nbytes, 0)
-                self.assertEqual(units[0].params, [])
-                self.assertEqual(units[0].slots, [])
-                self.assertTrue(units[0].flushes_broadcast)
-                broadcaster.return_value.flush_group.assert_called_once_with(assignment)
-                broadcaster.return_value.wait_all.assert_called_once_with()
-                self.assertFalse(wrapped.state)
-                self.assertEqual(tuple(wrapped.adapter.all_slots()), ())
+    def test_all_frozen_assignment_keeps_empty_unit(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Schedule an assignment with only frozen matrices.
+        Expectation: A zero-byte assignment still reaches its logical execution boundary.
+        """
+        param = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+        optimizer = _muon([param])
+        assignment = _make_assignment([param], False)
+        _install_schedule(optimizer, assignments=[assignment])
+        wrapped = swap_muon(optimizer, _swap_config())
+        with mock.patch.object(wrapped.adapter, "step_batch", wraps=wrapped.adapter.step_batch) as execute:
+            wrapped.step()
+        execute.assert_called_once()
+        units = execute.call_args.args[0]
+        self.assertEqual(len(units), 1)
+        self.assertEqual(units[0].schedule_key, (0, "hsdp", 0, 0))
+        self.assertEqual(units[0].logical_nbytes, 0)
+        self.assertEqual(units[0].params, [])
+        self.assertEqual(units[0].slots, [])
+        self.assertFalse(wrapped.state)
+        self.assertEqual(tuple(wrapped.adapter.all_slots()), ())
 
-    def test_empty_owner_coordinate_is_valid(self):
-        """No replicate dimensions use () as an owner, which must not be skipped."""
+    def test_local_matrix_update(self):
+        """A trainable matrix outside the last two shard dimensions updates locally."""
         param = torch.nn.Parameter(torch.ones(4, 4))
         optimizer = _muon([param])
-        assignment = self._assignment([param], rank_coord=(), replicate_sizes=())
-        self.assertEqual(assignment.owner_by_index, {0: ()})
+        assignment = _make_assignment([param], False)
         _install_schedule(optimizer, assignments=[assignment])
         wrapped = swap_muon(optimizer, _swap_config())
         param.grad = torch.ones_like(param)
@@ -1264,6 +1193,7 @@ class TestMuonSwapCheckpointHooks(unittest.TestCase):
             slot = adapter._slots[(id(param), "momentum_buffer")]
             slot.cpu_tensor = torch.full_like(slot.cpu_tensor, 0.5)
             slot.state = "host"
+        optimizer._state_keys_for_checkpoint_broadcast = lambda: ("momentum_buffer",)
         optimizer._param_to_broadcast_info = {param: ((), ()) for param in broadcast_params}
         return optimizer, adapter
 
@@ -1319,38 +1249,6 @@ class TestMuonSwapCheckpointHooks(unittest.TestCase):
 
         self.assertNotIn(receiver, optimizer.state)
 
-    def test_checkpoint_broadcast_unpacks_a_batch_into_the_cpu_receiver(self):
-        """The device communication buffer writes each received batch back to host state."""
-        param = torch.nn.Parameter(torch.ones(8, 8))
-        optimizer = _muon([param])
-        adapter, _ = _adapter(optimizer)
-        process_group = object()
-        optimizer._param_to_broadcast_info = {param: ((0,), (process_group,))}
-        adapter.prepare_checkpoint()
-
-        def _receive_from_owner(buffer: torch.Tensor, *_: object) -> None:
-            """Emulate the owner rank filling the fused communication buffer."""
-            buffer.fill_(0.75)
-
-        with mock.patch(
-                "hyper_parallel.core.optimizer.optimizer.get_current_device",
-                return_value=torch.device("cpu"),
-        ), mock.patch(
-                "hyper_parallel.core.optimizer.optimizer.dist.get_rank",
-                return_value=1,
-        ), mock.patch.object(
-                optimizer,
-                "_hierarchical_broadcast_buffer",
-                side_effect=_receive_from_owner,
-        ):
-            optimizer._broadcast_state_fused_for_ckpt()
-
-        receiver = optimizer.state[param]["momentum_buffer"]
-        torch.testing.assert_close(receiver, torch.full_like(receiver, 0.75))
-        self.assertEqual(receiver.device.type, "cpu")
-
-        adapter.finish_checkpoint()
-        self.assertNotIn(param, optimizer.state)
 
     def test_checkpoint_hooks_are_idempotent(self):
         """Nested prepare/finish pairs keep exactly one active lifecycle."""
@@ -1401,33 +1299,35 @@ class TestMuonSwapCheckpointHooks(unittest.TestCase):
 
 
 class TestMuonSwapHSDPIntegration(unittest.TestCase):
-    """HSDP ownership, collective order and checkpoint wiring for swap Muon."""
+    """Shard scheduling, collective order and checkpoint wiring for swap Muon."""
 
-    def test_non_owner_state_is_dropped_when_the_wrapper_is_created(self):
-        """Pre-materialized non-owner state never becomes a swap slot."""
-        owner = torch.nn.Parameter(torch.ones(8, 8))
-        non_owner = torch.nn.Parameter(torch.ones(8, 8))
-        optimizer = _muon([owner, non_owner])
-        optimizer.state[owner]["momentum_buffer"] = torch.ones_like(owner)
-        optimizer.state[non_owner]["momentum_buffer"] = torch.ones_like(non_owner)
+    def test_all_local_state_is_kept_when_the_wrapper_is_created(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Wrap an optimizer with previously allocated momentum.
+        Expectation: A parameter outside the active shard schedule retains its momentum.
+        """
+        active = torch.nn.Parameter(torch.ones(8, 8))
+        inactive = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([active, inactive])
+        optimizer.state[active]["momentum_buffer"] = torch.ones_like(active)
+        optimizer.state[inactive]["momentum_buffer"] = torch.ones_like(inactive)
         _install_schedule(
             optimizer,
-            assignments=[_make_assignment([owner], is_shard=True)],
+            assignments=[_make_assignment([active], is_shard=True)],
             no_comm=[],
         )
 
         wrapped = swap_muon(optimizer, _swap_config(min_numel=1))
 
-        self.assertIn(owner, wrapped.state)
-        self.assertNotIn(non_owner, wrapped.state)
-        self.assertEqual({key[0] for key in wrapped.adapter._slots}, {id(owner)})
+        self.assertIn(active, wrapped.state)
+        self.assertIn(inactive, wrapped.state)
+        self.assertEqual({key[0] for key in wrapped.adapter._slots}, {id(active), id(inactive)})
 
     def test_empty_schedule_keeps_preexisting_state_for_plain_muon(self):
-        """An empty non-HSDP schedule means every parameter is locally owned."""
+        """An unsharded optimizer retains its existing momentum."""
         param = torch.nn.Parameter(torch.ones(8, 8))
         optimizer = _muon([param])
         optimizer.state[param]["momentum_buffer"] = torch.ones_like(param)
-        optimizer._hsdp_assignment_batches = {}
 
         wrapped = swap_muon(optimizer, _swap_config())
 
@@ -1435,98 +1335,86 @@ class TestMuonSwapHSDPIntegration(unittest.TestCase):
         self.assertIn((id(param), "momentum_buffer"), wrapped.adapter._slots)
 
     def test_step_creates_state_only_for_locally_updated_params(self):
-        """A rank without local ownership allocates no momentum buffer."""
-        owner = torch.nn.Parameter(torch.ones(8, 8))
-        non_owner = torch.nn.Parameter(torch.ones(8, 8))
-        optimizer = _muon([owner, non_owner])
+        """Parameters outside the active schedule allocate no momentum buffer."""
+        active = torch.nn.Parameter(torch.ones(8, 8))
+        inactive = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([active, inactive])
         adapter, _ = _adapter(optimizer)
-        owner.grad = torch.ones_like(owner)
-        non_owner.grad = torch.ones_like(non_owner)
+        active.grad = torch.ones_like(active)
+        inactive.grad = torch.ones_like(inactive)
         _install_schedule(
             optimizer,
-            assignments=[_make_assignment([owner], is_shard=True)],
+            assignments=[_make_assignment([active], is_shard=True)],
             no_comm=[],
         )
 
         adapter.prepare_step()
 
-        self.assertIn("momentum_buffer", optimizer.state[owner])
-        self.assertNotIn(non_owner, optimizer.state)
+        self.assertIn("momentum_buffer", optimizer.state[active])
+        self.assertNotIn(inactive, optimizer.state)
 
-    def test_load_checkpoint_restores_only_locally_owned_state(self):
-        """A full HSDP checkpoint does not recreate non-owner momentum slots."""
-        owner = torch.nn.Parameter(torch.ones(8, 8))
-        non_owner = torch.nn.Parameter(torch.ones(8, 8))
-        optimizer = _muon([owner, non_owner])
+    def test_load_checkpoint_restores_all_local_state(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Restore both active and inactive momentum entries.
+        Expectation: Restore both local momentum slots irrespective of the shard schedule.
+        """
+        active = torch.nn.Parameter(torch.ones(8, 8))
+        inactive = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([active, inactive])
         _install_schedule(
             optimizer,
-            assignments=[_make_assignment([owner], is_shard=True)],
+            assignments=[_make_assignment([active], is_shard=True)],
             no_comm=[],
         )
         wrapped = swap_muon(optimizer, _swap_config(min_numel=1))
         wrapped.runtime.is_swappable_tensor = mock.Mock(return_value=True)
         checkpoint = {
             "state": {
-                0: {"momentum_buffer": torch.full_like(owner, 1.0)},
-                1: {"momentum_buffer": torch.full_like(non_owner, 2.0)},
+                0: {"momentum_buffer": torch.full_like(active, 1.0)},
+                1: {"momentum_buffer": torch.full_like(inactive, 2.0)},
             },
             "param_groups": optimizer.state_dict()["param_groups"],
         }
 
         wrapped.load_state_dict(checkpoint)
 
-        self.assertIn(owner, wrapped.state)
-        self.assertNotIn(non_owner, wrapped.state)
-        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner)})
-        owner_slot = wrapped.adapter._slots[(id(owner), "momentum_buffer")]
+        self.assertIn(active, wrapped.state)
+        self.assertIn(inactive, wrapped.state)
+        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(active), id(inactive)})
+        owner_slot = wrapped.adapter._slots[(id(active), "momentum_buffer")]
         self.assertTrue(torch.equal(owner_slot.cpu_tensor, checkpoint["state"][0]["momentum_buffer"]))
 
-    @arg_mark(
-        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
-        card_mark="onecard", essential_mark="essential",
-    )
-    def test_load_checkpoint_keeps_ownerless_frozen_state(self):
-        """Keep frozen checkpoint state that has no HSDP owner.
-
-        Feature: HSDP swap Muon checkpoint restoration.
-        Description: Load owner, frozen ownerless and remote-owner momentum together.
-        Expectation: Owner and frozen state survive while the remote replica is discarded.
-        """
-        owner = torch.nn.Parameter(torch.ones(8, 8))
+    def test_load_checkpoint_keeps_frozen_state(self):
+        """Restore both frozen and trainable momentum in the local schedule."""
+        active = torch.nn.Parameter(torch.ones(8, 8))
         frozen = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
-        non_owner = torch.nn.Parameter(torch.ones(8, 8))
-        optimizer = _muon([owner, frozen, non_owner])
-        records = [ParamRecord(index, param) for index, param in enumerate((owner, frozen, non_owner))]
-        owner_by_index = build_owner_by_size(records, (2,))
-        assignment = HSDPGroupAssignment(
-            owned_records=select_owned_records(records, owner_by_index, (0,)),
-            all_records=records,
-            owner_by_index=owner_by_index,
-            replicate_group_ranks=(0,),
-            replicate_sizes=(2,),
-            is_shard=False,
-        )
+        inactive = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([active, frozen, inactive])
+        assignment = _make_assignment([active, frozen, inactive], False)
         _install_schedule(optimizer, assignments=[assignment], no_comm=[])
         wrapped = swap_muon(optimizer, _swap_config(min_numel=1))
         wrapped.runtime.is_swappable_tensor = mock.Mock(return_value=True)
         checkpoint = {
             "state": {
-                0: {"momentum_buffer": torch.full_like(owner, 1.0)},
+                0: {"momentum_buffer": torch.full_like(active, 1.0)},
                 1: {"momentum_buffer": torch.full_like(frozen, 2.0)},
-                2: {"momentum_buffer": torch.full_like(non_owner, 3.0)},
+                2: {"momentum_buffer": torch.full_like(inactive, 3.0)},
             },
             "param_groups": optimizer.state_dict()["param_groups"],
         }
 
         wrapped.load_state_dict(checkpoint)
 
-        self.assertEqual(set(wrapped.state), {owner, frozen})
-        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner), id(frozen)})
+        self.assertEqual(set(wrapped.state), {active, frozen, inactive})
+        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(active), id(frozen), id(inactive)})
         frozen_slot = wrapped.adapter._slots[(id(frozen), "momentum_buffer")]
         self.assertTrue(torch.equal(frozen_slot.cpu_tensor, checkpoint["state"][1]["momentum_buffer"]))
 
-    def test_units_follow_assignment_order_with_one_flush_each(self):
-        """Every assignment keeps its schedule slot and broadcasts exactly once."""
+    def test_units_follow_assignment_order(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Compile two assignments into swap units.
+        Expectation: Every assignment keeps its schedule slot for shard execution.
+        """
         params = [torch.nn.Parameter(torch.ones(8, 8)) for _ in range(4)]
         optimizer = _muon(params)
         adapter, _ = _adapter(optimizer)
@@ -1539,7 +1427,6 @@ class TestMuonSwapHSDPIntegration(unittest.TestCase):
         units = adapter.iter_update_units(adapter.prepare_step())
 
         self.assertEqual([unit.hsdp_assign for unit in units], [first, second])
-        self.assertEqual([unit.flushes_broadcast for unit in units], [True, True])
 
     def test_no_comm_units_precede_hsdp_units(self):
         """Locally orthonormalized params run before the HSDP schedule."""
@@ -1570,7 +1457,6 @@ class TestMuonSwapHSDPIntegration(unittest.TestCase):
         self.assertEqual(len(units), 1)
         self.assertEqual(units[0].params, [])
         self.assertEqual(units[0].slots, [])
-        self.assertTrue(units[0].flushes_broadcast)
         self.assertEqual(tuple(adapter.all_slots()), ())
 
     def test_wrapper_broadcasts_from_the_cpu_mirror(self):
@@ -1666,7 +1552,6 @@ class TestMuonSwapParameterReset(unittest.TestCase):
         main = model.weight.main_param
         self.assertIs(muon.optimizer.unshard_params_by_group[0][0], main)
         self.assertIs(muon.optimizer._hsdp_grouping[0][0][0], main)
-        self.assertIs(muon.optimizer._hsdp_assignment_batches[0]["no_comm"][0], main)
         self.assertFalse(muon.adapter._slots)
         initial = main.detach().clone()
         for step in range(3):
@@ -1768,8 +1653,11 @@ class TestMuonSwapParameterReset(unittest.TestCase):
         self.assertEqual(momentum.dtype, torch.float32)
         torch.testing.assert_close(momentum.to_local(), torch.ones(4, 4))
 
-    def test_reset_filters_state_using_rebuilt_hsdp_ownership(self):
-        """Non-owner state is removed only after the new assignment is available."""
+    def test_reset_keeps_local_state_after_shard_rebuild(self):
+        """Feature: Muon shard scheduling with swap.
+        Description: Rebind two parameters after replacing the schedule.
+        Expectation: Changing a shard plan preserves all local slots.
+        """
         old_params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(2)]
         optimizer = _muon(old_params)
         for param in old_params:
@@ -1777,13 +1665,13 @@ class TestMuonSwapParameterReset(unittest.TestCase):
         wrapped = swap_muon(optimizer, _swap_config())
         new_params = [torch.nn.Parameter(param.detach().clone()) for param in old_params]
         wrapped.param_groups[0]["params"] = new_params
-        assignment = _make_assignment(new_params, False, owners=[(0,), (1,)])
+        assignment = _make_assignment(new_params, False)
         with mock.patch.object(optimizer, "reset_optimizer_parameters", side_effect=lambda: _install_schedule(
                 optimizer, assignments=[assignment])) as reset:
             wrapped.reset_optimizer_parameters(dict(zip(new_params, old_params)))
         reset.assert_called_once_with()
-        self.assertEqual(set(wrapped.state), {new_params[0]})
-        self.assertEqual(set(wrapped.adapter._slots), {(id(new_params[0]), "momentum_buffer")})
+        self.assertEqual(set(wrapped.state), set(new_params))
+        self.assertEqual(set(wrapped.adapter._slots), {(id(p), "momentum_buffer") for p in new_params})
         context = wrapped.adapter.prepare_step()
         self.assertIs(context["units"][0].hsdp_assign, assignment)
 
@@ -1804,7 +1692,7 @@ class TestMuonSwapParameterReset(unittest.TestCase):
                 mock.patch.object(wrapped.optimizer, "reset_optimizer_parameters", wraps=original) as reset:
             wrapped.step()
             reset.assert_not_called()
-        wrapped._prepare_swap_checkpoint()
+        wrapped.adapter.prepare_checkpoint()
         try:
             with self.assertRaisesRegex(RuntimeError, "during a step, checkpoint or transfer"):
                 wrapped.reset_optimizer_parameters()
@@ -1903,8 +1791,8 @@ class TestMuonSwapParameterReset(unittest.TestCase):
         self.assertIs(wrapped.state, previous_state)
         wrapped.reset_optimizer_parameters()
 
-    def test_fresh_and_empty_owner_chain_load_never_steps(self):
-        """Loading flat FQN state on an empty owner cannot start HSDP collectives."""
+    def test_fresh_chain_load_never_steps(self):
+        """Loading flat FQN state cannot start shard collectives."""
         for flatten in (False, True):
             model = torch.nn.Linear(4, 4, bias=False)
             source = swap_muon(_muon(model.parameters()), _swap_config())
@@ -1913,20 +1801,13 @@ class TestMuonSwapParameterReset(unittest.TestCase):
             chain.step()
             chain.zero_grad()
             checkpoint = chain.state_dict()
-            for owns_param in (False, True):
-                with self.subTest(flatten=flatten, owns_param=owns_param):
-                    target = swap_muon(_muon(model.parameters()), _swap_config())
-                    _install_schedule(target.optimizer, assignments=[_make_assignment(
-                        [model.weight], False, owners=[(0,) if owns_param else (1,)],
-                    )])
-                    target_chain = ChainedOptimizer(model, {"muon": target}, flatten=flatten)
-                    with mock.patch.object(target, "step", side_effect=AssertionError("load called step")):
-                        target_chain.load_state_dict(checkpoint)
-                    self.assertEqual(set(target.state), {model.weight} if owns_param else set())
-                    if owns_param:
-                        torch.testing.assert_close(
-                            target.state[model.weight]["momentum_buffer"], torch.ones_like(model.weight),
-                        )
+            target = swap_muon(_muon(model.parameters()), _swap_config())
+            _install_schedule(target.optimizer, assignments=[_make_assignment([model.weight], False)])
+            target_chain = ChainedOptimizer(model, {"muon": target}, flatten=flatten)
+            with mock.patch.object(target, "step", side_effect=AssertionError("load called step")):
+                target_chain.load_state_dict(checkpoint)
+            self.assertEqual(set(target.state), {model.weight})
+            torch.testing.assert_close(target.state[model.weight]["momentum_buffer"], torch.ones_like(model.weight))
 
 
 class TestChainedOptimizerSwapCheckpoint(unittest.TestCase):

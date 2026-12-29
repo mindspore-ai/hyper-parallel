@@ -23,11 +23,8 @@ from hyper_parallel import DTensor, DeviceMesh, Replicate, Shard, SkipDTensorDis
 from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardSavePlanner
 from hyper_parallel.core.distributed_checkpoint.utils import plan_ownership_masks
 from hyper_parallel.core.optimizer.muon import Muon
-from tests.common.mark_utils import arg_mark
 
 
-@arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-          card_mark="allcards", essential_mark="essential")
 @pytest.mark.parametrize("local_gradient", [False, True])
 def test_bfloat16_momentum_replica_matches_owner_checkpoint_metadata(local_gradient):
     """Feature: HSDP Muon checkpoint state replication.
@@ -44,20 +41,17 @@ def test_bfloat16_momentum_replica_matches_owner_checkpoint_metadata(local_gradi
             ))
             optimizer = Muon.__new__(Muon)
             optimizer.state = defaultdict(dict)
-            optimizer._param_to_broadcast_info = {param: ((0,), (None,))}  # pylint: disable=protected-access
             optimizer.momentum_update_fn = None
             optimizer._update_muon_momentum_mode = "legacy"  # pylint: disable=protected-access
-            if rank == 0:
-                no_skip = None if local_gradient else {torch.zeros_like}
-                with SkipDTensorDispatch(no_skip=no_skip):
-                    param.grad = torch.zeros_like(param)
-                    optimizer._update_muon_momentum(  # pylint: disable=protected-access
-                        {"momentum": 0.95, "nesterov": True}, [param],
-                    )
-            tensors = optimizer._collect_broadcast_tensors(  # pylint: disable=protected-access
-                "state", ["momentum_buffer"],
-            )
-            assert list(tensors) == [((0,), torch.bfloat16, (None,))]
+            no_skip = None if local_gradient else {torch.zeros_like}
+            with SkipDTensorDispatch(no_skip=no_skip):
+                param.grad = torch.zeros_like(param)
+                optimizer._update_muon_momentum(  # pylint: disable=protected-access
+                    {"momentum": 0.95, "nesterov": True}, [param],
+                )
+            buffer = optimizer.state[param]["momentum_buffer"]
+            assert buffer.dtype == torch.bfloat16
+            assert buffer.placements == param.placements
             planner = StandardSavePlanner()
             planner.configure_planner(
                 {"optimizer.state.gate.weight.momentum_buffer": optimizer.state[param]["momentum_buffer"]},

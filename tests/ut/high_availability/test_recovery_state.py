@@ -16,7 +16,7 @@
 
 import random
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Iterator
 from unittest.mock import MagicMock, Mock, patch
@@ -39,9 +39,6 @@ from hyper_parallel.high_availability.replica_topology import ReplicaTopology, m
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.swap_optimizer import SwapOptimizerConfig, swap_optimizer
-from hyper_parallel.core.optimizer.sharding_category import (
-    CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord,
-)
 
 
 _SELECTIVE_MUST_SAVE_OPS = frozenset((
@@ -195,6 +192,24 @@ class TestDeviceState(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no equivalent device replica"):
             ReplicaTopology.from_profiles(profiles)
 
+    def test_discovery_checks_actual_optimizer_ownership_before_reboot(self) -> None:
+        """Feature: Replica discovery.
+        Description: Give two identical model replicas different optimizer ownership profiles.
+        Expectation: Initial discovery rejects them. A reboot does not rendezvous with parked workers.
+        """
+        mesh = SimpleNamespace(mesh_shape=(2,), rank_list=(0, 1))
+        parameter = SimpleNamespace(device_mesh=mesh, placements=(Replicate(),))
+        state = SimpleNamespace(parameters={"weight": parameter}, schema="matrix", optimizer_ownership="local")
+
+        def exchange(profiles, local):
+            profiles[:] = [local, dict(local, optimizer_ownership="different")]
+
+        with patch("torch.distributed.all_gather_object", side_effect=exchange) as gather:
+            with self.assertRaisesRegex(ValueError, "no complete device replica"):
+                ReplicaTopology.discover(state, 0, 2, reboot=False)
+            self.assertEqual(ReplicaTopology.discover(state, 0, 2, reboot=True).members(0), (0, 1))
+            gather.assert_called_once()
+
     def test_optimizer_family_cannot_change_across_repair(self):
         model = torch.nn.Linear(4, 4, bias=False)
         metadata = ModelOptimizerState(model, AdamW(model.parameters())).metadata()
@@ -229,118 +244,37 @@ class TestDeviceState(unittest.TestCase):
             with registry:
                 optimizer = Muon(model.parameters())
             build_metadata.assert_not_called()
-            batches = optimizer._hsdp_batches
-            assignments = optimizer._hsdp_assignment_batches
-            broadcast_info = optimizer._param_to_broadcast_info
+            assignments = optimizer._shard_batches
             compute_coords = optimizer._shard_compute_coord
             ModelOptimizerState(model, optimizer).rebuild_runtime_state()
             build_metadata.assert_called_once()
-            self.assertIs(optimizer._hsdp_batches, batches)
-            self.assertIs(optimizer._hsdp_assignment_batches, assignments)
-            self.assertIs(optimizer._param_to_broadcast_info, broadcast_info)
+            self.assertIs(optimizer._shard_batches, assignments)
             self.assertIs(optimizer._shard_compute_coord, compute_coords)
 
 
 class TestMuonReplicaOwnership(unittest.TestCase):
-    """Model replica membership alone does not imply redundant Muon momentum."""
+    """Standalone Muon keeps all local momentum on each model replica."""
 
-    @staticmethod
-    @contextmanager
-    def _replicated_muon(coordinate, replica_count, domain_size=2):
-        """Build Muon with replicated parameters and an explicit state ownership plan."""
-        model = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False))
-        mesh = SimpleNamespace(mesh_shape=(domain_size,), mesh_dim_names=("replicate",),
-                               rank_list=tuple(range(domain_size)))
-        parameters = list(model.parameters())
-        for parameter in parameters:
-            parameter.device_mesh = mesh
-            parameter.placements = (Replicate(),)
-        domain = CommDomainKey((domain_size,), tuple(range(domain_size)), (0,), ())
-        layout = ParamLayoutSpec(2, (), (0,))
-
-        def _group(optimizer):
-            group = HSDPCommGroup(domain, layout, (object(),), (),
-                                 [ParamRecord(index, param) for index, param in enumerate(parameters)])
-            optimizer._hsdp_grouping = {0: ([], [group])}
-
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(Muon, "_group_dtensor_by_mesh", _group))
-            stack.enter_context(patch.object(Muon, "_build_param_shard_metadata"))
-            stack.enter_context(patch.object(Muon, "_get_or_create_sub_pg", return_value=object()))
-            stack.enter_context(patch("hyper_parallel.core.optimizer.optimizer.get_device_count", return_value=8))
-            stack.enter_context(patch("hyper_parallel.core.optimizer.optimizer.dist.get_world_size",
-                                      return_value=domain_size))
-            stack.enter_context(patch("hyper_parallel.core.optimizer.optimizer.dist.get_process_group_ranks",
-                                      return_value=list(range(domain_size))))
-            stack.enter_context(patch("hyper_parallel.core.optimizer.optimizer.get_multi_dim_logical_info",
-                                      return_value=((coordinate,), (domain_size,))))
-            with GroupRegistry():
-                optimizer = Muon(parameters, ns_steps=2, hsdp_replica_count=replica_count)
-            yield model, optimizer
-
-    def test_explicit_single_owner_group_keeps_all_local_momentum(self):
-        for coordinate in (0, 1):
-            with self.subTest(coordinate=coordinate), self._replicated_muon(coordinate, 1) as (model, optimizer):
+    def test_local_ownership_is_independent_of_legacy_replica_hint(self):
+        """Feature: Standalone Muon recovery.
+        Description: Compare the slot sets with several legacy size hints.
+        Expectation: Check full state availability without subgroup construction or checkpoint broadcasts.
+        """
+        profiles = set()
+        for count in (None, 1, 2):
+            with self.subTest(count=count):
+                model = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False))
+                optimizer = Muon(model.parameters(), ns_steps=2, hsdp_replica_count=count)
                 for parameter in model.parameters():
                     parameter.grad = torch.ones_like(parameter)
                 optimizer.step()
-                ModelOptimizerState(model, optimizer)
-                self.assertEqual(optimizer.hsdp_replica_count, 1)
+                state = ModelOptimizerState(model, optimizer)
+                profiles.add((state.schema, state.optimizer_ownership))
+                self.assertEqual(set(optimizer.state), set(model.parameters()))
                 for parameter in model.parameters():
                     torch.testing.assert_close(optimizer.state[parameter]["momentum_buffer"],
                                                torch.ones_like(parameter), rtol=0, atol=0)
-
-    def test_implicit_state_dedup_leaves_no_complete_replica(self):
-        """Reject model replicas whose optimizer state is completely deduplicated."""
-        profiles = []
-        for coordinate in (0, 1):
-            with self.subTest(coordinate=coordinate), self._replicated_muon(coordinate, None) as (model, optimizer):
-                self.assertIsNone(optimizer.hsdp_replica_count)
-                assignment = optimizer._hsdp_assignment_batches[0]["batch_groups"][0]["sub_batches"][0]
-                self.assertEqual(len(assignment.owned_params), 1)
-                self.assertEqual(len(assignment.all_params), 2)
-                state = ModelOptimizerState(model, optimizer)
-                profiles.append({"schema": state.schema, "candidates": [0, 1],
-                                 "optimizer_ownership": state.optimizer_ownership})
-        with self.assertRaisesRegex(ValueError, "no complete device replica"):
-            ReplicaTopology.from_profiles(profiles)
-
-    def test_existing_muon_subgroups_leave_complete_replicas_across_groups(self):
-        """Find complete state replicas across Muon's existing deduplication subgroups."""
-        profiles = []
-        for coordinate in range(4):
-            with self.subTest(coordinate=coordinate), self._replicated_muon(coordinate, 2, 4) as (model, optimizer):
-                self.assertEqual(optimizer.hsdp_replica_count, 2)
-                assignment = optimizer._hsdp_assignment_batches[0]["batch_groups"][0]["sub_batches"][0]
-                self.assertEqual(len(assignment.owned_params), 1)
-                state = ModelOptimizerState(model, optimizer)
-                profiles.append({"schema": state.schema, "candidates": list(range(4)),
-                                 "optimizer_ownership": state.optimizer_ownership})
-        self.assertEqual(ReplicaTopology.from_profiles(profiles).replica_groups, ((0, 2), (1, 3)))
-
-    def test_replacement_derives_muon_owners_without_store_or_collectives(self):
-        """Feature: Local full-replica inference after Muon's second partition.
-
-        Description: Reconstruct each rank with a two-way state-owner subgroup over four model replicas.
-        Expectation: Original owner fingerprints and replacement replica domains agree without global exchange.
-        """
-        for coordinate in range(4):
-            with self.subTest(rank=coordinate), self._replicated_muon(coordinate, 2, 4) as (model, optimizer):
-                state = ModelOptimizerState(model, optimizer)
-                with patch("hyper_parallel.high_availability.replica_topology.dist") as distributed:
-                    topology = ReplicaTopology.discover(state, coordinate, 4, reboot=True)
-                    self.assertEqual(topology.members(coordinate), (coordinate % 2, coordinate % 2 + 2))
-                    distributed.all_gather_object.assert_not_called()
-
-    def test_replacement_rejects_muon_without_a_complete_optimizer_replica(self):
-        """Feature: Early rejection of nonredundant optimizer state.
-
-        Description: Reconstruct Muon that deduplicates state across the entire model replica domain.
-        Expectation: Local inference rejects recovery without contacting other ranks.
-        """
-        with self._replicated_muon(1, None) as (model, optimizer):
-            with self.assertRaisesRegex(ValueError, "no complete device replica"):
-                ReplicaTopology.discover(ModelOptimizerState(model, optimizer), 1, 2, reboot=True)
+        self.assertEqual(len(profiles), 1)
 
 
 class TestTrainState(unittest.TestCase):

@@ -27,6 +27,7 @@ import torch.distributed as dist
 
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
+    PersistState,
     build_staged_state_dict,
     execute_async_persist_with_gloo,
     execute_async_persist,
@@ -81,6 +82,7 @@ def _save_impl(
     use_collectives: bool = True,
     use_storage_comm: bool = False,
     enable_consistency_check: bool = False,
+    parent_topology: Optional[tuple[int, int]] = None,
 ) -> Metadata:
     """Distributed checkpoint save implement(shared by :func:`save` and :func:`async_save`)."""
     # Convert checkpoint_id to Path if it's a string
@@ -112,13 +114,14 @@ def _save_impl(
     planner = StandardSavePlanner() if planner is None else planner
 
     # Get rank and coordinator info
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
+    # Spawned storage-only children have no default process group.
+    rank, world_size = parent_topology or (dist.get_rank(), dist.get_world_size())
     is_coordinator = rank == 0
 
     # Configure planner
     planner.configure_planner(
         state_dict=state_dict,
+        world_size=world_size,
         is_coordinator=is_coordinator,
         rank=rank,
         use_collectives=use_collectives
@@ -278,6 +281,7 @@ def _create_persist_process(
         AssertionError: If gloo communication is requested without MASTER_ADDR or MASTER_PORT.
     """
     world_size = dist.get_world_size()
+    staged = PersistState(staged, (dist.get_rank(), world_size))
     need_comm = use_collectives and not no_dist and world_size > 1
     if not need_comm or not use_gloo:
         use_storage_comm = need_comm and not use_gloo

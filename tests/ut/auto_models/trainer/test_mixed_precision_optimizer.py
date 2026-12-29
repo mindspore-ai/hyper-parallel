@@ -148,16 +148,6 @@ def _muon_grouping_parameters(muon_optimizer: Any) -> list[nn.Parameter]:
     ]
 
 
-def _muon_assignment_parameters(muon_optimizer: Any) -> list[nn.Parameter]:
-    """Return parameters referenced by Muon's HSDP assignment cache."""
-    # pylint: disable=protected-access
-    return [
-        parameter
-        for assignment in muon_optimizer._hsdp_assignment_batches.values()
-        for parameter in assignment["no_comm"]
-    ]
-
-
 def _muon_step_parameters(muon_optimizer: Any) -> list[nn.Parameter]:
     """Return parameters referenced by Muon's unsharded step cache."""
     return [
@@ -1223,17 +1213,13 @@ class TestMuonMainParamConstruction(unittest.TestCase):
         routed_parameters = _optimizer_parameters(built)
         muon_optimizer = built.optimizers_dict["muon"]
         cached_parameters = _muon_grouping_parameters(muon_optimizer)
-        assignment_parameters = _muon_assignment_parameters(muon_optimizer)
+        self.assertFalse(any(muon_optimizer._shard_batches.values()))
         step_parameters = _muon_step_parameters(muon_optimizer)
         self.assertTrue(routed_parameters)
         self.assertTrue(all(parameter.dtype == torch.float32 for parameter in routed_parameters))
         self.assertTrue(all(id(parameter) not in old_parameter_ids for parameter in routed_parameters))
         self.assertEqual(
             {id(parameter) for parameter in cached_parameters},
-            {id(parameter) for parameter in routed_parameters},
-        )
-        self.assertEqual(
-            {id(parameter) for parameter in assignment_parameters},
             {id(parameter) for parameter in routed_parameters},
         )
         self.assertEqual(

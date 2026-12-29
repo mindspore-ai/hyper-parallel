@@ -28,11 +28,37 @@ from hyper_parallel.integration.veomni import (
     apply_hyper_parallel_patch,
     remove_hyper_parallel_patch,
 )
-from hyper_parallel.integration.veomni.adapter import _build_weight_export_binding
+from hyper_parallel.integration.veomni.adapter import _build_weight_export_binding, _replica_config
 
 
 class TestVeOmniAdapter(unittest.TestCase):
     """Verify binding ownership and native-path isolation without communication."""
+
+    def test_replica_dedup_defaults_to_supported_hsdp_runs(self):
+        """Only multi-replica Hyper Muon with BF16 parameters and FP32 reduction defaults to deduplication."""
+        precision = SimpleNamespace(enable=True, param_dtype="bfloat16", reduce_dtype="float32")
+        config = SimpleNamespace(hyper_parallel=SimpleNamespace(), mixed_precision=precision)
+        self.assertTrue(_replica_config(config, True, 4).enabled)
+        self.assertIsNone(_replica_config(config, True, 1))
+        self.assertIsNone(_replica_config(config, False, 4))
+        self.assertIsNone(_replica_config(None, True, 4))
+        for field, value in (("enable", False), ("param_dtype", "float16"), ("reduce_dtype", "bfloat16")):
+            with self.subTest(field=field), patch.object(precision, field, value):
+                self.assertIsNone(_replica_config(config, True, 4))
+
+    def test_replica_dedup_respects_explicit_options(self):
+        """Allow Python overrides and reject incompatible explicit requests."""
+        precision = SimpleNamespace(enable=True, param_dtype="bfloat16", reduce_dtype="float32")
+        options = SimpleNamespace(replica_dedup=False)
+        config = SimpleNamespace(hyper_parallel=options, mixed_precision=precision)
+        self.assertIsNone(_replica_config(config, True, 4))
+        options.replica_dedup = {"overlap_dedup_gather": False}
+        self.assertFalse(_replica_config(config, True, 4).overlap_dedup_gather)
+        with self.assertRaisesRegex(ValueError, "hyper_muon"):
+            _replica_config(config, False, 4)
+        precision.reduce_dtype = "bfloat16"
+        with self.assertRaisesRegex(ValueError, "FP32 gradient"):
+            _replica_config(config, True, 4)
 
     def test_public_patch_names_are_explicit(self):
         """Export the public apply/remove activation entry points."""

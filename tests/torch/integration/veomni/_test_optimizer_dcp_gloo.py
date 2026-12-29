@@ -28,6 +28,9 @@ from torch.distributed.device_mesh import init_device_mesh
 from veomni.checkpoint import dcp_checkpointer as checkpoint
 from veomni.optim import optimizer as native_optimizer
 
+from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.replica_dedup_optimizer import build_sharded_optimizer
+from hyper_parallel.core.optimizer.replica_dedup_planner import OptimizerLeaf
 from hyper_parallel.integration.veomni.adapter import VeOmniAdapter
 from hyper_parallel.integration.veomni.optimizer import (
     _build_hyper_muon_adapter,
@@ -176,6 +179,52 @@ def _run_restore_case(case, source, tensors, extra_parallel):
     }
 
 
+def _check_replica_resume() -> None:
+    """Recover whole Muon and split AdamW storage after changing replica ownership."""
+    def make_pair(size: int) -> tuple:
+        model = torch.nn.Sequential(torch.nn.Linear(3, 5), torch.nn.Linear(5, 3)).bfloat16()
+        leaves = {
+            "muon": OptimizerLeaf(Muon, [{"params": [model[0].weight], "lr": 0.01}]),
+            "adamw": OptimizerLeaf(torch.optim.AdamW, [{
+                "params": [model[1].weight, model[0].bias, model[1].bias], "lr": 0.01,
+            }]),
+        }
+        groups = {name: dist.group.WORLD for name, _ in model.named_parameters()}
+        optimizer = build_sharded_optimizer(
+            model, leaves, fp32_main_params=True, replica_groups=groups,
+            replica_dedup={"dedup_size": {"dense": size}},
+        )
+        return model, optimizer
+
+    def update(model: torch.nn.Module, optimizer, seed: int) -> None:
+        torch.manual_seed(seed)
+        for param in model.parameters():
+            param.grad = torch.randn_like(param)
+        optimizer.step()
+        optimizer.zero_grad()
+
+    torch.manual_seed(31)
+    source, optimizer = make_pair(dist.get_world_size())
+    update(source, optimizer, 32)
+    # Exercise the same private planner extension points as VeOmni's checkpointer.
+    # pylint: disable=protected-access
+    dcp.save(
+        {"optimizer": checkpoint.OptimizerState(source, optimizer, STATE)},
+        checkpoint_id=OUT / "replica", planner=checkpoint._ExtraParallelSavePlanner(),
+    )
+    target, restored = make_pair(1)
+    dcp.load(
+        {"optimizer": checkpoint.OptimizerState(target, restored, STATE, load=True)},
+        checkpoint_id=OUT / "replica", planner=checkpoint._ModelStrictLoadPlanner(strict_model=False),
+    )
+    for actual, expected in zip(target.parameters(), source.parameters()):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    update(source, optimizer, 33)
+    update(target, restored, 33)
+    for actual, expected in zip(target.parameters(), source.parameters()):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @torch.no_grad()
 def main():
     dist.init_process_group("gloo")
@@ -228,6 +277,7 @@ def main():
                 raise AssertionError(
                     "Real VeOmni OptimizerState binding was not installed"
                 )
+            _check_replica_resume()
             for extra_parallel in (False, True):
                 for case in (
                     ("new_same", "new", "gram", None),

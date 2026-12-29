@@ -16,10 +16,10 @@
 
 import math
 from copy import copy
-from functools import wraps
+from functools import partial, wraps
 from importlib import import_module
 from inspect import Parameter, signature
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch.distributed.checkpoint.state_dict import _flatten_optim_state_dict
@@ -32,8 +32,13 @@ from hyper_parallel.core.fully_shard.state_dict_utils import (
     get_optim_state_dict,
     set_optim_state_dict,
 )
+from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer, defer_replica_planning
+from hyper_parallel.core.optimizer.replica_dedup_optimizer import ShardedOptimizer
+from hyper_parallel.core.optimizer.replica_dedup_planner import ReplicaDedupConfig
 from hyper_parallel.integration.torch.dtensor import from_torch_view, to_torch_view
 from hyper_parallel.integration.torch.fsdp import _reshard_for_checkpoint
+from hyper_parallel.integration.veomni.checkpoint import optimizer_save_state
 
 _MUON_NS_KEYS = (
     "ns_implementation",
@@ -77,10 +82,28 @@ def build_optimizer_state_binding(native_class: type) -> tuple:
 
         def state_dict(self) -> dict:
             """Build a load template for HyperParallel optimizers or return the native state."""
+            if isinstance(self.optimizer, ShardedOptimizer):
+                if self._load:
+                    return self.optimizer.load_template()
+                return optimizer_save_state(self.optimizer.state_dict())
             state = super().state_dict()
             if self._load and isinstance(self.optimizer, HyperOptimizerAdapter):
                 return self.optimizer.dcp_load_template(state)
             return state
+
+        def load_state_dict(self, state_dict: dict) -> None:
+            """Restore owners before synchronizing their low-precision model shards."""
+            if not isinstance(self.optimizer, ShardedOptimizer):
+                super().load_state_dict(state_dict)
+                return
+            for name, leaf in self.optimizer.optimizers_dict.items():
+                if isinstance(leaf, Muon):
+                    for group, entries in zip(leaf.param_groups, self.optimizer.groups[name]):
+                        for entry in entries:
+                            HyperOptimizerAdapter.validate_muon_checkpoint(
+                                state_dict, group, f"param_groups.{entry.name}."
+                            )
+            self.optimizer.load_state_dict(state_dict)
 
     return native_class, OptimizerState
 
@@ -196,7 +219,28 @@ def _restore_hyper_state_view(value: Any, parameter: DTensor) -> Any:
     return from_torch_view(value, reference=parameter)
 
 
-def build_optimizer_binding(native_module: Any, *, hyper_muon: bool) -> tuple:
+class VeOmniShardedOptimizer(ShardedOptimizer):
+    """Expose logical leaves to VeOmni schedulers while stepping the replica owners."""
+
+    _is_multi_optimizer = True
+
+    def __init__(self, model: torch.nn.Module, leaves: dict, config: ReplicaDedupConfig) -> None:
+        """Preserve VeOmni parameter groups and the vanilla Muon momentum convention."""
+        factories = {name: type(leaf) for name, leaf in leaves.items()}
+        factories["muon"] = partial(Muon, momentum_mode="vanilla")
+        chain = ChainedOptimizer(model, leaves, flatten=True, stage_factories=factories)
+        super().__init__(chain, config, fp32=True)
+        self.key_names = list(leaves)
+
+    def step(self, closure: Any = None) -> None:
+        """Use the same local dispatch boundary as the unsharded adapter."""
+        with SkipDTensorDispatch():
+            super().step(closure)
+
+
+def build_optimizer_binding(
+    native_module: Any, *, hyper_muon: bool, replica_dedup: Optional[ReplicaDedupConfig] = None
+) -> tuple:
     """Translate the VeOmni factory call once, then choose the owning optimizer."""
     original_optimizer = getattr(native_module, "build_optimizer", None)
     try:
@@ -254,6 +298,12 @@ def build_optimizer_binding(native_module: Any, *, hyper_muon: bool) -> tuple:
                 "param_groups argument; all parameters are re-split by "
                 "split_muon_adamw_params."
             )
+        if replica_dedup is not None:
+            if not hyper_parameters:
+                raise ValueError("Replica deduplication requires Hyper FSDP parameters.")
+            with defer_replica_planning():
+                adapter = _build_hyper_muon_adapter(model, arguments, native_module)
+            return VeOmniShardedOptimizer(model, adapter.optimizers_dict, replica_dedup)
         return _build_hyper_muon_adapter(model, arguments, native_module)
 
     return original_optimizer, build_optimizer
@@ -343,8 +393,9 @@ class HyperOptimizerAdapter:
         """Serialize only initialized state for native checkpoint discovery."""
         return self._checkpoint_state_dict(include_uninitialized=False)
 
-    def _validate_muon_checkpoint(
-        self, state_dict: dict, configured: dict, prefix: str
+    @staticmethod
+    def validate_muon_checkpoint(
+        state_dict: dict, configured: dict, prefix: str
     ) -> None:
         """Validate saved metadata against the active optimizer before restoring."""
         if "head_blocks" in configured and configured["head_blocks"] != state_dict.get(
@@ -384,7 +435,7 @@ class HyperOptimizerAdapter:
                     for parameter in configured["params"]:
                         fqn = parameter_names[id(parameter)]
                         prefix = f"param_groups.{fqn}."
-                        self._validate_muon_checkpoint(state_dict, configured, prefix)
+                        self.validate_muon_checkpoint(state_dict, configured, prefix)
             payload = _optimizer_leaf_from_flat(state_dict, optimizer, parameters)
             restored = {}
             for fqn, entries in payload["state"].items():
@@ -408,8 +459,7 @@ class HyperOptimizerAdapter:
                         entries,
                     )
             set_optim_state_dict(self.model, optimizer, {**payload, "state": restored})
-            # DCP materializes transport state on replica peers as well. Keep
-            # Hyper's owner-only state contract after restore, as after save.
+            # Optional adapters may own temporary checkpoint buffers.
             cleanup = getattr(optimizer, "cleanup_synced_state", None)
             if cleanup is not None:
                 cleanup()

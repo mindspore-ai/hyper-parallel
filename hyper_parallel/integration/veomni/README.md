@@ -1,9 +1,10 @@
 # VeOmni adapter
 
-The implementation follows three responsibilities:
+The adapter has four components.
 
 - `adapter.py` owns activation, framework bindings, parameter loading and FSDP options.
 - `optimizer.py` owns optimizer selection, shared-storage views and optimizer checkpoint state.
+- `checkpoint.py` translates replica optimizer chunks into Torch DCP save and load plans.
 - `__init__.py` only exports the public activation entry points.
 
 Reusable tensor-layout and model-checkpoint conversions remain in `integration/torch`.
@@ -57,6 +58,37 @@ Then run its normal task:
 torchrun --standalone --nproc_per_node=2 \
   tasks/train_text.py config.yaml
 ```
+
+## Replica optimizer state and FP32 main parameters
+
+VeOmni automatically enables replica deduplication for `hyper_fsdp2` with
+`hyper_muon` when `model.accelerator.dp_replicate_size` is greater than one
+and mixed precision uses BF16 parameters and FP32 gradient reduction.
+Single-replica runs, other backend combinations and other precision policies
+keep their existing optimizer and precision behavior.
+
+Set `model.accelerator.dp_replicate_size` and
+`model.accelerator.dp_shard_size` to the intended HSDP grid. Each worker keeps
+its model shard in BF16 and reduces gradients into FP32 main gradients. The
+optimizer distributes FP32 main parameters, Muon momentum and AdamW moments
+over the replica axis. Muon assigns whole matrices and AdamW assigns flat
+intervals. The setting leaves Muon's communication packing unchanged.
+
+Python callers can assign a `ReplicaDedupConfig` or its dictionary form to
+`args.model.accelerator.fsdp_config.hyper_parallel.replica_dedup` before
+trainer construction. Assign `False` to disable deduplication.
+The current VeOmni YAML schema does not declare this field.
+
+Use VeOmni's DCP checkpointer for training and resume with deduplication enabled.
+The model checkpoint and HF export contain model weights. The optimizer DCP
+also stores FP32 main parameters, optimizer slots and initialization flags.
+The planner maps local intervals to global tensor coordinates, including when
+the DCP writer stages a CPU copy. A full resume requires these entries. For
+a weights-only restart, load the model through `model_path` and initialize a
+fresh optimizer. Loading an older optimizer without the replica metadata as
+a full replica checkpoint is unsupported.
+
+## Backend selection
 
 FSDP and Muon are selected independently. `fsdp_mode: hyper_fsdp2`
 selects Hyper FSDP/HSDP; `fsdp_mode: fsdp2` retains native FSDP2.
@@ -163,11 +195,12 @@ model_state_dict, *, options=None)` restores sharded state in place and honors
 `dsd_fqn_modifiers` are rejected before resharding. Checkpoint views support only
 ordinary Shard/Replicate placements; special layouts fail rather than lose semantics.
 
-VeOmni dependencies are maintained in two places: `adapter.py` owns
+The adapter binds VeOmni components in three files. `adapter.py` owns
 the weight dispatcher's `_dispatch_parameter`/`_find_submodule` (under
 `models.checkpoint.weights`) and FSDP/clipping bindings;
 `optimizer.py` owns `build_optimizer`, `_collect_muon_kwargs`,
 `_make_param_groups_for_subset`, and native Muon grouping/NS calls.
+`checkpoint.py` extends VeOmni’s DCP planners for replica optimizer state.
 Optimizer binding requires named, keyword-compatible `model`, `optimizer_type`
 and `param_groups` parameters. Additional parameters are allowed; incompatible
 signatures fail at activation without installing partial bindings.
@@ -186,7 +219,7 @@ offload and asynchronous DCP remain outside this validation scope.
 Pre-sharded Torch TP/EP parameters and full-state/broadcast DCP restore are
 explicitly unsupported. Muon reuses native parameter selection instead of custom
 groups; supported head splitting is described above. AdamW retains native
-ExtraParallel group names and decay rules while using live Hyper parameters. Hyper's existing HSDP Muon
+ExtraParallel group names and decay rules while using live Hyper parameters. The default optimizer path's HSDP Muon
 checkpoint limitation for an owner parameter that has never received gradients
 is not fixed by this adapter; unused/frozen-owner checkpoint scenarios remain
 outside the validated scope. No Hyper core algorithm is modified here.

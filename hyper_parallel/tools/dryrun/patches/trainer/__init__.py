@@ -28,7 +28,6 @@ from hyper_parallel.tools.dryrun.patches.trainer.model_builder import (
     model_build_context,
 )
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import (
-    install_fake_subgroup_patch,
     install_muon_metadata_patch,
     install_optimizer_patches,
 )
@@ -45,7 +44,6 @@ __all__ = [
     "FakeHostScalarShim",
     "fsdp_device_context",
     "install_distributed_patches",
-    "install_fake_subgroup_patch",
     "install_model_build_patches",
     "install_muon_metadata_patch",
     "install_optimizer_patches",

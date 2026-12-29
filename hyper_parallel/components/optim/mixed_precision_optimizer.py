@@ -27,17 +27,12 @@ from typing import Any, Optional
 import torch
 from torch import nn
 
-from hyper_parallel.core.optimizer.dtensor_compat import (
-    device_meshes_are_compatible,
-    is_dtensor,
-    to_local_if_dtensor,
-)
-from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
-
-
-MIXED_PRECISION_OPTIMIZER_STATE_KEY = "_mixed_precision_optimizer"
-FP32_MAIN_PARAM_STATE_KEY = "fp32_from_fp16_params"
+from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
+from hyper_parallel.core.optimizer.optimizer import (
+    FP32_MAIN_PARAM_STATE_KEY, MIXED_PRECISION_OPTIMIZER_STATE_KEY, ChainedOptimizer, MixedPrecisionOptimizer,
+)
+from hyper_parallel.core.optimizer.parameter_views import gradient_for_param as _gradient_for_param
 
 logger = logging.getLogger(__name__)
 
@@ -51,95 +46,6 @@ def _copy_tensor(destination: torch.Tensor, source: torch.Tensor) -> None:
         dtype=destination_local.dtype,
     )
     destination_local.copy_(source_local)
-
-
-def _gradient_for_param(
-        optimizer_param: nn.Parameter,
-        gradient: torch.Tensor,
-) -> torch.Tensor:
-    """Validate gradient layout and cast dtype on the gradient's existing device.
-
-    DTensor optimizer parameters keep a DTensor gradient so lazily-created
-    optimizer state inherits its complete global layout. FSDP ``main_grad`` is
-    already detached from autograd, so the DTensor object itself is preserved.
-    Plain parameters retain the detached local-tensor path used by non-FSDP and
-    third-party integrations.
-    """
-    optimizer_is_dtensor = is_dtensor(optimizer_param)
-    gradient_is_dtensor = is_dtensor(gradient)
-    if optimizer_is_dtensor != gradient_is_dtensor:
-        raise TypeError(
-            "Optimizer parameter and gradient must both be DTensors or both be local tensors"
-        )
-
-    optimizer_local = to_local_if_dtensor(optimizer_param)
-    gradient_local = to_local_if_dtensor(gradient)
-    if gradient_local.device != optimizer_local.device:
-        raise ValueError(
-            "Optimizer gradient must already be on its parameter's device: "
-            f"got {gradient_local.device} and {optimizer_local.device}"
-        )
-    if tuple(gradient_local.shape) != tuple(optimizer_local.shape):
-        raise ValueError(
-            "Optimizer gradient local shape must match its parameter shard: "
-            f"got {tuple(gradient_local.shape)} and {tuple(optimizer_local.shape)}"
-        )
-    if optimizer_is_dtensor:
-        if tuple(gradient.shape) != tuple(optimizer_param.shape):
-            raise ValueError(
-                "Optimizer gradient global shape must match its parameter: "
-                f"got {tuple(gradient.shape)} and {tuple(optimizer_param.shape)}"
-            )
-        if not device_meshes_are_compatible(
-                gradient.device_mesh,
-                optimizer_param.device_mesh,
-        ):
-            raise ValueError("Optimizer gradient and parameter must use the same device mesh")
-        if tuple(gradient.placements) != tuple(optimizer_param.placements):
-            raise ValueError("Optimizer gradient and parameter must use the same placements")
-        # FSDP main_grad is already an autograd-detached accumulation buffer.
-        # Keep that DTensor object intact: detach() rebuilds an uneven empty
-        # shard without its logical tensor metadata, which makes a subsequent
-        # zeros_like() infer the optimizer state's global shape as zero.
-        prepared_gradient = gradient
-    else:
-        prepared_gradient = gradient_local.detach()
-    if gradient_local.dtype != optimizer_local.dtype:
-        prepared_gradient = prepared_gradient.to(dtype=optimizer_local.dtype)
-    return prepared_gradient
-
-
-class MixedPrecisionOptimizer:
-    """Base composition for an optimizer that owns precision-conversion state."""
-
-    def __init__(self, optimizer: ChainedOptimizer, model: nn.Module) -> None:
-        """Bind the inner optimizer and expose its scheduler-facing state.
-
-        Args:
-            optimizer: Chained leaf-optimizer composition.
-            model: Module containing the computation parameters.
-        """
-        self.optimizer = optimizer
-        self.model = model
-        self.optimizers_dict: dict[str, Any] = optimizer.optimizers_dict
-        self.chained_optimizers: list[Any] = optimizer.chained_optimizers
-        self.param_groups: list[dict[str, Any]] = optimizer.param_groups
-
-    def prepare_grads(self) -> None:
-        """Prepare model gradients for the inner optimizer."""
-        raise NotImplementedError
-
-    def step_with_ready_grads(self, closure: Any = None) -> Any:
-        """Update parameters after :meth:`prepare_grads` completed.
-
-        Args:
-            closure: Optional callable that reevaluates the model and returns loss.
-        """
-        raise NotImplementedError
-
-    def reload_model_params(self) -> None:
-        """Reload optimizer-owned parameters from the registered model."""
-        raise NotImplementedError
 
 
 class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
