@@ -221,6 +221,7 @@ class TestHostCheckpoint(unittest.TestCase):
             _save(_payload(state, root), root)
             self.assertFalse(state.sparse_optimizer.state)
             _restore(state, root)
+            self.assertFalse(state.optimizer.dense.optimizer.state)
             moments = state.sparse_optimizer.state[state.model.embed.weight]
             self.assertEqual(moments["step"], 0)
             moments["step"] = 3
@@ -587,7 +588,10 @@ class TestHostCheckpoint(unittest.TestCase):
                 leaf.zero_grad()
                 self.assertNotIn(state.model.inactive, leaf.state)
                 root = Path(directory)
-                _save(_payload(state, root), root)
+                payload = _payload(state, root)
+                # Simulate an incomplete checkpoint without an explicit lazy marker.
+                del payload["optimizer"]["_hp_lazy_state.inactive"]
+                _save(payload, root)
                 leaf.state.clear()
                 before = state.model.embed.weight.detach().clone()
                 with self.assertRaisesRegex(RuntimeError, "Checkpoint is incomplete.*inactive"):

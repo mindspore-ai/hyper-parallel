@@ -22,10 +22,12 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 import torch
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    _get_fqns,
     get_optimizer_state_dict,
     set_optimizer_state_dict,
 )
 
+from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.parameter_views import OptimizerParameterViews
 from hyper_parallel.core.optimizer.sharding_category import ShardAssignment, group_parameters_for_hsdp
@@ -38,6 +40,7 @@ _install_logger_methods()
 
 MIXED_PRECISION_OPTIMIZER_STATE_KEY = "_mixed_precision_optimizer"
 FP32_MAIN_PARAM_STATE_KEY = "fp32_from_fp16_params"
+LAZY_STATE_PREFIX = "_hp_lazy_state."
 
 DEFER_REPLICA_PLANNING = ContextVar("defer_replica_planning", default=False)
 
@@ -50,6 +53,40 @@ def defer_replica_planning() -> Iterator[None]:
         yield
     finally:
         DEFER_REPLICA_PLANNING.reset(token)
+
+
+def _checkpoint_name(model: torch.nn.Module, param: torch.nn.Parameter) -> str:
+    """Use DCP's wrapper-aware mapping without changing the optimizer's model_name."""
+    # DCP has no public single-parameter resolver. Its optimizer export expects one FQN per parameter.
+    names = _get_fqns(model, param.model_name)
+    if len(names) != 1:
+        raise ValueError(f"Expected one checkpoint name for {param.model_name}, got {names}")
+    return next(iter(names))
+
+
+def _empty_adamw_state_dict(model: torch.nn.Module, optimizer: AdamW, flatten: bool) -> Dict[str, Any]:
+    """Export only parameter groups without DCP's zero-gradient initialization step."""
+    groups = []
+    flat = {}
+    for group in optimizer.param_groups:
+        options = {key: value for key, value in group.items() if key != "params"}
+        # Restore templates always include a group step, even before the first update.
+        options["step"] = options.get("step") or 0
+        names = [_checkpoint_name(model, param) for param in group["params"]]
+        if flatten:
+            for name in names:
+                flat.update({f"param_groups.{name}.{key}": value for key, value in options.items()})
+        else:
+            groups.append({**options, "params": names})
+    return flat if flatten else {"state": {}, "param_groups": groups}
+
+
+def _mark_lazy_adamw_parameters(model: torch.nn.Module, optimizer: AdamW, state_dict: Dict[str, Any]) -> None:
+    """Mark uninitialized parameters without treating zero-valued moments as missing."""
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param.requires_grad and not optimizer.state.get(param):
+                state_dict[LAZY_STATE_PREFIX + _checkpoint_name(model, param)] = True
 
 
 class ChainedOptimizer:
@@ -254,12 +291,19 @@ class ChainedOptimizer:
 
             merged: Dict[str, Any] = {}
             for name, optimizer in self.optimizers_dict.items():
+                native_adamw = type(optimizer) is AdamW  # pylint: disable=unidiomatic-typecheck
                 with self._optimizer_parameter_view():
-                    sd = get_optimizer_state_dict(
-                        self.model,
-                        optimizer,
-                        options=StateDictOptions(flatten_optimizer_state_dict=self.flatten)
-                    )
+                    if native_adamw and not optimizer.state:
+                        sd = _empty_adamw_state_dict(self.model, optimizer, self.flatten)
+                    else:
+                        sd = get_optimizer_state_dict(
+                            self.model,
+                            optimizer,
+                            options=StateDictOptions(flatten_optimizer_state_dict=self.flatten)
+                        )
+                # Both Trainer and HostSparseOptimizerCoordinator export this payload.
+                if native_adamw:
+                    _mark_lazy_adamw_parameters(self.model, optimizer, sd)
                 if optimizer in prepared:
                     # The swap lifecycle releases device storage once the
                     # checkpoint window closes, so the exported values must own
@@ -347,6 +391,9 @@ class ChainedOptimizer:
         """
         if self.parameter_views is not None:
             self.parameter_views.require_bound()
+        lazy = {key.removeprefix(LAZY_STATE_PREFIX) for key in state_dict if key.startswith(LAZY_STATE_PREFIX)}
+        if lazy:
+            state_dict = {key: value for key, value in state_dict.items() if not key.startswith(LAZY_STATE_PREFIX)}
         for optimizer in self.chained_optimizers:
             load_context = getattr(optimizer, "_swap_checkpoint_load_context", None)
             context = load_context(state_dict, self.flatten) if callable(load_context) else nullcontext()
@@ -359,6 +406,14 @@ class ChainedOptimizer:
                 )
 
         self._synchronize_steps()
+        # Release the temporary DCP slots only after restoring the real group steps.
+        if not lazy:
+            return
+        for optimizer in self.chained_optimizers:
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    if hasattr(param, "model_name") and _checkpoint_name(self.model, param) in lazy:
+                        optimizer.state.pop(param, None)
 
     def _synchronize_steps(self) -> Optional[int]:
         """Synchronize the step of all optimizers.

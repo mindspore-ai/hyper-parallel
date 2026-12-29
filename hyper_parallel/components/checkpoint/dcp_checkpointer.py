@@ -33,7 +33,7 @@ import torch.distributed as dist
 
 from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.core.optimizer import ShardedOptimizer
-from hyper_parallel.core.optimizer.optimizer import MixedPrecisionOptimizer
+from hyper_parallel.core.optimizer.optimizer import LAZY_STATE_PREFIX, MixedPrecisionOptimizer
 from hyper_parallel.models.build_options import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -137,6 +137,33 @@ def _read_checkpoint_model_keys(path: str) -> set[str]:
     return {key.removeprefix("model.") for key in metadata.state_dict_metadata if key.startswith("model.")}
 
 
+def _restore_lazy_markers(planned: Dict[str, Any], optimizer: Any, available: Any) -> None:
+    """Skip primed slots only when the writer explicitly recorded an uninitialized parameter."""
+    if optimizer is None:
+        return
+    targets = optimizer if isinstance(optimizer, list) else [optimizer]
+    for index, target in enumerate(targets):
+        if not isinstance(target, dict):
+            continue
+        prefix = f"optimizer.{index}." if isinstance(optimizer, list) else "optimizer."
+        marker = prefix + LAZY_STATE_PREFIX
+        lazy = {key[len(marker):] for key in available if key.startswith(marker)}
+        if not lazy:
+            continue
+        state = prefix + "state."
+        saved = {key[len(state):].rsplit(".", 1)[0] for key in available if key.startswith(state)}
+        if lazy & saved:
+            raise RuntimeError(f"Conflicting lazy and initialized optimizer state: {sorted(lazy & saved)}")
+        # Keep the original template intact for torch's flattened state loader.
+        # The callback releases the temporary slots after loading parameter groups.
+        for key in list(planned):
+            if key.startswith(state):
+                name = key[len(state):].rsplit(".", 1)[0]
+                if name in lazy:
+                    planned.pop(key)
+                    target[LAZY_STATE_PREFIX + name] = True
+
+
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
     """Apply the configured model and optimizer missing-key policy."""
 
@@ -164,6 +191,7 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}
             _prune_missing_extra_state(extra, extra_keys)
         super().configure_planner(state_dict, metadata, **kwargs)
+        _restore_lazy_markers(self.state_dict, state_dict.get("optimizer"), metadata.state_dict_metadata)
 
     def _validate_missing_keys(self, missing_keys: List[str]) -> None:
         """Warn for permitted namespaces and reject every other requested missing key."""
