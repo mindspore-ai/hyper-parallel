@@ -39,16 +39,6 @@ _MTP_PREFIX = "language_model.mtp."
 def _fsdp_plan(model: nn.Module) -> list[FSDPUnitSpec]:
     """Keep the common wrapping and prefetch order on every pipeline stage."""
     plan = transformer_fsdp_plan(model)
-    if model.mtp_weight:
-        # The optional block is outside model.layers. Never prefetch it from an unlabeled trunk.
-        scope = "language_model.mtp"
-        roles = {"self_attn": "attention", "block_sparse_moe.gate": "router",
-                 "block_sparse_moe.experts": "experts", "block_sparse_moe.shared_experts": "shared_experts"}
-        paths = {name.replace("._checkpoint_wrapped_module", ""): name for name, _ in model.named_modules()}
-        for child, role in roles.items():
-            path = f"{scope}.mtp_block.{child}"
-            if path in paths:
-                plan.append(FSDPUnitSpec(paths[path], role, scope))
     partition = getattr(model, "_hp_pipeline_partition", None)
     if partition is None:
         return plan
