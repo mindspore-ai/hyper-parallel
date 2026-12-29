@@ -102,8 +102,13 @@ class TrainerConfig:
         """Validate offload combinations with compilation, PP, and activation swapping."""
         if not self.auto_offload.enable:
             return
+        if self.compile.selects_graph_compiler():
+            self.auto_offload.validate_joint(
+                self.compile, self.activation_checkpoint, self.accelerator.pp_size, self.accelerator.cp_size
+            )
+            return
         if self.compile.enabled or self.accelerator.pp_size > 1:
-            raise ValueError("auto_offload requires eager training without pipeline parallelism")
+            raise ValueError("auto_offload requires eager training with pp_size=1 or compile.use_joint_graph=true")
         checkpoint = self.activation_checkpoint
         if (checkpoint is not None and checkpoint.mode in ("selective", "hybrid")
                 and checkpoint.selective is not None and checkpoint.selective.swap_regions):

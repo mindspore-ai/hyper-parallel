@@ -52,16 +52,14 @@ class ScoreWeights:
     neighbor_impact: float = 1.0
 
 
-def _overlap_fraction(gap: EvictionGap, selected: list[EvictionGap]) -> float:
-    intervals = sorted(
-        (max(gap.first, other.first), min(gap.last, other.last)) for other in selected
-    )
-    covered, cursor = 0, gap.first
-    for start, end in intervals:
-        if end > max(cursor, start):
-            covered += end - max(cursor, start)
-            cursor = end
-    return covered / max(1, gap.last - gap.first)
+def _coverage_prefix(selected: list[EvictionGap], last: int) -> list[int]:
+    """Count covered slots before each endpoint, merging overlapping storage lifetimes."""
+    delta = [0] * (last + 1)
+    for gap in selected:
+        if gap.first < last:
+            delta[gap.first] += 1
+            delta[min(gap.last, last)] -= 1
+    return list(accumulate(map(bool, accumulate(delta)), initial=0))
 
 
 def _choose_gap(
@@ -75,13 +73,16 @@ def _choose_gap(
     max_left = max(peak - gap.first for gap in eligible)
     max_right = max(gap.end - peak for gap in eligible)
 
+    coverage = _coverage_prefix(selected, max(gap.last for gap in eligible))
+
     def score(gap: EvictionGap) -> tuple:
         """Rank candidates with deterministic size and position tie breaks."""
+        overlap = (coverage[gap.last] - coverage[gap.first]) / max(1, gap.last - gap.first)
         value = (
             weights.size * gap.size_bytes / max_size
             + weights.cover_start * (peak - gap.first) / max_left
             + weights.cover_end * (gap.end - peak) / max_right
-            - weights.neighbor_impact * _overlap_fraction(gap, selected)
+            - weights.neighbor_impact * overlap
         )
         return value, gap.size_bytes, gap.end - gap.start, gap.start, -gap.storage_id
 

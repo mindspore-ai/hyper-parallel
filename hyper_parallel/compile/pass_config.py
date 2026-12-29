@@ -49,6 +49,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
+from hyper_parallel.auto_parallel.auto_offload.api.config import AutoOffloadConfig
+
 _LOG = logging.getLogger(__name__)
 
 
@@ -336,6 +338,8 @@ class PassConfig:
             fusion (``selective.group_swap``).
         ac_selective_cpu_pool_mb: Optional pinned host pool size, in MiB, for
             the selective swap domain (``selective.cpu_pool``).
+        auto_offload: Optional Trainer activation budgets for native joint FX replay.
+            Set both FSDP overlap switches to False before enabling it.
         aclgraph_mode: NPU joint-graph capture: ``"off"`` (default),
             ``"static"`` (reject changed replay inputs), or ``"dynamic"``
             (coordinate recapture across ranks). Host work stays eager.
@@ -393,6 +397,7 @@ class PassConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    auto_offload: Optional[AutoOffloadConfig] = None
 
     def __post_init__(self) -> None:
         self.dp_mode = normalize_dp_mode(self.dp_mode)
@@ -409,6 +414,8 @@ class PassConfig:
                 non-interleaved schedule, or an invalid activation
                 checkpointing mode / layer selector.
         """
+        if self.auto_offload is not None:
+            self.auto_offload.validate_joint(self, self.ac_config)
         self._validate_flags()
         self._validate_dp()
         self._validate_pp()
@@ -1414,7 +1421,9 @@ def build_pass_config_from_trainer_config(
     ) = _project_pipeline_parallel(config)
 
     dvm_enabled = _resolve_dvm_backend(compile_config)
+    offload = getattr(config, "auto_offload", None)
     return PassConfig(
+        auto_offload=offload if getattr(offload, "enable", False) is True else None,
         enable_overlap=enable_overlap,
         fsdp_enabled=fsdp_enabled,
         fsdp_degree=fsdp_degree,

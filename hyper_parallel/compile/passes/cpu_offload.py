@@ -693,6 +693,15 @@ def _insert_backward_reload(
     wait.meta["val"] = value
     wait.meta["autograd_backward"] = True
 
+    _redirect_backward(graph, info, wait, wait_before, order)
+    return reload
+
+
+def _redirect_backward(
+    graph: fx.Graph, info: _OffloadInfo, wait: fx.Node, wait_before: fx.Node, order: Dict[fx.Node, int],
+) -> None:
+    """Replay only live view chains on the restored owner for either offload policy."""
+    node = info.node
     for user in info.direct_bwd_users:
         user.replace_input_with(node, wait)
 
@@ -724,7 +733,6 @@ def _insert_backward_reload(
             replayed = replay_map.get(consumed)
             if replayed is not None:
                 user.replace_input_with(consumed, replayed)
-    return reload
 
 
 def _group_backward_anchors(

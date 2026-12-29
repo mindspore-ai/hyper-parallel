@@ -260,3 +260,60 @@ SwapManager().set_forward_prefetch_layer(model.layers[i], model.layers[i + 1])
    - Compute-intensive layers such as softmax: use checkpoint when recomputation overhead is acceptable.
    - Memory-intensive layers such as large MLPs: use swap for lower DMA transfer overhead.
 4. **Combined configuration**: Mix checkpointing and swapping to maximize memory savings while minimizing computation and transfer overhead.
+
+## Automatic activation offload in GraphCompiler
+
+Merge these top-level sections into a TextTrainer recipe. Omit `activation_checkpoint` to run without
+recomputation. Set `auto_offload.enable: false` (the default) for a baseline with the same compile settings.
+
+```yaml
+compile:
+  enabled: true
+  use_joint_graph: true
+  dynamic: true
+  fsdp_allgather_prefetch: false
+  fsdp_overlap_grad_reduce: false
+activation_checkpoint:
+  mode: full
+auto_offload:
+  enable: true
+  max_resident_activation_mb: 64
+  max_offload_activation_mb: 512
+```
+
+Both budgets are positive integers in MiB per rank. The examples lower the resident target to trigger
+copies. The default device target is 1024 MiB for managed activations. Live operands, external storage,
+mutations and shapes without proven bounds can keep device usage above that target. The hard host
+limit defaults to 65536 MiB and includes rounded pinned buffers, cached slots and outstanding transfers.
+Reservations are made on demand before graph rewriting. Unaffordable intervals stay on device.
+Allow for every rank and other pinned memory users on the host.
+
+With compilation disabled, Trainer uses the eager session. Native FX plans after recomputation and
+before FSDP. Use PP1, CP1, the default planner, no custom backend, DVM or ACLGraph, and explicitly
+disable both FSDP overlap switches (default true). Remove `full.exclude_region.swap` and `selective.swap`
+in all checkpoint modes. Compilation without a joint graph does not support this Trainer option.
+DiTTrainer does not build a joint graph and rejects this combination before setup.
+Set `compile.enabled: false` or `auto_offload.enable: false` for DiTTrainer.
+
+After each `forward_backward`, read `compiler.auto_offload_stats` for the final interval count
+(`selected`), runtime one-way payload (`planned_bytes`), submitted `d2h` and `h2d` counts and
+their `d2h_bytes` and `h2d_bytes`, pinned pool peak (`host_peak`) and outstanding records
+(`in_flight`). An empty plan reports zero transfers. Its `host_peak` still includes buffers held by
+other live graphs on the same device. The compile log lists skip reasons.
+
+All ranks must compile and replay graphs in the same order with the same number of collective
+launches. When any rank has a plan, the compiler exchanges status via the distributed store before
+the first launch, before the next launch following transfers and at replay completion. This adds host
+coordination without changing tensor reductions. A transfer failure stops the group before it can
+submit the next collective. Rebuild the trainer after a distributed failure. Call `compiler.close()`
+when retiring a graph to drain outstanding copies and release its reservations.
+
+Cached graphs on the same worker share host slots. Replay, reservation and close are serialized.
+Calling any of them recursively from a replay hook raises `RuntimeError`. Close other graphs after
+the hook returns. Level 1 dry runs with the fake process group perform local copies and skip
+Store coordination because the simulated ranks have no peers.
+
+A failed distributed replay releases its reservations once transfers drain. The failed graph retains
+its counters for inspection. A training exception also closes the local offload graph without a rank
+barrier. A direct single-process compiler call can retry after a recoverable copy error. A failed
+stream drain keeps the affected buffers charged until synchronization succeeds.

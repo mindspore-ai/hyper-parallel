@@ -836,7 +836,8 @@ class BaseTrainer(Stateful, ABC):
         self.model_bwd_context = nullcontext()
         offload = self.config.auto_offload
         self.auto_offload_context = nullcontext()
-        if offload.enable:
+        compile_config = getattr(self.config, "compile", None)
+        if offload.enable and not (compile_config and compile_config.selects_graph_compiler()):
             self.auto_offload_context = OffloadSession(offload)
             logger.info("AutoOffload enabled: peak planner with communication masking; %s", offload)
         self.graph_compiler: Optional[GraphCompiler] = None
@@ -1642,6 +1643,15 @@ class BaseTrainer(Stateful, ABC):
             "grad_norm": grad_norm_value,
         }
 
+    def abort_joint_offload(self) -> None:
+        """Drain a terminating training loop locally without entering a rank barrier."""
+        compiler = getattr(self, "graph_compiler", None)
+        try:
+            if getattr(getattr(compiler, "joint_graph", None), "auto_offload_plan", None) is not None:
+                compiler.close()
+        except BaseException:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to close joint auto_offload after training error.")
+
     def abort_profilers(self) -> None:
         """Release process-local profiling resources while preserving a training error."""
         try:
@@ -1739,6 +1749,7 @@ class BaseTrainer(Stateful, ABC):
             except BaseException:  # pylint: disable=broad-exception-caught
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
+                self.abort_joint_offload()
                 self.abort_profilers()
                 if getattr(self, "monitor", None) is not None:
                     self.monitor.close()
