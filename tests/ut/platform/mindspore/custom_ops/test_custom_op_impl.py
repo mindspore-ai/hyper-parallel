@@ -112,6 +112,27 @@ class TestCustomOpsLoading(unittest.TestCase):
                     None, None, None, None, SimpleNamespace(shape=(8, 16, 192)), None, None, 4, 0.125, 512)
             build.assert_called_once()
 
+    def test_dense_mla_packs_only_eligible_rows(self) -> None:
+        """Respect the kernel packing threshold and keep short tails and large heads on TND."""
+        packed, causal = MagicMock(), MagicMock()
+        impl = self._load_prebuilt(npu_index_pool_dense_mla_bsnd=packed, npu_index_pool_dense_mla_teacher=causal)
+        key, lse = MagicMock(shape=(1027, 1, 576)), MagicMock()
+        for rows, heads, use_pack in [(16, 32, True), (256, 32, True), (8, 64, True),
+                                      (15, 32, False), (256, 48, False), (256, 128, False)]:
+            with self.subTest(rows=rows, heads=heads):
+                packed.reset_mock()
+                causal.reset_mock()
+                query = MagicMock(shape=(rows, heads, 576))
+                result = impl._dense_mla_probs(query, key, lse, 0.125)
+                if use_pack:
+                    packed.assert_called_once_with(query[None], key[None], lse[None], 0.125)
+                    self.assertIs(result, packed.return_value[0])
+                    causal.assert_not_called()
+                else:
+                    causal.assert_called_once()
+                    self.assertIs(result, causal.return_value)
+                    packed.assert_not_called()
+
     def test_dense_mla_uses_raw_length_with_tail(self) -> None:
         """The Student sees the full causal offset even when the last pool is incomplete."""
         student = MagicMock()

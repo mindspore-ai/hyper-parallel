@@ -1549,6 +1549,19 @@ def _index_pool_op(name: str):
         return op
 
 
+def _dense_mla_probs(query: ms.Tensor, key: ms.Tensor, lse: ms.Tensor, scale: float) -> ms.Tensor:
+    """Use the A2/A3 packed-row schedule only for eligible single-document blocks."""
+    rows, heads, _ = query.shape
+    # Match canPackDense in SparseFlashMlaSoftmaxL1Norm. The document has already
+    # been sliced, so an extra batch dimension cannot mix packed TND documents.
+    if 0 < heads <= 64 and 64 % heads == 0 and rows * heads >= 512:
+        packed = _index_pool_op("npu_index_pool_dense_mla_bsnd")
+        return packed(query[None], key[None], lse[None], scale)[0]
+    cu_q = ms.Tensor([0, rows], ms.int32)
+    cu_k = ms.Tensor([0, key.shape[0]], ms.int32)
+    return _index_pool_op("npu_index_pool_dense_mla_teacher")(query, key, lse, cu_q, cu_k, scale)
+
+
 def _dense_mla_target(query: ms.Tensor, key: ms.Tensor, maximum: ms.Tensor, denominator: ms.Tensor,
                       pool_size: int, scale: float) -> ms.Tensor:
     """Recover full-domain FA probabilities and normalize only complete visible pools."""
@@ -1558,13 +1571,13 @@ def _dense_mla_target(query: ms.Tensor, key: ms.Tensor, maximum: ms.Tensor, deno
     pools = prefix // pool_size
     lse = maximum.float() + ms.mint.log(denominator.float())
     lse = ms.mint.permute(lse, (2, 1, 0)).contiguous()
-    cu_q = ms.Tensor([0, rows], ms.int32)
-    cu_k = ms.Tensor([0, prefix], ms.int32)
-    probs = _index_pool_op("npu_index_pool_dense_mla_teacher")(query, key, lse, cu_q, cu_k, scale)
+    probs = _dense_mla_probs(query, key, lse, scale)
     mass = ms.mint.sum(probs[:, 0, :pools * pool_size].reshape(rows, pools, pool_size), dim=-1)
     visible = ms.mint.arange(prefix - rows + 1, prefix + 1, dtype=ms.int32)
     ends = ms.mint.arange(1, pools + 1, dtype=ms.int32) * pool_size
-    mass = mass * (ends[None, :] <= visible[:, None])
+    # The unmasked BSND kernel may overflow on future logits. Select zero
+    # instead of multiplying by zero, which would leave NaNs in the row sum.
+    mass = ms.mint.where(ends[None, :] <= visible[:, None], mass, 0.0)
     return mass / ms.mint.clamp(ms.mint.sum(mass, dim=-1, keepdim=True), min=1e-20)
 
 

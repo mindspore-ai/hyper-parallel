@@ -22,6 +22,22 @@
 #include "module.h"
 
 namespace custom {
+ms::Tensor npu_index_pool_dense_mla_bsnd(const ms::Tensor &query, const ms::Tensor &key, const ms::Tensor &lse,
+                                        double scale) {
+    const std::string layout = "BSND";
+    const std::optional<ms::Tensor> absent;
+    const int64_t max_k = key.shape()[1];
+    const int64_t ratio = 1;
+    // Full-domain causal LSE is supplied by FA. The caller masks incomplete and future pools.
+    const int64_t mask = 0;
+    auto output = ms::Tensor(ms::TypeId::kNumberTypeFloat32, std::vector<int64_t>{1, query.shape()[1], 1, max_k});
+    ms::TensorToDevice(query, key, lse);
+    ms::TensorAllocate({output});
+    MS_DISPATCH_ACLNN(aclnnSparseFlashMlaSoftmaxL1Norm, query, key, lse, absent, absent, absent, absent, absent,
+                      absent, absent, absent, scale, max_k, ratio, mask, layout, layout, output);
+    return output;
+}
+
 ms::Tensor npu_index_pool_dense_mla_teacher(const ms::Tensor &query, const ms::Tensor &key, const ms::Tensor &lse,
                                           const ms::Tensor &cu_q, const ms::Tensor &cu_k, double scale) {
     const std::string layout = "TND";
@@ -70,6 +86,7 @@ std::vector<ms::Tensor> npu_index_pool_dense_kl_teacher_block(
 
 // cppcheck-suppress syntaxError
 MS_CUSTOM_OPS_EXTENSION_MODULE(m) {
+    m.def("npu_index_pool_dense_mla_bsnd", PYBOOST_CALLER(1, custom::npu_index_pool_dense_mla_bsnd));
     m.def("npu_index_pool_dense_mla_teacher", PYBOOST_CALLER(1, custom::npu_index_pool_dense_mla_teacher));
     m.def("npu_index_pool_kl_from_teacher", PYBOOST_CALLER(4, custom::npu_index_pool_kl_from_teacher));
     m.def("npu_index_pool_dense_kl_teacher_block", PYBOOST_CALLER(4, custom::npu_index_pool_dense_kl_teacher_block));
