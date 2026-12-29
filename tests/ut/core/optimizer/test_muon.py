@@ -47,6 +47,7 @@ from hyper_parallel.core.optimizer.sharding_category import (
     HSDPGroupAssignment,
     ParamLayoutSpec,
     ParamRecord,
+    ParamShardStageMeta,
 )
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
 
@@ -359,6 +360,17 @@ def test_muon_gather_stages_cpu_offload_on_group_device(async_gather: bool) -> N
 
         result, = fused_allgather_dtensor_params([local], [group], layout, while_gathering=callback)
 
+        stage_meta = ParamShardStageMeta(0, 2, 0, ((1, 2), (1, 2)), (1, 1), (1, 2))
+        route = muon_shard.ShardExchange(group, [[local], []], [local], {local: stage_meta}, [2, 0], [2, 2],
+                                         local.device)
+        full = route.gather({local: local}, {}, callback)
+        shard = route.scatter(full, {}).wait()
+        assert full[local].device == shard[local].device == local.device
+        assert full[local].shape == (2, 2) and shard[local].shape == local.shape
+        for exchange_call in dist.all_to_all_single.call_args_list:
+            assert all(buf.device == comm_device for buf in exchange_call.args)
+        assert dist.all_to_all_single.return_value.wait.call_count == 2
+
     devices = tuple(tensor.device for tensor in dist.all_gather_into_tensor.call_args.args)
     assert devices == (comm_device, comm_device), f"Expected buffers on {comm_device}, got {devices}"
     assert result.device == local.device, f"Expected NS input on {local.device}, got {result.device}"
@@ -405,22 +417,25 @@ def test_muon_serial_gather_matches_bf16_payload_without_gradients(param_dtype: 
     )
     payloads = []
 
-    def gather(output: torch.Tensor, packed: torch.Tensor, *, group: object) -> None:
-        """Record the real packed payload and simulate two identical shards."""
-        assert group is process_group, f"Expected group {process_group}, got {group}"
-        payloads.append(packed.clone())
-        output.copy_(packed.repeat(2))
+    stage = ParamShardStageMeta(0, 2, 0, ((2, 2), (2, 2)), (2, 2), (2, 2))
+    optimizer._param_shard_metadata[parameter] = muon_shard.make_param_shard_meta(parameter, [stage])
 
-    with patch("hyper_parallel.core.optimizer.muon.dist") as muon_dist, \
-            patch.object(muon_shard, "dist") as shard_dist, \
-            patch.object(optimizer, "_compute_shard_updates", return_value={}):
-        muon_dist.get_world_size.return_value = shard_dist.get_world_size.return_value = 2
-        muon_dist.get_rank.return_value = 0
-        shard_dist.all_gather_into_tensor.side_effect = gather
+    def _exchange(output, packed, *, group, async_op, input_split_sizes, output_split_sizes):
+        """Simulate both ranks routing their shards to rank zero."""
+        assert group is process_group, f"Expected group {process_group}, got {group}"
+        assert input_split_sizes == [4, 0] and output_split_sizes == [4, 4] and async_op
+        payloads.append(packed.clone())
+        work = MagicMock()
+        work.wait.side_effect = lambda: output.copy_(packed.repeat(2))
+        return work
+
+    with patch.object(muon_shard.dist, "get_world_size", return_value=2), \
+            patch.object(muon_shard.dist, "get_rank", return_value=0), \
+            patch.object(muon_shard, "_comm_device_for_group", return_value=parameter.device), \
+            patch.object(muon_shard.dist, "all_to_all_single", side_effect=_exchange):
         for ns_inputs in ({parameter: torch.ones(2, 2, dtype=torch.bfloat16)}, {}):
-            optimizer._gather_and_compute_shard_updates(
-                [parameter], ns_inputs, assignment, {0: (0,)}, optimizer.param_groups[0], {},
-            )
+            full, _ = optimizer._gather_shard_inputs([parameter], ns_inputs, assignment, {0: (0,)}, {})
+            torch.testing.assert_close(full[parameter], payloads[-1].repeat(2).view(4, 2))
 
     assert len(payloads) == 2, f"Expected two collective payloads, got {len(payloads)}"
     assert payloads[0].dtype == torch.bfloat16, f"Expected BF16 NS payload, got {payloads[0].dtype}"

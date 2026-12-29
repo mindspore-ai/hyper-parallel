@@ -520,7 +520,7 @@ def _step_collective_trace(optimizer):
     """Run real collectives while recording membership, order and payload metadata."""
     trace = []
     real_broadcast = dist.broadcast
-    real_gather = dist.all_gather_into_tensor
+    real_exchange = dist.all_to_all_single
 
     def broadcast(
             tensor: torch.Tensor, src: int, group: Optional[dist.ProcessGroup] = None, async_op: bool = False,
@@ -540,27 +540,15 @@ def _step_collective_trace(optimizer):
                       tuple(tensor.shape), str(tensor.dtype), async_op))
         return real_broadcast(tensor, src=src, group=group, async_op=async_op)
 
-    def gather(
-            output: torch.Tensor, tensor: torch.Tensor,
-            group: Optional[dist.ProcessGroup] = None, async_op: bool = False,
-    ) -> Optional[dist.Work]:
-        """Record the real input gather without changing its completion semantics.
-
-        Args:
-            output: Gather destination tensor.
-            tensor: Rank-local gather input.
-            group: Process group used by the gather.
-            async_op: Whether to return an asynchronous work handle.
-
-        Returns:
-            Work handle for an asynchronous gather, otherwise ``None``.
-        """
-        trace.append(("all_gather", tuple(dist.get_process_group_ranks(group)),
-                      tuple(output.shape), tuple(tensor.shape), str(tensor.dtype), async_op))
-        return real_gather(output, tensor, group=group, async_op=async_op)
+    def _exchange(output, tensor, *, output_split_sizes, input_split_sizes, group, async_op):
+        """Record the group and exact shard payloads in both directions."""
+        trace.append(("all_to_all", tuple(dist.get_process_group_ranks(group)),
+                      tuple(input_split_sizes), tuple(output_split_sizes), str(tensor.dtype), async_op))
+        return real_exchange(output, tensor, output_split_sizes=output_split_sizes,
+                             input_split_sizes=input_split_sizes, group=group, async_op=async_op)
 
     with mock.patch.object(dist, "broadcast", side_effect=broadcast), \
-            mock.patch.object(dist, "all_gather_into_tensor", side_effect=gather), SkipDTensorDispatch():
+            mock.patch.object(dist, "all_to_all_single", side_effect=_exchange), SkipDTensorDispatch():
         optimizer.step()
     return trace
 
