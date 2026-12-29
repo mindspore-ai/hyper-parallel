@@ -137,6 +137,8 @@ def _build_configured_optimizer(
 
 def _configure_muon_gram_ns(optimizer: Any, resolve_coefficients: Callable[..., Any], backend: str) -> None:
     """Bind the optional Gram callback from fully resolved Muon parameter groups."""
+    if optimizer.ns_algorithm == "gram":
+        raise ValueError(f"muon_ns_backend={backend!r} cannot be combined with ns_algorithm='gram'")
     if optimizer.zeropower_fn is not None:
         raise ValueError(f"muon_ns_backend={backend!r} cannot be combined with an explicit zeropower_fn")
     schedules = []
@@ -182,12 +184,14 @@ def get_hyper_optimizer(
         adamw_params: Param groups for AdamW. Empty list disables AdamW.
         muon_kwargs: Dedicated configurations dict for Muon.
         adamw_kwargs: Dedicated configurations dict for AdamW.
-        muon_ns_backend: ``"native"`` (default) preserves the configured Muon callback.
+        muon_ns_backend: ``"native"`` (default) uses the built-in Muon algorithm
+            or the configured callback.
             ``"gram"`` uses the upstream Torch path on CPU/CUDA. ``"gram_quack"``
             enables Quack on Hopper/Blackwell CUDA and falls back to Torch on CPU
             or other CUDA devices. Both bind the effective Muon group settings,
             require compatible coefficient prefixes and one epsilon across groups,
-            and reject a manual ``zeropower_fn``. Ignored without Muon parameters.
+            and reject a manual ``zeropower_fn`` or built-in ``ns_algorithm="gram"``.
+            Ignored without Muon parameters.
         sinkhorn_params: Optional Sinkhorn groups. Empty or None disables Sinkhorn.
         sinkhorn_kwargs: Dedicated configurations dict for Sinkhorn.
 

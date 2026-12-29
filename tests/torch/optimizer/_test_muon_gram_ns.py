@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CUDA workers for optional Gram NS integration, resume and distributed parity."""
+"""Accelerator workers for Gram NS integration, resume and distributed parity."""
 
 import copy
 import os
+from importlib import import_module, util
 
 import pytest
 import torch
@@ -69,12 +70,17 @@ def test_gram_adapter_and_numerics() -> None:
     standard = package.StandardNewtonSchulz(
         ns_epsilon=_EPSILON, ns_coefficients=list(_NS_ASYM5_COEFFS), ns_use_kernels=True, compile_kwargs=None,
     )
+    upstream_torch = package.GramNewtonSchulz(
+        ns_epsilon=_EPSILON, ns_coefficients=list(_NS_ASYM5_COEFFS), ns_use_kernels=False, compile_kwargs=None,
+    )
     torch.manual_seed(2026)
-    for shape in ((64, 128), (256, 1024), (1024, 256), (256, 256), (3, 256, 512)):
+    for shape in ((64, 128), (256, 320), (256, 1024), (1024, 256), (256, 256), (3, 256, 512)):
         inputs = torch.randn(shape, device=device, dtype=torch.bfloat16)
         original = inputs.clone()
         actual = callback(inputs, steps=5)
         torch.testing.assert_close(actual, upstream(inputs), rtol=0, atol=0)
+        native_gram = zeropower_via_newtonschulz5(inputs, steps=5, ns_algorithm="gram")
+        torch.testing.assert_close(native_gram, upstream_torch(inputs), rtol=0, atol=0)
         torch.testing.assert_close(inputs, original, rtol=0, atol=0)
         assert actual.shape == inputs.shape, f"expected={inputs.shape}, got={actual.shape}"
         assert actual.dtype == inputs.dtype, f"expected={inputs.dtype}, got={actual.dtype}"
@@ -148,5 +154,77 @@ def test_gram_muon_distributed() -> None:
                 plain_optimizer.step()
                 sharded_optimizer.step()
                 torch.testing.assert_close(sharded.full_tensor(), reference, rtol=1e-3, atol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+def _native_gram_device() -> torch.device:
+    """Select the accelerator without requiring the optional Gram package."""
+    kind = "cuda" if torch.cuda.is_available() else "npu"
+    if kind == "npu" and util.find_spec("torch_npu") is not None:
+        import_module("torch_npu")
+    accelerator = getattr(torch, kind, None)
+    if accelerator is None or not accelerator.is_available():
+        pytest.skip("requires CUDA or Ascend NPU")
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
+    accelerator.set_device(rank)
+    return torch.device(kind, rank)
+
+
+def _native_gram_optimizer(param: torch.nn.Parameter, overlap: bool = False):
+    """Build native Gram Muon without an external backend."""
+    model = torch.nn.ParameterList([param])
+    return get_hyper_optimizer(
+        model, [param], [], muon_kwargs={"ns_algorithm": "gram", "overlap_shard_comm": overlap},
+    )
+
+
+def test_native_gram_precision_and_resume() -> None:
+    """Compare native Gram with a float32 reference and resume optimizer state."""
+    device = _native_gram_device()
+    torch.manual_seed(53)
+    for shape in ((128, 512), (512, 128), (8, 64, 256), (128, 128)):
+        inputs = torch.randn(shape, device=device, dtype=torch.bfloat16)
+        reference = zeropower_via_newtonschulz5(inputs.float(), steps=5)
+        actual = zeropower_via_newtonschulz5(inputs, steps=5, ns_algorithm="gram")
+        relative_l2 = (actual.float() - reference).norm() / reference.norm()
+        assert relative_l2 < 0.03, f"shape={shape}, relative L2={relative_l2.item()}, limit=0.03"
+
+    param = torch.nn.Parameter(torch.randn(128, 384, device=device))
+    optimizer = _native_gram_optimizer(param)
+    for _ in range(2):
+        param.grad = torch.randn_like(param)
+        optimizer.step()
+    resumed_param = torch.nn.Parameter(torch.detach(param).clone())
+    resumed = _native_gram_optimizer(resumed_param)
+    resumed.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+    for _ in range(2):
+        param.grad = torch.randn_like(param)
+        resumed_param.grad = param.grad.clone()
+        optimizer.step()
+        resumed.step()
+        torch.testing.assert_close(resumed_param, param, rtol=0, atol=0)
+
+
+def test_native_gram_shard_updates() -> None:
+    """Compare two-rank row and column sharding with unsharded Gram Muon."""
+    device = _native_gram_device()
+    dist.init_process_group("nccl" if device.type == "cuda" else "hccl")
+    try:
+        mesh = init_device_mesh(device.type, (dist.get_world_size(),))
+        for placement in (Shard(0), Shard(1)):
+            torch.manual_seed(61)
+            initial = torch.randn(128, 384, device=device) * 0.02
+            reference = torch.nn.Parameter(initial.clone())
+            sharded = torch.nn.Parameter(distribute_tensor(initial, mesh, [placement]))
+            plain_optimizer = _native_gram_optimizer(reference)
+            sharded_optimizer = _native_gram_optimizer(sharded, overlap=True)
+            for _ in range(3):
+                gradient = torch.randn_like(initial)
+                reference.grad = gradient
+                sharded.grad = distribute_tensor(gradient.clone(), mesh, [placement])
+                plain_optimizer.step()
+                sharded_optimizer.step()
+                torch.testing.assert_close(sharded.full_tensor(), reference, rtol=1e-3, atol=1e-6)
     finally:
         dist.destroy_process_group()

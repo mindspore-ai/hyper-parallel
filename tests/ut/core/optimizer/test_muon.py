@@ -17,6 +17,7 @@
 
 from contextlib import nullcontext
 from typing import Tuple, Union
+from unittest import TestCase
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -32,6 +33,7 @@ from hyper_parallel.core.optimizer.muon import (
     NSInputTransform,
     _NS_ASYM5_COEFFS,
     _NS_LEGACY_COEFFS,
+    _gram_ns_segment,
     zeropower_via_newtonschulz5,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
@@ -92,6 +94,8 @@ def test_compute_batched_ns_updates_accepts_plain_parameter_without_sharding():
     optimizer.reshape_fn = None
     optimizer.ns_transform_fn = None
     optimizer.zeropower_fn = None
+    optimizer.ns_algorithm = "standard"
+    optimizer.gram_newton_schulz_reset_iterations = None
     parameter = torch.nn.Parameter(torch.ones(2, 2))
     ns_inputs = {parameter: torch.ones(2, 2)}
     group = _plain_ns_group()
@@ -108,6 +112,8 @@ def test_compute_batched_ns_updates_with_transform_accepts_plain_parameter():
     optimizer.reshape_fn = None
     optimizer.ns_transform_fn = lambda param_fqn, ns_input: None
     optimizer.zeropower_fn = None
+    optimizer.ns_algorithm = "standard"
+    optimizer.gram_newton_schulz_reset_iterations = None
     parameter = torch.nn.Parameter(torch.ones(2, 2))
     ns_inputs = {parameter: torch.ones(2, 2)}
     group = _plain_ns_group()
@@ -187,6 +193,129 @@ def test_native_ns_coefficient_resolution_preserves_updates(variant: str, steps:
     )
     actual = zeropower_via_newtonschulz5(inputs, steps=steps, ns_variant=variant)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class TestNativeGramNewtonSchulz(TestCase):
+    """Validate the native Gram recurrence and its standard-path boundaries."""
+
+    def test_normalization_precision_and_rectangular_batches(self) -> None:
+        """Feature: Gram arithmetic for high-precision inputs.
+
+        Description: Run rectangular batches with FP32 and FP64 inputs.
+        Expectation: Computation matches in FP16 and the output restores the input dtype.
+        """
+        generator = torch.Generator().manual_seed(17)
+        inputs = torch.randn(2, 3, 8, 24, dtype=torch.float64, generator=generator).transpose(0, 1)
+        coefficients = [(1.5, -0.5, 0.125)] * 4
+        for variant, steps, schedule in (
+            ("asym5", 2, None), ("asym5", 6, None), ("legacy", 9, None), ("custom", 4, coefficients),
+        ):
+            for value in (inputs, inputs.mT):
+                with self.subTest(variant=variant, steps=steps, shape=value.shape):
+                    original = value.clone()
+                    expected = zeropower_via_newtonschulz5(
+                        value.float(), steps, variant, ns_coefficients=schedule, ns_algorithm="gram",
+                    ).double()
+                    actual = zeropower_via_newtonschulz5(
+                        value, steps, variant, ns_coefficients=schedule, ns_algorithm="gram",
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(value, original, rtol=0, atol=0)
+
+    def test_low_precision_and_degenerate_inputs(self) -> None:
+        """Feature: Gram arithmetic for low-rank inputs.
+
+        Description: Orthogonalize zero and rank-one BF16 and FP16 inputs.
+        Expectation: Zero stays zero and rank-one updates stay close to the FP64 reference.
+        """
+        generator = torch.Generator().manual_seed(31)
+        rank_one = torch.randn(8, 1, generator=generator) @ torch.randn(1, 24, generator=generator)
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                zeros = torch.zeros(8, 24, dtype=dtype)
+                torch.testing.assert_close(
+                    zeropower_via_newtonschulz5(zeros, 5, ns_algorithm="gram"), zeros, rtol=0, atol=0,
+                )
+                inputs = rank_one.to(dtype)
+                expected = zeropower_via_newtonschulz5(inputs.double(), 5)
+                actual = zeropower_via_newtonschulz5(inputs, 5, ns_algorithm="gram")
+                standard = zeropower_via_newtonschulz5(inputs, 5)
+                self.assertEqual(actual.dtype, dtype)
+                gram_error = (actual - expected).norm() / expected.norm()
+                standard_error = (standard - expected).norm() / expected.norm()
+                self.assertLess(gram_error.item(), min(0.12, standard_error.item()))
+
+    def test_near_square_and_single_step_use_gram(self) -> None:
+        """Feature: Gram selection for rectangular matrices.
+
+        Description: Run near-square inputs and a one-step schedule.
+        Expectation: The Gram segment receives the matrix in its original orientation.
+        """
+        generator = torch.Generator().manual_seed(19)
+        for shape, steps in (((8, 9), 5), ((9, 8), 5), ((8, 24), 1)):
+            with self.subTest(shape=shape, steps=steps):
+                inputs = torch.randn(shape, generator=generator).bfloat16()
+                with patch("hyper_parallel.core.optimizer.muon._gram_ns_segment", wraps=_gram_ns_segment) as segment:
+                    actual = zeropower_via_newtonschulz5(inputs, steps, ns_algorithm="gram")
+                self.assertEqual(segment.call_args_list[0].args[0].shape, (1, *shape))
+                self.assertEqual(actual.shape, inputs.shape)
+
+    def test_square_uses_upstream_standard_fp16_step(self) -> None:
+        """Feature: Square matrix fallback in Gram mode.
+
+        Description: Run one step on a square BF16 input.
+        Expectation: The result matches the upstream FP16 standard recurrence.
+        """
+        inputs = torch.randn(8, 8, generator=torch.Generator().manual_seed(19)).bfloat16()
+        coeff_a, coeff_b, coeff_c = _NS_ASYM5_COEFFS[0]
+        normalized = (inputs.float() / (inputs.float().norm() + 1e-10)).half()
+        gram = normalized @ normalized.mT
+        polynomial = torch.addmm(gram, gram, gram, beta=coeff_b, alpha=coeff_c)
+        expected = torch.addmm(normalized, polynomial, normalized, beta=coeff_a).bfloat16()
+        actual = zeropower_via_newtonschulz5(inputs, 1, ns_algorithm="gram")
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_restarts_follow_config_and_effective_steps(self) -> None:
+        """Feature: Configurable Gram restarts.
+
+        Description: Exercise default, disabled, and explicit restart positions.
+        Expectation: Each segment ends at a configured restart or the final iteration.
+        """
+        inputs = torch.randn(4, 8, generator=torch.Generator().manual_seed(20))
+        for variant, restarts, expected_lengths in (
+            ("legacy", None, [2, 7]),
+            ("legacy", [], [9]),
+            ("legacy", [4, 1, 4, 9, 10], [1, 3, 5]),
+            ("asym5", [2, 4, 5, 6], [2, 2, 1]),
+        ):
+            with self.subTest(variant=variant, restarts=restarts):
+                with patch("hyper_parallel.core.optimizer.muon._gram_ns_segment", wraps=_gram_ns_segment) as segment:
+                    zeropower_via_newtonschulz5(
+                        inputs, 9, variant, ns_algorithm="gram",
+                        gram_newton_schulz_reset_iterations=restarts,
+                    )
+                self.assertEqual([len(call_args.args[2]) for call_args in segment.call_args_list], expected_lengths)
+
+    def test_zero_steps_and_empty_inputs_preserve_contract(self) -> None:
+        """Feature: Gram input edge cases.
+
+        Description: Run zero steps and inputs with empty dimensions.
+        Expectation: Outputs match the existing normalization and empty input behavior.
+        """
+        for inputs, steps in ((torch.ones(4, 8), 0), (torch.empty(0, 4, 8), 5), (torch.empty(0, 8), 5)):
+            with self.subTest(shape=inputs.shape, steps=steps):
+                expected = zeropower_via_newtonschulz5(inputs, steps)
+                actual = zeropower_via_newtonschulz5(inputs, steps, ns_algorithm="gram")
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_invalid_algorithm(self) -> None:
+        """Feature: Newton-Schulz algorithm selection.
+
+        Description: Pass an unsupported algorithm name.
+        Expectation: The entry point raises ValueError.
+        """
+        with self.assertRaisesRegex(ValueError, "ns_algorithm"):
+            zeropower_via_newtonschulz5(torch.ones(4, 8), 5, ns_algorithm="unknown")
 
 
 def test_muon_rejects_invalid_ns_variant():
