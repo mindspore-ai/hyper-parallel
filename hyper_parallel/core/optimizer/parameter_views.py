@@ -138,6 +138,11 @@ class OptimizerParameterViews:
                             if callable(getattr(leaf, "reset_optimizer_parameters", None))]
         snapshots = [(leaf, vars(leaf).copy()) for leaf in resetting_leaves]
         chain_attrs = vars(optimizer).copy()
+        main_param_attrs = [
+            (binding.model, hasattr(binding.model, "main_param"),
+             getattr(binding.model, "main_param", None))
+            for _, _, binding in replacements
+        ]
         try:
             for group, index, binding in replacements:
                 group["params"][index] = binding.optimizer
@@ -152,6 +157,11 @@ class OptimizerParameterViews:
             vars(optimizer).update(chain_attrs)
             for group, index, binding in replacements:
                 group["params"][index] = binding.model
+            for model, had_attr, value in main_param_attrs:
+                if had_attr:
+                    model.main_param = value
+                elif hasattr(model, "main_param"):
+                    delattr(model, "main_param")
             raise
 
     @staticmethod
@@ -183,6 +193,11 @@ class OptimizerParameterViews:
             layout.set_tensor_meta(layout.tensor_shape, layout.tensor_stride, local.dtype)
             local = DTensor.from_local_with_layout(local, layout, shape=layout.tensor_shape)
         param = nn.Parameter(local, requires_grad=model.requires_grad) if layout is not None or owns_storage else model
+        if fp32_main_params:
+            # Keep the same identity contract as the eager mixed-precision
+            # wrapper. FP32 model parameters alias their own main parameter,
+            # while low-precision parameters point at the independent view.
+            model.main_param = param
         param.model_name = name
         return _ParameterBinding(model, param, layout, tuple(shape), owns_storage, model.data_ptr())
 
@@ -209,13 +224,20 @@ class OptimizerParameterViews:
             binding.optimizer.grad = grad
 
     @torch.no_grad()
-    def clear_padding(self) -> None:
-        """Keep padding zero in graph storage and in any full-shard main weights."""
+    def clear_padding(self, swap_managed_param_ids: Optional[set[int]] = None) -> None:
+        """Clear model padding and resident main-weight padding.
+
+        Args:
+            swap_managed_param_ids: Identities of main parameters whose storage
+                is owned by a parameter swap slot and may currently be empty.
+        """
+        swap_managed_param_ids = swap_managed_param_ids or set()
         for binding in self.bindings:
             if binding.model.ndim and binding.local_shape[0] < binding.model.shape[0]:
                 valid_rows = binding.local_shape[0]
                 binding.model[valid_rows:].zero_()
-                if binding.owns_storage and binding.layout is None:
+                if (binding.owns_storage and binding.layout is None
+                        and id(binding.optimizer) not in swap_managed_param_ids):
                     binding.optimizer[valid_rows:].zero_()
 
     @torch.no_grad()

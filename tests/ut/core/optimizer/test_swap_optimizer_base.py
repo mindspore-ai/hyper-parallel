@@ -35,7 +35,8 @@ from hyper_parallel.core.optimizer import (Muon, SwapOptimizerConfig,
                                            swap_optimizer)
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
-    PipelineSwapRuntime, StateSwapAdapter, SwapOptimizer, SwapSlot, SwapUpdateUnit,
+    ParameterBindingMetadata, ParameterSwapSlot, PipelineSwapRuntime, PlaceholderStorage,
+    StateSwapAdapter, SwapOptimizer, SwapSlot, SwapUpdateUnit,
     UpdateUnit, _iter_unique_events, _iter_unique_slot_objects,
     _iter_unique_slots, _PackedBatchPlan, _PackedBatchRegion, _StagingArena,
     validate_state_keys)
@@ -366,6 +367,32 @@ class _DummyPackedRuntime(_DummySwapRuntime):
 
 class TestSwapSlot(unittest.TestCase):
     """Swap slot metadata and tensor rebinding."""
+
+    def test_parameter_rollback_restores_model_value_before_releasing_storage(self):
+        """An interrupted update cannot leave the low-precision model ahead of its mirror."""
+        optimizer_param = torch.nn.Parameter(torch.full((4,), 7.0))
+        model_param = torch.nn.Parameter(torch.full((4,), 7.0, dtype=torch.bfloat16))
+        mirror = torch.full((4,), 2.0)
+        storage = optimizer_param.untyped_storage()
+        slot = ParameterSwapSlot(
+            optimizer_param=optimizer_param,
+            model_param=model_param,
+            binding_meta=ParameterBindingMetadata(owns_storage=True, local_shape=(4,)),
+            placeholder_storage=PlaceholderStorage(
+                storage=storage,
+                storage_nbytes=storage.size(),
+                shape=(4,),
+                stride=(1,),
+                dtype=torch.float32,
+                device=optimizer_param.device,
+            ),
+            cpu_mirror=mirror,
+        )
+
+        PipelineSwapRuntime(SimpleNamespace()).rollback_parameter_slot(slot)
+
+        self.assertEqual(slot.residency, "host")
+        torch.testing.assert_close(model_param.float(), mirror)
 
     def test_bind_tensor_assigns_plain_tensors_directly(self):
         """A slot without a logical DTensor rebinds by plain assignment."""

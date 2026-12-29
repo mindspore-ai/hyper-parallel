@@ -25,6 +25,7 @@ import torch
 
 from hyper_parallel.core.optimizer import SwapOptimizerConfig, swap_optimizer
 from hyper_parallel.core.optimizer import swap_adam, swap_optimizer_base
+from hyper_parallel.core.optimizer.parameter_views import OptimizerParameterViews
 from hyper_parallel.core.optimizer.adamw import AdamW as NewAdamW
 from hyper_parallel.core.optimizer.swap_optimizer import SwapOptimizer, is_swap_optimizer
 
@@ -54,12 +55,13 @@ class TestSwapOptimizerConfig(unittest.TestCase):
         self.assertEqual(config.swap_times, 16)
         self.assertEqual(config.min_numel, 1024)
         self.assertIsNone(config.state_keys)
+        self.assertFalse(config.fp32_main_offload)
 
     def test_master_param_option_is_not_exposed(self):
         """Mixed-precision master parameters are not configured by this API."""
         self.assertFalse(hasattr(SwapOptimizerConfig(), "include_master_params"))
         with self.assertRaises(TypeError):
-            SwapOptimizerConfig(include_master_params=False)
+            SwapOptimizerConfig(**{"include_master_params": False})
 
     def test_swap_times_must_be_positive(self):
         """A non-positive partition count is rejected at construction."""
@@ -125,6 +127,33 @@ class TestSwapOptimizerFacade(unittest.TestCase):
         self.assertTrue(is_swap_optimizer(wrapped))
         self.assertIs(wrapped.optimizer, wrapped.adapter.optimizer)
 
+    def test_main_parameter_offload_requires_explicit_bindings(self):
+        """Feature: Explicit main-parameter binding at the core boundary.
+        Description: Enable main-parameter offload without passing bindings.
+        Expectation: Reject the wrapper request before constructing a swap leaf.
+        """
+        param = torch.nn.Parameter(torch.ones(8))
+        config = SwapOptimizerConfig(fp32_main_offload=True, min_numel=1)
+
+        with self.assertRaisesRegex(ValueError, "requires explicit parameter_bindings"):
+            swap_optimizer(self._adam([param]), config)
+
+    def test_explicit_empty_bindings_are_valid(self):
+        """Feature: Empty explicit bindings distinguish no matches from omission.
+        Description: Wrap a leaf with the main-parameter feature on and no eligible main parameters.
+        Expectation: The wrapper registers an empty binding set successfully.
+        """
+        param = torch.nn.Parameter(torch.ones(8))
+        wrapped = swap_optimizer(
+            self._adam([param]),
+            SwapOptimizerConfig(fp32_main_offload=True, min_numel=1),
+            parameter_bindings=[],
+        )
+
+        self.assertTrue(wrapped._parameter_bindings_registered)
+        self.assertEqual(wrapped.parameter_slots, {})
+        self.assertEqual(wrapped.parameter_slots_by_fqn, {})
+
     def test_swap_optimizer_builds_a_torch_optimizer_wrapper(self):
         """The wrapper is a real Torch optimizer that delegates to the base one."""
         param = torch.nn.Parameter(torch.ones(8))
@@ -153,7 +182,7 @@ class TestSwapOptimizerFacade(unittest.TestCase):
         wrapped = SwapOptimizer(self._adam([param]), SwapOptimizerConfig(swap_times=2, min_numel=1))
 
         self.assertIsInstance(wrapped, swap_optimizer_base.SwapOptimizer)
-        self.assertEqual(wrapped.config.swap_times, 2)
+        self.assertEqual(getattr(wrapped, "config").swap_times, 2)
 
     def test_is_swap_optimizer_rejects_plain_optimizers(self):
         """A plain Torch optimizer is not reported as a swap optimizer."""
@@ -264,6 +293,31 @@ class TestSwapOptimizerFacade(unittest.TestCase):
         adapter._init_param_state(param, optimizer.param_groups[0])
 
         self.assertEqual(optimizer.state[param]["step"].device, param.device)
+
+
+class TestParameterViewPadding(unittest.TestCase):
+    """Graph padding cleanup respects explicit parameter swap ownership."""
+
+    def test_model_padding_is_cleared_while_swap_managed_main_is_skipped(self):
+        """Clear model padding without dereferencing a swap-managed main view."""
+        model_param = torch.nn.Parameter(torch.ones(4, 2))
+        main_param = torch.nn.Parameter(torch.full((4, 2), 3.0))
+        views = OptimizerParameterViews()
+        views.bindings = [SimpleNamespace(
+            model=model_param,
+            optimizer=main_param,
+            local_shape=(2, 2),
+            owns_storage=True,
+            layout=None,
+        )]
+
+        views.clear_padding({id(main_param)})
+
+        self.assertTrue(torch.count_nonzero(model_param[2:]).item() == 0)
+        self.assertTrue(torch.all(main_param[2:] == 3.0).item())
+
+        views.clear_padding()
+        self.assertTrue(torch.count_nonzero(main_param[2:]).item() == 0)
 
 
 class TestSwapOptimizerCheckpoint(unittest.TestCase):

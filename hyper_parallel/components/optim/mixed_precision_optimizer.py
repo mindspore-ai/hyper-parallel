@@ -33,6 +33,11 @@ from hyper_parallel.core.optimizer.dtensor_compat import (
     to_local_if_dtensor,
 )
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.swap_optimizer_base import (
+    ParameterBindingMetadata,
+    ParameterSwapBinding,
+    _restore_dtensor_metadata,
+)
 from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 
 
@@ -199,6 +204,102 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         self.fp32_from_float16_groups.append([binding.optimizer for binding in owned])
         self._main_param_by_fqn = {binding.model.model_name: binding.optimizer for binding in owned}
 
+    def parameter_bindings_by_leaf(self) -> list[list[ParameterSwapBinding]]:
+        """Return all independent main-to-model bindings grouped by optimizer leaf.
+
+        This method does not register slots or move parameter storage. Call it
+        after graph parameter layouts are bound and after the swap leaves exist.
+        """
+        views = self.optimizer.parameter_views
+        graph_bindings = {}
+        if views is not None:
+            views.require_bound()
+            graph_bindings = {id(binding.optimizer): binding for binding in views.bindings}
+
+        result = []
+        for leaf in self.chained_optimizers:
+            leaf_bindings = []
+            for group in leaf.param_groups:
+                for optimizer_param in group["params"]:
+                    model_param = self.model_param_by_optimizer_param.get(optimizer_param)
+                    if model_param is None or model_param is optimizer_param:
+                        continue
+                    local = to_local_if_dtensor(optimizer_param)
+                    graph_binding = graph_bindings.get(id(optimizer_param))
+                    valid_shape = (
+                        tuple(graph_binding.local_shape)
+                        if graph_binding is not None else tuple(local.shape)
+                    )
+                    metadata = ParameterBindingMetadata(
+                        owns_storage=graph_binding.owns_storage if graph_binding is not None else True,
+                        local_shape=tuple(local.shape),
+                        valid_local_shape=valid_shape,
+                        layout=graph_binding.layout if graph_binding is not None else None,
+                        mesh=getattr(optimizer_param, "device_mesh", None),
+                        placements=tuple(getattr(optimizer_param, "placements", ())),
+                    )
+                    leaf_bindings.append(ParameterSwapBinding(
+                        optimizer_param=optimizer_param,
+                        model_param=model_param,
+                        metadata=metadata,
+                        fqn=getattr(model_param, "model_name", None),
+                    ))
+            result.append(leaf_bindings)
+        return result
+
+    def register_parameter_swap_bindings(self) -> None:
+        """Register main-parameter bindings on attached swap leaves.
+
+        This is a deferred metadata-only operation. It must run after final
+        graph layouts are bound and after swap wrappers are attached. Initial
+        storage release remains a separate explicit call on each leaf.
+        """
+        bindings_by_leaf = self.parameter_bindings_by_leaf()
+        if len(bindings_by_leaf) != len(self.chained_optimizers):
+            raise RuntimeError("Main-parameter bindings do not match optimizer leaf count.")
+        if any(not callable(getattr(leaf, "register_parameter_bindings", None))
+               for leaf in self.chained_optimizers):
+            raise RuntimeError("Attach optimizer swap wrappers before registering main-parameter bindings.")
+        registered = []
+        try:
+            for leaf, bindings in zip(self.chained_optimizers, bindings_by_leaf):
+                leaf.register_parameter_bindings(bindings)
+                registered.append(leaf)
+        except Exception:
+            for leaf in registered:
+                leaf.clear_parameter_bindings()
+            raise
+
+    def offload_initial_parameter_slots(self) -> None:
+        """Offload every registered main-parameter slot as one wrapper transaction."""
+        if any(not callable(getattr(leaf, "offload_initial_parameter_slots", None))
+               for leaf in self.chained_optimizers):
+            raise RuntimeError("Attach optimizer swap wrappers before offloading main parameters.")
+        try:
+            for leaf in self.chained_optimizers:
+                leaf.offload_initial_parameter_slots()
+        except BaseException as offload_error:
+            rollback_errors = []
+            for leaf in reversed(self.chained_optimizers):
+                for slot in getattr(leaf, "parameter_slots", {}).values():
+                    try:
+                        if slot.residency == "host":
+                            leaf.activate_parameter_slot(slot.optimizer_param)
+                        if slot.residency != "device":
+                            raise RuntimeError(
+                                f"Parameter slot {slot.name!r} did not return to device residency."
+                            ) from offload_error
+                        slot.cpu_mirror = None
+                    except BaseException as rollback_error:  # Preserve and report the original failure below.
+                        rollback_errors.append(rollback_error)
+                if not any(slot.residency != "device" for slot in getattr(leaf, "parameter_slots", {}).values()):
+                    leaf.clear_parameter_bindings()
+            if rollback_errors:
+                raise RuntimeError(
+                    "Initial main-parameter offload failed and rollback was incomplete."
+                ) from offload_error
+            raise
+
     def _build_model_and_main_param_groups(self) -> None:
         """Build Megatron-compatible model and main-parameter group views."""
         parameter_names = {
@@ -276,16 +377,28 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     @torch.no_grad()
     def _copy_main_params_to_model_params(self) -> None:
         """Copy updated fp32 main params to fp16/bf16 model params."""
+        swap_managed = self._parameter_swap_slots()
         for model_group, main_group in zip(
                 self.float16_groups,
                 self.fp32_from_float16_groups,
         ):
             for model_param, main_param in zip(model_group, main_group):
+                if id(main_param) in swap_managed:
+                    continue
                 _copy_tensor(model_param, main_param)
+
+    def _parameter_swap_slots(self) -> dict[int, tuple[Any, Any]]:
+        """Index explicitly registered main-parameter slots by parameter identity."""
+        slots = {}
+        for leaf in self.chained_optimizers:
+            for slot in getattr(leaf, "parameter_slots", {}).values():
+                slots[id(slot.optimizer_param)] = (leaf, slot)
+        return slots
 
     @torch.no_grad()
     def _copy_model_params_to_main_params(self) -> None:
         """Refresh fp32 main params from fp16/bf16 model params."""
+        swap_managed = self._parameter_swap_slots()
         for model_group, main_group in zip(
                 self.float16_groups,
                 self.fp32_from_float16_groups,
@@ -293,7 +406,29 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             for model_param, main_param in zip(model_group, main_group):
                 if is_fsdp_local_tensor_extension(to_local_if_dtensor(model_param)):
                     continue
+                swap_entry = swap_managed.get(id(main_param))
+                if swap_entry is not None and swap_entry[1].residency == "host":
+                    _, slot = swap_entry
+                    self._copy_model_param_to_mirror(model_param, slot)
+                    continue
                 _copy_tensor(main_param, model_param)
+
+    @staticmethod
+    def _copy_model_param_to_mirror(model_param: nn.Parameter, slot: Any) -> None:
+        """Refresh a host-resident main-parameter mirror from model storage."""
+        if slot.cpu_mirror is None:
+            raise RuntimeError(f"Main-parameter slot {slot.name!r} has no CPU mirror.")
+        source = to_local_if_dtensor(model_param).detach().to(
+            device="cpu", dtype=slot.cpu_mirror.dtype
+        )
+        valid_shape = slot.binding_meta.valid_local_shape
+        if source.shape == slot.cpu_mirror.shape:
+            slot.cpu_mirror.copy_(source, non_blocking=False)
+        else:
+            valid_rows = valid_shape[0] if valid_shape else min(source.shape[0], slot.cpu_mirror.shape[0])
+            slot.cpu_mirror[:valid_rows].copy_(source[:valid_rows], non_blocking=False)
+        if valid_shape and slot.cpu_mirror.ndim and valid_shape[0] < slot.cpu_mirror.shape[0]:
+            slot.cpu_mirror[valid_shape[0]:].zero_()
 
     def prepare_grads(self) -> None:
         """Make fp32 main gradients ready for AdamW/Muon."""
@@ -362,8 +497,19 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def state_dict(self) -> dict[str, Any]:
         """Append fp32 main weights to the existing optimizer FQN state."""
         state_dict = self.optimizer.state_dict()
+        swap_slots = self._parameter_swap_slots()
+        main_params = {}
+        for fqn, main_param in self._main_param_by_fqn.items():
+            slot_entry = swap_slots.get(id(main_param))
+            if slot_entry is None or slot_entry[1].residency == "device":
+                main_params[fqn] = main_param
+                continue
+            _, slot = slot_entry
+            if slot.cpu_mirror is None:
+                raise RuntimeError(f"Main-parameter slot {slot.name!r} has no checkpoint mirror.")
+            main_params[fqn] = _restore_dtensor_metadata(main_param, slot.cpu_mirror.detach().clone())
         state_dict[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = {
-            FP32_MAIN_PARAM_STATE_KEY: dict(self._main_param_by_fqn),
+            FP32_MAIN_PARAM_STATE_KEY: main_params,
         }
         return state_dict
 
@@ -412,7 +558,16 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
 
         self.optimizer.load_state_dict(optimizer_state)
         self.param_groups = self.optimizer.param_groups
+        swap_slots = self._parameter_swap_slots()
         with torch.no_grad():
             for parameter_fqn, main_param in self._main_param_by_fqn.items():
+                slot_entry = swap_slots.get(id(main_param))
+                if slot_entry is None or slot_entry[1].residency == "device":
+                    _copy_tensor(main_param, checkpoint_main_params[parameter_fqn])
+                    continue
+                leaf, slot = slot_entry
+                leaf.runtime.activate_parameter_slot(slot)
                 _copy_tensor(main_param, checkpoint_main_params[parameter_fqn])
+                leaf.runtime.commit_parameter_slot(slot)
+                leaf.runtime.finish_parameter_slot(slot)
         self._copy_main_params_to_model_params()

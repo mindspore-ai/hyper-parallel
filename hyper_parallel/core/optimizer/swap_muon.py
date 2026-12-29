@@ -36,6 +36,7 @@ from hyper_parallel.core.optimizer.muon import (
 from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster
 from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
+    ParameterSwapBinding,
     StateSwapAdapter,
     SwapOptimizer as CoreSwapOptimizer,
     SwapSlot,
@@ -269,6 +270,15 @@ class MuonSwapAdapter(StateSwapAdapter):
         """
         if args or kwargs:
             raise ValueError("Muon swap optimizer step does not support closure or extra arguments.")
+        # The adapter's partitioner keeps every HSDP assignment inside one
+        # outer swap batch when main-parameter offload is enabled. That gives
+        # every local owner and replica enough time to finish the assignment's
+        # callback and broadcast before its parameter storage is released.
+        # The decision depends on the shared config, not local slot eligibility,
+        # so all ranks retain the same batch and collective ordering.
+        self.supports_parameter_batch_lifecycle = bool(
+            getattr(self.config, "fp32_main_offload", False)
+        )
         for group in self.optimizer.param_groups:
             group['step'] = (group.get('step') or 0) + 1
 
@@ -513,6 +523,16 @@ class MuonSwapAdapter(StateSwapAdapter):
         Returns:
             Swap batches with native overlap windows kept intact.
         """
+        if getattr(self.config, "fp32_main_offload", False):
+            partitions = self._build_parameter_lifecycle_partitions(list(units))
+            planned = self.runtime.partition(
+                partitions,
+                unit_costs=[partition.logical_nbytes for partition in partitions],
+            )
+            return [
+                [unit for partition in batch for unit in partition.units]
+                for batch in planned
+            ]
         if not self.optimizer.overlap_shard_comm:
             return super().partition_update_units(units, step_context)
 
@@ -527,6 +547,46 @@ class MuonSwapAdapter(StateSwapAdapter):
             [unit for partition in batch for unit in partition.units]
             for batch in planned
         ]
+
+    def _build_parameter_lifecycle_partitions(
+            self,
+            units: List[MuonSwapUnit],
+    ) -> List[_MuonSwapPartitionUnit]:
+        """Keep assignment and callback storage live through their completion.
+
+        HSDP units from one assignment collectively update and broadcast the
+        full assignment, so they form one outer parameter-residency window.
+        A ``post_update_fn`` on no-comm parameters has the same group-wide
+        lifetime and keeps that parameter group's local units together.
+        Partition boundaries depend only on the logical unit schedule and the
+        shared offload config, never on this rank's registered slots.
+        """
+        partitions: List[_MuonSwapPartitionUnit] = []
+        index = 0
+        while index < len(units):
+            first = units[index]
+            grouped = [first]
+            index += 1
+            group_no_comm_callback = (
+                first.kind == _NO_COMM and self.optimizer.post_update_fn is not None
+            )
+            while index < len(units):
+                candidate = units[index]
+                same_assignment = (
+                    first.hsdp_assign is not None
+                    and candidate.hsdp_assign is first.hsdp_assign
+                )
+                same_no_comm_callback = (
+                    group_no_comm_callback
+                    and candidate.kind == _NO_COMM
+                    and candidate.group_index == first.group_index
+                )
+                if not (same_assignment or same_no_comm_callback):
+                    break
+                grouped.append(candidate)
+                index += 1
+            partitions.append(_MuonSwapPartitionUnit(grouped))
+        return partitions
 
     def run_pipeline(
             self,
@@ -559,6 +619,8 @@ class MuonSwapAdapter(StateSwapAdapter):
             batches: Sequence[Sequence[MuonSwapUnit]],
     ) -> bool:
         """Return whether logical batches contain a shard run crossing a boundary."""
+        if getattr(self.config, "fp32_main_offload", False):
+            return False
         if not self.optimizer.overlap_shard_comm or len(batches) < 2:
             return False
         if any(unit.kind != _HSDP for batch in batches for unit in batch):
@@ -879,6 +941,21 @@ class MuonSwapAdapter(StateSwapAdapter):
         """
         step_context["broadcaster"].wait_all()
 
+    def after_parameter_batch(
+            self,
+            batch: Sequence[MuonSwapUnit],
+            step_context: Dict[str, Any],
+    ) -> None:
+        """Complete broadcasts before parameter slots leave this batch.
+
+        The broadcaster unpacks completed receive buffers into the original
+        parameter storage in ``wait_all``. Any parameter slot used by this
+        batch must remain device-resident through that unpack. Ranks without
+        local parameter slots can retain the usual cross-batch overlap.
+        """
+        if self.parameter_slots_for_batch(batch):
+            step_context["broadcaster"].wait_all()
+
 
 class _MuonCrossPartitionPipeline:
     """Incrementally replay Muon's shard pipeline over swap residency windows.
@@ -1116,13 +1193,19 @@ def build_muon_swap_adapter(optimizer: Any, config: Any, runtime: Any) -> MuonSw
     return MuonSwapAdapter(optimizer, config, runtime)
 
 
-def swap_muon(optimizer: Any, config: Any) -> Any:
+def swap_muon(
+        optimizer: Any,
+        config: Any,
+        *,
+        parameter_bindings: Optional[Sequence[ParameterSwapBinding]] = None,
+) -> Any:
     """Wrap a Muon optimizer with momentum-only state swap.
 
     Args:
         optimizer: Muon optimizer instance.
         config: Resolved ``SwapOptimizerConfig``. Packed swap preserves Muon's
             logical units and only coalesces their momentum transfers.
+        parameter_bindings: Optional explicit main-to-model bindings for this leaf.
 
     Returns:
         The shared core swap-optimizer wrapper.
@@ -1131,4 +1214,5 @@ def swap_muon(optimizer: Any, config: Any) -> Any:
         optimizer,
         config,
         adapter_factory=build_muon_swap_adapter,
+        parameter_bindings=parameter_bindings,
     )

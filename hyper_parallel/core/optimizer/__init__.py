@@ -20,6 +20,10 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from hyper_parallel.core.optimizer.swap_optimizer import (
+    ParameterBindingMetadata,
+    ParameterSwapBinding,
+    ParameterSwapSlot,
+    PlaceholderStorage,
     SwapOptimizer,
     SwapOptimizerConfig,
     swap_optimizer,
@@ -266,6 +270,10 @@ def get_hyper_optimizer(
 
 
 __all__ = [
+    'ParameterBindingMetadata',
+    'ParameterSwapBinding',
+    'ParameterSwapSlot',
+    'PlaceholderStorage',
     'SwapOptimizer',
     'SwapOptimizerConfig',
     'get_hyper_optimizer',

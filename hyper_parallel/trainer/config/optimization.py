@@ -45,9 +45,12 @@ class OptimizerSwapConfig:
 
     Args:
         enabled: Whether the Trainer wraps the built optimizer with state swap.
+        fp32_main_offload: Whether eligible independent FP32 main parameters
+            may be registered for swap when ``enabled`` is true.
         swap_times: Number of pipeline partitions the swapped state is split
             into; each partition is prefetched one batch ahead of its update.
-        min_numel: State tensors smaller than this element count stay on device.
+        min_numel: Optimizer states and main parameters smaller than this local
+            element count stay on device. ``state_keys`` only selects states.
         state_keys: Logical optimizer state keys to swap. ``None`` uses the
             matching optimizer adapter's defaults.
         packed_swap: Whether the backend packs swapped state into two reusable
@@ -60,6 +63,7 @@ class OptimizerSwapConfig:
     min_numel: int = 1024
     state_keys: Optional[List[str]] = None
     packed_swap: Optional[bool] = None
+    fp32_main_offload: bool = False
 
     def __post_init__(self) -> None:
         """Reject a pipeline width or state key set the swap runtime cannot use."""

@@ -974,6 +974,82 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         self.assertEqual(len(unit.slots), 1)
         self.assertNotIn(inactive, wrapped.state)
 
+    def test_main_parameter_offload_keeps_hsdp_assignment_in_one_outer_batch(self):
+        """Every rank completes an assignment broadcast before releasing its main params."""
+        params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(2)]
+        optimizer = _muon(params)
+        assignment = _make_assignment(params, False)
+        _install_schedule(optimizer, assignments=[assignment])
+        for param in params:
+            param.grad = torch.ones_like(param)
+        adapter, _ = _adapter(
+            optimizer,
+            fp32_main_offload=True,
+            swap_times=2,
+        )
+        with mock.patch.object(
+                adapter,
+                "_iter_unshard_batches",
+                side_effect=lambda batch_params: [[param] for param in batch_params],
+        ):
+            context = adapter.prepare_step()
+            batches = adapter.partition_update_units(context["units"], context)
+
+        self.assertTrue(adapter.supports_parameter_batch_lifecycle)
+        self.assertEqual(len(context["units"]), 2)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0], context["units"])
+
+    def test_main_parameter_offload_keeps_no_comm_callback_scope_together(self):
+        """No-comm parameters remain live until their group callback has run."""
+        params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(2)]
+        optimizer = _muon(params, post_update_fn=lambda *_: None)
+        _install_schedule(optimizer, no_comm=params)
+        for param in params:
+            param.grad = torch.ones_like(param)
+        adapter, _ = _adapter(
+            optimizer,
+            fp32_main_offload=True,
+            swap_times=2,
+        )
+        with mock.patch.object(
+                adapter,
+                "_iter_unshard_batches",
+                side_effect=lambda batch_params: [[param] for param in batch_params],
+        ):
+            context = adapter.prepare_step()
+            batches = adapter.partition_update_units(context["units"], context)
+
+        self.assertEqual(len(context["units"]), 2)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0], context["units"])
+
+    def test_main_parameter_offload_disables_cross_outer_batch_pipeline(self):
+        """Muon may overlap inside a batch without extending parameter lifetime across batches."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        adapter, runtime = _adapter(
+            _muon([param], overlap_shard_comm=True),
+            packed_swap=True,
+            fp32_main_offload=True,
+        )
+        runtime.supports_delayed_pipeline = mock.Mock(return_value=True)
+        unit = MuonSwapUnit([], [], (0, "hsdp", 0, 0), 1)
+        adapter._shard_pipeline_key = mock.Mock(return_value=mock.sentinel.key)
+
+        self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [unit]]))
+
+    def test_main_parameter_batch_waits_for_broadcast_unpack(self):
+        """The main parameter remains resident until the batch's receive is unpacked."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        adapter, _ = _adapter(_muon([param]), fp32_main_offload=True)
+        adapter.parameter_slots[id(param)] = mock.sentinel.parameter_slot
+        broadcaster = mock.Mock()
+        unit = MuonSwapUnit([param], [], (0, "no_comm", -1, 0), 1)
+
+        adapter.after_parameter_batch([unit], {"broadcaster": broadcaster})
+
+        broadcaster.wait_all.assert_called_once_with()
+
     def test_overlap_shard_key_does_not_depend_on_active_momentum_state(self):
         """Keep an inactive local owner in the assignment-defined shard run."""
         param = torch.nn.Parameter(torch.ones(4, 4))
