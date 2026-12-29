@@ -58,8 +58,10 @@ Import auxiliary-loss gradient scaling from [`hyper_parallel.components.losses.a
 Import `dsa_indexer_packed`, `deepseek_sparse_attention_absorbed` and
 `dsa_indexer_kl_packed` from `hyper_parallel.components.ops`. Dense warm-up uses
 `multi_latent_attention_with_stats` and `dsa_indexer_kl_dense`. The parameter
-sink variant uses `deepseek_sparse_attention_with_sink`. The packed KL path computes
-the scalar in FP32 and uses CANN gradients when explicitly selected.
+sink variant uses `deepseek_sparse_attention_with_sink`. For packed sparse and dense
+warm-up Indexer KL, the CANN backend returns the fused scalar and gradients directly.
+It floors probabilities at `1e-8` for the scalar logarithms only. Gradients use the
+original softmax probabilities.
 
 The CANN backend requires matching CANN 9.2.0 and `cann_ops_transformer` packages.
 Attention forward uses `torch_npu.npu_sparse_flash_attention`. For shared K/V,

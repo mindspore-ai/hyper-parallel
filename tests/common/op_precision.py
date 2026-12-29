@@ -46,6 +46,8 @@ class PrecisionCase:
     expert_parameters: tuple[int, ...] = ()
     # Explicit per-input exceptions for fused VJPs; native/oracle checks keep default limits.
     backend_gradient_tolerances: dict[str, Tolerance] = field(default_factory=dict)
+    # Some kernels floor probabilities only for the reported scalar, never for the VJP.
+    backend_forward_references: dict[str, Callable[..., Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -171,7 +173,9 @@ def _flatten(value: Any) -> list[Any]:
     return [value]
 
 
-def _evaluate(case: PrecisionCase, operation: Callable[..., Any], device: str) -> tuple[list[Any], dict]:
+def _evaluate(
+    case: PrecisionCase, operation: Callable[..., Any], device: str, *, compute_gradients: bool = True,
+) -> tuple[list[Any], dict]:
     """Evaluate outputs and reproducible VJPs while checking input immutability."""
     leaves: dict[str, torch.Tensor] = {}
     args = _clone(case.args, device, leaves, "args")
@@ -185,7 +189,7 @@ def _evaluate(case: PrecisionCase, operation: Callable[..., Any], device: str) -
     ]
     differentiable = {name: tensor for name, tensor in leaves.items() if tensor.requires_grad}
     gradients = dict.fromkeys(differentiable)
-    if terms and differentiable:
+    if compute_gradients and terms and differentiable:
         values = torch.autograd.grad(sum(terms), tuple(differentiable.values()), allow_unused=True)
         gradients.update(zip(differentiable, values))
     for name, tensor in leaves.items():
@@ -251,6 +255,10 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
         ops.set_backends({case.family: "native"})
         reference = case.reference if backend == "native" else case.operation
         expected, expected_gradients = _evaluate(case, reference, device)
+        forward_reference = case.backend_forward_references.get(backend)
+        if forward_reference is not None:
+            # Keep requires_grad for output checks, but retain the native VJP computed above.
+            expected, _ = _evaluate(case, forward_reference, device, compute_gradients=False)
         ops.set_backends({case.family: backend})
         actual, gradients = _evaluate(case, case.operation, device)
         used = ops.used_backends()

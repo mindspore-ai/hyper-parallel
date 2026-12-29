@@ -278,6 +278,8 @@ def dsa_indexer_kl_packed(
         with weighted ReLU indexer scores. Sum KL over tokens, divide by the total
         student token count, and multiply by loss_coeff. Native recomputes teacher
         probabilities rather than consuming the supplied fused softmax statistics.
+        CANN floors probabilities at 1e-8 for the scalar logs only. Its student
+        gradients use the original softmax probabilities.
     """
     operation = _select_for_call(DSA_PACKED_KL, device=x.device)
     return operation(
@@ -344,6 +346,8 @@ def dsa_indexer_kl_dense(
         indexer distribution over visible keys. Return token-mean KL times
         loss_coeff. Native recomputes teacher probabilities; supplied max/sum
         statistics serve the fused kernel interface.
+        CANN floors probabilities at 1e-8 for the scalar logs only. Its student
+        gradients use the original softmax probabilities.
     """
     operation = _select_for_call(DSA_DENSE_KL, device=x.device)
     return operation(
@@ -402,30 +406,16 @@ def _cann_dense_kl(
     *, scale: float, loss_coeff: float,
     student_lse: Callable | None = None,
 ) -> torch.Tensor:
-    """Compute the unclipped dense KL value while retaining CANN indexer gradients."""
+    """Return the CANN dense KL scalar and its precomputed student gradients."""
     if student_lse is None:
         indexer_stats = dsa_dense_indexer_lse(x, index_key, weights, query_lengths=query_ends, key_lengths=key_ends)
     else:
         indexer_stats = student_lse(x, index_key, weights, query_ends, key_ends)
-    fused_loss = dsa_dense_indexer_kl_loss(
+    return dsa_dense_indexer_kl_loss(
         x, index_key, weights, query, key, maximum, total, indexer_stats, scale=scale,
         query_rope=query_rope, key_rope=key_rope, query_lengths=query_ends, key_lengths=key_ends,
         loss_coefficient=loss_coeff,
     )
-    with torch.no_grad():
-        loss = _native_dense_kl(
-            x, index_key, weights, query, key, maximum, total, query_rope, key_rope,
-            query_ends, key_ends, scale=scale, loss_coeff=loss_coeff,
-        )
-    return _stable_fused_loss(fused_loss, loss)
-
-
-def _stable_fused_loss(fused_loss: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
-    """Keep fused indexer gradients and the unclipped log-domain KL value."""
-    # CANN floors probabilities at 1e-8 before taking logs in its scalar loss,
-    # while its explicit gradient uses the unclipped softmax distribution.
-    # Compute only the scalar value in FP32; backward still uses the fused VJP.
-    return loss + (fused_loss - fused_loss.detach())
 
 
 def _load_cann_dense_kl() -> DenseDsaKlFn:
@@ -472,15 +462,7 @@ def _native_packed_kl(
 def _load_cann_packed_kl() -> PackedDsaKlFn:
     extension = require_package("torch_npu")
     require_symbol(extension, "npu_sparse_lightning_indexer_grad_kl_loss")
-    return _cann_packed_kl
-
-
-def _cann_packed_kl(*args: Any, **kwargs: Any) -> torch.Tensor:
-    """Return stable sparse KL with CANN's precomputed student gradients."""
-    fused_loss = fused_packed_kl(*args, **kwargs)
-    with torch.no_grad():
-        loss = _native_packed_kl(*args, **kwargs)
-    return _stable_fused_loss(fused_loss, loss)
+    return fused_packed_kl
 
 
 def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> torch.Tensor | None:
