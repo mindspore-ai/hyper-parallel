@@ -1,0 +1,126 @@
+# Official dimensions. Plan device capacity before training this model.
+model:
+  _target_: hyper_parallel.models.deepseek_v3.modeling_deepseek_v3.load_model
+  pretrained_model_name_or_path: deepseek-ai/DeepSeek-V3
+  revision: e815299b0bcbac849fa540c768ef21845365c9eb
+  load_base_model: false
+  torch_dtype: bfloat16
+  attn_implementation: eager
+  force_hf: false
+  config_overrides:
+    # The published FP8 metadata describes checkpoint storage, not scratch training.
+    quantization_config: null
+    use_cache: false
+    mla_strategy: expanded_ulysses
+    mla_overlap: false
+training:
+  epochs: 1
+  global_batch_size: 1
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 1234
+  enable_full_determinism: true
+  max_steps: 1000
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+compile:
+  enabled: false
+  mode: default
+  fullgraph: false
+  dynamic: false
+  backend: null
+  options: {}
+  dynamo_cache_size_limit: 256
+dataset:
+  model_assets:
+    chat_template: null
+    tokenizer:
+      _target_: hyper_parallel.data.text.build_tokenizer.AutoTokenizer.from_pretrained
+      pretrained_model_name_or_path: deepseek-ai/DeepSeek-V3
+      revision: e815299b0bcbac849fa540c768ef21845365c9eb
+      use_fast: true
+      trust_remote_code: false
+  data_transform:
+    _target_: hyper_parallel.data.text.text_transform.build_text_transform
+    data_type: plaintext
+    text_keys: text
+  data_config:
+    config_name: wikitext-103-raw-v1
+    repeat: true
+    max_seq_len: 4096
+    cache_dir: null
+    labels_are_shifted: true
+    create_attention_mask_in_dataloader: false
+    create_ltor_fields_in_dataloader: false
+  _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
+  data_path: Salesforce/wikitext
+dataloader:
+  _target_: hyper_parallel.data.batching.TokenBatchLoader
+  min_buffered_samples: 200
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: online
+    attention_mode: compressed
+  sampler_type: cyclic
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    lr: 1.0e-05
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+  fp32_main_params: true
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 1.0e-05
+    lr_warmup_steps: 1
+    min_lr: 0.0
+checkpoint:
+  save_ckpt: true
+  checkpoint_dir: ./outputs/deepseek_v3/checkpoints
+  save_steps: 250
+  save_epochs: 1
+  is_async: false
+  save_optimizer: true
+  save_train_state: true
+  save_extra_state_per_rank: false
+  restore_from: null
+  restore_optimizer: true
+  restore_train_state: true
+model_init_dtype: float32
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 1
+  reshard_after_forward: true
+  reshard_after_backward: true
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+model_integration:
+  mode: runtime
+monitor:
+  output_dir: ./outputs/deepseek_v3/metrics

@@ -1,4 +1,4 @@
-# Copyright 2025-2026 Huawei Technologies Co., Ltd
+# Copyright 2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,45 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Register the DeepSeek-V2/V3 adapter capabilities.
+"""Lazy model registration and parameter sharding contracts for deepseek_v3."""
 
-DeepSeek-V2 shares the same MLA structure and declarative sharding policy.
-Conversion providers remain lazy so registry discovery does not import model
-implementations or backend dependencies.
-"""
+from typing import Any
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
-from hyper_parallel.models.deepseek_v3.adapter.policies.sharding import (
-    build_parameter_sharding_rules,
-)
 from hyper_parallel.models.registry import register_model_adapter
 
 
-def _load_replacements():
-    """Return the family's replacement-factory module (lazy provider)."""
-    from hyper_parallel.models.deepseek_v3.adapter.conversion import (  # pylint: disable=C0415
-        module_replacement,
+def build_parameter_sharding_rules() -> list[tuple[list[str], Any]]:
+    """Declare MLA parameter roles for the HF-native attention path."""
+    # The distributed package loads optional device dependencies; defer it until planning.
+    from hyper_parallel.distributed.tensor_parallel.param_role import (  # pylint: disable=import-outside-toplevel
+        ParamRole,
     )
 
-    return module_replacement
+    return [
+        (["q_a_proj", "kv_a_proj_with_mqa"], ParamRole.REPLICATED),
+        (["q_b_proj", "kv_b_proj"], ParamRole.COLWISE),
+    ]
 
 
-DEEPSEEK_V3_ADAPTER_SPEC = ModelAdapterSpec(
+MODEL_SPEC = ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="DeepseekV3ForCausalLM",
     model_type="deepseek_v3",
-    replacements=_load_replacements,
     sharding_rules=build_parameter_sharding_rules,
 )
-register_model_adapter(DEEPSEEK_V3_ADAPTER_SPEC)
+register_model_adapter(MODEL_SPEC)
 
-# DeepSeek-V2 is structurally isomorphic for sharding purposes (same MLA
-# naming); it gets its own spec identity but shares the rules provider.
-DEEPSEEK_V2_ADAPTER_SPEC = ModelAdapterSpec(
+# V2 shares V3's MLA projection names but keeps its own HF model identity.
+register_model_adapter(ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="DeepseekV2ForCausalLM",
     model_type="deepseek_v2",
     sharding_rules=build_parameter_sharding_rules,
-)
-register_model_adapter(DEEPSEEK_V2_ADAPTER_SPEC)
+))
+
+
+__all__ = ["MODEL_SPEC"]

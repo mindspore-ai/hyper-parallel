@@ -16,16 +16,12 @@
 
 from copy import deepcopy
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import torch
-import yaml
 from torch.nn import functional as F
-
-import hyper_parallel
 
 from hyper_parallel.components.modules import (
     MultiLatentAttention, GatedMultiLatentAttention, MultiLatentAttentionModule,
@@ -530,17 +526,28 @@ class TestMLAModel(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not release"):
             gate_state.take_gradient()
 
-    def test_recipe_selects_family_without_forward_rewrite(self) -> None:
-        """Feature: The shipped MLA recipe uses one topology-aware family request.
+    def test_plan_override_selects_family_without_forward_rewrite(self) -> None:
+        """Feature: An MLA override uses one topology-aware family request.
 
-        Description: Resolve the actual YAML fragment and normalize the Trainer setup.
+        Description: Resolve an explicit module replacement and normalize the Trainer setup.
         Expectation: Only algorithm options enter the request; no method rewrite or runtime resources leak in.
         """
-        # CI runs copied tests against the installed package, outside the source tree.
-        recipe = Path(hyper_parallel.__file__).resolve().parent / "models/deepseek_v3/recipes/mla_ulysses.yaml"
-        raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
-        raw.update(model={"_target_": "torch.nn.Identity"},
-                   optimizer={"_target_": "torch.optim.AdamW", "lr": 1e-4})
+        raw = {
+            "model": {"_target_": "torch.nn.Identity"},
+            "optimizer": {"_target_": "torch.optim.AdamW", "lr": 1e-4},
+            "accelerator": {"tp_size": 2, "cp_size": 4},
+            "plan_overrides": [{
+                "match": "model.layers.*.self_attn",
+                "replace": {
+                    "kind": "module",
+                    "implementation": {
+                        "_target_": "hyper_parallel.components.modules.MultiLatentAttention",
+                        "strategy": "expanded_ulysses",
+                        "overlap": False,
+                    },
+                },
+            }],
+        }
         setup = DistributedSetup(mesh_context=MeshContext(tp_size=2, cp_size=4))
         normalize_distributed_setup_overrides(setup, resolve_config(raw))
         self.assertEqual(len(setup.module_replacement_requests), 1)
