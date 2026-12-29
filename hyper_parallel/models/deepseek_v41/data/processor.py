@@ -738,8 +738,11 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             device, document_block_ratios=self._graph_document_block_ratios, dynamic_sequence=dynamic_sequence,
         )
         if dynamic_sequence:
-            # Model-side targets can be distinct from the trainer's loss-only labels.
-            for name in ("position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask"):
+            # Model-side targets and auxiliary masks share the local sequence length with input_ids.
+            for name in (
+                "position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask",
+                "kl_token_valid_mask", "router_token_mask",
+            ):
                 tensor = inputs.get(name)
                 if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
                     mark_dynamic(tensor, 1)

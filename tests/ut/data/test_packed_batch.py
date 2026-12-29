@@ -20,8 +20,11 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
-from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn, build_omni_collate_fn
+from hyper_parallel.data.batching.build_collate_fn import (
+    TextPackingCollator, build_online_text_collate_fn, build_omni_collate_fn,
+)
 from hyper_parallel.data.batching.packing import SamplePacker
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
@@ -54,6 +57,31 @@ class TestPackedBatchFlattening(unittest.TestCase):
             self.assertEqual(result["token_valid_mask"].tolist(), [[True, True, True, False, False]])
             self.assertNotIn("token_valid_mask", build(max_seq_len=5)([sample]))
             self.assertNotIn("token_valid_mask", sample)
+
+    def test_dynamic_graph_replays_auxiliary_padding_masks(self) -> None:
+        """Reuse one graph when online padding changes the CP-local sequence length."""
+        def loss(model, model_inputs):
+            values = model(model_inputs["input_ids"]).mean(-1)
+            return (values * model_inputs["kl_token_valid_mask"]
+                    + values.square() * model_inputs["router_token_mask"]).mean()
+
+        collate = TextPackingCollator(alignment_size=4, emit_token_valid_mask=True)
+        for size in (1, 2):
+            batch = self._runtime(DataLoaderParallelContext(cp_world_size=size, cp_rank=size - 1))
+            model = torch.nn.Embedding(16, 4)
+            compiler = GraphCompiler(model, loss, pass_config=PassConfig(fsdp_enabled=False), dynamic=True)
+            with patch.object(compiler, "compile", wraps=compiler.compile) as capture:
+                for length in (7, 15, 10):
+                    ids = torch.arange(length)
+                    inputs, _ = batch(iter([collate([{"input_ids": ids, "labels": ids}])]))
+                    collate.mark_dynamic_inputs(inputs, None)
+                    prepared = batch.runtime_input_adapter.prepare_graph_inputs(inputs)
+                    model.zero_grad()
+                    actual, _ = compiler.forward_backward(model_inputs=prepared)
+                    expected = loss(model, inputs)
+                    torch.testing.assert_close(actual, expected)
+                    torch.testing.assert_close(model.weight.grad, torch.autograd.grad(expected, model.weight)[0])
+                self.assertEqual(capture.call_count, 1)
 
     def test_partial_input_masks_preserve_independent_row_offsets(self) -> None:
         """An externally supplied mask must cover exactly its own sample before packing."""
