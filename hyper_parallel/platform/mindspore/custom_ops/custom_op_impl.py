@@ -1549,11 +1549,37 @@ def _index_pool_op(name: str):
         return op
 
 
+def _dense_mla_target(query: ms.Tensor, key: ms.Tensor, maximum: ms.Tensor, denominator: ms.Tensor,
+                      pool_size: int, scale: float) -> ms.Tensor:
+    """Recover full-domain FA probabilities and normalize only complete visible pools."""
+    rows, prefix = query.shape[0], key.shape[0]
+    if not 0 < rows <= prefix or not 0 < pool_size <= prefix:
+        raise ValueError("Dense MLA requires a nonempty query suffix and at least one complete key pool.")
+    pools = prefix // pool_size
+    lse = maximum.float() + ms.mint.log(denominator.float())
+    lse = ms.mint.permute(lse, (2, 1, 0)).contiguous()
+    cu_q = ms.Tensor([0, rows], ms.int32)
+    cu_k = ms.Tensor([0, prefix], ms.int32)
+    probs = _index_pool_op("npu_index_pool_dense_mla_teacher")(query, key, lse, cu_q, cu_k, scale)
+    mass = ms.mint.sum(probs[:, 0, :pools * pool_size].reshape(rows, pools, pool_size), dim=-1)
+    visible = ms.mint.arange(prefix - rows + 1, prefix + 1, dtype=ms.int32)
+    ends = ms.mint.arange(1, pools + 1, dtype=ms.int32) * pool_size
+    mass = mass * (ends[None, :] <= visible[:, None])
+    return mass / ms.mint.clamp(ms.mint.sum(mass, dim=-1, keepdim=True), min=1e-20)
+
+
 def npu_index_pool_dense_kl_teacher_block(
     query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor, teacher_query: ms.Tensor, teacher_key: ms.Tensor,
     maximum: ms.Tensor, denominator: ms.Tensor, pool_size: int, scale: float, pool_block: int,
 ) -> tuple[ms.Tensor, ms.Tensor, ms.Tensor, ms.Tensor]:
     """Produce and consume the pooled teacher for one document-local query suffix."""
+    if teacher_key.shape[1:] == (1, 576):
+        if pool_size <= 0 or teacher_query.shape[-1] != 576 or key.shape[0] != teacher_key.shape[0] // pool_size:
+            raise ValueError("Dense MLA requires D576 queries and one Student key per complete pool.")
+        target = _dense_mla_target(teacher_query, teacher_key, maximum, denominator, pool_size, scale)
+        return _index_pool_op("npu_index_pool_kl_from_teacher")(
+            query, key, weights, target, teacher_key.shape[0], pool_size, pool_block,
+        )
     return _index_pool_op("npu_index_pool_dense_kl_teacher_block")(
         query, key, weights, teacher_query, teacher_key, maximum, denominator, pool_size, scale, pool_block,
     )

@@ -82,7 +82,8 @@ class TestCustomOpsLoading(unittest.TestCase):
         key = MagicMock(shape=(8, 1, 576))
         updated = MagicMock()
         with patch.object(impl, "_build_custom_ops", return_value=updated) as build:
-            impl.npu_index_pool_dense_kl_teacher_block(*([None] * 7), 4, 0.125, 512)
+            impl.npu_index_pool_dense_kl_teacher_block(
+                None, None, None, None, SimpleNamespace(shape=(8, 16, 192)), None, None, 4, 0.125, 512)
             dense.assert_called_once()
             build.assert_not_called()
             for _ in range(2):
@@ -107,8 +108,23 @@ class TestCustomOpsLoading(unittest.TestCase):
         impl = self._load_prebuilt()
         with patch.object(impl, "_build_custom_ops", return_value=SimpleNamespace()) as build:
             with self.assertRaisesRegex(RuntimeError, "still lacks npu_index_pool_dense_kl_teacher_block"):
-                impl.npu_index_pool_dense_kl_teacher_block(*([None] * 7), 4, 0.125, 512)
+                impl.npu_index_pool_dense_kl_teacher_block(
+                    None, None, None, None, SimpleNamespace(shape=(8, 16, 192)), None, None, 4, 0.125, 512)
             build.assert_called_once()
+
+    def test_dense_mla_uses_raw_length_with_tail(self) -> None:
+        """The Student sees the full causal offset even when the last pool is incomplete."""
+        student = MagicMock()
+        impl = self._load_prebuilt(npu_index_pool_kl_from_teacher=student)
+        query = SimpleNamespace(shape=(7, 16, 576))
+        key = SimpleNamespace(shape=(11, 1, 576))
+        bank = SimpleNamespace(shape=(2, 1, 128))
+        with patch.object(impl, "_dense_mla_target") as target:
+            impl.npu_index_pool_dense_kl_teacher_block(None, bank, None, query, key, None, None, 4, 0.125, 2048)
+            target.assert_called_once_with(query, key, None, None, 4, 0.125)
+            student.assert_called_once_with(None, bank, None, target.return_value, 11, 4, 2048)
+            with self.assertRaisesRegex(ValueError, "one Student key"):
+                impl.npu_index_pool_dense_kl_teacher_block(None, key, None, query, key, None, None, 4, 0.125, 2048)
 
 
 if __name__ == "__main__":
