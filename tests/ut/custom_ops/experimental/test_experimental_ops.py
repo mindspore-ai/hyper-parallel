@@ -31,6 +31,9 @@ os.environ["HYPER_PARALLEL_PLATFORM"] = "mindspore"
 
 from hyper_parallel.custom_ops.experimental.experimental_ops import (  # noqa: E402  # pylint: disable=C0413
     _MAX_INT64,
+    npu_index_pool_dense_kl_teacher_block,
+    npu_index_pool_sparse_teacher,
+    npu_pool_key_indexer,
     npu_dense_lightning_indexer_grad_kl_loss,
     npu_dense_lightning_indexer_softmax_lse,
     npu_mhc_post,
@@ -42,6 +45,35 @@ from hyper_parallel.custom_ops.experimental.experimental_ops import (  # noqa: E
 )
 
 _PATCH_TARGET = "hyper_parallel.custom_ops.experimental.experimental_ops._platform"
+
+
+class TestIndexPool(unittest.TestCase):
+    """Check the argument order at the experimental IndexPool API boundary."""
+
+    @patch(_PATCH_TARGET)
+    def test_selector(self, mock_platform: MagicMock) -> None:
+        """Tail count, token budget and pool width must remain distinct."""
+        op = mock_platform.custom_ops.npu_pool_key_indexer
+        result = npu_pool_key_indexer("q", "k", "w", tail_count=3, topk=2048, pool_size=4)
+        op.assert_called_once_with("q", "k", "w", 3, 2048, 4)
+        self.assertIs(result, op.return_value)
+
+    @patch(_PATCH_TARGET)
+    def test_dense_loss(self, mock_platform: MagicMock) -> None:
+        """Forward the complete query block and its normalization statistics."""
+        op = mock_platform.custom_ops.npu_index_pool_dense_kl_teacher_block
+        inputs = ("q", "k", "w", "tq", "tk", "max", "sum")
+        result = npu_index_pool_dense_kl_teacher_block(*inputs, pool_size=4, scale=0.125, pool_block=512)
+        op.assert_called_once_with(*inputs, 4, 0.125, 512)
+        self.assertIs(result, op.return_value)
+
+    @patch(_PATCH_TARGET)
+    def test_sparse_teacher(self, mock_platform: MagicMock) -> None:
+        """Keep packed lengths and token counts distinct."""
+        op = mock_platform.custom_ops.npu_index_pool_sparse_teacher
+        inputs = ("q", "k", "lse", "ids", "counts", "cu_q", "cu_k", 0.125, 2048)
+        self.assertIs(npu_index_pool_sparse_teacher(*inputs), op.return_value)
+        op.assert_called_once_with(*inputs)
 
 
 class TestNpuDenseLightningIndexerSoftmaxLse(unittest.TestCase):

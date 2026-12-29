@@ -15,6 +15,7 @@
 """MindSpore distributed integration tests for ContextParallel and AsyncContextParallel."""
 # pylint: disable=wrong-import-position
 import os
+from typing import Optional
 
 import mindspore as ms
 import mindspore.communication.management as D
@@ -25,6 +26,7 @@ from mindspore import mint, nn
 os.environ.setdefault("HYPER_PARALLEL_PLATFORM", "mindspore")
 
 from hyper_parallel import init_device_mesh, ContextParallel, AsyncContextParallel, get_platform
+from hyper_parallel.core.context_parallel import DSAIndexPoolContextParallel
 
 
 def _init_dist(expected_world_size: int):
@@ -442,3 +444,45 @@ def test_p2p_exchange_forward_backward():
     # exchanged once more on the way back.
     _assert_close(got, ms.Tensor(np.full((4, 8), float(peer), np.float32)), rank, "p2p forward")
     _assert_close(grad, ms.Tensor(np.full((4, 8), float(peer + 1), np.float32)), rank, "p2p backward")
+
+
+class _IndexPoolPrefixes(nn.Cell):
+    """Sum each prepared K/gate prefix so overlapping blocks have known gradients."""
+
+    pool_size = 4
+
+    def construct(self, query: ms.Tensor, key: object, weights: ms.Tensor, gates: Optional[ms.Tensor],
+                  bias: Optional[ms.Tensor], lengths: ms.Tensor, prefix: Optional[int]) -> ms.Tensor:
+        """Use the same arguments as the pooled indexer boundary."""
+        del query, weights, bias, lengths, prefix
+        if self.folded:
+            return sum(block[..., :2].sum() + 2 * block[..., 2:].sum() for block, _ in key)
+        return key.sum() + 2 * gates.sum()
+
+
+def test_index_pool_prefix_backward() -> None:
+    """Check real gather and reduce-scatter across contiguous, folded and compact layouts."""
+    rank, world = _init_dist(2)
+    mesh = init_device_mesh("npu", (world,), mesh_dim_names=("cp",))
+    lengths = ms.Tensor([4, 8], ms.int32)
+    for folded, pairs, compact in (
+            (False, ((0, 1), (2, 3)), False),
+            (True, ((0, 3), (2, 1)), False),
+            (True, ((1, 3), (0, 2)), True)):
+        for name, plan in (("_hp_fold_pairs", pairs), ("_hp_compact_ends", (4, 8))):
+            setattr(lengths, name, plan if compact else None)
+        cell = _IndexPoolPrefixes()
+        style = DSAIndexPoolContextParallel(mesh, "TND", sparse=True, load_balance=folded)
+        style.apply_indexer(cell)
+        tokens = [2 * chunk + offset for chunk in pairs[rank] for offset in range(2)]
+        local = ms.Tensor(np.repeat(np.array(tokens, np.float32)[:, None], 2, axis=1))
+        gates = local + 1
+        value, grad = ms.value_and_grad(cell, (1, 3))(local, local, local, gates, None, lengths, None)
+        bounds = [(0, 4 * (rank + 1))] if not folded else [
+            ((chunk // 2) * 4 if compact else 0, 2 * (chunk + 1)) for chunk in pairs[rank]]
+        expected = sum(6 * i + 4 for start, stop in bounds for i in range(start, stop))
+        assert float(value.asnumpy()) == expected
+        counts = ([2, 2, 1, 1] if not folded else [2, 1, 2, 1] if compact else [4, 3, 2, 1])
+        expected_grad = [[counts[i // 2]] * 2 for i in tokens]
+        np.testing.assert_array_equal(grad[0].asnumpy(), expected_grad)
+        np.testing.assert_array_equal(grad[1].asnumpy(), 2 * np.array(expected_grad))

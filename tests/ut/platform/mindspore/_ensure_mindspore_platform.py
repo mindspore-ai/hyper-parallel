@@ -94,6 +94,7 @@ def ensure_mindspore_platform_for_context_parallel() -> None:
     _reset_platform_singleton()
     _bind_platform_globals((
         "hyper_parallel.core.context_parallel.async_context_parallel",
+        "hyper_parallel.core.context_parallel.dsa_index_pool_context_parallel",
         # dsa_cp_fold does ``platform = get_platform()`` at import time; without rebinding it
         # keeps whichever backend imported it first.
         "hyper_parallel.core.shard.ops.dsa_cp_fold",
@@ -139,6 +140,7 @@ def restore_torch_platform_for_ut() -> None:
             "hyper_parallel.core.expert_parallel.expert_parallel",
             *_FULLY_SHARD_PLATFORM_BIND_MODULES,
             "hyper_parallel.core.context_parallel.async_context_parallel",
+            "hyper_parallel.core.context_parallel.dsa_index_pool_context_parallel",
             "hyper_parallel.core.activation_checkpoint",
             "hyper_parallel.core.activation_checkpoint.activation_checkpoint",
         )

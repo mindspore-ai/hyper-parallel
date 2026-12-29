@@ -19,7 +19,6 @@ import unittest
 import torch
 
 from hyper_parallel.core.shard.ops import dsa_cp_fold as fold
-from hyper_parallel.core.context_parallel.dynamic_pairing import paired_owners
 
 
 def attention(query: Any, key: Any, value: Any, indices: Any, scale: Any, **kwargs: Any) -> Any:
@@ -45,12 +44,24 @@ def attention(query: Any, key: Any, value: Any, indices: Any, scale: Any, **kwar
 class TestInputPairing(unittest.TestCase):
     """Validate pairing metadata, natural prefixes and saved backward layouts."""
 
-    def test_empty_document_padding_does_not_change_pairing(self):
-        """Empty documents and repeated padding ends must leave assignments unchanged."""
-        cost = (0.75, 71.8, 5.4, 0.2, 0.7)
-        short = (52, 110, 206, 612, 4096, 8192)
-        padded = (0, 0) + short + (8192,) * 1024
-        self.assertEqual(paired_owners(short, 4, 2048, cost), paired_owners(padded, 4, 2048, cost))
+    def test_padding_preserves_paired_compact_boundaries(self) -> None:
+        """Repeated ends must not change the compact prefixes of an externally selected pair."""
+        pairs = ((0, 2), (7, 4), (1, 5), (6, 3))
+
+        @fold.with_tensor_pairing
+        def boundaries(ends: torch.Tensor) -> list:
+            """Read the two blocks assigned to rank 2, in the caller's order."""
+            result = []
+            for block in (0, 1):
+                q, k = fold.tnd_block_seq_lens(ends, ends, 24, 2, 4, block)
+                result.append((q.tolist(), k.tolist()))
+            return result
+
+        for documents in ((5, 9, 24), (0, 0, 5, 5, 9, 24) + (24,) * 1024):
+            ends = torch.tensor(documents, dtype=torch.int32)
+            setattr(ends, "_hp_fold_pairs", pairs)
+            setattr(ends, "_hp_compact_ends", documents)
+            self.assertEqual(boundaries(ends), [([2, 3], [5, 6]), ([3], [9])])
 
     def test_forward_backward_and_plan_lifetime(self):
         """Interleaved noncompact calls retain their own backward permutation."""

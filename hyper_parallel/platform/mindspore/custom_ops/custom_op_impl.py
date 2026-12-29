@@ -16,6 +16,7 @@
 import importlib
 import os
 import sys
+from threading import Lock
 from typing import Any, NamedTuple, Optional, Tuple
 
 import mindspore as ms # pylint: disable=C0415
@@ -49,6 +50,9 @@ _CUSTOM_OP_SOURCES = [
     os.path.join(_CC_DIR, "situ_glu.cc"),
     os.path.join(_CC_DIR, "situ_glu_grad.cc"),
     os.path.join(_CC_DIR, "lightning_indexer_v2.cc"),
+    os.path.join(_CC_DIR, "pool_key_indexer.cc"),
+    os.path.join(_CC_DIR, "index_pool_dense_kl_loss_grad.cc"),
+    os.path.join(_CC_DIR, "index_pool_sparse_teacher.cc"),
     os.path.join(_CC_DIR, "flash_attention_varlen_v4.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla.cc"),
     os.path.join(_CC_DIR, "sparse_flash_mla_grad.cc"),
@@ -1516,3 +1520,156 @@ def run_chunk_kda_stages(
     if final is not None and state_v_first:
         final = final.swapaxes(-1, -2)
     return out, final
+
+
+_INDEX_POOL_BUILD_LOCK = Lock()
+
+
+def _index_pool_op(name: str):
+    """Resolve only the requested binding, including on partially upgraded extensions."""
+    op = getattr(_custom_ops, name, None)
+    if op is not None:
+        return op
+    # Other callers may have rebuilt the extension while we waited.
+    with _INDEX_POOL_BUILD_LOCK:
+        op = getattr(_custom_ops, name, None)
+        if op is not None:
+            return op
+        if os.environ.get("HP_CUSTOM_OPS_NO_AUTO_REBUILD") == "1":
+            raise RuntimeError(
+                f"Missing IndexPool binding {name}. HP_CUSTOM_OPS_NO_AUTO_REBUILD=1 disables automatic "
+                "rebuilding. Prebuild the HyperParallel MindSpore extension before launching the job."
+            )
+        op = getattr(rebuild_custom_ops(), name, None)
+        if op is None:
+            raise RuntimeError(
+                f"Rebuilt HyperParallel MindSpore extension still lacks {name}. "
+                "Check the installed HyperParallel sources and restart with the updated extension."
+            )
+        return op
+
+
+def _dense_mla_probs(query: ms.Tensor, key: ms.Tensor, lse: ms.Tensor, scale: float) -> ms.Tensor:
+    """Use the A2/A3 packed-row schedule only for eligible single-document blocks."""
+    rows, heads, _ = query.shape
+    # Match canPackDense in SparseFlashMlaSoftmaxL1Norm. The document has already
+    # been sliced, so an extra batch dimension cannot mix packed TND documents.
+    if 0 < heads <= 64 and 64 % heads == 0 and rows * heads >= 512:
+        packed = _index_pool_op("npu_index_pool_dense_mla_bsnd")
+        return packed(query[None], key[None], lse[None], scale)[0]
+    cu_q = ms.Tensor([0, rows], ms.int32)
+    cu_k = ms.Tensor([0, key.shape[0]], ms.int32)
+    return _index_pool_op("npu_index_pool_dense_mla_teacher")(query, key, lse, cu_q, cu_k, scale)
+
+
+def _dense_mla_target(query: ms.Tensor, key: ms.Tensor, maximum: ms.Tensor, denominator: ms.Tensor,
+                      pool_size: int, scale: float) -> ms.Tensor:
+    """Recover full-domain FA probabilities and normalize only complete visible pools."""
+    rows, prefix = query.shape[0], key.shape[0]
+    if not 0 < rows <= prefix or not 0 < pool_size <= prefix:
+        raise ValueError("Dense MLA requires a nonempty query suffix and at least one complete key pool.")
+    pools = prefix // pool_size
+    lse = maximum.float() + ms.mint.log(denominator.float())
+    lse = ms.mint.permute(lse, (2, 1, 0)).contiguous()
+    probs = _dense_mla_probs(query, key, lse, scale)
+    mass = ms.mint.sum(probs[:, 0, :pools * pool_size].reshape(rows, pools, pool_size), dim=-1)
+    visible = ms.mint.arange(prefix - rows + 1, prefix + 1, dtype=ms.int32)
+    ends = ms.mint.arange(1, pools + 1, dtype=ms.int32) * pool_size
+    # The unmasked BSND kernel may overflow on future logits. Select zero
+    # instead of multiplying by zero, which would leave NaNs in the row sum.
+    mass = ms.mint.where(ends[None, :] <= visible[:, None], mass, 0.0)
+    return mass / ms.mint.clamp(ms.mint.sum(mass, dim=-1, keepdim=True), min=1e-20)
+
+
+def npu_index_pool_dense_kl_teacher_block(
+    query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor, teacher_query: ms.Tensor, teacher_key: ms.Tensor,
+    maximum: ms.Tensor, denominator: ms.Tensor, pool_size: int, scale: float, pool_block: int,
+) -> tuple[ms.Tensor, ms.Tensor, ms.Tensor, ms.Tensor]:
+    """Produce and consume the pooled teacher for one document-local query suffix."""
+    if teacher_key.shape[1:] == (1, 576):
+        if pool_size <= 0 or teacher_query.shape[-1] != 576 or key.shape[0] != teacher_key.shape[0] // pool_size:
+            raise ValueError("Dense MLA requires D576 queries and one Student key per complete pool.")
+        target = _dense_mla_target(teacher_query, teacher_key, maximum, denominator, pool_size, scale)
+        return _index_pool_op("npu_index_pool_kl_from_teacher")(
+            query, key, weights, target, teacher_key.shape[0], pool_size, pool_block,
+        )
+    return _index_pool_op("npu_index_pool_dense_kl_teacher_block")(
+        query, key, weights, teacher_query, teacher_key, maximum, denominator, pool_size, scale, pool_block,
+    )
+
+
+def npu_pool_key_indexer(query: ms.Tensor, key: ms.Tensor, weights: ms.Tensor,
+                         tail_count: int, topk: int, pool_size: int) -> ms.Tensor:
+    """Select token indices using the local BSND PoolKeyIndexer V2 vendor operator."""
+    if query.ndim != 4 or key.ndim != 4 or weights.shape != query.shape[:3]:
+        raise ValueError("PoolKeyIndexer expects BSND query/key and BSN weights.")
+    if topk <= 0 or pool_size <= 0 or topk % pool_size or not 0 <= tail_count < pool_size:
+        raise ValueError("PoolKeyIndexer requires a positive divisible budget and a valid per-sample tail.")
+    uncached = _index_pool_op("npu_pool_key_indexer_uncached")
+    query, key, weights = _ensure_contiguous(query, key, weights)
+    # PoolKeyIndexer checks the batch stride even for B=1. A prefix of a
+    # gathered bank can be contiguous to MindSpore but retain a singleton stride.
+    if key.stride(0) != key.shape[1] * key.shape[2] * key.shape[3]:
+        key = key + 0
+    return uncached(query, key, weights, tail_count, topk, pool_size)
+
+
+def npu_index_pool_sparse_teacher(
+    query: ms.Tensor, key: ms.Tensor, lse: ms.Tensor, indices: ms.Tensor, lengths: ms.Tensor,
+    cu_q: Optional[ms.Tensor], cu_k: Optional[ms.Tensor], scale: float, max_k: int,
+) -> ms.Tensor:
+    """Return per-token FP32 head means using the arch22 D576 teacher patch."""
+    if (cu_q is None) != (cu_k is None):
+        raise ValueError("Pass both cumulative lengths for TND or neither for BSND.")
+    if query.shape[-1] != 576 or key.shape[-2:] != (1, 576) or not 1 <= query.shape[-2] <= 128:
+        raise ValueError("IndexPool sparse teacher expects D=576, one KV head and 1-128 query heads.")
+    return _index_pool_op("npu_index_pool_sparse_teacher")(
+        query.contiguous(), key.contiguous(), lse.contiguous(), indices.contiguous(), lengths.contiguous(),
+        cu_q, cu_k, scale, max_k,
+    )
+
+
+class NpuPoolKeyIndexerDFunction(DFunction):
+    """Select locally after the CP style has prepared the causal bank."""
+
+    @staticmethod
+    def forward(ctx: Any, *args: Any) -> ms.Tensor:
+        """Dispatch the uncached selector."""
+        return npu_pool_key_indexer(*args)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple:
+        """Discrete routes carry no gradients."""
+        return (None,) * 6
+
+
+class NpuIndexPoolSparseTeacherDFunction(DFunction):
+    """Reconstruct a detached Teacher from this attention block."""
+
+    @staticmethod
+    def forward(ctx: Any, *args: Any) -> ms.Tensor:
+        """Return per-token probabilities."""
+        return npu_index_pool_sparse_teacher(*args)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple:
+        """Teacher supervision does not differentiate the trunk."""
+        return (None,) * 9
+
+
+class NpuIndexPoolDenseKLTeacherBlockDFunction(DFunction):
+    """Expose a local loss and its explicit Student gradients."""
+
+    @staticmethod
+    def forward(ctx: Any, *args: Any) -> tuple:
+        """Save the gradients of this query block for the loss output."""
+        result = npu_index_pool_dense_kl_teacher_block(*args)
+        ctx.input_dtypes = tuple(x.dtype for x in args[:3])
+        ctx.save_for_backward(*result[1:])
+        return result
+
+    @staticmethod
+    def backward(ctx: Any, grad_loss: ms.Tensor, *grad_outputs: Any) -> tuple:
+        """Scale Student gradients without differentiating the Teacher."""
+        grads = tuple((x * grad_loss).astype(dtype) for x, dtype in zip(ctx.saved_tensors, ctx.input_dtypes))
+        return (*grads, None, None, None, None, None, None, None)

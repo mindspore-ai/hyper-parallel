@@ -625,6 +625,30 @@ def npu_sparse_flash_mla_grad(
     )
 
 
+def npu_index_pool_dense_kl_teacher_block(
+    query: Tensor, key: Tensor, weights: Tensor, teacher_query: Tensor, teacher_key: Tensor,
+    maximum: Tensor, denominator: Tensor, pool_size: int, scale: float, pool_block: int,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return the local loss sum and gradients for a document-local query suffix."""
+    return _platform.custom_ops.npu_index_pool_dense_kl_teacher_block(
+        query, key, weights, teacher_query, teacher_key, maximum, denominator, pool_size, scale, pool_block)
+
+
+def npu_index_pool_sparse_teacher(
+    query: Tensor, key: Tensor, lse: Tensor, indices: Tensor, lengths: Tensor,
+    cu_q: Optional[Tensor], cu_k: Optional[Tensor], scale: float, max_k: int,
+) -> Tensor:
+    """Return detached per-token probability means for local D576 BSND or TND inputs."""
+    return _platform.custom_ops.npu_index_pool_sparse_teacher(
+        query, key, lse, indices, lengths, cu_q, cu_k, scale, max_k)
+
+
+def npu_pool_key_indexer(query: Tensor, key: Tensor, weights: Tensor, tail_count: int,
+                         topk: int, pool_size: int) -> Tensor:
+    """Run local BF16/FP16 BSND PoolKeyIndexer V2 with a uniform per-batch tail count."""
+    return _platform.custom_ops.npu_pool_key_indexer(query, key, weights, tail_count, topk, pool_size)
+
+
 def npu_sparse_lightning_indexer_kl_loss_grad(
         query,
         key,
