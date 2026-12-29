@@ -30,7 +30,7 @@ from hyper_parallel.components.ops import dsa_indexer_kl
 
 
 def test_deepseek_v41_indexer_tp_gloo():
-    """Head-sharded Indexer matches Full/Reindex selection and KL gradients."""
+    """Check the replicated CSA2 student and the lower-level sharded score reducer."""
     dist.init_process_group("gloo")
     try:
         rank = dist.get_rank()
@@ -82,30 +82,27 @@ def test_deepseek_v41_indexer_tp_gloo():
         attention_query = torch.randn(1, 4, 8, 5)
         compressed_key = torch.randn(1, 4, 5)
         sinks = torch.randn(4)
-        expected_loss = dsa_indexer_kl(
-            *full_inputs,
-            attention_query,
-            compressed_key,
-            expected_topk,
-            sinks,
-            attention_scale=5**-0.5,
-            loss_coeff=0.1,
-            query_chunk_size=2,
-        )
-        actual_loss = dsa_indexer_kl(
-            *local_inputs,
-            attention_query[:, local_head_slice],
-            compressed_key,
-            actual_topk,
-            sinks[local_head_slice],
-            attention_scale=5**-0.5,
-            loss_coeff=0.1,
-            query_chunk_size=2,
-            reduce_sum=reduce_sum,
-        )
+        compute_kl = partial(dsa_indexer_kl, attention_scale=5**-0.5, loss_coeff=0.1, query_chunk_size=2)
+        local_query = attention_query[:, local_head_slice]
+        local_sinks = sinks[local_head_slice]
+        expected_loss = compute_kl(*full_inputs, attention_query, compressed_key, expected_topk, sinks)
         expected_loss.backward()
-        actual_loss.backward()
 
+        # CSA2 has all student heads on every rank. Only detached teacher mass needs a TP sum.
+        replicated = [tensor.detach().requires_grad_() for tensor in full_inputs]
+        replicated_loss = compute_kl(
+            *replicated, local_query, compressed_key, expected_topk, local_sinks, teacher_reduce_sum=reduce_sum,
+        )
+        replicated_loss.backward()
+        torch.testing.assert_close(replicated_loss, expected_loss, rtol=1.0e-5, atol=1.0e-6)
+        for student, reference in zip(replicated, full_inputs):
+            torch.testing.assert_close(student.grad, reference.grad, rtol=1.0e-5, atol=1.0e-6)
+
+        # The standalone operation also accepts partial student scores.
+        actual_loss = compute_kl(
+            *local_inputs, local_query, compressed_key, actual_topk, local_sinks, reduce_sum=reduce_sum,
+        )
+        actual_loss.backward()
         torch.testing.assert_close(actual_loss, expected_loss, rtol=1.0e-5, atol=1.0e-6)
         torch.testing.assert_close(
             local_inputs[0].grad,

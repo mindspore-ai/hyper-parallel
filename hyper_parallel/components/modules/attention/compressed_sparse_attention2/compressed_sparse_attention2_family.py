@@ -43,9 +43,10 @@ def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) 
     """Declare parameter roles and let the framework execute the TP/SP boundary."""
     del module_fqn, member
     axes = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    columns = ("q_b_proj", "indexer.q_b_proj", "indexer.weights_proj", "o_a_proj")
+    columns = ("q_b_proj", "o_a_proj")
+    # Both Indexer backends select TopK locally from the complete set of student heads.
     replicated = ("q_a_proj", "q_a_norm", "kv_proj", "kv_norm", "compressor.wkv", "compressor.wgate",
-                  "compressor.norm", "indexer.wk", "indexer.k_norm")
+                  "compressor.norm", "indexer.q_b_proj", "indexer.weights_proj", "indexer.wk", "indexer.k_norm")
     roles = {f"{name}.{suffix}": Shard(0) for name in columns for suffix in ("weight", "bias")}
     roles.update({f"{name}.{suffix}": Replicate() for name in replicated for suffix in ("weight", "bias")})
     roles.update({"sinks": Shard(0), "o_b_proj.weight": Shard(1), "o_b_proj.bias": Replicate()})
@@ -76,9 +77,8 @@ def _validate_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     expected = _sharding(module=module, module_fqn="", member=None, context=context)
     validate_tp_boundary(sharding, expected, name="CSA2")
     tp_size = context.axis_sizes["tp"]
-    if (module.config.o_groups % tp_size or module.num_heads % tp_size
-            or (module.is_index_source and module.indexer.global_num_heads % tp_size)):
-        raise ValueError("CSA2 main heads, Indexer heads and output groups must be divisible by TP")
+    if module.config.o_groups % tp_size or module.num_heads % tp_size:
+        raise ValueError("CSA2 main heads and output groups must be divisible by TP")
 
 
 def _parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:

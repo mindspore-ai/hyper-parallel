@@ -29,6 +29,73 @@ from hyper_parallel.components.attention_layout import resolve_packed_sequence_l
 
 
 @dataclass(frozen=True)
+class KLQueryPartition:
+    """Owner-local rows and the fraction of this pack's KL owned by the CP rank."""
+
+    mask: torch.Tensor
+    fraction: torch.Tensor
+    groups: tuple
+    ranges: tuple | None
+
+    @classmethod
+    def build(cls, mask: torch.Tensor, group: Any, *, compact: bool) -> KLQueryPartition:
+        """Share the CP denominator and eager query runs across layers and checkpoint replay."""
+        if mask.ndim != 2 or mask.shape[0] != 1 or mask.dtype != torch.bool:
+            raise ValueError("Packed KL requires a bool token_valid_mask of shape [1, local_queries]")
+        local = mask.sum(dtype=torch.float32)
+        total = local
+        if group is not None:
+            total = local.clone()
+            torch.distributed.all_reduce(total, group=group)
+        ranges = None
+        if compact:
+            padded = torch.nn.functional.pad(mask[0].cpu(), (1, 1), value=False)
+            edges = (padded[1:] != padded[:-1]).nonzero().flatten().tolist()
+            ranges = tuple(zip(edges[::2], edges[1::2]))
+        # The tensor-only path leaves physical rows in place and masks their selected IDs.
+        numerator = local if compact else mask.numel()
+        return cls(mask, numerator / total.clamp_min(1), () if group is None else (group,), ranges)
+
+    def select(
+            self, student: torch.Tensor, weights: torch.Tensor, teacher: torch.Tensor, ids: torch.Tensor,
+            segments: tuple | None, ratio: int,
+    ) -> tuple:
+        """Remove padding from KL only. Original key coordinates retain every remote prefix."""
+        if self.mask.shape != student.shape[:2]:
+            raise ValueError("token_valid_mask must match the owner's Indexer queries")
+        if self.ranges is None:
+            return student, weights, teacher, ids.masked_fill(~self.mask.unsqueeze(-1), -1), segments
+        if self.ranges == ((0, student.shape[1]),):
+            return student, weights, teacher, ids, segments
+
+        def pack(tensor, dim):
+            views = [tensor.narrow(dim, start, end-start) for start, end in self.ranges]
+            return views[0] if len(views) == 1 else torch.cat(views, dim=dim)
+
+        layout = _compact_kl_segments(segments, self.ranges, ratio)
+        return pack(student, 1), pack(weights, 1), pack(teacher, 2), pack(ids, 1), layout
+
+
+@lru_cache(maxsize=128)
+def _compact_kl_segments(segments, ranges, ratio):
+    """Intersect valid runs with documents, retaining the causal K extent at each new Q end."""
+    result = []
+    cursor = run = 0
+    for start, end, first, last, residual in segments:
+        while run < len(ranges) and ranges[run][0] < end:
+            left, right = ranges[run]
+            stop = min(end, right)
+            length = stop - max(start, left)
+            keys, tail = divmod((last - first) * ratio + residual - (end - stop), ratio)
+            result.append((cursor, cursor + length, first, first + keys, tail))
+            cursor += length
+            if right > end:
+                break
+            run += 1
+    return tuple(result)
+
+
+@dataclass(frozen=True)
 class DocumentBlockPlan:
     """Complete compression blocks in one local document bank."""
 

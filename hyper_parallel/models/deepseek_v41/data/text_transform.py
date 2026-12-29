@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.data.batching.packing import sample_valid_mask
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.text.text_transform import PlaintextTransform
@@ -113,6 +114,9 @@ class DeepseekV41TextTransform(PlaintextTransform):
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
         padded = dict(model_sample)
+        padded["token_valid_mask"] = torch.nn.functional.pad(
+            sample_valid_mask(model_sample), (0, pad_length), value=False,
+        )
         padded["input_ids"] = torch.nn.functional.pad(
             model_sample["input_ids"], (0, pad_length), value=pad_token_id,
         )

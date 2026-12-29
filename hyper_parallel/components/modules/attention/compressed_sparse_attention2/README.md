@@ -22,7 +22,8 @@ To retain loaded weights, pass `module=source_attention` instead of `config`. Pa
 CP degree selects the local or parallel module. Configure Indexer, attention and KL
 independently through [OpSelect](../../../../../docs/guide/op_select.md).
 For a Torch reference run set all three keys below to `native`. Omitted keys use `auto`.
-Use reference kernels for tensor parallelism and candidate pools. Load balancing requires TP=1.
+Use the reference path for candidate pools. Load balancing requires TP=1.
+For CANN training with TP, see [Selected-key teacher](#selected-key-teacher).
 
 ## Model configuration
 
@@ -92,6 +93,64 @@ coordinates. The conversion preserves the existing attention TP/fusion constrain
 Model callers bypassing the data pipeline must provide the same flattened inputs
 and global packed metadata themselves.
 
+## Selected-key teacher
+
+CSA2 uses the same tensor-parallel layout for native and CANN operators.
+Each TP rank runs the complete Indexer and selects TopK locally. The main
+attention heads and sinks remain sharded. Keep `indexer_load_balance: none`
+when TP is greater than one.
+
+```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+model:
+  build_options:
+    indexer_load_balance: none
+    main_kv_comm: all_to_all_v
+```
+
+The detached teacher uses bounded FP32 chunks. Each main head normalizes
+selected compressed keys with its sink. The raw sliding window is excluded.
+KLGrad still runs during forward. Checkpoint boundaries are unchanged.
+
+Only the teacher needs a sum across TP before row normalization. Native KL
+sums detached FP32 mass per query chunk. Packed CANN KL sums the mass once
+per nonempty call. Both preserve the scalar loss and divide the Indexer
+gradient by the TP size only when loss parallelism sums replica gradients.
+
+### Packed KL normalization
+
+The online text and VLM recipes enable `emit_token_valid_mask`. The runtime
+shares the boolean `token_valid_mask` with Indexer KL and MoE routing
+statistics. A real prompt token counts even if its CE label is ignored.
+Padding rows must also be excluded from router statistics, since the router
+auxiliary gradient can grow through repeated normalization of a zero row.
+
+Sample alignment and batch padding both append `False` entries. When packing
+samples with and without masks, the packer marks each unmasked input token
+as real. For example, five tokens aligned to six followed by four real
+tokens give a mask of `1111101111`. If an external data source has already
+padded a sample, supply a boolean mask matching its `input_ids` before
+packing. A pad ID can also be a genuine end-of-sequence token.
+
+Main attention, LI and shared TopK keep their original shapes. A real query
+with no compressed keys contributes zero to the numerator and one to the
+token count. An all-padding rank contributes zero local query gradients and
+still participates in the CP collectives.
+
+With the mask, each owner contributes its sum divided by the pack's real
+token count. CP sums that count once per shared forward state and sums the
+Trainer's auxiliary backward seed once per microstep. This retains the
+Trainer's weighting of microsteps by supervised tokens. Omit the mask to
+keep the previous local physical-query mean. The eager path builds valid
+runs on the host once per state. Tensor-only native execution masks slots.
+
+The CANN student returns probabilities. Recover a valid zero probability
+with FP32 selected logits and log-softmax, checking the entire packed call
+once. Negative TopK padding never triggers this fallback.
+
 ## Quantized Linear modules
 
 CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`
@@ -135,8 +194,7 @@ Only selected modules need to satisfy the format's shape constraints. Both
 backends require Ascend 950PR/950DT (A5) and their corresponding `torch_npu`
 quantization/matmul operators. MXFP8 dimensions, including TP-local dimensions,
 must be multiples of 32. HiF8 does not use this MX block-alignment restriction.
-The Linear factory rejects PP. CSA2 fusion and Indexer load balancing require
-TP=1 independently of the Linear format.
+The Linear factory rejects PP. Indexer load balancing requires TP=1 independently of the Linear format.
 
 The CSA2 factory converts the selected Linear modules internally after local/CP
 child adaptation, so no child replacement rules are needed. Parameters,
@@ -235,8 +293,8 @@ All parameter names below are relative to `model.layers.<layer>.self_attn`.
 | `compressor.wkv.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.wgate.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.norm.weight` | `[d]` | `Replicate` | `[d]` |
-| `indexer.q_b_proj.weight` | `[I*di, Rq]` | `Shard(0)`, complete Indexer heads | `[(I/P)*di, Rq]` |
-| `indexer.weights_proj.weight` | `[I, D]` | `Shard(0)`, same Indexer heads | `[I/P, D]` |
+| `indexer.q_b_proj.weight` | `[I*di, Rq]` | `Replicate` | `[I*di, Rq]` |
+| `indexer.weights_proj.weight` | `[I, D]` | `Replicate` | `[I, D]` |
 | `indexer.wk.weight` | `[di, d]` | `Replicate` | `[di, d]` |
 | `indexer.k_norm.weight` | `[di]` | `Replicate` | `[di]` |
 
@@ -244,9 +302,12 @@ Only existing parameters receive a layout. SWA layers have no Compressor or
 Indexer. Full layers own both; Reindex layers own Index Q/weights but consume
 the source layer's main KV and Index K; Reuse layers own neither. `wgate` exists
 only for compression ratios greater than one. Current V4.1 projections are
-bias-free. No checkpoint parameter names or global tensor shapes are changed.
+bias-free. Checkpoint names and global tensor shapes stay the same. When
+resuming from TP-local shards of the Indexer query and weight projections,
+reshard their weights and optimizer states to the replicated TP layout.
 
-`H`, `G`, and, where present, `I` must be divisible by `P`. In particular,
+`H` and `G` must be divisible by `P`. The Indexer head count `I` is independent
+of the TP degree. Operator-specific input constraints still apply.
 `o_a_proj` keeps each group's full input width `H*d/G`: TP selects whole groups,
 then `o_b_proj` produces a partial hidden output from those local groups. It does
 not split the head dimension or independently split the two output projections.
@@ -270,22 +331,18 @@ For hidden states `[B, S, D]`, the declared ports are:
 
 With TP=1 the TP transformations are absent. SP gathers only the current CP
 rank's token interval; it does not gather the global sequence. The common
-boundary executor owns these transformations. Independently, reference Indexer
-scores and teacher head statistics need an internal TP SUM before TopK and KL
-normalization. The CP/TP member binds that reduction to the existing TP group;
-an output-only reduction would not provide the same selection or teacher.
+boundary executor owns these transformations. The CP/TP member uses the existing
+TP group to sum teacher mass. Indexer scores are already complete on each rank.
 
 Raw KV, compressed main KV and Index K each have one head shared by the query
 heads within a TP rank,
 while Q and sinks have local heads. `main_kv_comm` selects how CP distributes the
-main activation bank and does not change any parameter placement. Fusion and
-Indexer task balancing still require TP=1; this table does not extend their
-supported topology.
+main activation bank and does not change any parameter placement. Indexer task balancing requires TP=1.
 
 ## Responsibilities and execution
 
 - [Algorithm](compressed_sparse_attention2.py): complete local CSA2 forward, interleaved partial RoPE and per-forward shared bank state. It does not own process groups or communication scheduling.
-- [CP member](cp_compressed_sparse_attention2.py): raw halo, compressed boundary/bank exchange, Indexer input/TopK dispatch and launch/wait ordering. It also binds the reference path's TP head SUM before TopK and teacher normalization; TP/SP ports use the common boundary executor.
+- [CP member](cp_compressed_sparse_attention2.py) handles the raw halo, compressed bank exchange, Indexer dispatch and TP teacher reduction. TP/SP ports use the common boundary executor.
 - [Compressor](compressor.py): learned non-overlapping pooling and normalization. The CP subclass completes projected boundary rows inside the managed compressor call.
 - [Indexer](indexer.py): owner/worker projections and reference/fused selection. The CP subclass schedules key exchange and selection dispatch inside the managed Indexer call, retaining FSDP/checkpoint boundaries.
 - [Indexer KL](../../../ops/impl/dsa/indexer_kl.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
@@ -331,4 +388,4 @@ sequence length; RoPE position IDs may reset within a document and are not used
 as communication addresses. Packed local/global bounds are still validated.
 An optional `cp_batch_plan` is validated and carried by the current call, never
 stored as mutable module state. Index K dispatch, TND selection packing and AG
-de-padding do not change the existing collective submission order or add fused TP.
+de-padding do not change the existing collective submission order.
