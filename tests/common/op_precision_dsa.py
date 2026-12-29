@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 
 import torch
 
@@ -149,6 +150,12 @@ def _kl_term(student, target):
     return (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - student.log_softmax(-1))).sum()
 
 
+def _cann_kl_term(student, target):
+    """Floor only the log operands, keeping the teacher mass and normalization intact."""
+    student_prob = student.softmax(-1)
+    return (target * (target.clamp_min(1e-8).log() - student_prob.clamp_min(1e-8).log())).sum()
+
+
 def _compressed_kl(x, key, weights, teacher_query, teacher_key, indices, sinks, *, attention_scale, loss_coeff,
                    query_chunk_size=256, reduce_sum=None, layout=None):
     """Compute compressed-teacher KL with detached teacher probabilities."""
@@ -172,21 +179,21 @@ def _compressed_kl(x, key, weights, teacher_query, teacher_key, indices, sinks, 
 
 
 def _packed_kl(x, index_key, weights, query, key, indices, maximum, total, q_rope, k_rope,
-               query_ends, key_ends, scale, loss_coeff):
+               query_ends, key_ends, scale, loss_coeff, *, kl_term=_kl_term):
     del maximum, total
     return _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                             query_ends, key_ends, scale, loss_coeff, indices)
+                             query_ends, key_ends, scale, loss_coeff, indices, kl_term)
 
 
 def _dense_kl(x, index_key, weights, query, key, maximum, total, q_rope, k_rope,
-              query_ends, key_ends, *, scale, loss_coeff):
+              query_ends, key_ends, *, scale, loss_coeff, kl_term=_kl_term):
     del maximum, total
     return _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                             query_ends, key_ends, scale, loss_coeff, None)
+                             query_ends, key_ends, scale, loss_coeff, None, kl_term)
 
 
 def _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
-                      query_ends, key_ends, scale, loss_coeff, indices):
+                      query_ends, key_ends, scale, loss_coeff, indices, kl_term):
     """Reconstruct packed dense or sparse teacher distributions and student KL."""
     loss = (x.float().sum() + index_key.float().sum() + weights.float().sum()) * 0.0
     qs = ks = 0
@@ -203,7 +210,7 @@ def _packed_kl_values(x, index_key, weights, query, key, q_rope, k_rope,
                 target = teacher.softmax(-1).mean(0)
             scores = (x[token].float() @ index_key[rows, 0].float().T).relu()
             student = (scores * weights[token].float()[:, None]).sum(0)
-            loss = loss + _kl_term(student, target)
+            loss = loss + kl_term(student, target)
         qs, ks = qe, ke
     return loss * (loss_coeff / x.shape[0])
 
@@ -338,7 +345,8 @@ def _packed_dsa_cases(
                                (flat_student, flat_key, flat_weights, flat_query, flat_teacher_key,
                                 torch.nn.functional.pad(topk, (0, 512), value=-1) if hardware else topk,
                                 maximum, total, flat_q_rope, flat_k_rope, ends, ends, scale, 0.7),
-                               precision_dtype=dtype))
+                               precision_dtype=dtype,
+                               backend_forward_references={"cann": partial(_packed_kl, kl_term=_cann_kl_term)}))
     if hardware:
         _, maximum, total = _absorbed(query[..., :128], key[..., :128], q_rope, k_rope, topk, scale, ends, ends)
     cases.append(PrecisionCase("dsa_indexer_kl", "packed_dense_teacher", "detached_dense_teacher",
@@ -347,7 +355,8 @@ def _packed_dsa_cases(
                                 flat_teacher_key[..., :128].expand(-1, heads, -1) if hardware else flat_teacher_key,
                                 maximum[0].T[..., None], total[0].T[..., None], flat_q_rope,
                                 flat_k_rope.expand(-1, heads, -1) if hardware else flat_k_rope, ends, ends),
-                               {"scale": scale, "loss_coeff": 0.7}, dtype))
+                               {"scale": scale, "loss_coeff": 0.7}, dtype,
+                               backend_forward_references={"cann": partial(_dense_kl, kl_term=_cann_kl_term)}))
     for case in cases[-2:]:
         # Keep nontrivial score differences comparable across CPU/ST dimensions.
         moderate_student = (inputs.tensor(*flat_student.shape, scale=0.02)

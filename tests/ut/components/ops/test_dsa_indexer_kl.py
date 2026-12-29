@@ -13,61 +13,93 @@
 # limitations under the License.
 # ============================================================================
 
-"""Native dsa_indexer_kl forward and gradient precision contracts."""
+"""Native and CANN dsa_indexer_kl forward and gradient precision contracts."""
 
+from dataclasses import replace
+import math
 import unittest
 from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.components.ops import ops
 from hyper_parallel.components.ops.impl.dsa import indexer_kl as implementation
-from tests.common.op_precision import check_case
+from tests.common.op_precision import PrecisionCase, check_case
 from tests.common.op_precision_suite import precision_cases
 
 
 class TestDsaIndexerKlPrecision(unittest.TestCase):
     """Verify every variant against independent formulas in all training dtypes."""
 
-    def test_cann_large_logits_preserve_log_domain_loss_and_fused_gradients(self) -> None:
-        """The kernel's clipped scalar must not cap a student's very unlikely keys."""
-        query = torch.tensor([[[1.0]], [[1.0]]], requires_grad=True)
-        key = torch.tensor([[[0.0]], [[100.0]]], requires_grad=True)
-        weights = torch.ones(2, 1, requires_grad=True)
+    def test_large_logits_have_distinct_scalar_contracts(self) -> None:
+        """A uniform teacher sees student logits [0, 100] only on the second token."""
+        query = torch.ones(2, 1, 1)
+        key = torch.tensor([[[0.0]], [[100.0]]])
+        weights = torch.ones(2, 1)
         teacher = torch.zeros_like(query)
         stats = torch.zeros(1, 2, 1), torch.ones(1, 2, 1)
         ends = torch.tensor([2], dtype=torch.int32)
-        rope = torch.zeros(2, 1, 1)
         indices = torch.tensor([[[0, -1]], [[0, 1]]], dtype=torch.int32)
-        # Explicit kernel gradients are already correct even when its scalar
-        # loss is capped by the probability floor. Use distinct VJPs as sentinels.
-        for dense in (False, True):
-            with self.subTest(dense=dense):
-                for tensor in (query, key, weights):
-                    tensor.grad = None
-                def fused_loss(*_args, **_kwargs):
-                    return query.sum() * 2 + key.sum() * 3 + weights.sum() * 5
+        cases = {case.variant: case for case in precision_cases("dsa_indexer_kl", torch.float32)}
+        for variant in ("packed_sparse_teacher", "packed_dense_teacher"):
+            case = cases[variant]
+            sparse = variant == "packed_sparse_teacher"
+            selection = (indices,) if sparse else ()
+            args = (query, key, weights, teacher, teacher, *selection, *stats, teacher, teacher, ends, ends)
+            with self.subTest(variant=variant):
+                native = case.reference(*args, scale=1.0, loss_coeff=1.0)
+                capped = case.backend_forward_references["cann"](*args, scale=1.0, loss_coeff=1.0)
+                torch.testing.assert_close(native, torch.tensor((50 - math.log(2)) / 2))
+                torch.testing.assert_close(capped, torch.tensor((-0.5 * math.log(1e-8) - math.log(2)) / 2))
 
-                if dense:
-                    with patch.object(implementation, "dsa_dense_indexer_lse", return_value=stats), patch.object(
-                        implementation, "dsa_dense_indexer_kl_loss", side_effect=fused_loss,
-                    ):
-                        loss = implementation._cann_dense_kl(
-                            query, key, weights, teacher, teacher, *stats, rope, rope, ends, ends,
-                            scale=1.0, loss_coeff=1.0,
-                        )
-                else:
-                    with patch.object(implementation, "fused_packed_kl", side_effect=fused_loss):
-                        loss = implementation._cann_packed_kl(
-                            query, key, weights, teacher, teacher, indices, *stats, rope, rope,
-                            ends, ends, 1.0, 1.0,
-                        )
-                expected = (torch.logaddexp(torch.tensor(0.0), torch.tensor(100.0)) - 50 - torch.log(
-                    torch.tensor(2.0),
-                )) / 2
-                torch.testing.assert_close(loss, expected)
-                (loss * 0.7).backward()
-                for tensor, gradient in ((query, 2), (key, 3), (weights, 5)):
-                    torch.testing.assert_close(tensor.grad, torch.full_like(tensor, gradient * 0.7))
+    def test_cann_returns_kernel_scalar_and_student_gradients_without_rescoring(self) -> None:
+        """Distinct gradient sentinels catch accidental differentiation through a clipped scalar."""
+        cases = {case.variant: case for case in precision_cases("dsa_indexer_kl", torch.float32)}
+        for variant, kernel, reference in (
+            ("packed_sparse_teacher", "fused_packed_kl", "_native_packed_kl"),
+            ("packed_dense_teacher", "dsa_dense_indexer_kl_loss", "_native_dense_kl"),
+        ):
+            case = cases[variant]
+            students = tuple(t.detach().requires_grad_() for t in case.args[:3])
+            args = (*students, *case.args[3:])
+            fused = sum(t.sum() * factor for t, factor in zip(students, (2, 3, 5)))
+            with self.subTest(variant=variant), patch.object(
+                implementation, "require_package",
+            ), patch.object(implementation, "require_symbol"), patch.object(
+                implementation, "dsa_dense_indexer_lse", return_value=(),
+            ), patch.object(implementation, kernel, return_value=fused) as op, patch.object(
+                implementation, reference,
+            ) as native:
+                load = (implementation._load_cann_packed_kl if variant == "packed_sparse_teacher"
+                        else implementation._load_cann_dense_kl)
+                loss = load()(*args, **case.kwargs)
+                op.assert_called_once()
+                native.assert_not_called()
+                self.assertIs(loss, fused)
+                gradients = torch.autograd.grad(loss * 0.7, students)
+                for grad, factor in zip(gradients, (2, 3, 5)):
+                    torch.testing.assert_close(grad, torch.full_like(grad, factor * 0.7))
+
+    def test_cann_precision_check_preserves_output_metadata(self) -> None:
+        """Run the complete forward and VJP comparison with a simulated CANN kernel on CPU."""
+        for case in precision_cases("dsa_indexer_kl", torch.bfloat16, hardware=True):
+            if case.variant not in ("packed_sparse_teacher", "packed_dense_teacher"):
+                continue
+            with self.subTest(variant=case.variant, name=case.name):
+                self._check_cann_case(case)
+
+    @staticmethod
+    def _check_cann_case(case: PrecisionCase) -> None:
+        """Simulate the kernel's floored scalar and independent, unclipped gradient."""
+        def dispatch(*args, **kwargs):
+            if ops.get_backends()[case.family] == "native":
+                return case.operation(*args, **kwargs)
+            value = case.backend_forward_references["cann"](*args, **kwargs)
+            objective = case.reference(*args, **kwargs)
+            return value.detach() + (objective - objective.detach())
+
+        with patch.object(ops, "used_backends", return_value={(case.family, case.variant, "cann")}):
+            check_case(replace(case, operation=dispatch), backend="cann", device="cpu")
 
     def test_native_forward_and_gradients(self) -> None:
         """Check outputs, all differentiable arguments, discrete metadata and input immutability."""
