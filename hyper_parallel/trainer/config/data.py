@@ -21,6 +21,7 @@ class names, fields and defaults are unchanged.
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Optional, Union
 
+from hyper_parallel.data.parallel.batch_sampler import DropLastUnit
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 
 
@@ -89,6 +90,7 @@ class DataLoaderConfig:
     data_rearrange_map: Any = None
     data_sharding: bool = False
     use_background_prefetcher: bool = False
+    drop_last_unit: DropLastUnit = "micro_batch"
 
     def build(self, **runtime_kwargs: Any) -> Any:
         """Build the DataLoader target with runtime Dataset arguments."""
@@ -114,6 +116,7 @@ class DataLoaderConfig:
         if self.load_balance is not None:
             config["load_balance"] = _serialize_config_value(self.load_balance)
         config["sampler_type"] = self.sampler_type
+        config["drop_last_unit"] = self.drop_last_unit
         config["data_rearrange_map"] = _serialize_config_value(self.data_rearrange_map)
         config["data_sharding"] = self.data_sharding
         config["use_background_prefetcher"] = self.use_background_prefetcher

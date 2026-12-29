@@ -361,6 +361,27 @@ class TestSequenceRepacking(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one independent sequence"):
                 next(loader)
 
+    def test_global_batch_drops_source_records_before_repacking(self) -> None:
+        """Feature: Native sequence repacking.
+        Description: Repack two sequences per source record with one record beyond a complete step.
+        Expectation: The first four records contribute all their tokens exactly once.
+        """
+        records = [_record([2, 2], offset=1 + 4 * i) for i in range(5)]
+        target = SimpleNamespace(
+            drop_last_unit="global_batch", num_workers=0,
+            load_balance={"repack_sequences": True, "pad_token_id": 0, "balance_window_size": 2},
+        )
+        loaders, _ = build_dataloader(
+            target, datasets=(records, None, None), collate_fn=tuple,
+            mesh_context=SimpleNamespace(dp_rank=0, dp_size=1, pp_size=1, device_mesh=_MESH),
+            training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=4, seed=7),
+            data_config={"max_seq_len": 12},
+        )
+        with loaders[0] as loader:
+            tokens = [token for batch in loader for token in batch["input_ids"].flatten().tolist() if token]
+            self.assertCountEqual(tokens, range(1, 17))
+            self.assertEqual(loader.state_dict()["_index_sampler_state"]["consumed_samples"], 4)
+
     def test_saved_arrow_through_trainer_builder_preserves_document_boundaries(self) -> None:
         """Feature: Offline packed Arrow integration.
         Description: Build the native loader and shared text adapter from stored packed records.

@@ -25,7 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from hyper_parallel.data.parallel.batch_sampler import (
-    get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress,
+    DropLastUnit, get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress,
+    validate_sampler_tail_unit,
 )
 from hyper_parallel.data.distributed.balance_logging import format_balance_stats, logger as balance_logger
 from hyper_parallel.data.distributed.batch_sampler import _ReaderPlanInput
@@ -52,7 +53,7 @@ class NativeWindowSource:
                  metadata_reader: Any, direct_sample_loader: Any, metadata_mode: bool, planner: Any,
                  data_constructor: Any, initial_epoch: int, initial_consumed_samples: int,
                  broadcast_plan: bool, log_balance: bool, accumulation_steps: int,
-                 balance_window_size: int) -> None:
+                 balance_window_size: int, sampler_drop_last_unit: DropLastUnit = "micro_batch") -> None:
         """Capture CPU-only components before any dataset workers are started."""
         self._topology = topology
         self._dataset_reader_ranks = frozenset(dataset_reader_ranks)
@@ -68,6 +69,7 @@ class NativeWindowSource:
         self._balance_window_size = balance_window_size
         self._epoch = initial_epoch
         self._initial_consumed_samples = initial_consumed_samples
+        self._drop_last_unit = sampler_drop_last_unit
         self._step = 0
         self._stopped = False
         self._pending_local_keys = set()
@@ -206,6 +208,8 @@ class NativeWindowSource:
                 "dp_world_size": self._topology.data_parallel_size,
             }
             sampler = state["_index_sampler_state"]
+            if self._drop_last_unit == "global_batch":
+                sampler["drop_last_unit"] = self._drop_last_unit
             offset = self._initial_consumed_samples % sampler["global_batch_size"]
             if offset:
                 sampler["optimizer_step_offset"] = offset
@@ -232,6 +236,8 @@ class NativeWindowSource:
             )
         epoch, step, stopped = self._validate_checkpoint_values(state)
         sampler = get_sampler_checkpoint_state(state)
+        if self._planning_reader() is None:
+            validate_sampler_tail_unit(sampler or {}, self._drop_last_unit)
         self._validate_optimizer_boundary(state, sampler, step)
         if sampler is not None:
             epoch, step = self._progress_from_sampler(sampler)

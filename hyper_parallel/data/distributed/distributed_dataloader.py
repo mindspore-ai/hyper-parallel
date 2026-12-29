@@ -26,7 +26,8 @@ from typing import Any
 import torch
 
 from hyper_parallel.data.parallel.batch_sampler import (
-    get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
+    DropLastUnit, get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress,
+    sampler_state_for_load,
 )
 from hyper_parallel.data.distributed.balance_logging import logger as balance_logger
 from hyper_parallel.data.distributed.data_constructor import PackingDataConstructor
@@ -123,6 +124,7 @@ class DistributedDataLoader(Iterator[Any]):
             device_prefetch: DeviceStepPrefetcher | None = None,
             initial_epoch: int = 0,
             initial_consumed_samples: int = 0,
+            sampler_drop_last_unit: DropLastUnit = "micro_batch",
             broadcast_plan: bool = True,
             log_balance: bool = False,
             accumulation_steps: int = 1,
@@ -153,7 +155,8 @@ class DistributedDataLoader(Iterator[Any]):
             topology=topology, dataset_reader_ranks=dataset_reader_ranks, dataset_reader=dataset_reader,
             metadata_reader=metadata_reader, direct_sample_loader=direct_sample_loader, metadata_mode=metadata_mode,
             planner=planner, data_constructor=data_constructor, initial_epoch=initial_epoch,
-            initial_consumed_samples=initial_consumed_samples, broadcast_plan=broadcast_plan,
+            initial_consumed_samples=initial_consumed_samples, sampler_drop_last_unit=sampler_drop_last_unit,
+            broadcast_plan=broadcast_plan,
             log_balance=log_balance, accumulation_steps=accumulation_steps, balance_window_size=balance_window_size,
         )
         self._batches_since_checkpoint = 0

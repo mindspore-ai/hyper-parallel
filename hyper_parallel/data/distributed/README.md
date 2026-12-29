@@ -161,8 +161,11 @@ for ahead-of-fetch metadata. For online iterable pipelines, use the
 
 The loader validates the sampler interface, DP parameters, and cursor alignment
 locally. It does not hash sampler settings or index mappings for cross-rank or
-checkpoint comparisons. Restore delegates to the native sampler's
-`load_state_dict`; keep its sampling policy unchanged to replay the same samples.
+checkpoint comparisons. Choose `dataloader.drop_last_unit` in the Trainer or pass `drop_last_unit`
+to the sampler in Python. The default `micro_batch` drops fewer than `micro_batch_size * DP` records.
+Use `global_batch` to discard an incomplete optimizer step before planning, including in metadata
+and sequence repacking modes. This counts native Dataset records. Planning can change their order
+or the sequences assigned to each row. External step sources define their own boundaries.
 
 ```python
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
@@ -176,6 +179,7 @@ batch_sampler = build_dataset_batch_sampler(
     dp_rank=dp_rank,
     dp_world_size=dp_size,
     sampler_type="cyclic",
+    drop_last_unit="global_batch",
     seed=1234,
 )
 loader = build_distributed_dataloader(
@@ -453,8 +457,10 @@ sampling with `data_sharding=False`. The target configuration must still satisfy
 `GBS % (micro_batch_size * DP) == 0`. Per-rank shuffled buckets
 (`data_sharding=True`) cannot be repartitioned this way. Restoration validates
 the saved source DP before recording the target DP in subsequent checkpoints.
-Dataset tails follow the target sampler's native `drop_last` policy starting
-at the restored cursor, so every DP rank still receives complete micro-batches.
+Readers and model peers require the same `drop_last_unit` on restore. Older checkpoints use
+`micro_batch`. With `global_batch`, only complete optimizer steps after the restored cursor are kept.
+Keep the original `cyclic` sharding policy. Switching `data_sharding` mid-pass can repeat or skip samples.
+With `data_sharding=True`, a mid-pass GBS change that would resize buckets is rejected.
 
 For example, after consuming 30 samples with GBS 10, restoring with GBS 8 consumes
 the next eight occurrences and saves cursor 38. An optional
@@ -472,8 +478,9 @@ The loader does not recompute the Trainer's historical `global_step` or schedule
 state. Configure the remaining training budget and learning-rate policy for the
 new GBS; source-sample continuity does not imply identical optimization results.
 Both loaders use the existing top-level `_index_sampler_state` field for
-`consumed_samples`, `epoch`, `global_batch_size` and `dp_world_size`. Balanced
-loading exports only these existing native loader fields:
+`consumed_samples`, `epoch`, `global_batch_size` and `dp_world_size`. The cursor also records
+`drop_last_unit` for `global_batch` and `optimizer_step_offset` when nonzero. For example,
+a balanced loader using the default policy exports the following state.
 
 ```python
 {

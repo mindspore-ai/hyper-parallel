@@ -391,7 +391,7 @@ Mapping Dataset 使用 `build_dataset_batch_sampler`：
 - `single`：顺序消费 Dataset 已构造好的全局索引；跨 epoch 复用相同顺序。
 - `cyclic`：使用 `seed + epoch` 构造确定性 shuffle。
 - `drop_last`：Online packing 在组出 packed 行之后丢弃不足 B 行的有限源尾批；
-  `single/cyclic` 均保留可参与 packing 的原始记录尾部。Offline 固定组批按 distributed micro-batch 丢尾。
+  `single/cyclic` 均保留可参与 packing 的原始记录尾部。固定组批训练按 `dataloader.drop_last_unit` 丢尾。
 - `data_rearrange_map`：在逻辑 index 与物理 Dataset index 之间增加映射。
 
 动态 DataLoader checkpoint 保存：
@@ -592,7 +592,43 @@ B=2 是通用 loader 的能力；当前 DeepSeek-V4.1 compact runtime 仍限制 
 | 动态 loader 源文件 EOF，`repeat=true` | 不清空 buffer；推进源轮次、重新读取，再与预留候选一起累积到组批门槛 |
 | 动态 loader 有限遍历，`repeat=false` | EOF 后绕过两个候选门槛，排空剩余候选；内部 `drop_last=true` 只丢弃最终不足 B 行的 batch |
 | 某行真实长度小于 S，但有 B 行 | 正常保留并 padding，不因行没填满 S 而 drop |
-| Fixed loader 的源尾部不足完整 batch | 由原生 sampler 的 `drop_last` 处理；外层重复不会把已经丢弃的尾记录拿回来补批 |
+| Fixed 训练使用 `drop_last_unit: micro_batch`（默认） | 丢弃不足 `micro_batch_size * DP` 的尾部样本，梯度累积可以跨源轮次 |
+| Fixed 训练使用 `drop_last_unit: global_batch` | 在 DP 切分前丢弃不足 `global_batch_size` 的尾部样本 |
+
+在数据顺序和全局批大小（GBS）相同的前提下，跨 DP 布局对比精度时，在训练配方中显式选择
+`global_batch`，也可以通过命令行传入 `--dataloader.drop_last_unit=global_batch`。
+该设置适用于 Online Mapping 和 Offline Indexed 的固定组批训练，包括启用原生
+`dataloader.load_balance` 的场景。验证集和测试集保持 `micro_batch`。
+
+```yaml
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  sampler_type: single
+  drop_last_unit: global_batch
+```
+
+选择 `global_batch` 后，每轮保留 `(N // GBS) * GBS` 条源记录。例如 N 为 1400、GBS 为 64 时，
+DP 为 4 或 64 都会在 21 步内消费 1344 条记录。有限遍历到此结束，重复读取则在第 22 步开始下一轮。
+源记录不足一个全局批次时，构建采样器会报错。
+
+| 采样或加载方式 | `global_batch` 的保证 |
+| --- | --- |
+| `single` | 不同 DP 布局下逻辑顺序相同。上例每轮都会丢弃末尾相同的 56 条记录。 |
+| `cyclic`，`data_sharding: false` | 用 `seed + epoch` 对全部索引洗牌后再丢尾。不同 DP 布局每步选中的样本及出现次数相同，按 rank 交错分配可能改变顺序。 |
+| `cyclic`，`data_sharding: true` | 先丢尾，再按 rank 分桶并独立洗牌。不同 DP 布局的完整步数一致，每步选中的样本可能不同。 |
+| 原生负载均衡，包括元数据模式和 `repack_sequences` | 在规划前按源记录索引丢尾。均衡可能改变记录顺序，重打包也可能改变每行包含的序列。 |
+
+Python 调用可向 `build_dataset_batch_sampler` 传入 `drop_last_unit`。当 `drop_last=False` 时，采样器保留尾部。
+Trainer 对 Iterable 数据源、`TokenBatchLoader`（别名 `DynamicBatchDataLoader`）和 `OmniPackingLoader`
+显式配置 `global_batch` 会报错。外部提供的训练步由数据源自行划分边界。
+
+恢复时须沿用保存的策略。缺少该字段的旧 checkpoint 使用 `micro_batch`。通过 Python 恢复
+`global_batch` checkpoint 时，须保留 `drop_last=True`。在完整训练步的边界修改 GBS 后，
+从已保存的游标开始计算剩余完整步数。`cyclic` 采样须沿用原来的 `data_sharding` 设置，
+轮次中途切换可能重复或跳过记录。使用 `data_sharding=True` 时，恢复须保持 DP 不变，修改 GBS 也不能改变分桶大小。
+
+导出的配置会显式写出所选策略。在不支持该字段的旧版 HP 上复用 `micro_batch` 配置时，
+请删除 `dataloader.drop_last_unit` 字段。旧版无法复现 `global_batch` 丢尾策略。
 
 动态 loader 底层 source sampler/loader 的 `drop_last` 为 false，避免在样本进入 buffer 前丢弃原始尾记录。
 Online Trainer 默认重复，使用 `epochs * max_steps` 控制总训练步数，训练 epoch 边界不清空候选池；
@@ -654,6 +690,7 @@ worker 执行选项使用内部默认值：`num_workers=0`、`pin_memory=false`�
 | `training.global_batch_size` | `8` | 每个 optimizer step 的全局行数，须能被 B×DP 整除 |
 | `training.seed` | `null`（Trainer 初始化为 `42`） | 统一注入 source 与 sampler 的随机种子 |
 | `dataloader.sampler_type` | `single` | 重用源顺序；可选 `cyclic` 随源轮次 shuffle |
+| `dataloader.drop_last_unit` | `micro_batch` | 默认按分布式微批丢尾，选 `global_batch` 时按完整 optimizer step 丢尾 |
 | `dataloader.min_buffered_samples` | `200` | 候选数门槛，还需满足候选总成本至少为 B×S |
 | `dataloader.repeat` | `null`：Trainer Online 启用重复；独立 Python 调用为有限遍历 | 继承调用方的重复策略 |
 | `dataset.data_config.repeat` | `true`（Online Trainer） | 源耗尽后重读，保留候选池 |

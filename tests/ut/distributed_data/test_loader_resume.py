@@ -24,7 +24,7 @@ from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from hyper_parallel.data.batching.build_dataloader import FixedBatchDataLoader
+from hyper_parallel.data.batching.build_dataloader import FixedBatchDataLoader, RepeatingDataLoader
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.distributed import DistributedDatasetConfig, SampleMetadata, build_distributed_dataloader
 from hyper_parallel.data.distributed.distributed_dataloader import DistributedDataLoader
@@ -58,7 +58,7 @@ def _metadata(sample: dict[str, int]) -> SampleMetadata:
 
 
 def _build_loader(mode: str, *, consumed: int = 0, epoch: int = 0, workers: int = 0,
-                  sampler_type: str = "single", data_sharding: bool = False,
+                  sampler_type: str = "single", data_sharding: bool = False, drop_last_unit: str = "micro_batch",
                   samples: list[dict[str, int]] | None = None,
                   dp_world_size: int = 1, dp_rank: int = 0,
                   global_batch_size: int = 4, micro_batch_size: int | None = None,
@@ -69,7 +69,7 @@ def _build_loader(mode: str, *, consumed: int = 0, epoch: int = 0, workers: int 
     sampler = build_dataset_batch_sampler(
         total_samples=len(samples), consumed_samples=consumed, micro_batch_size=micro_batch_size,
         global_batch_size=global_batch_size, dp_world_size=dp_world_size, dp_rank=dp_rank, sampler_type=sampler_type,
-        data_sharding=data_sharding, seed=42,
+        data_sharding=data_sharding, seed=42, drop_last_unit=drop_last_unit,
     )
     sampler.load_state_dict(dict(sampler.state_dict(), epoch=epoch))
     if mode == "fixed":
@@ -88,6 +88,58 @@ def _build_loader(mode: str, *, consumed: int = 0, epoch: int = 0, workers: int 
 
 class TestLoaderResume(unittest.TestCase):
     """Exercise delivered cursors independently of prefetch and saved schemas."""
+
+    def test_global_batch_across_loader_modes(self) -> None:
+        """Feature: Shared complete-step cursor.
+        Description: Switch loaders at mid-pass and EOF with two spare source samples.
+        Expectation: Native and metadata balancing select only the expected full optimizer steps.
+        """
+        for kind, sharded in (("single", False), ("cyclic", False), ("cyclic", True)):
+            options = {
+                "samples": [{"id": i} for i in range(18)], "drop_last_unit": "global_batch",
+                "sampler_type": kind, "data_sharding": sharded, "global_batch_size": 8,
+            }
+            saved = None
+            for step, mode in enumerate(("fixed", "online", "metadata", "fixed")):
+                with self.subTest(kind=kind, sharded=sharded, mode=mode, step=step), ExitStack() as stack:
+                    loader = RepeatingDataLoader(_build_loader(mode, **options))
+                    stack.callback(loader.close)
+                    if saved is not None:
+                        loader.load_state_dict(saved)
+                    iterator = iter(loader)
+                    selected = [sample["id"] for _ in range(4) for sample in next(iterator)]
+                    order = list(range(16 if sharded else 18))
+                    if kind == "cyclic":
+                        random.Random(42 + step // 2).shuffle(order)
+                    start = step % 2 * 8
+                    self.assertCountEqual(selected, order[start:start + 8])
+                    saved = loader.state_dict()
+                    cursor = saved["dataloader"]["_index_sampler_state"]
+                    self.assertEqual(cursor["drop_last_unit"], "global_batch")
+                    self.assertEqual(cursor["consumed_samples"], start + 8)
+                    self.assertEqual(cursor["epoch"], step // 2)
+            with _build_loader("online", samples=options["samples"], global_batch_size=8) as target:
+                with self.assertRaisesRegex(ValueError, "drop_last_unit"):
+                    target.load_state_dict(saved["dataloader"])
+
+    def test_global_batch_model_peer_cursor(self) -> None:
+        """Model peers without a Reader preserve the sampler policy and reject a legacy mismatch."""
+        topology = DataTopology.from_layout((1, 2), ("dp", "tp"), (0, 1), 1)
+        cursor = {"epoch": 1, "consumed_samples": 4, "global_batch_size": 4, "dp_world_size": 1,
+                  "drop_last_unit": "global_batch"}
+        with DistributedDataLoader(
+                topology=topology, dataset_reader_ranks=(0,), dataset_reader=None, metadata_reader=None,
+                direct_sample_loader=None, metadata_mode=False, planner=SimpleNamespace(local_batch_size=2),
+                data_constructor=Mock(), data_plane=Mock(), model_transport=Mock(), accumulation_steps=2,
+                initial_epoch=1, initial_consumed_samples=4, sampler_drop_last_unit="global_batch",
+        ) as target:
+            self.assertEqual(target.state_dict()["_index_sampler_state"], cursor)
+            saved = {"global_rank": 1, "epoch": 1, "step": 2, "stopped": False}
+            with self.assertRaisesRegex(ValueError, "drop_last_unit"):
+                target.load_state_dict(saved)
+            restored = dict(cursor, consumed_samples=8)
+            target.load_state_dict(dict(saved, _index_sampler_state=restored))
+            self.assertEqual(target.state_dict()["_index_sampler_state"], restored)
 
     def test_gbs_change_preserves_absolute_cursor_and_new_step_boundaries(self) -> None:
         """Feature: Variable-GBS checkpoint restoration.

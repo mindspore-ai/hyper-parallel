@@ -21,7 +21,7 @@ import operator
 import os
 import random
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, Literal, Union, cast
+from typing import Any, Literal, Union, cast, get_args
 
 import torch
 
@@ -29,6 +29,7 @@ from hyper_parallel.data.dataset_logging import get_dataset_logger
 
 IndexMapping = Union[Mapping[int, int], Sequence[int]]
 SamplerType = Literal["single", "cyclic"]
+DropLastUnit = Literal["micro_batch", "global_batch"]
 
 logger = get_dataset_logger(__name__)
 
@@ -46,7 +47,9 @@ def sampler_state_for_load(state_dict: Mapping[str, Any]) -> dict[str, Any]:
     balanced = "_num_yielded" not in state and "_snapshot" not in state
     if not balanced and get_sampler_checkpoint_state(state) is None:
         return state
-    cursor = dict.fromkeys(("consumed_samples", "epoch", "global_batch_size", "dp_world_size", "optimizer_step_offset"))
+    cursor = dict.fromkeys((
+        "consumed_samples", "epoch", "global_batch_size", "dp_world_size", "optimizer_step_offset", "drop_last_unit",
+    ))
     state["_index_sampler_state"] = dict(cursor)
     state["_iterator_finished"] = None
     # Missing torchdata fields must not make a cursor-only checkpoint look like
@@ -56,6 +59,7 @@ def sampler_state_for_load(state_dict: Mapping[str, Any]) -> dict[str, Any]:
     snapshot["_num_workers"] = None
     if isinstance(snapshot.get("_index_sampler_state"), dict):
         snapshot["_index_sampler_state"]["optimizer_step_offset"] = None
+        snapshot["_index_sampler_state"]["drop_last_unit"] = None
     state["global_rank"] = None
     payload = dict.fromkeys(("dataset_size", "seed"))
     for key in ("dataset_reader", "metadata_reader", "sidecar_reader"):
@@ -112,10 +116,33 @@ def sampler_optimizer_step_progress(state: Mapping[str, Any]) -> int:
     return (consumed - offset) % batch_size
 
 
+def validate_sampler_tail_unit(
+        state: Mapping[str, Any], expected: DropLastUnit, *, drop_last: bool = True,
+) -> None:
+    """Require the same tail policy on Readers and model peers, including legacy checkpoints."""
+    unit = state.get("drop_last_unit")
+    if not drop_last:
+        if unit == "global_batch":
+            raise ValueError("A global_batch checkpoint requires drop_last=True to keep the same sample sequence")
+        return
+    if unit is None:
+        unit = "micro_batch"
+    if unit != expected:
+        raise ValueError(
+            f"Cannot resume with dataloader.drop_last_unit={expected!r}. "
+            f"The checkpoint requires drop_last_unit={unit!r} to preserve the sample order."
+        )
+
+
 def _validate_positive_integer(value: int, name: str) -> None:
     """Validate an integer boundary shared by sampler options."""
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer")
+
+
+def _global_batch_end(total: int, batch_size: int, offset: int) -> int:
+    """Return the end of the last full optimizer step after a possible GBS change."""
+    return total - (total - offset) % batch_size
 
 
 class _DatasetBatchSampler:
@@ -126,6 +153,8 @@ class _DatasetBatchSampler:
     → Dataset.__getitem__(index)
     → shuffle_index maps the logical index to a random packed sample
     """
+
+    data_sharding = False
 
     def __init__(
             self,
@@ -138,6 +167,7 @@ class _DatasetBatchSampler:
             dp_world_size: int,
             drop_last: bool,
             index_mapping: IndexMapping | None,
+            drop_last_unit: DropLastUnit = "micro_batch",
     ) -> None:
         """Validate and store DP slicing and checkpoint state."""
         _validate_positive_integer(total_samples, "total_samples")
@@ -163,6 +193,19 @@ class _DatasetBatchSampler:
         self._optimizer_step_offset = 0
         self.epoch = 0
         self._resume_at_source_batch = False
+        self.drop_last_unit = drop_last_unit
+        if self.drop_last and self.drop_last_unit == "global_batch":
+            if total_samples < global_batch_size:
+                raise ValueError(
+                    "At least one complete global batch is required for global_batch tail dropping, "
+                    f"got total_samples={total_samples}, global_batch_size={global_batch_size}"
+                )
+            if consumed_samples % global_batch_size:
+                raise ValueError("Initial consumed_samples must align to a complete global batch")
+            if dp_rank == 0:
+                active = self._active_samples()
+                logger.info("Global batch tail dropping: total=%d, active=%d, dropped=%d per pass",
+                            total_samples, active, total_samples - active)
 
     @staticmethod
     def _validate_consumed_samples(consumed_samples: int, total_samples: int) -> None:
@@ -170,14 +213,21 @@ class _DatasetBatchSampler:
         if not 0 <= consumed_samples <= total_samples:
             raise ValueError("consumed_samples must be in [0, total_samples]")
 
+    def _active_samples(self) -> int:
+        """Bound iteration at a complete optimizer step before DP slicing."""
+        if not self.drop_last or self.drop_last_unit == "micro_batch":
+            return self.total_samples
+        return _global_batch_end(self.total_samples, self.global_batch_size, self._optimizer_step_offset)
+
     def __iter__(self) -> Iterator[list[int]]:
         """Yield sequential rank-local indices for ``single`` mode."""
-        while self.consumed_samples < self.total_samples:
+        active_samples = self._active_samples()
+        while self.consumed_samples < active_samples:
             block_start = self.consumed_samples
-            block_stop = min(block_start + self.global_micro_batch_size, self.total_samples)
+            block_stop = min(block_start + self.global_micro_batch_size, active_samples)
             block_size = block_stop - block_start
             if self.drop_last and block_size < self.global_micro_batch_size:
-                self.consumed_samples = self.total_samples
+                self.consumed_samples = active_samples
                 break
 
             local_start = block_start + self.dp_rank * self.micro_batch_size
@@ -194,7 +244,7 @@ class _DatasetBatchSampler:
 
     def __len__(self) -> int:
         """Return the remaining number of micro-batches for this DP rank."""
-        remaining_samples = self.total_samples - self.consumed_samples
+        remaining_samples = self._active_samples() - self.consumed_samples
         full_batches, partial_samples = divmod(remaining_samples, self.global_micro_batch_size)
         if self.drop_last or partial_samples <= self.dp_rank * self.micro_batch_size:
             return full_batches
@@ -212,9 +262,9 @@ class _DatasetBatchSampler:
         physical_index = operator.index(resolved_index)
         return physical_index
 
-    def state_dict(self) -> dict[str, int]:
+    def state_dict(self) -> dict[str, int | str]:
         """Return the Dataset epoch and position needed to resume iteration."""
-        sampler_state = {
+        sampler_state: dict[str, int | str] = {
             "consumed_samples": self.consumed_samples,
             "epoch": self.epoch,
             "global_batch_size": self.global_batch_size,
@@ -222,11 +272,30 @@ class _DatasetBatchSampler:
         }
         if self._optimizer_step_offset:
             sampler_state["optimizer_step_offset"] = self._optimizer_step_offset
+        if self.drop_last and self.drop_last_unit == "global_batch":
+            sampler_state["drop_last_unit"] = self.drop_last_unit
         return sampler_state
 
     def enable_source_batch_resume(self) -> None:
         """Restore this sampler at a source-batch boundary for Online batching."""
         self._resume_at_source_batch = True
+
+    def _validate_tail_policy(self, state: Mapping[str, Any], offset: int) -> None:
+        """Reject changes to the sample stream, including legacy micro-batch checkpoints."""
+        validate_sampler_tail_unit(state, self.drop_last_unit, drop_last=self.drop_last)
+        if state.get("drop_last_unit") == "global_batch":
+            saved_offset = state.get("optimizer_step_offset") or 0
+            end = _global_batch_end(self.total_samples, state["global_batch_size"], saved_offset)
+            if state["consumed_samples"] > end:
+                raise ValueError("Sampler cursor exceeds the last complete global batch")
+            # Moving the end would reshuffle every rank-local bucket, including consumed indices.
+            if self.data_sharding and state["consumed_samples"] and end != _global_batch_end(
+                    self.total_samples, self.global_batch_size, offset
+            ):
+                raise ValueError(
+                    "Cannot resize cyclic buckets mid-pass. To resume, keep data_sharding=True "
+                    f"and the saved global_batch_size={state['global_batch_size']}."
+                )
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore the global sample position from a checkpoint.
@@ -251,6 +320,7 @@ class _DatasetBatchSampler:
                 and (consumed_samples - offset) % self.global_micro_batch_size):
             raise ValueError("Online source sampler state must align to a distributed micro-batch")
 
+        self._validate_tail_policy(state_dict, offset)
         self._optimizer_step_offset = offset
         self.consumed_samples = consumed_samples
         self.epoch = state_dict["epoch"]
@@ -285,7 +355,10 @@ class _CyclicDatasetBatchSampler(_DatasetBatchSampler):
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore a global cursor, repartitioning only global shuffle order."""
         if self.data_sharding and state_dict["dp_world_size"] != self.dp_world_size:
-            raise ValueError("elastic DP resume requires data_sharding=False")
+            raise ValueError(
+                "Keep the saved DP size for sharded cyclic sampling. Elastic DP resume requires "
+                "data_sharding=False in both the original and resumed runs."
+            )
 
         super().load_state_dict(state_dict)
 
@@ -341,8 +414,8 @@ class _CyclicDatasetBatchSampler(_DatasetBatchSampler):
 
     def _active_samples(self) -> int:
         """Keep raw tails for packing, or truncate fixed-sample batches when requested."""
-        if not self.drop_last:
-            return self.total_samples
+        if not self.drop_last or self.drop_last_unit == "global_batch":
+            return super()._active_samples()
 
         remaining = self.total_samples - self.consumed_samples
         active_samples = self.total_samples - remaining % self.global_micro_batch_size
@@ -378,6 +451,7 @@ def build_dataset_batch_sampler(
         dp_world_size: int,
         consumed_samples: int = 0,
         drop_last: bool = True,
+        drop_last_unit: DropLastUnit = "micro_batch",
         index_mapping: IndexMapping | None = None,
         data_rearrange_map: IndexMapping | str | os.PathLike[str] | None = None,
         sampler_type: SamplerType = "single",
@@ -387,7 +461,7 @@ def build_dataset_batch_sampler(
     """Build a Dataset batch sampler.
 
     The sampler groups logical indices into global DP blocks, gives each DP rank
-    one contiguous micro-batch, and checkpoints the next global sample position.
+    one local micro-batch, and checkpoints the next global sample position.
     It does not know how samples are stored or transformed.
 
     Supported scenarios:
@@ -404,7 +478,10 @@ def build_dataset_batch_sampler(
         dp_rank: Rank inside the data-parallel group.
         dp_world_size: Number of ranks in the data-parallel group.
         consumed_samples: Global logical sample position restored from a checkpoint.
-        drop_last: Whether to omit an incomplete global DP block.
+        drop_last: Whether to omit incomplete batches at the end of the source.
+        drop_last_unit: Drop incomplete distributed micro-batches by default.
+            ``global_batch`` drops incomplete optimizer steps before DP slicing.
+            Ignored when ``drop_last=False``.
         index_mapping: Optional logical-to-physical sample index mapping.
         data_rearrange_map: Mapping object or checkpoint path.
         sampler_type: ``single`` for sequential sampling or ``cyclic`` for a
@@ -416,6 +493,8 @@ def build_dataset_batch_sampler(
     Returns:
         A resumable iterable of rank-local index lists.
     """
+    if drop_last_unit not in get_args(DropLastUnit):
+        raise ValueError("drop_last_unit must be 'micro_batch' or 'global_batch'")
     resolved_mapping = _resolve_index_mapping(index_mapping, data_rearrange_map)
     logger.debug(
         "Building Dataset sampler: type=%s, total_samples=%d, consumed_samples=%d, micro_batch_size=%d, "
@@ -431,6 +510,7 @@ def build_dataset_batch_sampler(
         "dp_rank": dp_rank,
         "dp_world_size": dp_world_size,
         "drop_last": drop_last,
+        "drop_last_unit": drop_last_unit,
         "index_mapping": resolved_mapping,
     }
 

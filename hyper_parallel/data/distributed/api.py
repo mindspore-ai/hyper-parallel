@@ -827,6 +827,7 @@ def _build_distributed_dataloader_impl(
             device=device,
             initial_epoch=batch_sampler.epoch,
             initial_consumed_samples=batch_sampler.consumed_samples,
+            sampler_drop_last_unit=getattr(batch_sampler, "drop_last_unit", "micro_batch"),
             topology=state.topology,
             dataset_reader_ranks=state.dataset_reader_ranks,
             dataset_reader=state.dataset_reader,

@@ -31,6 +31,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import MISSING, fields, is_dataclass, replace
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from hyper_parallel.data.parallel.batch_sampler import DropLastUnit
 from hyper_parallel.trainer.config.data import (
     DataLoaderConfig,
     DatasetConfig,
@@ -739,6 +740,11 @@ def _resolve_dataloader_config(node: object, *, path: str) -> DataLoaderConfig:
         Literal["single", "cyclic"],
         path=f"{path}.sampler_type",
     )
+    drop_last_unit = normalize_value(
+        target_node.pop("drop_last_unit", DataLoaderConfig.drop_last_unit),
+        DropLastUnit,
+        path=f"{path}.drop_last_unit",
+    )
     data_rearrange_map = target_node.pop("data_rearrange_map", None)
     data_sharding = normalize_value(
         target_node.pop("data_sharding", False),
@@ -771,6 +777,7 @@ def _resolve_dataloader_config(node: object, *, path: str) -> DataLoaderConfig:
             for name, value in policy_nodes.items()
         },
         sampler_type=sampler_type,
+        drop_last_unit=drop_last_unit,
         data_rearrange_map=data_rearrange_map,
         data_sharding=data_sharding,
         use_background_prefetcher=use_background_prefetcher,

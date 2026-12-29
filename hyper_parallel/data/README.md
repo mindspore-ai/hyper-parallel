@@ -394,7 +394,7 @@ Mapping Datasets use `build_dataset_batch_sampler`:
 - `single`: Consume the Dataset's existing global index sequentially, reusing the order across epochs.
 - `cyclic`: Build a deterministic shuffle with `seed + epoch`.
 - `drop_last`: Online packing drops a finite-source tail only after it produces fewer than B packed rows;
-  both single and cyclic retain raw tail records for packing. Offline fixed batching drops incomplete distributed batches.
+  both single and cyclic retain raw tail records for packing. Fixed training uses `dataloader.drop_last_unit`.
 - `data_rearrange_map`: Add a mapping from logical indices to physical Dataset indices.
 
 Dynamic DataLoader checkpoints save:
@@ -600,7 +600,45 @@ The generic loader supports B=2; the current DeepSeek-V4.1 compact runtime still
 | Dynamic source EOF with `repeat=true` | Keep the buffer, advance the source pass, restart reading and accumulate with retained candidates |
 | Finite dynamic iteration with `repeat=false` | At EOF bypass both readiness thresholds and drain candidates; internal `drop_last=true` discards only the final batch with fewer than B rows |
 | B rows exist but a row contains fewer than S real tokens | Keep and pad the batch; an underfilled row is not an incomplete batch |
-| Fixed source has an incomplete batch | Native sampler `drop_last` applies; outer repetition cannot recover records already dropped |
+| Fixed training with `drop_last_unit: micro_batch` (default) | Drop the tail smaller than `micro_batch_size * DP`. Gradient accumulation may span source passes. |
+| Fixed training with `drop_last_unit: global_batch` | Drop the tail smaller than `global_batch_size` before splitting indices across DP ranks. |
+
+For precision comparisons with the same dataset order and global batch size (GBS), select
+`global_batch` in the recipe or pass `--dataloader.drop_last_unit=global_batch`. The setting applies to
+Online Mapping and Offline Indexed training with fixed batches, including native `dataloader.load_balance`.
+Validation and test splits retain `micro_batch`.
+
+```yaml
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  sampler_type: single
+  drop_last_unit: global_batch
+```
+
+With `global_batch`, each new pass keeps `(N // GBS) * GBS` source records. For N=1,400 and GBS=64,
+DP=4 and DP=64 both consume 1,344 records in 21 steps. A finite loader stops there. A repeating loader
+starts its next pass at step 22. Construction fails if N is smaller than GBS.
+
+| Sampling or loading mode | What `global_batch` guarantees |
+| --- | --- |
+| `single` | The same logical order across DP layouts. Each pass drops the same suffix of 56 records in the example. |
+| `cyclic`, `data_sharding: false` | Shuffle all indices with `seed + epoch` before truncating. Each step selects the same occurrences across DP layouts. Strided assignment can change their order. |
+| `cyclic`, `data_sharding: true` | Truncate before forming rank-local shuffle buckets. Step counts match across DP layouts, but the samples in each step can differ. |
+| Native balancing, including metadata and `repack_sequences` | Apply the policy to source indices before planning. Balancing can reorder records or regroup sequences into different rows. |
+
+For Python callers, pass `drop_last_unit` to `build_dataset_batch_sampler`. With `drop_last=False` the sampler
+retains the tail. Iterable sources, `TokenBatchLoader` (also called `DynamicBatchDataLoader`) and
+`OmniPackingLoader` reject explicit `global_batch` in the Trainer. External step sources own their boundaries.
+
+Resume with the saved policy. Older checkpoints without this field use `micro_batch`. Python callers
+restoring a `global_batch` checkpoint must keep `drop_last=True`. After a GBS change at a complete step,
+the sampler counts full steps from the saved cursor. Keep the original `data_sharding` setting for
+`cyclic` sampling. Switching it mid-pass can repeat or skip records. With `data_sharding=True`, keep DP
+unchanged and avoid GBS changes that resize buckets.
+
+Exported configs include the selected unit. To reuse a `micro_batch` config on an older HP version that
+does not recognize the field, remove `dataloader.drop_last_unit`. Older versions cannot reproduce
+`global_batch` tail dropping.
 
 The dynamic source sampler/loader uses `drop_last=false` so raw tail records reach the buffer.
 Online Trainer repeats by default and runs `epochs * max_steps` optimizer steps without clearing candidates at training
@@ -664,6 +702,7 @@ These five options cannot be set through YAML or CLI; `min_buffered_samples` and
 | `training.global_batch_size` | `8` | Global rows per optimizer step; divisible by B×DP |
 | `training.seed` | `null` (Trainer initializes it to `42`) | Common source and sampler seed |
 | `dataloader.sampler_type` | `single` | Reuse source order; `cyclic` shuffles across source passes |
+| `dataloader.drop_last_unit` | `micro_batch` | Drop incomplete distributed micro-batches or select `global_batch` to drop incomplete optimizer steps |
 | `dataloader.min_buffered_samples` | `200` | Candidate-count threshold, alongside total cost at least B×S |
 | `dataloader.repeat` | `null`: Online Trainer repeats; standalone Python iteration is finite | Inherit the caller's repetition policy |
 | `dataset.data_config.repeat` | `true` (Online Trainer) | Restart at EOF while retaining candidates |
