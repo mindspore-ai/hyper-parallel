@@ -40,6 +40,7 @@ plan_overrides:
 | `indexer_zigzag_min_length` | 未填 | hybrid 必填的原文档长度阈值；其他模式不填。 |
 | `exclude_indexer_recompute` | `false` | 在 HyperParallel 重计算中复用本次调用的 TopK ID 或 dense 学生统计量。 |
 | `cp_comm_overlap` | `false` | 开启时允许 worker 投影、LI 与 bank 传输重叠；关闭时先消费 bank，再计算。 |
+| `cp_staged_overlap` | `false` | 分阶段发起前向通信，在反向执行一次 Indexer KL，并重叠梯度回传。要求开启 `cp_comm_overlap` 且两路通信均为 `all_to_all_v`。 |
 
 例如，在上面的 TP1/CP2 attention 配置中加入：
 
@@ -113,6 +114,19 @@ RoPE 和主 Q 布局整理，再等待使用这些通信结果。owner Index Q �
 无梯度计算；二者的投影形状和数学不变，参数调用保留在同一次 attention/FSDP/重计算边界内。
 **同组 main KV 尚未完成时，TopK 仍可能排队。** 此开关不等于所有通信已隐藏，也没有新增反向
 launch/wait 调度。latent KV 与 RoPE K 复用同一份路由，分别通信，避免拼接和拆分后的连续化复制。
+
+在上述基础上设置 `cp_staged_overlap: true`，可为 TP1 的 eager 稀疏训练启用以下调度。
+所有 CP rank 必须使用相同配置。支持无重计算和 HyperParallel 非重入 checkpoint。
+
+1. 提交 Index K 后展开主 Q，提交 latent KV 和 RoPE K 后执行主 Q 的吸收投影。
+   均衡模式下 worker 返回 TopK 时计算 owner Index Q。重算可按 `exclude_indexer_recompute` 复用 TopK。
+2. 前向保留辅助梯度的缩放入口。主稀疏注意力反向返回后先提交 dRoPE K 和 dLatent KV，
+   在等待两路回传之前调用一次原有 packed KL 实现。首次前向与重算都跳过这次 KL。
+3. 均衡模式下再提交 owner Index dK，在等待前计算主 Q 吸收投影的两个 BMM 梯度。
+   `indexer_load_balance: none` 沿用原有 Index dK 反向。两种模式均保留原始文档路由和梯度累加顺序。
+
+此路径仅支持一阶反向。无跨卡主 KV 请求、dense warm-up、冻结、无辅助损失、IndexShare 和
+推理均沿用原有调度。各 rank 的计算差异会影响实际掩盖收益，关闭重算时建议单独测量。
 
 dense warm-up 不执行 worker LI/TopK，自动使用有效 `mode="none"` 的计划；主 KV 和 Index K
 的传输选项仍生效。切到 sparse 后恢复配置的选择策略。dense KL 本身的均衡不在此次功能中。

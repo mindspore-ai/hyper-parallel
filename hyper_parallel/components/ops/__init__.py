@@ -32,6 +32,7 @@ from .impl.causal_conv1d import causal_conv1d
 from .impl.dsa.sparse_attention import (
     deepseek_sparse_attention_compressed_banks,
     deepseek_sparse_attention_absorbed,
+    deepseek_sparse_attention_absorbed_grad,
     deepseek_sparse_attention_with_sink,
 )
 from .impl.dsa.indexer import dsa_indexer, dsa_indexer_packed
@@ -70,6 +71,7 @@ __all__ = [
     "causal_conv1d",
     "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_absorbed",
+    "deepseek_sparse_attention_absorbed_grad",
     "deepseek_sparse_attention_with_sink",
     "dsa_indexer",
     "dsa_indexer_packed",

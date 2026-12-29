@@ -279,6 +279,25 @@ def dsa_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]
     return cases
 
 
+def _absorbed_vjp(x, key, q_rope, k_rope, indices, scale, q_ends, k_ends, upstream):
+    """Check the standalone VJP on the unpadded statistics produced by the same backend."""
+    with torch.no_grad():
+        output, maximum, total = operators.deepseek_sparse_attention_absorbed(
+            x, key, q_rope, k_rope, indices, scale, q_ends, k_ends, pad_output=False,
+        )
+    return operators.deepseek_sparse_attention_absorbed_grad(
+        x, key, q_rope, k_rope, indices, scale, q_ends, k_ends, output, maximum, total, upstream,
+    )
+
+
+def _reference_absorbed_vjp(x, key, q_rope, k_rope, indices, scale, q_ends, k_ends, upstream):
+    """Differentiate the per-token dense formula independently of either attention adapter."""
+    leaves = tuple(t.detach().requires_grad_() for t in (x, key, q_rope, k_rope))
+    with torch.enable_grad():
+        result = _absorbed(*leaves, indices, scale, q_ends, k_ends)[0][..., :x.size(-1)]
+    return torch.autograd.grad(result, leaves, upstream)
+
+
 def _absorbed_cases(
     inputs: Inputs, teacher: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     topk: torch.Tensor, scale: float, ends: torch.Tensor,
@@ -298,6 +317,11 @@ def _absorbed_cases(
         }
         cases.append(PrecisionCase("deepseek_sparse_attention", variant, "packed_two_documents", operation, _absorbed,
                                    (query, key, q_rope, k_rope, topk, scale, ends, ends), kwargs, dtype))
+    upstream = torch.full_like(query, 0.125)
+    cases.append(PrecisionCase(
+        "deepseek_sparse_attention", "absorbed_grad", "packed_shared_key_vjp", _absorbed_vjp,
+        _reference_absorbed_vjp, (query, key, q_rope, k_rope, topk, scale, ends, ends, upstream), precision_dtype=dtype,
+    ))
     return cases
 
 

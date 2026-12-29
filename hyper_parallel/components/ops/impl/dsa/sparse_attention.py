@@ -22,7 +22,9 @@ from typing import Protocol
 import torch
 from torch.nn import functional as F
 
-from hyper_parallel.components.ops.impl.dsa._dsa_sparse_attention import dsa_sparse_attention as fused_packed_attention
+from hyper_parallel.components.ops.impl.dsa._dsa_sparse_attention import (
+    _load_sparse_attention_grad, _sparse_attention_backward, dsa_sparse_attention as fused_packed_attention,
+)
 from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla, supports_fused_attention_inputs
 
 from ..._dependency import load_cann, require_package, require_symbol
@@ -177,6 +179,90 @@ DSA_ABSORBED = OpSpec[PackedDeepseekSparseAttentionFn](
 DSA_ABSORBED_SINK = OpSpec[PackedDeepseekSparseAttentionFn](
     config_key='deepseek_sparse_attention', variant='absorbed_with_parameter_sink'
 )
+
+
+class AbsorbedGradFn(Protocol):
+    """First-order VJP for unpadded packed sparse MLA without parameter sinks."""
+
+    def __call__(
+        self,
+        x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+        topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
+        output: torch.Tensor, maximum: torch.Tensor, total: torch.Tensor, grad_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the query, shared latent KV and two rotary gradients in BSND order."""
+
+
+DSA_ABSORBED_GRAD = OpSpec[AbsorbedGradFn](config_key='deepseek_sparse_attention', variant='absorbed_grad')
+
+
+def deepseek_sparse_attention_absorbed_grad(
+    x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
+    output: torch.Tensor, maximum: torch.Tensor, total: torch.Tensor, grad_output: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute the first-order derivatives of unpadded packed sparse attention.
+
+    Args:
+        x: Absorbed query in BSND layout.
+        key: Latent key and value bank in BSND layout.
+        query_rope: Query rotary components.
+        key_rope: Key rotary components.
+        topk_indices: Document-local selected keys.
+        scale: Attention scale from the original forward.
+        query_ends: Cumulative query endpoints.
+        key_ends: Cumulative key endpoints.
+        output: Unpadded attention output before the value projection.
+        maximum: Per-head sparse logit maxima.
+        total: Per-head exponential sums.
+        grad_output: Upstream gradient of the unpadded output.
+
+    Returns:
+        Gradients matching x, key, query_rope and key_rope in order.
+
+    Notes:
+        Inputs and statistics must come from the same non-sink forward.
+        CANN consumes the saved statistics. Native differentiates its local reference.
+    """
+    if output.shape != x.shape or grad_output.shape != output.shape:
+        raise ValueError("absorbed_grad expects the unpadded output and matching gradient")
+    operation = _select_for_call(DSA_ABSORBED_GRAD, device=x.device)
+    return operation(x, key, query_rope, key_rope, topk_indices, scale, query_ends, key_ends,
+                     output, maximum, total, grad_output)
+
+
+def _native_absorbed_grad(
+    x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
+    output: torch.Tensor, maximum: torch.Tensor, total: torch.Tensor, grad_output: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiate only the local native kernel, outside the training graph."""
+    del output, maximum, total
+    leaves = tuple(t.detach().requires_grad_() for t in (x, key, query_rope, key_rope))
+    with torch.enable_grad():
+        local, _, _ = _native_absorbed(*leaves, topk_indices, scale, query_ends, key_ends, pad_output=False)
+    return torch.autograd.grad(local, leaves, grad_outputs=grad_output)
+
+
+@torch.no_grad()
+def _cann_absorbed_grad(
+    x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
+    output: torch.Tensor, maximum: torch.Tensor, total: torch.Tensor, grad_output: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use the same shared-KV adapter and casting rules as ordinary SFA backward."""
+    gradients = _sparse_attention_backward(
+        x.flatten(0, 1), key.flatten(0, 1), topk_indices, grad_output.flatten(0, 1),
+        output.flatten(0, 1), maximum, total, scale, query_rope.flatten(0, 1), key_rope.flatten(0, 1),
+        query_ends, key_ends, "TND", _load_sparse_attention_grad(),
+    )
+    return tuple(g.reshape_as(t) for g, t in zip(gradients, (x, key, query_rope, key_rope)))
+
+
+def _load_cann_absorbed_grad() -> AbsorbedGradFn:
+    """Check the forward/backward dependency pair before selecting this implementation."""
+    _load_cann_absorbed()
+    return _cann_absorbed_grad
 
 
 def deepseek_sparse_attention_absorbed(
@@ -552,7 +638,13 @@ def _cann_attention(
 
 def register_deepseek_sparse_attention(registry: OpRegistry) -> None:
     """Register the compressed-banks attention contract and its implementations."""
-    registry.register_family("deepseek_sparse_attention", specs=(DSA_COMPRESSED_BANKS, DSA_ABSORBED, DSA_ABSORBED_SINK))
+    registry.register_family(
+        "deepseek_sparse_attention", specs=(DSA_COMPRESSED_BANKS, DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_ABSORBED_GRAD),
+    )
+    registry.register_impl(
+        DSA_ABSORBED_GRAD, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native_absorbed_grad,
+    )
+    registry.register_impl(DSA_ABSORBED_GRAD, name="cann", devices=("npu",), load=_load_cann_absorbed_grad)
     registry.register_impl(
         DSA_COMPRESSED_BANKS, name="native", devices=("cpu", "cuda", "npu"),
         load=lambda: native_deepseek_sparse_attention,

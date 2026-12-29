@@ -139,6 +139,7 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
     main_kv_comm: str = "all_gather", index_k_comm: str = "all_gather",
     indexer_load_balance: str = "none", indexer_balance_block_size: int | None = None,
     indexer_zigzag_min_length: int | None = None, exclude_indexer_recompute: bool = False,
+    cp_staged_overlap: bool = False,
 ) -> nn.Module:
     """Build a local or CP member while retaining V3.2 source and checkpoint contracts.
 
@@ -159,6 +160,7 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         indexer_load_balance: Sparse selection allocation: none, zigzag, greedy or hybrid.
         indexer_balance_block_size: Greedy/hybrid block length, default 2048.
         indexer_zigzag_min_length: Hybrid long-document threshold.
+        cp_staged_overlap: Stage sparse CP projections and overlap both inverse exchanges in backward.
         exclude_indexer_recompute: Reuse sparse TopK IDs or dense student statistics during HP checkpoint replay.
 
     Returns:
@@ -173,6 +175,7 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         indexer_load_balance=indexer_load_balance,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length, exclude_indexer_recompute=exclude_indexer_recompute,
+        cp_staged_overlap=cp_staged_overlap,
     )
 
 

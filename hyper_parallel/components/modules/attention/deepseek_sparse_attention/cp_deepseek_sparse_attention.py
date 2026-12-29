@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import Any
 
@@ -26,13 +27,14 @@ from hyper_parallel.components.attention_layout import resolve_packed_sequence_l
 from hyper_parallel.components.ops import dsa_indexer_packed
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     DeepseekSparseAttentionModule,
-    SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors, _apply_index_query_rope,
+    SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors,
+    _apply_attention_rope, _apply_index_query_rope,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention_family import (
     sparse_attention_parallel_spec, validate_sparse_attention_layout,
 )
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
-from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state, is_recomputing
 from hyper_parallel.distributed.context_parallel.batch_plan import (
     CPBatchPlan, CPBatchPlanConfig, PackedDocumentPlan, packed_document_plan, prepare_cp_batch,
 )
@@ -42,6 +44,10 @@ from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
+
+from .cp_kl_overlap import MainKVDispatch
+
+_FORWARD_GRAD = object()
 
 
 @dataclass(frozen=True)
@@ -151,10 +157,38 @@ class _PendingMainBanks:
         """Wait before reading transport outputs and return native-compatible layouts."""
         if self.receipts is None:
             raise RuntimeError("Main key-bank exchange was already consumed")
-        banks = tuple(receipt.wait() if self.key_ranges is None else
-                      _pack_key_prefixes(receipt.wait()[0], self.key_ranges) for receipt in self.receipts)
+        banks = []
+        while self.receipts:
+            receipt, self.receipts = self.receipts[0], self.receipts[1:]
+            result = receipt.wait()
+            banks.append(result if self.key_ranges is None else _pack_key_prefixes(result[0], self.key_ranges))
         self.receipts = None
-        return banks
+        return tuple(banks)
+
+
+@dataclass
+class _PendingExchange:
+    """Keep only outstanding transport receipts during a single CP invocation."""
+
+    worker: Any = None
+    index: Any = None
+    main: _PendingMainBanks | None = None
+    topk: Any = None
+
+    def drain(self) -> None:
+        """Finish posted transfers even on non-reentrant checkpoint early stop."""
+        with torch.no_grad(), ExitStack() as drains:
+            if self.worker is not None:
+                for transfer in self.worker.transfers:
+                    if not transfer.consumed:
+                        drains.callback(transfer.work.wait)
+            if self.index is not None and not self.index.waited:
+                drains.callback(self.index.wait)
+            if self.main is not None:
+                for receipt in self.main.receipts or ():
+                    drains.callback(receipt.wait)
+            if self.topk is not None and not self.topk.consumed:
+                drains.callback(self.topk.wait)
 
 
 class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
@@ -211,6 +245,19 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         """
         return _gather_key_banks(self._cp_context, self.cp_comm_overlap, index_states, attention_states, metadata)
 
+    def _can_stage(self, metadata: CPSparseAttentionSequenceMetadata, use_dense: bool) -> bool:
+        """Keep the same schedule on both sides of a non-reentrant checkpoint."""
+        if (not self.cp_staged_overlap or use_dense or not self.training or self.freeze_dsa
+                or not self.aux_loss_coefficient or self._index_share_leader is not None
+                or self._tp_size != 1 or metadata.batch_plan is None or metadata.host_lengths is None
+                or torch.compiler.is_compiling()):
+            return False
+        state = get_recompute_state()
+        if state is not None and not state.get_resource(_FORWARD_GRAD, torch.is_grad_enabled):
+            return False
+        plan = metadata.batch_plan.for_ratio(1)
+        return bool(torch.is_grad_enabled() and plan.main_route is not None and plan.main_route.needs_exchange)
+
     def prepare_attention_inputs(
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         metadata: CPSparseAttentionSequenceMetadata, *, use_dense: bool,
@@ -223,6 +270,10 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             metadata: Owner geometry and optional shared CP plan.
             use_dense: Whether this invocation uses dense warm-up instead of sparse selection.
         """
+        if self._can_stage(metadata, use_dense):
+            return SparseAttentionInputs(
+                (), (), metadata, False, position_embeddings=position_embeddings, staged_hidden=hidden_states,
+            )
         if (self.indexer is None or use_dense or not self.cp_comm_overlap or metadata.batch_plan is None
                 or metadata.batch_plan.for_ratio(1).worker_route is None):
             return super().prepare_attention_inputs(
@@ -279,12 +330,18 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         plan = inputs.metadata.batch_plan.for_ratio(1)
         context, group = self._cp_context, self._cp_context.mesh.get_group()
         banks = (inputs.attention_states[1], inputs.attention_states[3])
-        receipts = tuple(
-            context.launch_gather_sequence(bank, dim=1) if plan.main_route is None
-            else launch_differentiable_sequence_dispatch(bank, 1, plan.main_route, group)
-            for bank in banks
-        )
-        return _PendingMainBanks(receipts, inputs.metadata.key_ranges if plan.main_route is None else None)
+        receipts = []
+        try:
+            for bank in banks:
+                receipt = (context.launch_gather_sequence(bank, dim=1) if plan.main_route is None
+                           else launch_differentiable_sequence_dispatch(bank, 1, plan.main_route, group))
+                receipts.append(receipt)
+        except BaseException:
+            with torch.no_grad():
+                for receipt in receipts:
+                    receipt.wait()
+            raise
+        return _PendingMainBanks(tuple(receipts), inputs.metadata.key_ranges if plan.main_route is None else None)
 
     def _select_worker_queries(self, exchange: Any, worker: tuple,
                                selection_key: torch.Tensor, key_plan: Any) -> Any:
@@ -326,12 +383,105 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             )
         return query, weights
 
+    def _owner_index_query(self, inputs: SparseAttentionInputs) -> torch.Tensor:
+        """Build the original owner's learning query without waiting for selected IDs."""
+        query = self.indexer.wq_b(inputs.query_residual.detach()).view(
+            *inputs.query_residual.shape[:2], self.num_index_heads, self.index_head_dim,
+        )
+        return _apply_index_query_rope(
+            query, inputs.position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
+        )
+
+    def _stage_projections(self, inputs: SparseAttentionInputs, pending: _PendingExchange,
+                           balanced: bool, replay: bool) -> SparseAttentionInputs:
+        """Start selection transport before expanding the main query."""
+        hidden = inputs.staged_hidden
+        embeddings = inputs.position_embeddings
+        weights = self._project_index_weights(hidden)
+        latents = self._project_latents(hidden)
+        inputs = replace(inputs, query_residual=latents[0], index_states=(None, None, weights))
+        if balanced and not replay:
+            pending.worker = self._launch_worker_inputs(inputs)
+        key = _apply_index_query_rope(
+            self._project_index_key(hidden), embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
+        )
+        inputs = replace(inputs, index_states=(None, key, weights), staged_hidden=None)
+        pending.index = self._launch_index_bank(inputs)
+        _, states = self._project_main(*latents, use_dense=False, defer_absorption=True)
+        query, latent, qr, kr = states
+        qr, kr = _apply_attention_rope(qr, kr, embeddings, interleaved=self.rotary_interleaved)
+        return replace(inputs, attention_states=(query, latent, qr, kr))
+
+    def _stage_absorption(self, inputs: SparseAttentionInputs, pending: _PendingExchange,
+                          balanced: bool) -> SparseAttentionInputs:
+        """Submit both main banks before the large Q absorption BMM."""
+        pending.main = self._launch_main_banks(inputs)
+        latent, rotary = pending.main.receipts
+        links = (latent.local, latent.send, rotary.local, rotary.send)
+        query, *others = inputs.attention_states
+        index_route = None
+        if balanced:
+            index_route = inputs.metadata.batch_plan.for_ratio(1).index_key.gradient.route
+            links += (inputs.index_states[1], query, self._absorption_weight(query.shape[2]))
+            # The joint node supplies this adjoint while dIndex K travels to its owners.
+            with torch.no_grad():
+                absorbed = self._absorb_query(query)
+        else:
+            absorbed = self._absorb_query(query)
+        dispatch = MainKVDispatch(latent.route, latent.group, links, index_route)
+        return replace(inputs, attention_states=(absorbed, *others), main_dispatch=dispatch)
+
+    def _staged_exchange(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
+        """Restore owner projections before the first consumer of returned selection IDs."""
+        plan = inputs.metadata.batch_plan.for_ratio(1)
+        balanced = plan.worker_route is not None
+        replay = self.exclude_indexer_recompute and is_recomputing()
+        pending = _PendingExchange()
+        try:
+            inputs = self._stage_projections(inputs, pending, balanced, replay)
+            inputs = self._stage_absorption(inputs, pending, balanced)
+            worker = self._prepare_worker_queries(pending.worker, inputs)
+            query, _, qr, _ = inputs.attention_states
+            owner = None
+            if pending.worker is not None:
+                selection, owner = self._consume_index_bank(pending.index, inputs)
+                pending.topk = self._select_worker_queries(pending.worker, worker, selection.detach(), plan.index_key)
+            index_query = self._owner_index_query(inputs)
+            query, qr = query.contiguous(), qr.contiguous()
+            if owner is None:
+                _, owner = self._consume_index_bank(pending.index, inputs)
+            weights = inputs.index_states[2]
+            if balanced:
+                selected = self._finish_worker_topk(pending.topk)
+            else:
+                selected = self._owner_topk(index_query, owner, weights, inputs.metadata, self.index_topk)
+            latent, kr = pending.main.wait()
+            return replace(inputs, index_states=(index_query, owner, weights),
+                           attention_states=(query, latent, qr, kr), selected=selected,
+                           query_residual=None, position_embeddings=None)
+        except BaseException:
+            pending.drain()
+            raise
+
+    def _consume_banks(self, inputs: SparseAttentionInputs, exchange: Any, index_pending: Any,
+                       main_pending: _PendingMainBanks) -> tuple:
+        """Wait for banks before worker projection only in the synchronous schedule."""
+        if self.cp_comm_overlap:
+            worker = self._prepare_worker_queries(exchange, inputs)
+            selection_key, owner_key = self._consume_index_bank(index_pending, inputs)
+            return worker, selection_key, owner_key, None
+        selection_key, owner_key = self._consume_index_bank(index_pending, inputs)
+        main = main_pending.wait()
+        return self._prepare_worker_queries(exchange, inputs), selection_key, owner_key, main
+
     def exchange_attention(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
         """Exchange banks and sparse selection while retaining the original owner learning layout.
 
         Args:
             inputs: Invocation-owned projection states and prepared metadata.
         """
+        if inputs.staged_hidden is not None:
+            return self._staged_exchange(inputs)
         if inputs.metadata.batch_plan is None:
             index, attention = self.prepare_key_bank(inputs.index_states, inputs.attention_states, inputs.metadata)
             return replace(inputs, index_states=index, attention_states=attention, query_residual=None,
@@ -343,20 +493,17 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             query, _, query_rope, _ = inputs.attention_states
             return replace(inputs, attention_states=(query, main[0], query_rope, main[1]),
                            query_residual=None, position_embeddings=None)
+        return self._exchange_with_indexer(inputs)
+
+    def _exchange_with_indexer(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
+        """Submit the ordinary planned exchanges after local projections."""
         plan = inputs.metadata.batch_plan.for_ratio(1)
         balanced = not inputs.use_dense and plan.worker_route is not None
         replay = self.exclude_indexer_recompute and is_recomputing()
         exchange = self._launch_worker_inputs(inputs) if balanced and not replay else None
         index_pending = self._launch_index_bank(inputs)
         main_pending = self._launch_main_banks(inputs)
-        main = None
-        if self.cp_comm_overlap:
-            worker = self._prepare_worker_queries(exchange, inputs)
-            selection_key, owner_key = self._consume_index_bank(index_pending, inputs)
-        else:
-            selection_key, owner_key = self._consume_index_bank(index_pending, inputs)
-            main = main_pending.wait()
-            worker = self._prepare_worker_queries(exchange, inputs)
+        worker, selection_key, owner_key, main = self._consume_banks(inputs, exchange, index_pending, main_pending)
         index_query, _, weights = inputs.index_states
         selected = pending_topk = None
         if exchange is not None:
@@ -368,12 +515,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         if index_query is None:
             # Owner learning is independent of TopK. Keep its parameter call
             # inside the same FSDP/checkpoint boundary, after return submission.
-            index_query = self.indexer.wq_b(inputs.query_residual.detach()).view(
-                *inputs.query_residual.shape[:2], self.num_index_heads, self.index_head_dim,
-            )
-            index_query = _apply_index_query_rope(
-                index_query, inputs.position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
-            )
+            index_query = self._owner_index_query(inputs)
         query, _, query_rope, _ = inputs.attention_states
         if not inputs.use_dense:
             # These copies do not depend on returned IDs. Keep them before wait

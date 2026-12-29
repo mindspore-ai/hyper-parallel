@@ -92,6 +92,7 @@ Configuration remains family-scoped. The public function determines the variant,
 |  | `packed_causal_topk` | V3.2 packed document-local indexing | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 sparse attention with compressed KV banks | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 sparse MLA with statistics | `cann`, `native` | `native` | `native` |
+|  | `absorbed_grad` | V3.2 sparse MLA backward for staged CP | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | Sparse MLA with a parameter sink | `omni`, `native` | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | Indexer KL with a V4.1 compressed teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | Indexer KL with a V3.2 packed sparse teacher | `cann`, `native` | `native` | `native` |
