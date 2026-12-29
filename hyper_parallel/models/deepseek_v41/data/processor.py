@@ -632,6 +632,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 raise ValueError(f"compress_ratios entries must be nonnegative, got {ratio}")
         self.compress_ratios = tuple(int(ratio) for ratio in compress_ratios or ())
         self._graph_document_block_ratios: tuple[int, ...] = ()
+        self._kl_chunk_size = 0
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Translate row-local image coordinates into one global token stream."""
@@ -670,6 +671,13 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         ratios = {ratio for ratio in self.compress_ratios if ratio > 1}
         supported = self._indexed_graph_block_ratios(model, batch_runtime) if compile_config.dynamic else set()
         self._graph_document_block_ratios = tuple(sorted(ratios & supported))
+        self._kl_chunk_size = 0
+        if compile_config.dynamic and model is not None:
+            sizes = {m.indexer.query_chunk_size for m in model.modules()
+                     if isinstance(m, CompressedSparseAttention2Module)
+                     and getattr(m, "indexer", None) is not None and m.indexer.loss_coeff}
+            if len(sizes) == 1:
+                self._kl_chunk_size = sizes.pop()
 
     @staticmethod
     def _indexed_graph_block_ratios(model: torch.nn.Module | None, batch_runtime: Any) -> set[int]:
@@ -711,6 +719,29 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 raise ValueError("Graph images require a complete decoder sequence and prepared image layout")
             for key in IMAGE_FIELDS:
                 inputs.pop(key, None)
+        packed = self._prepare_graph_packing(inputs)
+        tokens = inputs["input_ids"]
+        dims = getattr(tokens, "_dynamo_dynamic_indices", ())
+        dynamic_sequence = 1 in dims or 1 - tokens.ndim in dims
+        packed.prepare_graph_packing_geometry(
+            tokens.device, document_block_ratios=self._graph_document_block_ratios, dynamic_sequence=dynamic_sequence,
+        )
+        if dynamic_sequence:
+            # Model-side targets and auxiliary masks share the local sequence length with input_ids.
+            for name in (
+                "position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask",
+                "kl_token_valid_mask", "router_token_mask",
+            ):
+                tensor = inputs.get(name)
+                if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+                    mark_dynamic(tensor, 1)
+        inputs["packed_seq_params"] = packed
+        if self._kl_chunk_size and "kl_token_valid_mask" in inputs:
+            inputs["kl_query_indices"] = self._kl_query_indices(inputs["kl_token_valid_mask"][0])
+        return inputs
+
+    def _prepare_graph_packing(self, inputs: Mapping[str, Any]) -> GraphPackedSequence:
+        """Prepare document boundaries for the graph without touching the eager representation."""
         source = inputs["packed_seq_params"]
         device = inputs["input_ids"].device
         packed = GraphPackedSequence(
@@ -731,23 +762,20 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                     "boundary (per-doc alignment) so eager and the graph share one shape policy"
                 )
         object.__setattr__(packed, "_packing_alignment", alignment)  # pylint: disable=protected-access
-        tokens = inputs["input_ids"]
-        dims = getattr(tokens, "_dynamo_dynamic_indices", ())
-        dynamic_sequence = 1 in dims or 1 - tokens.ndim in dims
-        packed.prepare_graph_packing_geometry(
-            device, document_block_ratios=self._graph_document_block_ratios, dynamic_sequence=dynamic_sequence,
-        )
-        if dynamic_sequence:
-            # Model-side targets and auxiliary masks share the local sequence length with input_ids.
-            for name in (
-                "position_ids", "labels", "shift_labels", "chunk_loss_targets", "chunk_loss_mask",
-                "kl_token_valid_mask", "router_token_mask",
-            ):
-                tensor = inputs.get(name)
-                if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
-                    mark_dynamic(tensor, 1)
-        inputs["packed_seq_params"] = packed
-        return inputs
+        return packed
+
+    def _kl_query_indices(self, mask: torch.Tensor) -> torch.Tensor:
+        """Pack valid Indexer rows before tracing, keeping the captured number of KL chunks."""
+        rows = mask.nonzero().flatten()
+        # Each KL chunk is unrolled in FX. Retain just enough masked rows on
+        # short packs to keep the final chunk present and its size symbolic.
+        size = mask.numel()
+        minimum = min(size, (size - 1) // self._kl_chunk_size * self._kl_chunk_size + 2)
+        if rows.numel() < minimum:
+            padding = (~mask).nonzero().flatten()[:minimum - rows.numel()]
+            rows = torch.cat((rows, padding))
+        mark_dynamic(rows, 0)
+        return rows
 
     @staticmethod
     def _image_start(context, cp_start, local_sequence_length):

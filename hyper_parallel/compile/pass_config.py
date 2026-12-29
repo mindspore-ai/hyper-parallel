@@ -162,6 +162,9 @@ class PassConfig:
             and delay their wait/view nodes independently of enable_overlap.
         fsdp_overlap_grad_reduce: Advance backward reduce-scatter launches and
             delay their waits independently of parameter prefetch and enable_overlap.
+        defer_shard_reduction: Accumulate local gradients before the final FSDP reduction.
+        fsdp_reshard_after_backward: Release gathered parameters between microbatches.
+        fuse_wgrad_accumulation: Fuse eligible weight gradients with their accumulation.
         max_in_flight_gb: GiB of early FSDP all-gather replicas before first use,
             shared across anchors in each phase. Uses PyTorch's overlap scheduler
             naming and binary units. Zero disables early launches, not wait sinking.
@@ -346,6 +349,8 @@ class PassConfig:
         aclgraph_min_capture_nodes: Minimum FX node count for a complete device
             region after storage-free admission. Smaller regions stay eager
             before applying the maximum region budget. Zero disables this filter.
+        aclgraph_max_tensor_mib: Keep producers and direct consumers of larger
+            statically sized tensors outside capture. Zero disables this filter.
 
     Note:
         ``fsdp_enabled`` / ``pp_enabled`` no longer probe
@@ -393,6 +398,10 @@ class PassConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    aclgraph_max_tensor_mib: int = 0
+    defer_shard_reduction: bool = False
+    fsdp_reshard_after_backward: bool = True
+    fuse_wgrad_accumulation: bool = False
 
     def __post_init__(self) -> None:
         self.dp_mode = normalize_dp_mode(self.dp_mode)
@@ -415,6 +424,19 @@ class PassConfig:
         self._validate_ac()
         self._validate_ac_swap()
         self._validate_aclgraph()
+        self._validate_gradient_accumulation()
+
+    def _validate_gradient_accumulation(self) -> None:
+        """Validate the FSDP schedule and its optional weight-gradient fusion."""
+        if self.defer_shard_reduction:
+            if self.pp_enabled or not self.fsdp_enabled or self.inductor_mode != "off" or self.fsdp_bucketing:
+                raise ValueError("Deferred reduction requires non-pipeline FSDP without Inductor or FSDP buckets")
+            if self.fsdp_reshard_after_forward and not self.fsdp_reshard_after_backward:
+                raise ValueError("To keep parameters across microbatches, also set reshard_after_forward=False")
+        if not isinstance(self.fuse_wgrad_accumulation, bool):
+            raise ValueError("fuse_wgrad_accumulation must be a boolean")
+        if self.fuse_wgrad_accumulation and not self.defer_shard_reduction:
+            raise ValueError("Fused weight gradients require deferred FSDP reduction")
 
     def _validate_ac(self) -> None:
         """Validate the activation checkpointing mode and layer selectors."""
@@ -714,16 +736,10 @@ class PassConfig:
 
     def _validate_aclgraph(self) -> None:
         """Validate capture mode and the initial joint-FX execution boundary."""
-        count = self.aclgraph_max_capture_regions
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise ValueError(
-                "aclgraph_max_capture_regions must be a non-negative integer"
-            )
-        minimum = self.aclgraph_min_capture_nodes
-        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
-            raise ValueError(
-                "aclgraph_min_capture_nodes must be a non-negative integer"
-            )
+        for name in ("aclgraph_max_capture_regions", "aclgraph_min_capture_nodes", "aclgraph_max_tensor_mib"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         if self.aclgraph_mode not in ACLGRAPH_MODES:
             raise ValueError(
                 f"aclgraph_mode must be one of {ACLGRAPH_MODES}, got {self.aclgraph_mode!r}"
@@ -739,6 +755,8 @@ class PassConfig:
         """Validate boolean flags and the overlap memory budget."""
         for name in (
             "fsdp_bucketing",
+            "defer_shard_reduction",
+            "fsdp_reshard_after_backward",
             "fsdp_allgather_prefetch",
             "fsdp_overlap_grad_reduce",
         ):
@@ -1332,6 +1350,7 @@ def _graph_mode_kwargs(
         "ac_selective_group_swap": projected.selective_group_swap,
         "ac_selective_cpu_pool_mb": projected.selective_cpu_pool_mb,
         "aclgraph_mode": getattr(compile_config, "aclgraph_mode", "off"),
+        "aclgraph_max_tensor_mib": getattr(compile_config, "aclgraph_max_tensor_mib", 0),
         "aclgraph_max_capture_regions": getattr(
             compile_config, "aclgraph_max_capture_regions", 0
         ),
@@ -1341,10 +1360,47 @@ def _graph_mode_kwargs(
     }
 
 
+def has_reduction_replicas(fsdp: Any, dp_size: int, accelerator: Any) -> bool:
+    """Check both replica domains before choosing graph initialization and reduction timing.
+
+    Args:
+        fsdp: Dense and expert shard sizes from the FSDP strategy.
+        dp_size: Data-parallel degree excluding context parallelism.
+        accelerator: Trainer accelerator settings or the resolved mesh context.
+
+    Returns:
+        Whether dense or active expert gradients require a replica reduction.
+    """
+    # Match resolve_parallel_layout. Experts may have replicas even when dense parameters do not.
+    dense_size = dp_size * max(1, getattr(accelerator, "cp_size", 1))
+    if dense_size > fsdp.dp_shard_size:
+        return True
+    ep_size = getattr(accelerator, "ep_size", 1)
+    expert_domain = dense_size * max(1, getattr(accelerator, "tp_size", 1))
+    return ep_size > 1 and expert_domain > ep_size * fsdp.edp_shard_size
+
+
+def _defer_shard_reduction(config: Any, dp_size: Optional[int], microbatch_size: int) -> bool:
+    """Defer reduction only for multi-microbatch steps with sharded dense parameters."""
+    fsdp = config.fsdp_config
+    batch = getattr(getattr(config, "training", None), "global_batch_size", None)
+    accumulating = dp_size is None or batch != dp_size * microbatch_size
+    if not accumulating or fsdp.dp_shard_size <= 1 or getattr(fsdp, "requires_grad_sync", True):
+        return False
+    if dp_size is not None and has_reduction_replicas(fsdp, dp_size, getattr(config, "accelerator", None)):
+        _LOG.warning(
+            "Dense or expert replicas require the replica synchronization path. "
+            "Using per-microbatch shard reduction despite requires_grad_sync=False."
+        )
+        return False
+    return True
+
+
 def build_pass_config_from_trainer_config(
     config: Any,
     *,
     fsdp_enabled: Optional[bool] = None,
+    dp_size: Optional[int] = None,
     enable_overlap: bool = False,
 ) -> PassConfig:
     """Project trainer topology intent onto graph-mode pass config.
@@ -1393,6 +1449,7 @@ def build_pass_config_from_trainer_config(
             ``accelerator``, ``pipeline`` and ``training`` surfaces are read.
         fsdp_enabled: Overrides the sharded-DP intent derived from
             ``config.fsdp_config`` when provided.
+        dp_size: Data-parallel mesh size for determining microbatch count and replica topology.
         enable_overlap: Value for the legacy ``AutoOverlapPass`` switch.
 
     Returns:
@@ -1433,6 +1490,9 @@ def build_pass_config_from_trainer_config(
         fsdp_overlap_grad_reduce=getattr(
             compile_config, "fsdp_overlap_grad_reduce", True
         ),
+        fsdp_reshard_after_backward=getattr(config.fsdp_config, "reshard_after_backward", True),
+        defer_shard_reduction=fsdp_enabled and _defer_shard_reduction(config, dp_size, pp_microbatch_size),
+        fuse_wgrad_accumulation=getattr(compile_config, "fuse_wgrad_accumulation", False),
         max_in_flight_gb=getattr(compile_config, "max_in_flight_gb", 0.25),
         inductor_mode="regional" if dvm_enabled else "off",
         inductor_backend="dvm" if dvm_enabled else "default",
