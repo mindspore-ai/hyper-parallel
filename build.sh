@@ -22,11 +22,15 @@ function die() {
 }
 
 if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
-    echo "Usage: bash build.sh [-h | --help]"
+    echo "Usage: bash build.sh [--with-ascendc] [-h | --help]"
     echo "Build the indexed Dataset C++ helper and one wheel in dist/."
+    echo "  --with-ascendc  Precompile Ascend C extensions with the active PyTorch and CANN toolkit."
     exit 0
 fi
-if [[ $# -ne 0 ]]; then
+with_ascendc=false
+if [[ $# -eq 1 && "$1" == --with-ascendc ]]; then
+    with_ascendc=true
+elif [[ $# -ne 0 ]]; then
     die "Unknown option '$1'. Run bash build.sh --help."
 fi
 PYTHON_BIN=$(command -v python) || die "Python is unavailable in the active PATH."
@@ -45,6 +49,16 @@ mkdir -p "${PAYLOAD_STAGING_ROOT}" "${NATIVE_ROOT}/logs"
 trap 'rm -rf "${PAYLOAD_STAGING_ROOT}"' EXIT
 bash hyper_parallel/data/offline/build.sh --stage-only 2>&1 | tee "${NATIVE_ROOT}/logs/offline.log"
 cp -a "${NATIVE_ROOT}/components/offline/hyper_parallel/." "${PAYLOAD_STAGING_ROOT}/"
+repair_args=()
+if [[ "${with_ascendc}" == true ]]; then
+    "${PYTHON_BIN}" -m hyper_parallel.ops.ascendc._build "${PAYLOAD_STAGING_ROOT}" \
+        2>&1 | tee "${NATIVE_ROOT}/logs/ascendc.log"
+    # The target environment supplies PyTorch, torch_npu and the CANN runtime.
+    for lib in torch_cpu c10 torch_npu ascendcl runtime opapi_math error_manager profapi \
+               unified_dlog mmpa ascend_dump c_sec; do
+        repair_args+=(--exclude "lib${lib}.so")
+    done
+fi
 
 rm -rf "${PAYLOAD_ROOT}"
 mkdir -p "$(dirname "${PAYLOAD_ROOT}")"
@@ -70,7 +84,7 @@ case "${wheel}" in
         [[ "${arch}" == "$(uname -m)" ]] || target=auto
         "${UV_BIN}" tool run --python "${PYTHON_BIN}" --no-python-downloads \
             --with patchelf==0.19.3.0 --from auditwheel==6.8.2 auditwheel repair \
-            --plat "${target}" --only-plat --wheel-dir "${WHEEL_OUTPUT_ROOT}/repaired" "${wheel}"
+            --plat "${target}" --only-plat "${repair_args[@]}" --wheel-dir "${WHEEL_OUTPUT_ROOT}/repaired" "${wheel}"
         name=${wheel##*/}
         wheel="${WHEEL_OUTPUT_ROOT}/repaired/${name%-*}-${platform}.whl"
         [[ -f "${wheel}" ]] || die "Expected a wheel for ${platform}. Check the build toolchain."

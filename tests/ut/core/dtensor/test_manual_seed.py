@@ -113,10 +113,24 @@ class TestManualSeed(unittest.TestCase):
         mesh = MagicMock()
         mesh.device_type = "npu"
         mesh.get_coordinate.return_value = (0,)
-        manual_seed(1, mesh)
+        manual_seed(1, mesh, global_rng=True)
+        self.assertIs(_OP_DISPATCHER._rng_tracker.global_rng, True)
         manual_seed(2, mesh)
+        self.assertIs(_OP_DISPATCHER._rng_tracker.global_rng, False)
         self.assertEqual(mock_tracker_cls.call_count, 1)
         self.assertEqual(mock_torch_manual_seed.call_count, 2)
+
+    def test_global_rng_requires_npu(self):
+        """
+        Feature: Global RNG selection
+        Description: Try to enable global RNG on a CPU mesh and pass an invalid flag.
+        Expectation: Reject both calls before updating device state.
+        """
+        mesh = MagicMock(device_type="cpu")
+        with self.assertRaisesRegex(ValueError, "NPU"):
+            manual_seed(1, mesh, global_rng=True)
+        with self.assertRaisesRegex(TypeError, "bool"):
+            manual_seed(1, mesh, global_rng=1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+{
+  "source": "ops_math/ascendc",
+  "headers": {
+    "random_common/arch35/random_kernel_base.h": "cff7738c9b839813a5b0b6f0fb26e36ef6b59055346135fd4d2b1b8db4c19904",
+    "random_common/arch35/random_unified_tiling_data_arch35.h": "239d2e58928d7e2baf4cbb8dc68ca918533b37193b0fd21278f57b87da1ffbf6",
+    "stateless_normal/arch35/stateless_normal.h": "0bd727727c7bbd1106759dc1d44d0483151b8907e1a8b2caa7b293067cf6fca4",
+    "stateless_uniform/arch35/stateless_uniform.h": "7ea5929b6867ce551aa1a9a16619dd15efd4d22c2cdcf0656da221b34f2c4bfa",
+    "stateless_random/arch35/stateless_random_impl.h": "254d697008c3a487d2373fa717dc0def2923c93ca97e54180dd712cc7a210ff0"
+  },
+  "patches": {
+    "patches/arch35_philox.patch": "f14ea8e8f51081b32e4a07b12684bb61ac58e2740e07a5307eaf5b86210b88e6"
+  }
+}

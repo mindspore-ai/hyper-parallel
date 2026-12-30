@@ -66,6 +66,21 @@ framework, and device requirements. Its runtime environment must satisfy the gli
 recorded in the ELF binaries. To use Indexed Dataset from a source-only wheel, install `pybind11>=2.12.0` and prepare
 a C++ toolchain before the first import.
 
+### Optional Ascend C precompilation
+
+On Ascend 950, DTensor global random initialization builds the Philox extension on first use by default.
+To deploy on training nodes without compilers, build a wheel in a matching environment.
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+bash build.sh --with-ascendc
+```
+
+Both build modes share the CANN patch and cache and require `patch`, `bisheng` and a C++20 compiler.
+The tested environment uses CANN 9.2.0, PyTorch 2.15 and torch_npu 2.15. Load the same CANN release
+on the target and match the build's PyTorch, torch_npu and C++ ABI. The wheel leaves these runtime
+dependencies external. See [global random initialization](api/api_reference.md#manual_seed).
+
 ## 3. Optional HyperMulticore Integration
 
 MegaMoE, MegaGate and MegaMHC replacements use the separately installed
