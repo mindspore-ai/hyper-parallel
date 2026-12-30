@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from math import lcm
 from typing import Any
 
 import torch
@@ -41,13 +42,18 @@ class DeepseekV41TextTransform(PlaintextTransform):
     budget and eager/static-graph attention share one compact shape contract.
     """
 
+    # Router statistics and Indexer KL need physical validity independently of labels.
+    requires_token_valid_mask = True
+
     def __init__(
             self,
             tokenizer: Any,
             max_seq_len: int,
             text_keys: str | Sequence[str] = "text",
             drop_ragged_tail: bool = False,
-            sample_alignment_size: int = 1,
+            sample_alignment_size: int | None = None,
+            *,
+            model_config: Any = None,
     ) -> None:
         """Bind the plaintext encoding policy to the alignment contract.
 
@@ -56,41 +62,93 @@ class DeepseekV41TextTransform(PlaintextTransform):
             max_seq_len: Maximum model sequence length per emitted sample.
             text_keys: Source field(s) of the plaintext record.
             drop_ragged_tail: Drop trailing partial plaintext windows.
-            sample_alignment_size: Pad every emitted sample to a multiple of
-                this value (use the lcm of the model's active compress ratios).
-                Default 1 keeps natural sample lengths.
+            sample_alignment_size: Document alignment. Omit to infer it from the
+                active compression ratios, or set 1 for natural lengths.
+            model_config: Resolved model configuration used for inference.
         """
         super().__init__(tokenizer, max_seq_len, text_keys, drop_ragged_tail)
+        self._explicit_alignment = sample_alignment_size is not None
+        if sample_alignment_size is None:
+            ratios = getattr(model_config, "v41_compress_ratios", ())
+            sample_alignment_size = lcm(*(ratio for ratio in ratios if ratio > 1))
         if (isinstance(sample_alignment_size, bool)
                 or not isinstance(sample_alignment_size, int)
                 or sample_alignment_size <= 0):
             raise ValueError(f"sample_alignment_size must be a positive integer, got {sample_alignment_size!r}")
         self.sample_alignment_size = sample_alignment_size
+        if not self._window_size:
+            raise ValueError(
+                f"max_seq_len={max_seq_len} cannot fit one aligned block of {sample_alignment_size} tokens. "
+                f"Set dataset.data_config.max_seq_len: {sample_alignment_size} or a larger multiple."
+            )
+        if self.drop_ragged_tail and self._window_size != max_seq_len:
+            logger.warning(
+                "Document alignment reduces the window from %d to %d. With drop_ragged_tail=true, "
+                "a partial final window including EOS can be discarded. Set drop_ragged_tail=false "
+                "to keep all supervision.",
+                max_seq_len, self._window_size,
+            )
+
+    @property
+    def _window_size(self) -> int:
+        """Reserve padding space before splitting, preserving the loader's original row budget."""
+        return self.max_seq_len - self.max_seq_len % self.sample_alignment_size
+
+    @property
+    def index_replay_policy(self) -> dict[str, Any]:
+        """Identify the window numbering used by indexed loader checkpoints."""
+        return {
+            "version": "deepseek_v41_aligned_windows_v1",
+            "max_seq_len": self.max_seq_len,
+            "sample_alignment_size": self.sample_alignment_size,
+            "window_size": self._window_size,
+            "drop_ragged_tail": self.drop_ragged_tail,
+            "text_keys": self.text_keys,
+        }
+
+    def validate_index_replay(self, saved_policy: Mapping[str, Any] | None, has_buffer: bool) -> None:
+        """Reject ambiguous legacy window numbers before re-tokenizing any source record."""
+        if saved_policy is None:
+            # Legacy readers used max_seq_len as their stride. If that stride
+            # needed padding, they could drop full windows and renumber the tail.
+            if has_buffer and (not self._explicit_alignment or self._window_size != self.max_seq_len):
+                raise ValueError(
+                    "Legacy V4.1 indexed checkpoint has no window policy. Keep the original max_seq_len "
+                    "and tail settings, and explicitly set the original alignment "
+                    "(dataset.data_transform.sample_alignment_size: 1 only for natural lengths). "
+                    "If the original alignment is unknown or does not divide the original max_seq_len, "
+                    "resume with the original version or restart at a boundary with no pending windows."
+                )
+        elif saved_policy != self.index_replay_policy:
+            raise ValueError(
+                f"V4.1 window policy changed from {saved_policy} to {self.index_replay_policy}. "
+                "Restore the original text transform settings before resuming."
+            )
+
+    def index_replay_span(self, window_index: int, sample: Mapping[str, Any]) -> tuple[int, int]:
+        """Return the half-open source interval before document padding."""
+        start = window_index * self._window_size
+        mask = sample.get("token_valid_mask")
+        length = sample["input_ids"].numel() if mask is None else int(mask.sum())
+        return start, start + length
 
     def __call__(self, sample: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Tokenize, chunk, and align one plaintext record."""
-        aligned_samples = []
-        for model_sample in super().__call__(sample):
-            aligned_sample = self._align_sample(model_sample)
-            if aligned_sample is not None:
-                aligned_samples.append(aligned_sample)
-        return aligned_samples
+        return [self._align_sample(window) for window in super().__call__(sample)]
 
-    def _align_sample(self, model_sample: dict[str, Any]) -> dict[str, Any] | None:
+    def _align_sample(self, model_sample: dict[str, Any]) -> dict[str, Any]:
         """Pad one encoded sample to a complete-block multiple for DSA compression.
 
         Padding appends ignored tokens at the document end: ``labels`` receive
         ``IGNORE_INDEX`` so the loss skips them, later documents keep causal
-        isolation, and real tokens keep their relative positions. A sample
-        whose aligned length exceeds ``max_seq_len`` is dropped with a warning,
-        matching the Omni/VLM alignment policy.
+        isolation, and real tokens keep their relative positions. The window
+        stride ensures that even a padded tail fits the row budget.
 
         Args:
             model_sample: One encoded sample with ``input_ids`` and ``labels``.
 
         Returns:
-            The same sample, a padded copy, or None when the aligned length
-            exceeds ``max_seq_len``.
+            The same sample or a padded copy.
         """
         if self.sample_alignment_size <= 1:
             return model_sample
@@ -99,13 +157,6 @@ class DeepseekV41TextTransform(PlaintextTransform):
         pad_length = (-sequence_length) % self.sample_alignment_size
         if not pad_length:
             return model_sample
-
-        if sequence_length + pad_length > self.max_seq_len:
-            logger.warning(
-                "Skipping DeepSeek-V4.1 sample: aligned_length=%d exceeds max_seq_len=%d",
-                sequence_length + pad_length, self.max_seq_len,
-            )
-            return None
 
         pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
         if pad_token_id is None:
@@ -134,7 +185,8 @@ def build_deepseek_v41_text_transform(
         max_seq_len: int,
         text_keys: str | Sequence[str] | None = None,
         drop_ragged_tail: bool = False,
-        sample_alignment_size: int = 1,
+        sample_alignment_size: int | None = None,
+        model_config: Any = None,
 ) -> Callable[[Any], Any]:
     """Build the model-owned V4.1 text transform.
 
@@ -145,9 +197,9 @@ def build_deepseek_v41_text_transform(
         max_seq_len: Maximum model sequence length.
         text_keys: Source field(s); defaults to text.
         drop_ragged_tail: Drop trailing partial plaintext windows.
-        sample_alignment_size: Pad every emitted sample to a multiple of this
-            value (use the lcm of the model's active compress ratios) so DSA
-            compression blocks never cross a document boundary.
+        sample_alignment_size: Document multiple. Omit to infer the least common
+            multiple of active compression ratios, or set 1 to preserve natural lengths.
+        model_config: Resolved model configuration supplied by the text trainer.
 
     Returns:
         The configured V4.1 text sample transform.
@@ -165,9 +217,9 @@ def build_deepseek_v41_text_transform(
 
     data_transform = DeepseekV41TextTransform(
         tokenizer, max_seq_len, text_keys, drop_ragged_tail,
-        sample_alignment_size=sample_alignment_size,
+        sample_alignment_size=sample_alignment_size, model_config=model_config,
     )
     logger.debug(
-        "Built DeepSeek-V4.1 text transform: alignment=%d", sample_alignment_size,
+        "Built DeepSeek-V4.1 text transform: alignment=%d", data_transform.sample_alignment_size,
     )
     return data_transform

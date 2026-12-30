@@ -722,13 +722,25 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         aligned_ratios = tuple(ratio for ratio in ratios if ratio not in self._graph_document_block_ratios)
         alignment = lcm(*aligned_ratios) if aligned_ratios else 0
         if alignment > 1:
-            misaligned = [boundary for boundary in packed.document_boundaries() if boundary % alignment]
+            boundaries = packed.document_boundaries()
+            misaligned = [boundary for boundary in boundaries if boundary % alignment]
             if misaligned:
+                # A multiple of the block size across all rows can hide an odd fixed row.
+                row_length = source.global_sequence_length // source.logical_batch_size
+                hint = "For online text"
+                if row_length % alignment:
+                    compatible = row_length + (-row_length) % alignment
+                    hint = (
+                        f"The packed row length {row_length} is incompatible with alignment {alignment}."
+                        f" For fixed padding set dataset.data_config.max_seq_len: {compatible}."
+                        " For document alignment"
+                    )
                 raise ValueError(
                     "graph-mode DSA compression requires every packed document boundary "
                     f"to be a multiple of {alignment} (lcm of compress ratios {list(aligned_ratios)}); "
-                    f"misaligned boundaries: {misaligned[:8]}. Pad documents at the packing "
-                    "boundary (per-doc alignment) so eager and the graph share one shape policy"
+                    f"misaligned boundaries: {misaligned[:8]}. {hint} set "
+                    f"dataset.data_transform.sample_alignment_size: {alignment} in YAML "
+                    "to align each document before packing."
                 )
         object.__setattr__(packed, "_packing_alignment", alignment)  # pylint: disable=protected-access
         tokens = inputs["input_ids"]
@@ -803,6 +815,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 local_query_start=cp_rank * local_sequence_length,
                 local_query_length=local_sequence_length,
                 global_sequence_length=cp_size * local_sequence_length,
+                logical_batch_size=batch.get("logical_batch_size", 1),
             )
         }
         runtime_inputs.update(self._auxiliary_masks(batch, local_input_shape))

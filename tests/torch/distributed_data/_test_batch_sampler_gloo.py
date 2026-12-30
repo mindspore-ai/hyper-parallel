@@ -558,7 +558,7 @@ def test_trainer_batch_layout_dp2_tp2_gloo() -> None:
     try:
         mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
         context = SimpleNamespace(device_mesh=mesh, dp_rank=dist.get_rank() // 2, dp_size=2, pp_size=1)
-        for kind in ("gpt", "online", "omni"):
+        for kind in ("gpt", "online", "online_masked", "omni"):
             _check_trainer_batch_layout(context, kind)
         _check_repeat_checkpoint(context)
         dist.barrier()
@@ -613,6 +613,12 @@ def _check_trainer_batch_layout(context: object, kind: str) -> None:
     micro_batch_size = 2 if kind == "online" else 1
     if kind == "online":
         collator = TextPackingCollator(pad_to_length=4)
+    if kind == "online_masked":
+        collator = TextPackingCollator(pad_to_length=4, emit_token_valid_mask=True)
+        for index, sample in enumerate(records):
+            if index % 2:
+                sample["input_ids"] = sample["input_ids"][:2]
+                sample["labels"] = sample["labels"][:2]
     if kind == "omni":
         collator = OmniCollator()
         for index, sample in enumerate(records):
@@ -633,6 +639,12 @@ def _check_trainer_batch_layout(context: object, kind: str) -> None:
     with loaders[0] as loader:
         outputs = _gather([_plain(batch) for batch in loader])
     assert outputs[0] == outputs[1] and outputs[2] == outputs[3], f"Trainer model peers differ: {kind}"
+    if kind == "online_masked":
+        for batches in outputs:
+            for batch in batches:
+                index = batch["input_ids"][0][0]
+                expected = [[True, True, index % 2 == 0, index % 2 == 0]]
+                assert batch["token_valid_mask"] == expected, f"batch={batch}, expected={expected}"
     ids = sorted(row[0] for rank in (0, 2) for batch in outputs[rank] for row in batch["input_ids"])
     assert ids == list(range(8)), f"Trainer lost native samples: {kind}: {ids}"
 

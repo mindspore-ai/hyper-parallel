@@ -37,13 +37,13 @@ class TestPackedBatchFlattening(unittest.TestCase):
     """Logical rows keep their tokens, positions and supervision through CP/TP."""
 
     @staticmethod
-    def _runtime(context, *, reset=False, shifted=True):
+    def _runtime(context, *, reset=False, shifted=True, ratios=None):
         return TextParallelBatch(
             mesh_context=SimpleNamespace(sequence_parallel=False), device="cpu", tokenizer=None,
             data_config={"labels_are_shifted": shifted}, pp_shared_data=False, source_type="online",
             attention_mode="compressed", reset_position_ids=reset, dataloader_context=context,
             runtime_input_adapter=DeepseekV41Runtime(
-                include_position_ids=False, include_image_sequence_start=False,
+                include_position_ids=False, include_image_sequence_start=False, compress_ratios=ratios,
             ),
         )
 
@@ -57,6 +57,21 @@ class TestPackedBatchFlattening(unittest.TestCase):
             self.assertEqual(result["token_valid_mask"].tolist(), [[True, True, True, False, False]])
             self.assertNotIn("token_valid_mask", build(max_seq_len=5)([sample]))
             self.assertNotIn("token_valid_mask", sample)
+
+    def test_fixed_row_alignment_hint_uses_original_width(self) -> None:
+        """Two odd rows form an even flattened sequence. Fix the row width without changing the documents."""
+        batch = self._runtime(DataLoaderParallelContext(), ratios=[2])
+        rows = [{"input_ids": torch.arange(110), "labels": torch.arange(110)} for _ in range(2)]
+        for width in (111, 112):
+            collate = TextPackingCollator(pad_to_length=width, independent_rows=True, emit_token_valid_mask=True)
+            inputs, _ = batch(iter([collate(rows)]))
+            self.assertEqual(inputs["input_ids"].shape, (1, 2 * width))
+            if width == 111:
+                with self.assertRaisesRegex(ValueError, r"row length 111.*dataset\.data_config\.max_seq_len: 112"):
+                    batch.runtime_input_adapter.prepare_graph_inputs(inputs)
+            else:
+                result = batch.runtime_input_adapter.prepare_graph_inputs(inputs)
+                self.assertEqual(result["kl_token_valid_mask"].sum().item(), 220)
 
     def test_dynamic_graph_replays_auxiliary_padding_masks(self) -> None:
         """Reuse one graph when online padding changes the CP-local sequence length."""

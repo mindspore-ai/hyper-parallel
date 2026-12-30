@@ -480,6 +480,61 @@ def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> to
     return torch.nn.functional.pad(CSA2CacheQuantizer.dequantize(cache).float(), (0, 0, 1, 1))
 
 
+def _teacher_mass(
+    query: torch.Tensor, key: torch.Tensor, sinks: torch.Tensor, scale: float,
+    safe_indices: torch.Tensor, valid: torch.Tensor,
+) -> torch.Tensor:
+    """Compute one chunk of unnormalized teacher mass before the TP sum."""
+    selected_key = gather_selected_keys(key, safe_indices).float()
+    return _attention_mass(query, selected_key, sinks, scale, valid)
+
+
+def _attention_mass(query, selected_key, sinks, scale, valid):
+    scores = torch.einsum("bhcd,bckd->bhck", query.float(), selected_key) * scale
+    scores.masked_fill_(~valid.unsqueeze(1), -1.0e9)
+    sink_logits = sinks.float().view(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[2], -1)
+    target = torch.cat((scores, sink_logits), dim=-1).softmax(dim=-1)
+    return target[..., :-1].masked_fill(~valid.unsqueeze(1), 0.0).sum(dim=1)
+
+
+@torch.library.custom_op("hyper_parallel::chunked_teacher_mass", mutates_args=())
+def _chunked_teacher_mass(
+    query: torch.Tensor, key: torch.Tensor, sinks: torch.Tensor, indices: torch.Tensor, scale: float, chunk_size: int,
+) -> torch.Tensor:
+    """Keep the large per-head scores chunked even when the number of chunks changes."""
+    mass = indices.new_empty(indices.shape, dtype=torch.float32)
+    for start, end in query_chunks(indices.shape[1], chunk_size):
+        selected = indices[:, start:end]
+        mass[:, start:end] = _teacher_mass(
+            query[:, :, start:end], key, sinks, scale, selected.clamp_min(0).long(), selected >= 0,
+        )
+    return mass
+
+
+@_chunked_teacher_mass.register_fake
+def _teacher_fake(query, key, sinks, indices, scale, chunk_size):
+    del query, key, sinks, scale, chunk_size
+    return indices.new_empty(indices.shape, dtype=torch.float32)
+
+
+@torch.library.custom_op("hyper_parallel::chunked_indexer_kl", mutates_args=())
+def _chunked_indexer_kl(
+    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+    mass: torch.Tensor, coeff: float, chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the same native KL reduction and gradient accumulation on the current rows."""
+    return _SharedCompressedIndexerKLLoss.compute(
+        query, key, weights, indices, coeff, chunk_size, None, lambda start, end, *_: mass[:, start:end],
+    )
+
+
+@_chunked_indexer_kl.register_fake
+def _kl_fake(query, key, weights, indices, mass, coeff, chunk_size):
+    del indices, mass, coeff, chunk_size
+    return (query.new_empty((), dtype=torch.float32), torch.empty_like(query, dtype=torch.float32),
+            torch.empty_like(key, dtype=torch.float32), torch.empty_like(weights, dtype=torch.float32))
+
+
 class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
     """Sparse KL with forward-computed Indexer gradients applied during backward."""
 
@@ -500,6 +555,54 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             teacher_reduce_sum: ReduceSum | None,
     ) -> torch.Tensor:
         """Compute sparse KL and save only the three Indexer gradients."""
+        with torch.autocast(device_type=index_query.device.type, enabled=False):
+            if (isinstance(index_query.shape[1], torch.SymInt) and reduce_sum is None
+                    and not isinstance(compressed_key, CSA2CacheTensor)):
+                # A single visible TP collective over [B, S, K] keeps communication
+                # independent of the chunk loop and avoids capturing a process group.
+                mass = _chunked_teacher_mass(
+                    attention_query, compressed_key, sinks, topk_indices, attention_scale, query_chunk_size,
+                )
+                if teacher_reduce_sum is not None:
+                    mass = teacher_reduce_sum(mass)
+                result = _chunked_indexer_kl(
+                    index_query, index_key, merge_weight, topk_indices, mass, loss_coeff, query_chunk_size,
+                )
+            else:
+                chunk_rows = min(index_query.shape[1], query_chunk_size)
+                selected_count = index_query.shape[0] * chunk_rows * topk_indices.shape[-1]
+                teacher_bank = _prepare_packed_teacher_bank(compressed_key, selected_count)
+
+                def teacher(
+                        start: int, end: int, selected: torch.Tensor, safe_indices: torch.Tensor, valid: torch.Tensor,
+                ) -> torch.Tensor:
+                    """Gather and reduce the teacher mass for the current query chunk."""
+                    chunk = attention_query[:, :, start:end]
+                    if isinstance(compressed_key, CSA2CacheTensor):
+                        if teacher_bank is None:
+                            keys = CSA2CacheQuantizer.dequantize_selected(compressed_key, safe_indices).float()
+                        else:
+                            teacher_indices = selected.clamp(min=-1, max=compressed_key.shape[1]).long() + 1
+                            keys = gather_selected_keys(teacher_bank, teacher_indices)
+                        target = _attention_mass(chunk, keys, sinks, attention_scale, valid)
+                    else:
+                        target = _teacher_mass(chunk, compressed_key, sinks, attention_scale, safe_indices, valid)
+                    return teacher_reduce_sum(target) if teacher_reduce_sum is not None else target
+
+                result = _SharedCompressedIndexerKLLoss.compute(
+                    index_query, index_key, merge_weight, topk_indices, loss_coeff, query_chunk_size,
+                    reduce_sum, teacher,
+                )
+        ctx.save_for_backward(*result[1:])
+        return result[0]
+
+    @staticmethod
+    def compute(
+            index_query: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
+            topk_indices: torch.Tensor, loss_coeff: float, query_chunk_size: int,
+            reduce_sum: ReduceSum | None, teacher: Callable,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Accumulate the scalar KL and all three student gradients in FP32."""
         batch_size, sequence_length, _, _ = index_query.shape
         denominator = batch_size * sequence_length
         total_loss = index_query.new_zeros((), dtype=torch.float32)
@@ -508,8 +611,6 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
         grad_merge_weight = torch.zeros_like(merge_weight, dtype=torch.float32)
 
         with torch.no_grad(), torch.autocast(device_type=index_query.device.type, enabled=False):
-            selected_count = batch_size * min(sequence_length, query_chunk_size) * topk_indices.shape[-1]
-            teacher_bank = _prepare_packed_teacher_bank(compressed_key, selected_count)
             for start, end in query_chunks(sequence_length, query_chunk_size):
                 selected = topk_indices[:, start:end]
                 valid = selected >= 0
@@ -531,29 +632,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                     index_scores = reduce_sum(index_scores)
                 index_scores.masked_fill_(~valid, -1.0e9)
 
-                if isinstance(compressed_key, CSA2CacheTensor):
-                    if teacher_bank is None:
-                        selected_attention_key = CSA2CacheQuantizer.dequantize_selected(
-                            compressed_key, safe_indices
-                        ).float()
-                    else:
-                        teacher_indices = selected.clamp(min=-1, max=compressed_key.shape[1]).long() + 1
-                        selected_attention_key = gather_selected_keys(teacher_bank, teacher_indices)
-                else:
-                    selected_attention_key = gather_selected_keys(compressed_key, safe_indices).float()
-                attention_scores = torch.einsum(
-                    "bhcd,bckd->bhck",
-                    attention_query[:, :, start:end].float(),
-                    selected_attention_key,
-                ) * attention_scale
-                attention_scores.masked_fill_(~valid.unsqueeze(1), -1.0e9)
-                sink_logits = sinks.float().view(1, -1, 1, 1).expand(
-                    batch_size, -1, end - start, -1
-                )
-                target = torch.cat((attention_scores, sink_logits), dim=-1).softmax(dim=-1)
-                target = target[..., :-1].masked_fill(~valid.unsqueeze(1), 0.0).sum(dim=1)
-                if teacher_reduce_sum is not None:
-                    target = teacher_reduce_sum(target)
+                target = teacher(start, end, selected, safe_indices, valid)
                 target = target / target.sum(dim=-1, keepdim=True).clamp_min(
                     torch.finfo(torch.float32).tiny
                 )
@@ -594,8 +673,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                         (key_indices[batch_idx],), key_grad_rows[batch_idx], accumulate=True
                     )
 
-        ctx.save_for_backward(grad_index_query, grad_index_key, grad_merge_weight)
-        return total_loss
+        return total_loss, grad_index_query, grad_index_key, grad_merge_weight
 
     @staticmethod
     def backward(ctx: Any, grad_loss: torch.Tensor) -> tuple:

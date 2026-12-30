@@ -139,6 +139,7 @@ class SharedCompressedPackedSequence:
     local_query_start: int
     local_query_length: int
     global_sequence_length: int
+    logical_batch_size: int = field(default=1, kw_only=True, compare=False)
     _prepared_starts: dict[torch.device, torch.Tensor] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )

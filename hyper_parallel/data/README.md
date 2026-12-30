@@ -677,7 +677,7 @@ These five options cannot be set through YAML or CLI; `min_buffered_samples` and
 | `dataset.data_config.split_by_data_parallel` | `true` (Iterable) | Shard the source across DP ranks |
 | `dataset.data_config.blend_strategy` | `local_weighted` (Iterable) | Multi-source combination; also supports `global_interleave` |
 | `dataset.data_config.stopping_strategy` | `first_exhausted` (Iterable) | End a pass when any source is exhausted |
-| `dataset.data_transform.sample_alignment_size` | `1` (DeepSeek-V4.1) | Align each model sample before packing |
+| `dataset.data_transform.sample_alignment_size` | LCM of active compression ratios, or `1` if none (DeepSeek-V4.1 plaintext) | Align each sample before packing |
 
 ### Trainer-Injected Arguments (Do Not Set in YAML)
 
@@ -754,10 +754,36 @@ The selected rows have lengths `[3800,3500]`:
 | `pad_to_length: true` | Both 4096; add 296 and 596 tokens | `[2,4096]` | `[2,2048]` |
 | `pad_to_length: false` | Both 3800; add 0 and 300 tokens | `[2,3800]` | `[2,1900]` |
 
-A longest row of 3797 also pads to 3800 with A=8. Model transforms can additionally align individual samples before
-packing; DeepSeek-V4.1 `sample_alignment_size` controls that stage, defaults to 1, and differs from batch padding.
-The compact DeepSeek-V4.1 VLM runtime currently requires B=1; the generic loader shape contract does not remove
-model-specific batch-size constraints.
+A longest row of 3797 also pads to 3800 with A=8. The compact DeepSeek-V4.1 VLM runtime currently requires B=1.
+
+#### DeepSeek V4.1 plaintext alignment and resume
+
+In both eager and graph training, `build_deepseek_v41_text_transform` infers an omitted
+`dataset.data_transform.sample_alignment_size` from the least common multiple of `v41_compress_ratios`
+greater than 1. It uses 1 when none are active. Set `sample_alignment_size: 1` to retain natural lengths.
+Changing alignment can change packing order and the training trajectory.
+
+The transform rounds the window stride down to a multiple of the alignment and pads each sample before packing.
+For S=111 and alignment 2, the stride is 110 and the row budget remains 111. Graph compression requires
+aligned document and row boundaries for online text. With `pad_to_length: true`, choose a compatible S
+for **each row**, such as 112 for alignment 2, even when the flattened batch length is divisible by 2.
+With 111 supervised positions and stride 110, the last window contains only the EOS target.
+Keep `drop_ragged_tail: false` to retain it. The transform warns when alignment shortens the stride
+and `drop_ragged_tail: true` can discard such a tail.
+
+With this transform and `TextPackingCollator`, `TextTrainer` enables `token_valid_mask` and warns if it
+overrides an explicit `dataloader.collate_fn.emit_token_valid_mask: false`. The mask excludes document and
+row padding from Indexer KL and router statistics independently of ignored cross-entropy labels. Updates
+can change even with identical inputs and labels. For comparisons with an older release, enable the mask
+there too. With load balancing, the default broadcast layout includes the mask automatically. In a custom
+`model_batch_spec`, declare `token_valid_mask` as `TensorFieldSpec((None, None), torch.bool)`.
+
+New Mapping loader checkpoints saved by index record the window policy and each pending sample's source
+interval. Restore checks both before delivering a batch. Keep the original dataset, tokenizer, text keys,
+`max_seq_len` and `drop_ragged_tail` settings. For older checkpoints with pending indices and no policy,
+explicitly set the original alignment (`1` for the old natural-length default). If it is unknown or does
+not divide the original `max_seq_len`, resume on the old version or restart at a boundary with no pending
+windows. Equal token counts alone cannot establish that a window contains the same tokens.
 
 ### Online Mapping Text
 

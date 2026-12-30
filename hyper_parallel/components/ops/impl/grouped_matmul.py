@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, Optional, Protocol, Union
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from ..factory import _select_for_call
 from ..registry import OpRegistry
@@ -72,19 +73,82 @@ def grouped_matmul(x: torch.Tensor, weight: torch.Tensor, group_list: torch.Tens
     return operation(x, weight, group_list)
 
 
-def _native(x: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
-    # One small matmul per expert keeps the reference path independent of
-    # grouped kernels without gathering an entire expert weight per token.
-    """Multiply token rows by their expert matrices, retaining empty-expert gradients."""
+def _group_ranges(group_list: torch.Tensor, experts: int, rows: int) -> list[tuple[int, int]]:
+    """Validate the current routing result before using any expert slices."""
+    if group_list.ndim != 1 or group_list.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Grouped matmul boundaries must be a vector of integer row ends")
     ends = group_list.tolist()
     starts = [0, *ends[:-1]]
-    if len(ends) != weight.shape[0] or (ends[-1] if ends else 0) != x.shape[0]:
+    if len(ends) != experts or (ends[-1] if ends else 0) != rows:
         raise ValueError("Grouped matmul boundaries must cover every token and contain one entry per expert")
     if any(start > end for start, end in zip(starts, ends)):
         raise ValueError("Grouped matmul boundaries must be nondecreasing")
-    if not ends:
+    return list(zip(starts, ends))
+
+
+def _native_mm(x: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
+    """Multiply token rows by their expert matrices, retaining empty-expert gradients."""
+    ranges = _group_ranges(group_list, weight.shape[0], x.shape[0])
+    if not ranges:
         return x @ weight.sum(dim=0)
-    return torch.cat([x[start:end] @ expert for start, end, expert in zip(starts, ends, weight.unbind())])
+    return torch.cat([x[start:end] @ expert for (start, end), expert in zip(ranges, weight.unbind())])
+
+
+# Only the row and feature dimensions are needed by the graph. Expert boundaries
+# are values of the current EP dispatch, including when all input shapes are static.
+@torch.library.custom_op("hyper_parallel::native_gmm", mutates_args=())
+def _graph_mm(x: torch.Tensor, weight: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+    return _native_mm(x, weight, ends)
+
+
+@_graph_mm.register_fake
+def _graph_mm_fake(x, weight, ends):
+    del ends
+    return x.new_empty((x.shape[0], weight.shape[2]))
+
+
+@torch.library.custom_op("hyper_parallel::native_gmm_backward", mutates_args=())
+def _graph_backward(
+    x: torch.Tensor, weight: torch.Tensor, grad: torch.Tensor, ends: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share one host read of the routing boundaries and write each expert's gradients in place."""
+    ranges = _group_ranges(ends, weight.shape[0], x.shape[0])
+    dx = x.new_empty(x.shape)
+    dw = weight.new_empty(weight.shape)
+    for expert, (start, end) in enumerate(ranges):
+        if start == end:
+            dw[expert].zero_()
+            continue
+        torch.mm(grad[start:end], weight[expert].T, out=dx[start:end])
+        torch.mm(x[start:end].T, grad[start:end], out=dw[expert])
+    return dx, dw
+
+
+@_graph_backward.register_fake
+def _graph_backward_fake(x, weight, grad, ends):
+    del grad, ends
+    return x.new_empty(x.shape), weight.new_empty(weight.shape)
+
+
+def _save_grouped_inputs(ctx, inputs, output):
+    del output
+    ctx.save_for_backward(*inputs)
+
+
+def _grouped_backward(ctx, grad):
+    x, weight, ends = ctx.saved_tensors
+    dx, dw = _graph_backward(x, weight, grad, ends)
+    return dx, dw, None
+
+
+_graph_mm.register_autograd(_grouped_backward, setup_context=_save_grouped_inputs)
+
+
+def _native(x: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
+    """Keep the per-expert PyTorch implementation differentiable in eager and joint graphs."""
+    if get_proxy_mode() is not None or torch.compiler.is_compiling():
+        return _graph_mm(x, weight, group_list)
+    return _native_mm(x, weight, group_list)
 
 
 GroupList = Optional[Union[torch.Tensor, list[int], tuple[int, ...]]]

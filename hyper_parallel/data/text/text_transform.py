@@ -121,6 +121,11 @@ class PlaintextTransform:
         if self.max_seq_len <= 0:
             raise ValueError("max_seq_len must be positive")
 
+    @property
+    def _window_size(self) -> int:
+        """Number of supervised positions available before model-specific padding."""
+        return self.max_seq_len
+
     def __call__(self, sample: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Tokenize and chunk one plaintext record."""
         text = _get_record_value(sample, self.text_keys)
@@ -130,10 +135,11 @@ class PlaintextTransform:
             token_ids = [*token_ids, eos_token_id]
 
         transformed = []
-        for start in range(0, len(token_ids) - 1, self.max_seq_len):
-            window = token_ids[start:start + self.max_seq_len + 1]
+        size = self._window_size
+        for start in range(0, len(token_ids) - 1, size):
+            window = token_ids[start:start + size + 1]
             if (self.drop_ragged_tail and start > 0
-                    and len(window) < self.max_seq_len + 1):
+                    and len(window) < size + 1):
                 # Opt-in for models whose packed-sample boundaries must stay
                 # aligned, such as the V4.1 CSA compression ratio and the
                 # context-parallel shard size: a short tail window violates
