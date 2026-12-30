@@ -21,38 +21,11 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.core.dtensor._collective_utils import mesh_broadcast
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.placement_types import Placement
 
 Tensor = torch.Tensor
-
-
-def _ensure_mesh_process_groups(mesh: DeviceMesh) -> None:
-    if hasattr(mesh, "_dim_group_names") and mesh._dim_group_names is not None:
-        return
-    mesh._dim_group_names = DeviceMesh._init_process_groups(  # pylint: disable=protected-access
-        mesh._mesh_shape,
-        mesh.mesh_dim_names,
-        mesh._rank_list,
-    )
-
-
-def mesh_broadcast(
-    tensor: Tensor,
-    mesh: DeviceMesh,
-    mesh_dim: int,
-    *,
-    group_src: int = 0,
-) -> Tensor:
-    """Broadcast *tensor* along one mesh dimension."""
-    _ensure_mesh_process_groups(mesh)
-    group = mesh.get_group(mesh_dim)
-    if hasattr(tensor, "is_contiguous") and not tensor.is_contiguous():
-        tensor = tensor.contiguous()
-    rank_list = mesh.get_rank_list_along_axis(mesh_dim)
-    src = rank_list[group_src]
-    dist.broadcast(tensor, src, group=group)
-    return tensor
 
 
 def _tensor_meta(local_tensor: Tensor, *, check_shape_stride: bool) -> dict:
@@ -87,11 +60,11 @@ def check_tensor_meta(
 
 def _mesh_check_group(device_mesh: DeviceMesh):
     """Return the process group and size covering all ranks in *device_mesh*."""
-    _ensure_mesh_process_groups(device_mesh)
+    device_mesh._initialize_process_groups()  # pylint: disable=protected-access
     if device_mesh.ndim == 1:
         return device_mesh.get_group(0), device_mesh.size(0)
     flat_mesh = device_mesh.flatten()
-    _ensure_mesh_process_groups(flat_mesh)
+    flat_mesh._initialize_process_groups()  # pylint: disable=protected-access
     return flat_mesh.get_group(0), flat_mesh.size(0)
 
 

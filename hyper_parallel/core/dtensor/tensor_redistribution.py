@@ -47,10 +47,18 @@ def _construct_layout_tuple_for_transform_operator_list(from_layout, to_layout, 
     return from_layout_tuple, to_layout_tuple
 
 
+def _plan_group(rank_list, mesh):
+    """Use the source mesh binding even when replaying a cached rank-only plan."""
+    group = mesh.bound_group_for_ranks(rank_list) if mesh is not None else None
+    return group if group is not None else _utils.create_group(rank_list)
+
+
 class TensorRedistribution:
     """
     TensorRedistribution.
     """
+    _COLLECTIVE_OPS = frozenset(("AllConcat", "all_concat", "all_to_all"))
+
     def __init__(self):
         self.is_init = False
         self.rank_id = None # current rank_id (global)
@@ -70,11 +78,11 @@ class TensorRedistribution:
         return x.view(args)
 
     @staticmethod
-    def _construct_all_concat(x, *args):
+    def _construct_all_concat(x, *args, mesh=None):
         """args: (*rank_list, concat_dim)"""
         rank_list = args[0:-1]
         concat_dim = args[-1]
-        group = _utils.create_group(rank_list)
+        group = _plan_group(rank_list, mesh)
         concat_size = len(rank_list)
         logger.debug(
             "differentiable_all_gather_concat: input_shape=%s, concat_dim=%d, "
@@ -91,12 +99,12 @@ class TensorRedistribution:
         return _utils.construct_strided_slice(x, args[0: dims], args[dims: 2 * dims], args[2 * dims:])
 
     @staticmethod
-    def _construct_all_concat_new(x, *args):
+    def _construct_all_concat_new(x, *args, mesh=None):
         """args: (concat_dim, concat_size, group)"""
         rank_list = args[2]
         concat_dim = args[0]
         concat_size = args[1]
-        group = _utils.create_group(rank_list)
+        group = _plan_group(rank_list, mesh)
         logger.debug(
             "differentiable_all_gather_concat: input_shape=%s, concat_dim=%d, "
             "concat_size=%d, rank_list=%s",
@@ -113,10 +121,10 @@ class TensorRedistribution:
         return torch.chunk(x, split_size, dim=split_dim)[idx]
 
     @staticmethod
-    def _construct_all_to_all(x, *args):
+    def _construct_all_to_all(x, *args, mesh=None):
         """args: (split_dim, concat_dim, permute_size, group)"""
         split_dim, concat_dim, split_count, rank_list = args
-        group = _utils.create_group(rank_list)
+        group = _plan_group(rank_list, mesh)
         logger.debug(
             "differentiable_all_to_all: input_shape=%s, split_dim=%d, "
             "concat_dim=%d, split_count=%d, rank_list=%s",
@@ -210,6 +218,16 @@ class TensorRedistribution:
             return False
         return True
 
+    def _run_plan(self, local_x, plan, mesh):
+        """Keep cached operator arguments independent of process-local group handles."""
+        for name, args in plan:
+            operation = self._construct_op_operator[name]
+            if name in self._COLLECTIVE_OPS:
+                local_x = operation(local_x, *args, mesh=mesh)
+            else:
+                local_x = operation(local_x, *args)
+        return local_x
+
     def _redistribution_without_shape(self, local_x, src_layout, dst_layout, key, rank_list):
         """_redistribution_without_shape"""
         inferrer = RedistributionOperatorInfer(
@@ -219,9 +237,7 @@ class TensorRedistribution:
         )
         op_list = inferrer.infer_ops_list(self.rank_id, rank_list)
         self._transform_cache[key] = op_list
-        for op in op_list:
-            local_x = self._construct_op_operator[op[0]](local_x, *op[1])
-        return local_x
+        return self._run_plan(local_x, op_list, src_layout.mesh)
 
     @staticmethod
     def _to_normal_layout(layout: Layout, tensor_dim: int) -> Layout:
@@ -305,7 +321,7 @@ class TensorRedistribution:
 
     @staticmethod
     @torch.no_grad()
-    def _padded_all_gather(local_tensor, sizes, tensor_dim, rank_list):
+    def _padded_all_gather(local_tensor, sizes, tensor_dim, rank_list, mesh=None):
         """Gather export buffers; return independent storage without padding."""
         if len(rank_list) == 1:
             return local_tensor.detach().clone()
@@ -321,7 +337,7 @@ class TensorRedistribution:
             output_shape = list(padded.shape)
             output_shape[tensor_dim] = sum(sizes)
             return padded.new_empty(output_shape)
-        group = _utils.create_group(rank_list)
+        group = _plan_group(rank_list, mesh)
         group_ranks = dist.get_process_group_ranks(group)
         gathered = [torch.empty_like(padded) for _ in group_ranks]
         dist.all_gather(gathered, padded, group=group)
@@ -387,7 +403,9 @@ class TensorRedistribution:
                     ) for peer in ranks
                 ]
                 sizes = [area[tensor_dim][1] - area[tensor_dim][0] for area in areas]
-                local_tensor = TensorRedistribution._padded_all_gather(local_tensor, sizes, tensor_dim, ranks)
+                local_tensor = TensorRedistribution._padded_all_gather(
+                    local_tensor, sizes, tensor_dim, ranks, source.mesh,
+                )
                 axes.pop()
                 tensor_map[tensor_dim] = tuple(axes) if axes else -1
         return DTensor.from_local_with_layout(local_tensor, to_layout, shape=full_shape)
@@ -403,8 +421,7 @@ class TensorRedistribution:
         if key in self._transform_cache:
             x = x.to_local()
             transform_operator_list = self._transform_cache[key]
-            for transform_operator in transform_operator_list:
-                x = self._construct_op_operator[transform_operator[0]](x, *transform_operator[1])
+            x = self._run_plan(x, transform_operator_list, from_layout.mesh)
             return DTensor.from_local(x, to_layout.mesh, to_layout.alias_placements)
 
         full_shape = x.shape
@@ -412,8 +429,7 @@ class TensorRedistribution:
         x = x.to_local()
         if key_and_shape in self._transform_cache:
             transform_operator_list = self._transform_cache[key_and_shape]
-            for transform_operator in transform_operator_list:
-                x = self._construct_op_operator[transform_operator[0]](x, *transform_operator[1])
+            x = self._run_plan(x, transform_operator_list, from_layout.mesh)
             return DTensor.from_local(x, to_layout.mesh, to_layout.alias_placements)
 
         rank_list = from_layout.rank_list
@@ -424,8 +440,7 @@ class TensorRedistribution:
         else:
             transform_operator_list = self._infer_transform_operator_list(from_layout, to_layout,
                                                                           full_shape, key_and_shape, rank_list)
-            for transform_operator in transform_operator_list:
-                x = self._construct_op_operator[transform_operator[0]](x, *transform_operator[1])
+            x = self._run_plan(x, transform_operator_list, from_layout.mesh)
         return DTensor.from_local(x, to_layout.mesh, to_layout.alias_placements)
 
     @staticmethod

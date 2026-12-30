@@ -53,6 +53,17 @@ def _verify_init_device_mesh_1d_eight_ranks_npu() -> None:
     assert len(coord) == 1
     assert coord[0] == rk
 
+    isolated = init_device_mesh(
+        "npu", (ws,), mesh_dim_names=("fsdp_shard",), group_aliases={"fsdp_shard": "fsdp_shard"},
+    )
+    shard_group = isolated.get_group()
+    wrapped = DeviceMesh.from_group(shard_group, "npu", mesh_dim_names=("fsdp_shard",))
+    assert wrapped.get_group() is shard_group, f"Expected {shard_group}, got {wrapped.get_group()}"
+    assert wrapped.get_group() is not mesh.get_group(), f"Expected isolated group, got {mesh.get_group()}"
+    renamed = DeviceMesh.from_group(shard_group, "npu", mesh_dim_names=("alias",))
+    assert renamed.has_explicit_groups(), f"Expected an explicit binding for {shard_group}, got {renamed}"
+    assert renamed.get_group() is shard_group, f"Expected {shard_group}, got {renamed.get_group()}"
+
 
 def _verify_get_current_mesh_raises_without_context_npu() -> None:
     """
