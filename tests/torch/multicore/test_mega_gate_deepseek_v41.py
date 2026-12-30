@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Launch MegaGate tests through the actual DeepSeek V4.1 adapter."""
+"""Launch MegaGate tests through the DeepSeek V4.1 model."""
 
 from pathlib import Path
 import subprocess
@@ -32,17 +32,17 @@ _HCCL_PORT_RANGE = "62100-62163"
 def deepseek_v41_environment() -> None:
     """Fail before spawning NPU workers when the model dependency is unavailable."""
     result = subprocess.run(
-        [sys.executable, "-c", (
-            "from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config; "
-            "from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4DecoderLayer"
-        )],
+        [
+            sys.executable, "-c",
+            "from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config",
+        ],
         capture_output=True, text=True, check=False,
     )
     if result.returncode:
         pytest.fail(
             f"DeepSeek V4.1 model dependencies are unavailable in {sys.executable}. "
-            "Use the model training environment with Transformers DeepSeek-V4 support "
-            "(the V4.1 adapter targets Transformers 5.13), then rerun with python -m pytest. "
+            "Use the model training environment with Transformers DeepSeek-V4 support, "
+            "then rerun with python -m pytest. "
             f"Dependency import failed:\n{result.stderr}",
             pytrace=False,
         )

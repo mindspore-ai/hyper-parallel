@@ -15,19 +15,19 @@
 """NPU parity for direct V4.1 MegaGate, FSDP and expert dispatch."""
 
 from copy import deepcopy
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4DecoderLayer
 
 from hyper_parallel import SkipDTensorDispatch, fully_shard, init_device_mesh
 from hyper_parallel.components.modules import Gate
 from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
+from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     deepseek_v41_gate,
@@ -203,9 +203,9 @@ def _moe(device):
         "layer_types": ["sliding_attention"], "mlp_layer_types": ["moe"],
         "o_groups": 2, "o_lora_rank": 64, "index_n_heads": 4, "index_head_dim": 16,
     })
-    module = DeepseekV4DecoderLayer(config, 0).mlp.to(device=device, dtype=torch.bfloat16)
+    module = DeepseekV41MoE(config, context=None, options=DeepseekV41BuildOptions())
+    module.to(device=device, dtype=torch.bfloat16)
     module.gate = _router(device)
-    module.forward = MethodType(DeepseekV41MoE.forward, module)
     with torch.no_grad():
         for name, parameter in module.named_parameters():
             if not name.startswith("gate."):
