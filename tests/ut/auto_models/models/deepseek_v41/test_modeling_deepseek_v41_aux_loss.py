@@ -208,7 +208,6 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                 self.assertIsNone(router.bias.grad)
                 self.assertIsNone(router.bias_vl.grad)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_disable_eval_and_invalid_coefficient(self) -> None:
         """
         Feature: Auxiliary-loss training lifecycle.
@@ -221,7 +220,7 @@ class TestV41RouterAuxLoss(unittest.TestCase):
         router(inputs)
         self.assertIsNotNone(router.last_aux_loss)
         router.eval()
-        with patch("hyper_parallel.components.modules.moe.router.sequence_load_balancing_loss") as loss:
+        with patch("hyper_parallel.components.modules.moe.router.router_aux_loss") as loss:
             router(inputs)
             self.assertIsNone(router.last_aux_loss)
             router.train()

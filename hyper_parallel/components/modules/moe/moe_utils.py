@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import torch
@@ -91,7 +92,7 @@ class _AccumulateRouterLoad(torch.autograd.Function):
             ctx: Autograd context holding the accumulator reference.
             weights: Routing-weight gradient carrier.
             counts: Immutable local microbatch counts.
-        accumulator: Integer step-level expert counts.
+            accumulator: Integer step-level expert counts.
         """
         ctx.save_for_backward(counts)
         ctx.accumulator = accumulator
@@ -110,31 +111,45 @@ class _AccumulateRouterLoad(torch.autograd.Function):
         return gradient, None, None
 
 
+@dataclass
+class RouterStats:
+    """Temporary outputs of one Gate call, consumed before backward."""
+
+    called: bool = False
+    aux: list = field(default_factory=list)
+
 
 def accumulate_router_load(
         weights: torch.Tensor,
         selected_experts: torch.Tensor,
         token_mask: torch.Tensor | None,
         accumulator: torch.Tensor,
+        *, in_forward: bool = False,
 ) -> torch.Tensor:
-    """Attach expert load accumulation to the router's backward path.
+    """Count assignments in the managed forward or on backward for standalone routes.
 
     Args:
         weights: Routing weights used by expert combination.
         selected_experts: Actual selected indices, shaped [T, K].
         token_mask: Boolean token mask; true tokens contribute.
-        accumulator: Integer [E] step counter.
+        accumulator: Integer [E] or [2, E] counter for this optimizer step.
+        in_forward: The Trainer owns this original, non-replayed routing call.
     """
+    if not torch.is_grad_enabled():
+        return weights
     selected_experts = selected_experts.to(torch.int64)
     num_tokens, top_k = selected_experts.shape
     valid = selected_experts.new_ones(num_tokens) if token_mask is None else token_mask.reshape(-1).long()
-    counts = torch.zeros_like(accumulator).scatter_add(
-        0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    )
-    if torch.is_grad_enabled() and not weights.requires_grad:
+    counts = accumulator if in_forward else accumulator.new_zeros(accumulator.shape)
+    with SkipDTensorDispatch(), torch.no_grad():
+        counts.view(-1).scatter_add_(
+            0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
+        )
+    if in_forward:
+        return weights
+    if not weights.requires_grad:
         weights = weights.detach().requires_grad_()
     return _AccumulateRouterLoad.apply(weights, counts, accumulator)
-
 
 
 @torch.no_grad()
@@ -166,17 +181,86 @@ def _expert_bias_statistics(moe: nn.Module) -> torch.Tensor | None:
     return counts if counts is not None else getattr(moe, "expert_bias_statistics", None)
 
 
-def _resolve_bias_groups(
-    moe: nn.Module,
-    tp_group: Optional[Any],
-    cp_group: Optional[Any],
-    dp_group: Optional[Any],
-) -> tuple[Any, ...]:
-    """Resolve non-None raw process groups for expert-bias synchronization."""
-    groups = getattr(moe, "expert_bias_update_groups", None)
-    if groups is None:
-        groups = (tp_group, cp_group, dp_group)
-    return tuple(getattr(group, "group", group) for group in groups if group is not None)
+def _combined_bias_group(ranks: tuple[int, ...], dp_group: Any) -> Any:
+    """Resolve an existing group only when it covers exactly the source-token mesh."""
+    expected = frozenset(ranks)
+    if len(expected) == dist.get_world_size() and expected == frozenset(range(len(expected))):
+        return dist.group.WORLD
+    combined = getattr(dp_group, "group", dp_group)
+    if combined is None:
+        return None
+    try:
+        members = dist.get_process_group_ranks(combined)
+    except (KeyError, RuntimeError, TypeError, ValueError):
+        return None
+    return combined if frozenset(members) == expected else None
+
+
+def _resolve_bias_groups(moe: nn.Module, tp_group: Any, cp_group: Any, dp_group: Any, cache: dict) -> tuple:
+    """Unwrap active axes and check each shared mesh once for an equivalent combined group."""
+    axes = getattr(moe, "expert_bias_update_groups", None)
+    if axes is None:
+        axes = (tp_group, cp_group, dp_group)
+    raw = (getattr(axis, "group", axis) for axis in axes)
+    groups = tuple(group for group in raw if group is not None)
+    binding = getattr(moe, "bias_group_binding", None)
+    if binding is None or groups != binding[0]:
+        return groups
+    # Bindings keep the rank tuple alive. Its identity avoids hashing every rank for every layer.
+    key = id(binding[1])
+    if key not in cache:
+        cache[key] = _combined_bias_group(binding[1], dp_group)
+    combined = cache[key]
+    return (combined,) if combined is not None else groups
+
+
+def expert_bias_buckets(
+        moes: list[nn.Module] | tuple[nn.Module, ...], lr: float, tp_group: Any, cp_group: Any,
+        dp_group: Any, *, reset_inactive: bool = True,
+) -> dict:
+    """Group active routers by compatible statistics without changing their update order.
+
+    Args:
+        moes: Modules providing expert assignment counts.
+        lr: Default update rate when a module has no explicit rate.
+        tp_group: Optional token-sharding group.
+        cp_group: Optional context-parallel group.
+        dp_group: Optional data-parallel group or combined statistics domain.
+        reset_inactive: Clear inactive counters only during step-end processing.
+    """
+    buckets = {}
+    combined_groups = {}
+    for moe in moes:
+        if not moe.enable_expert_bias:
+            continue
+        counts = _expert_bias_statistics(moe)
+        if counts is None:
+            continue
+        rate = getattr(moe, "expert_bias_update_rate", lr)
+        if not moe.training or getattr(moe, "frozen_expert_bias", False) or rate == 0:
+            if reset_inactive:
+                with torch.no_grad():
+                    counts.zero_()
+            continue
+        groups = _resolve_bias_groups(moe, tp_group, cp_group, dp_group, combined_groups)
+        key = (tuple(id(group) for group in groups), tuple(counts.shape), counts.dtype, counts.device)
+        buckets.setdefault(key, (groups, []))[1].append((moe, rate, counts))
+    return buckets
+
+
+def reduce_expert_bias(counts: torch.Tensor, groups: tuple, *, async_op: bool = False) -> Any:
+    """Reduce dependent axes in order. Only the final collective can overlap backward.
+
+    Args:
+        counts: Packed integer counts, updated in place.
+        groups: Ordered groups covering the statistics domain.
+        async_op: Return the last collective's work handle when a group exists.
+    """
+    for group in groups[:-1] if async_op else groups:
+        dist.all_reduce(counts, group=group)
+    if async_op and groups:
+        return dist.all_reduce(counts, group=groups[-1], async_op=True)
+    return None
 
 
 def sync_and_update_expert_bias(
@@ -242,8 +326,8 @@ def sync_and_update_expert_bias(
     statistics = _expert_bias_statistics(moe)
     if statistics is None:
         return
-    for group in _resolve_bias_groups(moe, tp_group, cp_group, dp_group):
-        dist.all_reduce(statistics, group=group)
+    groups = _resolve_bias_groups(moe, tp_group, cp_group, dp_group, {})
+    reduce_expert_bias(statistics, groups)
 
     moe.update_expert_bias(
         lr=getattr(moe, "expert_bias_update_rate", lr),
@@ -276,45 +360,15 @@ def sync_and_update_expert_biases(
         dp_group: Optional DP process group or GroupInfo.
         num_recomputations: Compatibility argument forwarded to ``update_expert_bias``.
     """
-    buckets: dict[tuple[Any, ...], tuple[tuple[Any, ...], list[tuple[nn.Module, float, torch.Tensor]]]] = {}
-    for moe in moes:
-        if not moe.enable_expert_bias:
-            continue
-        counts = _expert_bias_statistics(moe)
-        if counts is None:
-            continue
-        rate = moe.expert_bias_update_rate if hasattr(moe, "expert_bias_update_rate") else lr
-        frozen = hasattr(moe, "frozen_expert_bias") and moe.frozen_expert_bias
-        if not moe.training or frozen or rate == 0.0:
-            with torch.no_grad():
-                counts.zero_()
-            continue
-        groups = _resolve_bias_groups(moe, tp_group, cp_group, dp_group)
-        if not groups:
-            moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)
-            continue
-        bucket_key = (
-            tuple(id(group) for group in groups),
-            tuple(counts.shape),
-            counts.dtype,
-            counts.device,
-        )
-        if bucket_key not in buckets:
-            buckets[bucket_key] = (groups, [])
-        buckets[bucket_key][1].append((moe, rate, counts))
-
+    buckets = expert_bias_buckets(moes, lr, tp_group, cp_group, dp_group)
     for groups, entries in buckets.values():
-        if len(entries) == 1:
-            moe, rate, counts = entries[0]
-            for group in groups:
-                dist.all_reduce(counts, group=group)
-            moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)
-            continue
-        stacked = torch.stack([counts for _, _, counts in entries], dim=0)
-        for group in groups:
-            dist.all_reduce(stacked, group=group)
-        with torch.no_grad():
-            for (_, _, counts), synced in zip(entries, stacked):
-                counts.copy_(synced)
+        if groups:
+            counts = [value for _, _, value in entries]
+            packed = counts[0] if len(counts) == 1 else torch.stack(counts)
+            reduce_expert_bias(packed, groups)
+            if len(counts) > 1:
+                with torch.no_grad():
+                    for target, synced in zip(counts, packed):
+                        target.copy_(synced)
         for moe, rate, _ in entries:
             moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)

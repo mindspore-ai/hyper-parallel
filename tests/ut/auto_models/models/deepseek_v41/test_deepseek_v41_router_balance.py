@@ -58,7 +58,6 @@ class TestModalityRouterBalance(unittest.TestCase):
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_ep_auxiliary_coefficients_independently_disable_statistics(self) -> None:
         """
         Feature: Auxiliary-loss training lifecycle.
@@ -100,15 +99,13 @@ class TestModalityRouterBalance(unittest.TestCase):
                 with (
                     patch(f"{prefix}.bind_local_expert_forward"),
                     patch(f"{prefix}.ep_routed_forward", side_effect=dispatch) as routed,
-                    patch("hyper_parallel.components.modules.moe.router.sequence_load_balancing_loss",
-                          return_value=router.weight.sum() * 0 + 1) as seq_loss,
                 ):
                     compute = deepseek_v41_ep_compute_fn(
                         module=module, mesh=mesh, tp_mesh=None, cp_mesh=None, ep_mesh=expert_mesh,
                     )
                     compute(module, torch.ones(1, 4, 4), image_mask=images).sum().backward()
                 routed.assert_called_once()
-                self.assertEqual(seq_loss.call_count, int(coefficient > 0))
+                self.assertEqual(set(router.last_aux_losses), {"seq_aux_loss"} if coefficient else set())
                 self.assertEqual(router.last_aux_loss is not None, coefficient > 0)
                 counts = torch.tensor([[2, 0, 0], [0, 0, 2]]) if rate else torch.zeros(2, 3, dtype=torch.long)
                 torch.testing.assert_close(router.tokens_per_expert, counts)

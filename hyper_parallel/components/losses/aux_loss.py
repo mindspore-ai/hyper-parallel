@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -98,6 +98,58 @@ def _prepare_aux_inputs(
     return probabilities, selected_experts.to(torch.long), valid, num_experts, top_k
 
 
+def local_router_stats(
+        scores: torch.Tensor, selected_experts: torch.Tensor, token_mask: torch.Tensor | None,
+        sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None, *,
+        count_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return assignment counts and differentiable FP32 probability sums.
+
+    Args:
+        scores: Unnormalized scores [T, E].
+        selected_experts: Expert IDs [T, K] used for the auxiliary objective.
+        token_mask: Valid tokens [T], or None for all tokens.
+        sequence_ids: Optional physical batch row per token.
+        num_sequences: Row capacity for [B, E] outputs instead of [E].
+        count_dtype: Accumulate global counts as int64 and other counts as FP32.
+    """
+    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
+        scores, selected_experts, token_mask,
+    )
+    if num_sequences is not None:
+        if (sequence_ids is None or num_sequences <= 0 or sequence_ids.shape != (scores.shape[0],)
+                or sequence_ids.dtype != torch.long):
+            raise ValueError("sequence_ids must be int64 [T] and num_sequences must be positive")
+        selected_experts = sequence_ids.unsqueeze(-1) * num_experts + selected_experts
+    # Keep global assignments integral throughout accumulation, including mixed loss buckets.
+    counts = probabilities.new_zeros((num_sequences or 1) * num_experts, dtype=count_dtype)
+    assignments = valid.to(count_dtype).unsqueeze(-1).expand(-1, top_k)
+    counts.scatter_add_(0, selected_experts.reshape(-1), assignments.reshape(-1))
+    masked = probabilities * valid.unsqueeze(-1)
+    if num_sequences is None:
+        return counts, masked.sum(dim=0)
+    probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(0, sequence_ids, masked)
+    return counts.view(num_sequences, num_experts), probability_sum
+
+
+def _switch_scale(counts: torch.Tensor, token_count: torch.Tensor, top_k: int) -> torch.Tensor:
+    """Return E / (K * max(T, 1)^2) before applying the configured loss weight."""
+    tokens = token_count.float().clamp_min(1.0)
+    return counts.shape[-1] / (top_k * tokens.square())
+
+
+def _router_token_count(counts: torch.Tensor, top_k: int, rows: int | torch.Tensor = 1) -> torch.Tensor:
+    """Count tokens before averaging global assignments or applying a per-sequence denominator."""
+    if counts.ndim == 2:
+        return torch.div(counts.sum(), top_k * rows, rounding_mode="floor")
+    return counts.sum().float() / top_k
+
+
+def _switch_value(probability_sum: torch.Tensor, counts: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Evaluate the same linear term for immediate loss and deferred metrics."""
+    return (probability_sum * counts).sum() * scale
+
+
 def _switch_loss(
         probability_sum: torch.Tensor,
         counts: torch.Tensor,
@@ -105,8 +157,114 @@ def _switch_loss(
         top_k: int,
 ) -> torch.Tensor:
     """Megatron Switch loss, with an explicit FP32 denominator for long sequences."""
-    tokens = token_count.float().clamp_min(1.0)
-    return (probability_sum * counts).sum() * (counts.shape[-1] / (top_k * tokens.square()))
+    return _switch_value(probability_sum, counts, _switch_scale(counts, token_count, top_k))
+
+
+@dataclass
+class DeferredRouterLoss:
+    """Small per-expert sufficient statistics, independent of the number of tokens."""
+
+    counts: torch.Tensor
+    probabilities: torch.Tensor | None
+    metric: torch.Tensor
+    top_k: int
+    global_average: Callable | None = None
+    switch_scale: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def finish(self, counts: torch.Tensor) -> None:
+        """Finalize both the log-only scalar and the local probability derivative.
+
+        Args:
+            counts: This objective's slice of the reduced counts.
+        """
+        rows = counts.shape[0] if counts.ndim == 2 else 1
+        tokens = _router_token_count(counts, self.top_k, rows)
+        if self.global_average is not None:
+            counts = self.global_average(counts)
+        scale = _switch_scale(counts, tokens, self.top_k)
+        self.metric.copy_(_switch_value(self.probabilities, counts, scale) / rows)
+        self.counts = counts
+        self.switch_scale = scale
+        self.probabilities = None
+        self.global_average = None
+
+    def gradient(self, scale: torch.Tensor) -> torch.Tensor:
+        """Match the immediate Switch loss derivative, including its order of operations.
+
+        Args:
+            scale: Task backward multiplier times the auxiliary loss coefficient.
+        """
+        if self.switch_scale is None:
+            raise RuntimeError("Router count reductions must complete before backward")
+        if self.counts.ndim == 2:
+            scale = scale / self.counts.shape[0]
+        return (scale * self.switch_scale) * self.counts
+
+
+def router_aux_loss(
+        scores: torch.Tensor, selected_experts: torch.Tensor, token_mask: torch.Tensor | None, groups: tuple,
+        *, rows: tuple[torch.Tensor, int] | None = None, global_average: Callable | None = None,
+        pending: list | None = None, return_local_partial: bool = True,
+) -> tuple[torch.Tensor | DeferredRouterLoss, torch.Tensor]:
+    """Compute local statistics once and return the gradient term and detached logging metric.
+
+    Args:
+        scores: Local scores over all experts.
+        selected_experts: Top-K expert IDs for this objective.
+        token_mask: Optional mask for valid tokens.
+        groups: Ordered partition groups.
+        rows: Optional sequence IDs and physical batch size.
+        global_average: Optional callback for averaging counts across microbatches.
+        pending: Trainer queue for local terms whose counts can be reduced later.
+        return_local_partial: Keep probabilities local instead of returning the complete loss.
+    """
+    counts, probabilities = local_router_stats(
+        scores, selected_experts, token_mask, *(rows or ()),
+        count_dtype=torch.int64 if global_average is not None else torch.float32,
+    )
+    top_k = selected_experts.shape[1]
+    if pending is not None and groups and return_local_partial:
+        entry = DeferredRouterLoss(counts, probabilities, probabilities.new_zeros(()), top_k, global_average)
+        pending.append((groups, entry))
+        return entry, entry.metric
+
+    counts, probabilities = _reduce_partition_stats(counts, probabilities, groups, return_local_partial)
+    batch_size = 1
+    if rows is not None:
+        sequence_ids, batch_size = rows
+        if not groups:
+            # Packed inputs may pad row capacity. Count represented rows before masking.
+            present = probabilities.new_zeros(batch_size).scatter_(0, sequence_ids, 1.0)
+            batch_size = present.sum().clamp_min(1.0)
+    tokens = _router_token_count(counts, top_k, batch_size)
+    if global_average is not None:
+        counts = global_average(counts, accumulate=torch.is_grad_enabled())
+    loss = _switch_loss(probabilities, counts, tokens, top_k)
+    if rows is not None:
+        loss = loss / batch_size
+    return loss, loss.detach()
+
+
+@torch.no_grad()
+def reduce_router_counts(pending: list) -> None:
+    """Reduce one flat count vector per compatible bucket and communication axis.
+
+    Args:
+        pending: Pairs of ordered groups and deferred losses from the current microbatch.
+    """
+    batch = {}
+    for groups, entry in pending:
+        batch.setdefault((tuple(groups), entry.counts.device), []).append(entry)
+    for (groups, _), entries in batch.items():
+        # A global tracker requires int64. Promote the other integral counts
+        # in a mixed bucket so that large global counts stay exact.
+        dtype = torch.int64 if any(e.global_average is not None for e in entries) else torch.float32
+        packed = torch.cat([e.counts.reshape(-1).to(dtype) for e in entries])
+        for group in groups:
+            dist.all_reduce(packed, group=group)
+        for entry, part in zip(entries, packed.split([e.counts.numel() for e in entries])):
+            entry.finish(part.view_as(entry.counts).to(entry.counts.dtype))
 
 
 def load_balancing_loss(
@@ -136,17 +294,10 @@ def load_balancing_loss(
         ``return_local_partial=True``). Empty or fully masked inputs return a
         differentiable zero.
     """
-    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
-        scores, selected_experts, token_mask,
+    loss, _ = router_aux_loss(
+        scores, selected_experts, token_mask, partition_groups, return_local_partial=return_local_partial,
     )
-    counts = probabilities.new_zeros(num_experts).scatter_add(
-        0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    )
-    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
-    counts, probability_sum = _reduce_partition_stats(
-        counts, probability_sum, partition_groups, return_local_partial,
-    )
-    return _switch_loss(probability_sum, counts, counts.sum() / top_k, top_k)
+    return loss
 
 
 def router_batch_rows(
@@ -206,30 +357,11 @@ def sequence_load_balancing_loss(
         local linear share. Fully masked rows still belong to the batch.
         An entirely masked batch returns a differentiable zero.
     """
-    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
-        scores, selected_experts, token_mask,
+    loss, _ = router_aux_loss(
+        scores, selected_experts, token_mask, sequence_partition_groups,
+        rows=(sequence_ids, num_sequences), return_local_partial=return_local_partial,
     )
-    num_tokens = scores.shape[0]
-    if num_sequences <= 0 or sequence_ids.shape != (num_tokens,) or sequence_ids.dtype != torch.long:
-        raise ValueError("sequence_ids must be int64 [T] and num_sequences must be positive")
-    indices = sequence_ids.unsqueeze(-1) * num_experts + selected_experts
-    counts = probabilities.new_zeros(num_sequences * num_experts).scatter_add(
-        0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    ).view(num_sequences, num_experts)
-    probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
-        0, sequence_ids, probabilities * valid.unsqueeze(-1),
-    )
-    counts, probability_sum = _reduce_partition_stats(
-        counts, probability_sum, sequence_partition_groups, return_local_partial,
-    )
-    # Packed graph inputs pad the row capacity. Count represented rows before
-    # masking so fully masked samples still contribute to Megatron's batch size.
-    batch_size = num_sequences
-    if not sequence_partition_groups:
-        present = probabilities.new_zeros(num_sequences).scatter_(0, sequence_ids, 1.0)
-        batch_size = present.sum().clamp_min(1.0)
-    length = torch.div(counts.sum(), top_k * batch_size, rounding_mode="floor")
-    return _switch_loss(probability_sum, counts, length, top_k) / batch_size
+    return loss
 
 
 def global_load_balancing_loss(
@@ -266,11 +398,11 @@ def global_load_balancing_loss(
         ``return_local_partial=True``).
     """
     probabilities, valid, num_experts = _normalize_scores_and_mask(scores, token_mask)
+    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
     if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= num_experts:
         raise ValueError("top_k must be an integer in [1, num_experts]")
     if avg_tokens_per_expert.shape != (num_experts,):
         raise ValueError("avg_tokens_per_expert must have shape [E] matching scores")
-    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
     if not return_local_partial:
         for group in partition_groups:
             probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
@@ -278,7 +410,7 @@ def global_load_balancing_loss(
     token_count = (
         total_num_tokens.detach().to(device=scores.device, dtype=torch.float32)
         if isinstance(total_num_tokens, torch.Tensor)
-        else probabilities.new_full((), float(total_num_tokens))
+        else probability_sum.new_full((), float(total_num_tokens))
     )
     return _switch_loss(probability_sum, counts, token_count, top_k)
 
@@ -437,18 +569,25 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             ctx: Any,
             output: torch.Tensor,
             aux_loss: torch.Tensor,
-            scale_reduce_groups: tuple[Any, ...] = (),
+            scale_reduce_groups: tuple[Any, ...],
+            deferred: DeferredRouterLoss | None,
+            coeff: float,
     ) -> torch.Tensor:
         """Save the auxiliary loss and return the output unchanged.
 
         Args:
             ctx: Autograd context for the auxiliary loss and scale state.
             output: Forward tensor carrying the injected gradient.
-            aux_loss: Scalar objective whose gradient is injected in backward.
+            aux_loss: Scalar objective or differentiable local probability sums.
             scale_reduce_groups: Optional groups over which to sum the scalar
                 backward multiplier when ``aux_loss`` is a local linear partial.
+            deferred: Statistics finalized before backward for distributed router counts.
+            coeff: Loss weight applied only to the injected gradient.
         """
-        ctx.save_for_backward(aux_loss)
+        ctx.deferred = deferred
+        ctx.coeff = coeff
+        if deferred is None:
+            ctx.save_for_backward(aux_loss)
         # Reentrant replay may run on a worker without the forward ContextVar.
         # Keep the reference so bind_aux_loss_scale can update it before backward.
         checkpoint = get_recompute_state()
@@ -463,14 +602,15 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         return output
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None, None, None]:
         """Pass through the output gradient and inject the auxiliary-loss gradient.
 
         Args:
             ctx: Context saved by forward.
             grad_output: Unchanged gradient returned to the forward tensor.
         """
-        (aux_loss,) = ctx.saved_tensors
+        deferred = ctx.deferred
+        aux_loss = deferred.metric if deferred is not None else ctx.saved_tensors[0]
         raw_scale = (
             ctx.scale_state.scale if ctx.scale_state is not None
             else _AuxLossAutoScaler.main_loss_backward_scale
@@ -478,8 +618,10 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         scale = _resolve_backward_scale(
             raw_scale, aux_loss, ctx.scale_state, ctx.scale_reduce_groups,
         )
-        aux_loss_grad = torch.ones_like(aux_loss) * scale
-        return grad_output, aux_loss_grad, None
+        if ctx.coeff != 1.0:
+            scale = scale * ctx.coeff
+        aux_grad = deferred.gradient(scale) if deferred is not None else torch.ones_like(aux_loss) * scale
+        return grad_output, aux_grad, None, None, None
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
@@ -493,15 +635,17 @@ class _AuxLossAutoScaler(torch.autograd.Function):
 
 def aux_loss_auto_scale(
         output: torch.Tensor,
-        aux_loss: torch.Tensor,
+        aux_loss: torch.Tensor | DeferredRouterLoss,
         *,
+        coeff: float = 1.0,
         scale_reduce_groups: tuple[Any, ...] = (),
 ) -> torch.Tensor:
     """Attach an auxiliary-loss gradient to an unchanged forward tensor.
 
     Args:
         output: Main forward output.
-        aux_loss: Scalar auxiliary loss whose gradient should be injected.
+        aux_loss: Scalar auxiliary loss or pending Switch statistics.
+        coeff: Configured gradient coefficient. Logged metrics stay unweighted.
         scale_reduce_groups: Optional groups over which to sum the scalar
             backward multiplier (cached once per microstep) when ``aux_loss``
             is a local linear partial across those groups.
@@ -509,7 +653,10 @@ def aux_loss_auto_scale(
     Returns:
         ``output`` unchanged in value, with an autograd edge to ``aux_loss``.
     """
-    return _AuxLossAutoScaler.apply(output, aux_loss, scale_reduce_groups)
+    deferred = aux_loss if isinstance(aux_loss, DeferredRouterLoss) else None
+    # Autograd only sees direct tensor arguments. The metric is detached from this edge.
+    source = deferred.probabilities if deferred is not None else aux_loss
+    return _AuxLossAutoScaler.apply(output, source, scale_reduce_groups, deferred, coeff)
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

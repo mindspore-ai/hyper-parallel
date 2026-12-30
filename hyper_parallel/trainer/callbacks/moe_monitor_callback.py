@@ -20,9 +20,13 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel.components.losses.aux_loss import reduce_router_counts
 from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
 from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
-from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_biases
+from hyper_parallel.components.modules.moe.moe_utils import (
+    RouterStats, expert_bias_buckets, reduce_expert_bias, sync_and_update_expert_biases,
+)
+from hyper_parallel.components.modules.moe.router import GateModule
 
 
 class MoEMonitorCallback:
@@ -88,6 +92,82 @@ class MoEMonitorCallback:
         self.dp_group = dp_group
         self.num_recomputations = num_recomputations
         self._hook_handle = None
+        self._pending_loads = []
+        self._routers = tuple(
+            m for m in model.modules() if isinstance(m, GateModule)
+            and (m.is_aux_loss_enabled() or m.enable_expert_bias)
+        )
+        self._bias_gates = tuple(m for m in self._routers if m.enable_expert_bias and m.expert_bias_update_groups)
+
+    def begin_microbatch(self) -> None:
+        """Enable deferred statistics only for an original eager model forward."""
+        for gate in self._routers:
+            gate.reset_aux_loss_metrics()
+            gate.router_stats = RouterStats()
+
+    def _clear_router_stats(self) -> None:
+        """Release all per-forward references, including gates skipped by the model."""
+        for gate in self._routers:
+            gate.router_stats = None
+
+    def after_forward(self, is_last_micro_batch: bool) -> None:
+        """Finish synchronous counts and logging before starting asynchronous bias work.
+
+        Args:
+            is_last_micro_batch: Whether the step's expert assignment counts are complete.
+        """
+        stats = [gate.router_stats for gate in self._routers if gate.router_stats is not None]
+        if stats:
+            reduce_router_counts([item for state in stats for item in state.aux])
+            self._clear_router_stats()
+        self.sync_aux_loss_metrics()
+        if stats and is_last_micro_batch and self._bias_gates:
+            self._launch_bias_reduction()
+
+    def _launch_bias_reduction(self) -> None:
+        """Reduce the complete step counts without exposing the live counters to asynchronous writes."""
+        buckets = expert_bias_buckets(
+            self._bias_gates, self.lr, self.tp_group, self.cp_group, self.dp_group, reset_inactive=False,
+        )
+        for groups, entries in buckets.values():
+            if not groups:
+                continue
+            packed = torch.stack([counts for _, _, counts in entries])
+            work = reduce_expert_bias(packed.view(-1), groups, async_op=True)
+            self._pending_loads.append((work, entries, packed))
+
+    @torch.no_grad()
+    def abort_router_step(self) -> None:
+        """Clear consumed counters and pending metrics before retrying an aborted optimizer step."""
+        self._clear_router_stats()
+        for gate in self._routers:
+            gate.reset_aux_loss_metrics()
+            gate.reset_global_aux_loss_tracker()
+            if gate.enable_expert_bias:
+                gate.tokens_per_expert.zero_()
+        self._discard_forward_loads()
+
+    def _discard_forward_loads(self) -> None:
+        """Drain outstanding work without applying a failed or abandoned step."""
+        while self._pending_loads:
+            work, _, _ = self._pending_loads.pop()
+            work.wait()
+
+    @torch.no_grad()
+    def _finish_forward_loads(self) -> set:
+        """Wait for every bucket before applying any bias change."""
+        ready = []
+        try:
+            while self._pending_loads:
+                work, entries, packed = self._pending_loads.pop()
+                work.wait()
+                ready.extend(zip(entries, packed.unbind()))
+        finally:
+            self._discard_forward_loads()
+        for (gate, rate, counts), reduced in ready:
+            counts.copy_(reduced)
+            gate.update_expert_bias(lr=rate)
+        return {id(gate) for (gate, _, _), _ in ready}
 
     @torch.no_grad()
     def sync_aux_loss_metrics(self) -> None:
@@ -182,10 +262,12 @@ class MoEMonitorCallback:
         Auxiliary loss is read separately through ``last_mean_aux_loss`` so
         bias updates do not synchronize device scalars for logging each step.
         """
+        completed = self._finish_forward_loads()
         moes = [
             module
             for module in self.model.modules()
             if not isinstance(module, ActivationWrapper) and getattr(module, "enable_expert_bias", False)
+            and id(module) not in completed
         ]
         if moes:
             sync_and_update_expert_biases(
