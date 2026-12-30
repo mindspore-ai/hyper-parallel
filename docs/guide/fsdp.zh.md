@@ -118,6 +118,17 @@ model = fully_shard(model, mesh=mesh)
 model.set_gradient_scaling_factor(0.5)   # None 表示关闭缩放
 ```
 
+Text 和 VLM Trainer 在 PP=1 且未开启编译时，可将统一的梯度平均移到每个微批的反向损失标量上。
+开启 loss parallel 时，副本分母 D 为 DP × CP，关闭时为 DP × CP × TP。
+反向使用 `loss / D`，日志仍记录原始损失，步末按有效 token 数归一化的逻辑不变。
+
+FSDP2Manager 记录所包装单元的分母。普通 FSDP/HSDP 的 AVG 覆盖分片和副本两个维度，
+带源布局的单元使用 SUM 和显式的 `1/D` 倍率。所有单元分母匹配时，Trainer 统一设置 SUM，
+清除逐梯度倍率，并相应调整 Host Engram 的稀疏梯度分母。低精度舍入结果可能不同。
+
+手动包装、额外忽略参数、外部状态分母不匹配，或在训练上下文初始化前通过公开接口改写归约方式或倍率时，
+模型保留原有策略。直接调用 `fully_shard` 仍默认使用 AVG。
+
 ---
 
 ## FSDP 性能优化

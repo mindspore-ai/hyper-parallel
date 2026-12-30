@@ -880,6 +880,31 @@ class BaseTrainer(Stateful, ABC):
             logger.info("AutoOffload enabled: peak planner with communication masking; %s", offload)
         self.graph_compiler: Optional[GraphCompiler] = None
 
+        # DiT owns a separate backward path. PP and compiled trainers also
+        # control the backward boundary outside the eager microbatch loop.
+        self._forward_loss_factor = self._configure_backward_loss_scale()
+
+    def _configure_backward_loss_scale(self) -> float:
+        """Move the manager's uniform gradient average to the eager backward scalar."""
+        if (self.loss_fn is None or self.mesh.pp_size != 1 or self.config.compile.enabled
+                or not isinstance(self.model, HSDPModule)):
+            return 1.0
+        mesh = self.mesh
+        replicas = mesh.dp_size * mesh.cp_size * (1 if mesh.loss_parallel else mesh.tp_size)
+        external = get_model_external_state(self.model)
+        if replicas <= 1 or (external is not None and getattr(external, "loss_replica_divisor", None) != replicas):
+            return 1.0
+        units = [module for module in self.model.modules() if isinstance(module, HSDPModule)]
+        # A hand-wrapped unit or a custom reduction setting vetoes the entire migration.
+        if any(getattr(unit, "_hp_fsdp_loss_divisor", None) != replicas for unit in units):
+            return 1.0
+        for unit in units:
+            unit.set_reduce_op_type("sum", recurse=False)
+            unit.set_gradient_scaling_factor(None)
+            # Both public setters invalidate the contract. This pair preserves the global mean.
+            unit._hp_fsdp_loss_divisor = replicas  # pylint: disable=protected-access
+        return 1.0 / replicas
+
     def _build_graph_compiler(self) -> None:
         """Build the optional joint-graph compiler for this trainer runtime."""
 
@@ -1254,7 +1279,9 @@ class BaseTrainer(Stateful, ABC):
             else nullcontext()
         )
         offload_context = getattr(self, "auto_offload_context", nullcontext())
-        with offload_context, micro_step_context, aux_loss_scale_context():
+        # Loss families without a foundation hook still need the migrated FSDP multiplier.
+        factor = getattr(self, "_forward_loss_factor", 1.0)
+        with offload_context, micro_step_context, aux_loss_scale_context(scale=factor):
             micro_batch, labels = self._prepare_micro_batch(
                 micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
             )
@@ -1297,9 +1324,10 @@ class BaseTrainer(Stateful, ABC):
                 if self.config.training.empty_cache_before_backward:
                     empty_cache()
 
-                # Backward pass
+                # Keep the reported numerator unchanged and scale only the backward graph.
+                backward_loss = loss if factor == 1.0 else loss * factor
                 with self.model_bwd_context:
-                    loss.backward()
+                    backward_loss.backward()
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1534,6 +1562,9 @@ class BaseTrainer(Stateful, ABC):
         external = get_model_external_state(self.model)
 
         if external is not None:
+            factor = getattr(self, "_forward_loss_factor", 1.0)
+            if isinstance(factor, float) and factor != 1.0:
+                gradient_divisor *= factor
             preparation = external.prepare_optimizer_step(
                 max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
             self.model_integration.after_clip(preparation.post_clip_norm)

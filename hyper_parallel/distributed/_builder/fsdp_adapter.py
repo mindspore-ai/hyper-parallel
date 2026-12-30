@@ -611,6 +611,11 @@ class FSDP2Manager:
             if owner_by_parameter.get(parameter) is owner and parameter not in ignored_params
         }
 
+    def _loss_divisor(self) -> int:
+        """Count independent loss replicas, including TP only for replicated losses."""
+        mesh = self.mesh_context
+        return mesh.dp_size * mesh.cp_size * (1 if mesh.loss_parallel else mesh.tp_size)
+
     def _configure_source_layout_gradient_scaling(
         self,
         hsdp_module: HSDPModule,
@@ -636,14 +641,7 @@ class FSDP2Manager:
             return False
         hsdp_module.set_reduce_op_type("sum", recurse=False)
 
-        tp_loss_replica_size = (
-            1 if self.mesh_context.loss_parallel else self.mesh_context.tp_size
-        )
-        source_gradient_domain_size = (
-            self.mesh_context.dp_size
-            * self.mesh_context.cp_size
-            * tp_loss_replica_size
-        )
+        source_gradient_domain_size = self._loss_divisor()
         if source_gradient_domain_size <= 1:
             return False
         hsdp_module.set_gradient_scaling_factor(1.0 / source_gradient_domain_size)
@@ -772,11 +770,7 @@ class FSDP2Manager:
         """Log the source-layout gradient scaling applied to FSDP units."""
         if not gradient_scaled_units:
             return
-        domain_size = (
-            self.mesh_context.dp_size
-            * self.mesh_context.cp_size
-            * (1 if self.mesh_context.loss_parallel else self.mesh_context.tp_size)
-        )
+        domain_size = self._loss_divisor()
         logger.info(
             "Applied source-layout SUM gradient scaling: dp_size=%d, cp_size=%d, tp_size=%d, "
             "source_gradient_domain_size=%d, factor=%s, units=%d",
@@ -854,6 +848,14 @@ class FSDP2Manager:
         if reduce_comm_interval is not None:
             model.set_reduce_comm_interval(reduce_comm_interval)
         self._log_gradient_scaling(gradient_scaled_units)
+        if isinstance(model, HSDPModule):
+            # AVG divides by the actual dense mesh size. Source layouts use the loss domain.
+            divisor = dense_root_kwargs["mesh"].size() if metadata_by_parameter is None else self._loss_divisor()
+            external = getattr(model, "_hp_external_state", None)
+            excluded = set(external.parameters.values()) if external is not None else set()
+            if (ignored_params or set()) == excluded:
+                for unit in (model, *(item.module for item in wrap_modules)):
+                    unit._hp_fsdp_loss_divisor = divisor  # pylint: disable=protected-access
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
         if ordered_wrap_modules and ordered_wrap_modules[0].spec is not None:
             self._configure_plan_prefetch(ordered_wrap_modules)
