@@ -23,11 +23,13 @@ from hyper_parallel.components.quantization.functional.base_linear_func import (
 )
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import mxfp8_matmul
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
-from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
+from hyper_parallel.components.quantization.tensor import QuantizedTensor, QuantizedTensorStorage
 
 
 class MXFP8LinearStrategy(LinearStrategy):
     """Bind one MXFP8 quantizer and Dense MM to the shared Linear flow."""
+
+    trace_weight_quantization = False
 
     def __init__(self, quantizer: Optional[MXFP8Quantizer] = None) -> None:
         """Create a strategy with an optional injected quantizer."""
@@ -64,6 +66,8 @@ class MXFP8LinearStrategy(LinearStrategy):
             colwise: Require the column-wise representation.
         """
 
+        if self.trace_weight_quantization and not isinstance(weight, QuantizedTensor):
+            return self.quantizer.quantize_parameter(weight)
         return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,

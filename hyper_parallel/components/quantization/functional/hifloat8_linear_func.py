@@ -27,11 +27,13 @@ from hyper_parallel.components.quantization.quantizers.hifloat8 import (
     INPUT_WEIGHT_FORMAT_MAX,
     HiFloat8Quantizer,
 )
-from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
+from hyper_parallel.components.quantization.tensor import QuantizedTensor, QuantizedTensorStorage
 
 
 class HiFloat8LinearStrategy(LinearStrategy):
     """Bind HiFloat8 role quantizers and Dense MM to the shared Linear flow."""
+
+    trace_weight_quantization = False
 
     def __init__(
         self,
@@ -87,6 +89,8 @@ class HiFloat8LinearStrategy(LinearStrategy):
             colwise: Include the column-wise computation representation.
         """
 
+        if self.trace_weight_quantization and not isinstance(weight, QuantizedTensor):
+            return self.weight_quantizer.quantize_parameter(weight)
         return self.weight_quantizer.quantize_weight(
             weight,
             rowwise=rowwise,

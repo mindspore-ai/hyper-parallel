@@ -181,8 +181,8 @@ def _needs_optimizer_layouts(
     """Identify optimizers that must wait for the graph compiler's parameter layouts."""
     if not config.compile.selects_graph_compiler():
         return False
-    if persistent_quantized_weights:
-        raise ValueError("Quantized weights require eager FSDP parameter management")
+    if persistent_quantized_weights and not config.optimizer.fp32_main_params:
+        raise ValueError("Graph weight quantization requires fp32_main_params=true")
     return sharded or config.optimizer.fp32_main_params or any(
         getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers
     )
@@ -817,6 +817,13 @@ class BaseTrainer(Stateful, ABC):
         self._pending_optimizer_swap: Optional[OptimizerSwapConfig] = None
         monitor = getattr(self, "monitor", None)
         persistent_quantized_weights = _uses_quantized_weights(config)
+        # Direct CSA2 cache formats are activation-only. Only a weight provider
+        # needs persistent storage or the graph's optimizer binding.
+        if persistent_quantized_weights and config.training.low_precision.active_direct_formats():
+            persistent_quantized_weights = any(
+                callable(getattr(module, "quantized_parameter_specs", None)) for module in self.model.modules()
+            )
+        self._graph_quantized_weights = persistent_quantized_weights and config.compile.selects_graph_compiler()
         external = get_model_external_state(self.model)
         dedup = _resolve_replica_dedup(config, getattr(self, "mesh", None), persistent_quantized_weights)
         sharded = dedup is not None
@@ -862,7 +869,7 @@ class BaseTrainer(Stateful, ABC):
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer
         )
-        if persistent_quantized_weights:
+        if persistent_quantized_weights and not self._graph_quantized_weights:
             prepare_quantized_parameters(self.model)
         if config.optimizer.swap.enabled:
             if self._optimizer_needs_layouts:
@@ -936,6 +943,7 @@ class BaseTrainer(Stateful, ABC):
         self.graph_compiler = GraphCompiler(
             model=self.model,
             train_fn=self._graph_train_fn,
+            quantized_weights=getattr(self, "_graph_quantized_weights", False),
             trainer_config=self.config,
             device=self.device,
             mesh_context=self.mesh,
