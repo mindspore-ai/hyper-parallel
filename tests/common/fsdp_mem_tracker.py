@@ -141,9 +141,24 @@ class MemTrackerWrapper(nn.Module):
         assert not self._pending
         state = self.module.hsdp_scheduler.hsdp_state
         if self.comm_fusion:
-            # Per-parameter context stays empty until the next group's wait.
-            assert state.param_group.reduce_scatter_buckets
-            for bucket in state.param_group.reduce_scatter_buckets:
+            # Standalone groups keep their own buckets. Scheduled backward owns
+            # them per submission so a reused layer cannot overwrite an earlier wait.
+            buckets = state.param_group.reduce_scatter_buckets
+            if not buckets:
+                queue = state.scheduler_ctx.pre_all_reduce_groups
+                assert queue, f"Expected a pending fused reduction, got {len(queue)} submissions"
+                reductions = queue[-1]
+                assert len(reductions) == 1, f"Expected one layer reduction, got {len(reductions)}"
+                reduction = reductions[0]
+                assert isinstance(reduction, param_group.FusedGradientReduction), (
+                    f"Expected FusedGradientReduction, got {type(reduction)}"
+                )
+                assert reduction.group is state.param_group, (
+                    f"Expected group {id(state.param_group)}, got {id(reduction.group)}"
+                )
+                buckets = reduction.shard_buckets
+            assert buckets, f"Expected non-empty reduce-scatter buckets for group {id(state.param_group)}"
+            for bucket in buckets:
                 if bucket.uses_collective:
                     storage = bucket.reduce_scatter_input.untyped_storage()
                     self._packed_storages[StorageWeakRef(storage)] = storage.nbytes()

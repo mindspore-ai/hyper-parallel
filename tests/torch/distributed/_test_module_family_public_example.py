@@ -87,6 +87,26 @@ def test_public_example_cp_ep_fsdp_npu() -> None:
         dist.destroy_process_group()
 
 
+def _check_uneven_routes(model: FamilyDecoder, reference: FamilyDecoder, tokens: torch.Tensor) -> None:
+    """Exercise both owners, an empty expert and unsorted top-k routes independently of the router."""
+    for routes in ([[3, 0], [2, 3]], [[1, 0], [0, 1]]):
+        _check_route_gradients(model, reference, tokens, torch.tensor(routes, device=tokens.device))
+
+
+def _check_route_gradients(
+    model: FamilyDecoder, reference: FamilyDecoder, tokens: torch.Tensor, ids: torch.Tensor,
+) -> None:
+    """Compare token outputs and gradients, including when one owner receives no slots."""
+    weights = tokens.new_tensor([[0.8, 0.2], [0.3, 0.7]], requires_grad=True)
+    inputs = tokens.detach().reshape(2, -1).requires_grad_()
+    actual = model.experts(inputs, ids, weights)
+    expected = reference.experts(inputs, ids, weights)
+    torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
+    actual_grads = torch.autograd.grad(actual.sum(), (inputs, weights))
+    expected_grads = torch.autograd.grad(expected.sum(), (inputs, weights))
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-6, rtol=3e-5)
+
+
 def test_direct_mesh_construction_cpu() -> None:
     """Verify constructor-owned CP/EP transport against dense outputs and input gradients."""
     dist.init_process_group("gloo")
@@ -109,6 +129,8 @@ def test_direct_mesh_construction_cpu() -> None:
             tokens = (tokens.reshape(1, cp_size * 2, config.hidden_size) / 31 + rank // cp_size).sin()
             reference_inputs = tokens.clone().requires_grad_()
             local = tokens[:, (rank % cp_size) * 2:(rank % cp_size + 1) * 2].clone().requires_grad_()
+            if ep_size == 2 and cp_size == 1:
+                _check_uneven_routes(model, reference, local)
             actual = model(local)
             expected = reference(reference_inputs)
             selection = slice((rank % cp_size) * 2, (rank % cp_size + 1) * 2)

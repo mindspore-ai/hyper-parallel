@@ -24,7 +24,7 @@ _WORKER = str(Path(__file__).with_name("_test_owned_module_layouts.py"))
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_owned_module_layouts_gloo() -> None:
-    """Compare planner-applied CP/SP mHC and EP Engram outputs and gradients on two CPU ranks."""
+    """Compare planner-applied CP/SP mHC and VP Engram outputs and gradients on two CPU ranks."""
     torchrun_case(_WORKER, "test_owned_module_layouts_gloo", num_proc=2)
 
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Real planner/application parity for replicated coefficients and sparse EP rows."""
+"""Real planner/application parity for replicated coefficients and sparse VP rows."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class _ComponentModel(nn.Module):
 def _apply(model: nn.Module, mesh: MeshContext) -> nn.Module:
     """Use normal parameter localization and communication binding without YAML layout injections."""
     plan = ShardingPlanner().plan(model, mesh.device_mesh, tp_size=mesh.tp_size,
-                                  cp_size=mesh.cp_size, ep_size=mesh.ep_size,
+                                  cp_size=mesh.cp_size, ep_size=mesh.ep_size, vp_size=mesh.vp_size,
                                   sequence_parallel=mesh.sequence_parallel)
     model, _ = apply_sharding_plan(model, plan, mesh)
     return model
@@ -72,7 +72,7 @@ def _check_mhc(device: torch.device, *, sequence_parallel: bool) -> None:
     full = values.detach().clone().requires_grad_()
     local = values.chunk(2, dim=1)[dist.get_rank()].detach().clone().requires_grad_()
     expected, actual = reference(full), model(local)
-    for output, target in zip(actual, expected):
+    for output, target in zip(actual, expected, strict=True):
         torch.testing.assert_close(output, target.chunk(2, dim=1)[dist.get_rank()], rtol=3e-4, atol=3e-5)
     sum(output.square().sum() for output in actual).backward()
     sum(output.square().sum() for output in expected).backward()
@@ -85,13 +85,16 @@ def _check_mhc(device: torch.device, *, sequence_parallel: bool) -> None:
 def _check_engram(device: torch.device, *, context_parallel: bool) -> None:
     """Compare sparse owner-row and replicated fusion gradients with one full-table reference."""
     cp_size = 2 if context_parallel else 1
-    mesh = MeshContext(dp_size=1 if context_parallel else 2, cp_size=cp_size, dp_shard_size=2, ep_size=2)
+    mesh = MeshContext(dp_size=1 if context_parallel else 2, cp_size=cp_size, dp_shard_size=2, vp_size=2)
     mesh.build_meshs(device.type, dist.get_world_size())
     torch.manual_seed(43)
-    model = _ComponentModel(Engram(config=small_config(), context={"ep_size": 2, "cp_size": cp_size})).to(device)
-    reference = _ComponentModel(Engram(config=small_config(), context={"ep_size": 2, "cp_size": cp_size})).to(device)
+    model = _ComponentModel(Engram(config=small_config(), context={"vp_size": 2, "cp_size": cp_size})).to(device)
+    reference = _ComponentModel(Engram(config=small_config(), context={"vp_size": 2, "cp_size": cp_size})).to(device)
     reference.load_state_dict(model.state_dict())
     model = _apply(model, mesh)
+    # Verify which rows the planner assigned before exercising sparse lookup and backward.
+    expected_rows = reference.component.embed.weight.chunk(mesh.vp_size, dim=0)[dist.get_rank()]
+    torch.testing.assert_close(model.component.embed.weight, expected_rows, rtol=0, atol=0)
     values = torch.linspace(-0.7, 1.3, 64).reshape(1, 8, 2, 4).to(device)
     ids = torch.tensor([[1, 2, 3, 4, 2, 1, 4, 3]], device=device)
     full = values.detach().clone().requires_grad_()
