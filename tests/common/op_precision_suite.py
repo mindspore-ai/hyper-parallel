@@ -32,6 +32,7 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "block_sparse_attention": pooled_cases,
     "block_sparse_mla": pooled_cases,
     "pooled_indexer_kl": pooled_cases,
+    "reciprocal_rms": pointwise_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
     "situ": situ_cases,
@@ -69,8 +70,8 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
             torch.float32, torch.float16, torch.bfloat16)
     if backend == "torch_grouped_mm":
         return (torch.bfloat16,)
-    if family in ("situ", "block_attention_residuals", "rms_norm", "swiglu", "rope", "attention", "grouped_matmul",
-                  "grouped_swiglu", "moe_token_permute", "moe_token_unpermute"):
+    if family in ("situ", "block_attention_residuals", "reciprocal_rms", "rms_norm", "swiglu", "rope", "attention",
+                  "grouped_matmul", "grouped_swiglu", "moe_token_permute", "moe_token_unpermute"):
         return (torch.float32, torch.float16, torch.bfloat16)
     if family == "sinkhorn":
         return (torch.float32,)

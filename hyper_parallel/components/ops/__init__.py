@@ -45,6 +45,7 @@ from .impl.mhc_post import mhc_post
 from .impl.moe_router import moe_router, router_scores
 from .impl.moe_token_permute import moe_token_permute
 from .impl.moe_token_unpermute import moe_token_unpermute
+from .impl.reciprocal_rms import reciprocal_rms
 from .impl.rms_norm import rms_norm, rms_norm_fp32_affine
 from .impl.rope import rope, rope_interleaved, rope_interleaved_single
 from .impl.sinkhorn import sinkhorn
@@ -85,6 +86,7 @@ __all__ = [
     "moe_router",
     "moe_token_permute",
     "moe_token_unpermute",
+    "reciprocal_rms",
     "rms_norm",
     "rms_norm_fp32_affine",
     "rope",

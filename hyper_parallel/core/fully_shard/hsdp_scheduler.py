@@ -33,6 +33,8 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
 )
 from hyper_parallel.core.fully_shard.utils import (
     CommFusionPolicy,
+    MixedPrecisionPolicy,
+    OffloadPolicy,
     SourceShardMetaInfo,
     apply_to_tensors,
     cast_fp_tensor,
@@ -66,6 +68,7 @@ class ParamGroupCommCtx:
     """Track the in-flight parameter-group communication for one module tree."""
 
     def __init__(self) -> None:
+        """Initialize the context without outstanding communication."""
         self.pre_param_group = None
         self.all_reduce_param_group = None
         self.comm_handle = None
@@ -118,18 +121,18 @@ class HSDPSchedulerV2:
     def __init__(
         self,
         cell: Union[nn.Module, Tuple[nn.Module, ...]],
-        mesh,
-        reshard_after_forward,
-        shard_placement_fn,
-        mp_policy,
-        offload_policy,
-        ignored_params,
-        replicate_params,
-        device,
-        comm_fusion,
-        comm_fusion_zero_copy=False,
+        mesh: DeviceMesh,
+        reshard_after_forward: bool,
+        shard_placement_fn: Optional[Callable],
+        mp_policy: MixedPrecisionPolicy,
+        offload_policy: OffloadPolicy,
+        ignored_params: Optional[set[nn.Parameter]],
+        replicate_params: Optional[set[nn.Parameter]],
+        device: torch.device,
+        comm_fusion: bool,
+        comm_fusion_zero_copy: bool = False,
         source_shard_infos: Optional[Mapping[nn.Parameter, SourceShardMetaInfo]] = None,
-    ):
+    ) -> None:
         """init hsdp scheduler.
 
         Args:
@@ -560,8 +563,8 @@ class HSDPSchedulerV2:
                 handle_ref = [None]
                 # pylint: disable=C0103, W0102
 
-                def wrapper_for_backward_pre_hook(grad, _handle_ref=handle_ref):
-                    """Remove this hook after it fires to prevent accmulation"""
+                def wrapper_for_backward_pre_hook(grad: torch.Tensor, _handle_ref: list = handle_ref) -> torch.Tensor:
+                    """Remove this hook after it fires to prevent accumulation"""
                     handle = _handle_ref[0]
                     if handle is not None:
                         handle.remove()

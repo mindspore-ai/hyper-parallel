@@ -35,6 +35,7 @@ from .impl.mhc_post import MHC_POST
 from .impl.moe_router import MOE_ROUTER
 from .impl.moe_token_permute import MOE_TOKEN_PERMUTE
 from .impl.moe_token_unpermute import MOE_TOKEN_UNPERMUTE
+from .impl.reciprocal_rms import RECIPROCAL_RMS
 from .impl.rms_norm import RMS_NORM, RMS_NORM_FP32_AFFINE
 from .impl.rope import ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE
 from .impl.sinkhorn import SINKHORN
@@ -45,7 +46,7 @@ from .registry import OpRegistry
 
 def apply_auto_policy(registry: OpRegistry) -> None:
     """Set device-specific priorities independently of implementation registration."""
-    for spec in (BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER):
+    for spec in (RECIPROCAL_RMS, BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER):
         for device in ("cpu", "cuda", "npu"):
             registry.set_auto_order(spec, device=device, candidates=("native",))
     for spec in (RMS_NORM, RMS_NORM_FP32_AFFINE, SWIGLU, SWIGLU_CLAMPED):

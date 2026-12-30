@@ -258,7 +258,7 @@ class HostEngramState:
         if failed:
             raise RuntimeError("Host sparse gradient validation failed")
 
-    def _combined_gradient_norm(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    def _combined_gradient_norm(self, *, batched: bool = False) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Count each dense shard and synchronized sparse owner exactly once."""
         mesh = self.mesh_context
         if self.norm_shard_plan is None:
@@ -266,7 +266,7 @@ class HostEngramState:
                 self.model, self.parameters.values(), mesh,
             )
         dense_sq, dense_refs = dense_grad_norm_sq_and_refs(
-            self.model, self.parameters.values(), self.norm_shard_plan, mesh,
+            self.model, self.parameters.values(), self.norm_shard_plan, mesh, batched=batched,
         )
         sparse_sq = torch.zeros_like(dense_sq)
         if self.is_sparse_norm_representative():
@@ -286,18 +286,21 @@ class HostEngramState:
             dist.broadcast(global_norm, src=0)
         return global_norm, dense_refs
 
-    def prepare_optimizer_step(self, *, max_norm: float, gradient_divisor: float = 1.0) -> GradientPreparation:
+    def prepare_optimizer_step(
+        self, *, max_norm: float, gradient_divisor: float = 1.0, batch_dense_grad_norm: bool = False,
+    ) -> GradientPreparation:
         """Normalize owned sparse gradients, then clip jointly with dense gradients.
 
         Args:
             max_norm: Joint clipping threshold; nonpositive disables clipping.
             gradient_divisor: Step divisor for sparse gradients only; Trainer has
                 already normalized dense gradients. Defaults to no normalization.
+            batch_dense_grad_norm: Opt into batched FP32 dense gradient norms.
         """
         if self.optimizer is None or self.optimizer.state != "ACCUMULATING":
             raise RuntimeError("Host gradient preparation requires ACCUMULATING state")
         self._prepare_sparse_rows(gradient_divisor)
-        norm, dense_refs = self._combined_gradient_norm()
+        norm, dense_refs = self._combined_gradient_norm(batched=batch_dense_grad_norm)
         coefficient = (torch.clamp(max_norm / (norm + 1.0e-6), max=1.0)
                        if max_norm > 0 else torch.ones_like(norm))
         scale_grad_refs_(dense_refs, coefficient)

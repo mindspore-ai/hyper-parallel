@@ -252,6 +252,51 @@ class TestDenseGradNormSqAndRefs(unittest.TestCase):
         torch.testing.assert_close(local_sq, torch.tensor(8.0))
         self.assertEqual(len(refs), 2)
 
+    def test_batched_norm_excludes_padding_and_preserves_grad_references(self):
+        """Use only the gradient views selected by the plan, including main_grad."""
+        model = nn.ParameterList([nn.Parameter(torch.zeros(2)) for _ in range(3)])
+        packed = torch.tensor([3., 4., 1000., 1., 2., 1000.])
+        model[0].grad = packed[:2]
+        model[1].main_grad = packed[3:5]
+        model[2].grad = torch.tensor([1., 2.])
+        plan = NormShardPlan({"0": True, "1": True, "2": False}, {})
+        with patch.object(torch, "are_deterministic_algorithms_enabled", return_value=False), \
+                patch.object(torch, "_foreach_norm", wraps=torch._foreach_norm) as batched:
+            squared, refs = dense_grad_norm_sq_and_refs(model, [], plan, None, batched=True)
+        batched.assert_called_once()
+        torch.testing.assert_close(squared, torch.tensor(30.))
+        self.assertIs(refs[0], model[0].grad)
+        self.assertIs(refs[1], model[1].main_grad)
+        self.assertIs(refs[2], model[2].grad)
+
+    def test_deterministic_norm_preserves_order_and_rounding(self) -> None:
+        """Group reordering and squaring a rounded norm both perturb the clip coefficient."""
+        model = nn.ParameterList([nn.Parameter(torch.ones(2, dtype=dtype))
+                                  for dtype in (torch.float32, torch.float16, torch.float32)])
+        plan = NormShardPlan({"0": True, "1": True, "2": True}, {})
+        expected = torch.zeros(())
+        for param, value in zip(model, (1., 2., 0.3)):
+            param.grad = torch.full_like(param, value)
+            expected.add_(param.grad.float().square().sum())
+        for deterministic, options in ((False, {}), (True, {"batched": True})):
+            with patch.object(torch, "are_deterministic_algorithms_enabled", return_value=deterministic), \
+                    patch.object(torch, "_foreach_norm") as batched:
+                squared, refs = dense_grad_norm_sq_and_refs(model, [], plan, None, **options)
+            batched.assert_not_called()
+            torch.testing.assert_close(squared, expected, rtol=0, atol=0)
+            self.assertEqual(len(refs), 3)
+
+    def test_batched_norm_fallback_and_mixed_precision(self):
+        """Unsupported foreach and half gradients still accumulate in FP32."""
+        model = nn.ParameterList([nn.Parameter(torch.zeros(2, dtype=dtype))
+                                  for dtype in (torch.float32, torch.float16)])
+        for param in model:
+            param.grad = torch.full_like(param, 1024.)
+        plan = NormShardPlan({"0": True, "1": True}, {})
+        with patch.object(torch, "_foreach_norm", side_effect=RuntimeError("unsupported")):
+            squared, _ = dense_grad_norm_sq_and_refs(model, [], plan, None, batched=True)
+        torch.testing.assert_close(squared, torch.tensor(4. * 1024**2))
+
     def test_empty_stage_uses_the_mesh_device(self):
         """A stage without dense parameters returns a zero norm on the mesh device."""
         model = nn.Module()
@@ -283,6 +328,7 @@ class TestDenseGradNormSqAndRefs(unittest.TestCase):
 
         def all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
             """Emulate a two-rank SUM all-reduce by doubling in place."""
+            del op, group
             tensor.mul_(2)
 
         patches = (

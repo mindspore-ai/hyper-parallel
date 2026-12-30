@@ -50,11 +50,14 @@ from hyper_parallel.core.fully_shard.utils import (
 )
 
 
-def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor) -> None:
+def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False) -> None:
     """Copy into ``dst`` while preserving its autograd version counter."""
     # pylint: disable=W0212
     with torch.autograd._unsafe_preserve_version_counter(dst):
-        dst.copy_(src)
+        if non_blocking:
+            dst.copy_(src, non_blocking=True)
+        else:
+            dst.copy_(src)
 
 
 def _same_storage_location(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -809,7 +812,6 @@ class HSDPParamV2:
             self.unsharded_param_buffers[0],
             size=self._orig_size,
             stride=self._contiguous_orig_stride,
-            storage_offset=0,
         )
         if self.source_shard_info is not None and self.source_shard_info.origin_is_dtensor:
             unsharded_param = DTensor.from_local(
@@ -1017,6 +1019,8 @@ class HSDPParamV2:
         return (
             self._sharded_param_data.untyped_storage()
             is local_tensor.untyped_storage()
+            and self._sharded_param_data.storage_offset() == local_tensor.storage_offset()
+            and self._sharded_param_data.dtype == local_tensor.dtype
         )
 
     def _validate_reset_local_tensor(
@@ -1050,6 +1054,12 @@ class HSDPParamV2:
         # off-graph leaf so this reference cannot retain the previous device
         # allocation after an offload or parameter conversion.
         local_tensor = local_tensor.detach()
+        # A replacement may switch between borrowing and casting. Drop the
+        # old binding without resizing storage owned by the previous shard.
+        if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
+            self.unsharded_param_buffers.clear()
+            if hasattr(self, "_unsharded_param"):
+                del self._unsharded_param
         actual_shard_length = self.sharded_size[shard_dim]
         if self.sharded_size == self.padded_sharded_param_size:
             local_tensor = local_tensor.contiguous()
@@ -1147,6 +1157,25 @@ class HSDPParamV2:
             torch._C._swap_tensor_impl(self.sharded_param, local_tensor_data)  # pylint: disable=W0212
 
     @torch.no_grad()
+    def _prepare_local_param(self) -> None:
+        """Borrow the shard or cast directly into the stable autograd storage."""
+        self._assert_in_states(ShardedState.SHARDED)
+        shard = self._sharded_param_data
+        dtype = self.param_dtype or shard.dtype
+        if dtype == shard.dtype and (not self.offload_to_cpu or shard.device == self.device):
+            if not self.unsharded_param_buffers:
+                self.unsharded_param_buffers = [shard]
+            return
+        if not self.unsharded_param_buffers:
+            device = self.device if self.offload_to_cpu else shard.device
+            self.unsharded_param_buffers = [torch.empty_like(shard, device=device, dtype=dtype)]
+        else:
+            self.alloc_unsharded_param_buffers()
+        _copy_without_bumping_version(
+            self.unsharded_param_buffers[0], shard, non_blocking=self.offload_to_cpu,
+        )
+
+    @torch.no_grad()
     def _get_unsharded_param_data(self, async_op: bool = False) -> None:
         """
         Perform all-gather to get unsharded parameter data.
@@ -1157,20 +1186,15 @@ class HSDPParamV2:
         The output buffer and optional asynchronous handle are stored in the
         parameter communication context.
         """
-        all_gather_input = self.all_gather_inputs[0]
-
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
-            # Extension payloads can change size between forward and backward.
-            if self.uses_fsdp_extension or len(self.unsharded_param_buffers) == 0:
-                self.unsharded_param_buffers = [all_gather_input]
-            elif self.unsharded_param_buffers[0] is not all_gather_input:
-                # if param_dtype cast or tensor.to caused by cpu_offload
-                self.alloc_unsharded_param_buffers()
-                _copy_without_bumping_version(self.unsharded_param_buffers[0], all_gather_input)
-            self.allgather_comm_ctx.allgather_output = None
-            self.allgather_comm_ctx.allgather_handle = None
+            if self.uses_fsdp_extension:
+                # Extension payloads can change size between forward and backward.
+                self.unsharded_param_buffers = self.all_gather_inputs
+            # Ordinary local parameters have no collective to launch. Defer
+            # their conversion until consumption, even for explicit async handles.
             return
 
+        all_gather_input = self.all_gather_inputs[0]
         self.init_unsharded_param_buffers(
             all_gather_input_numels=[all_gather_input.numel()],
             all_gather_input_dtypes=[all_gather_input.dtype],
@@ -1221,6 +1245,8 @@ class HSDPParamV2:
             self.allgather_comm_ctx.allgather_handle.wait()
             self.allgather_comm_ctx.allgather_handle = None
 
+        if not self.uses_fsdp_extension and (self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None):
+            self._prepare_local_param()
         self.init_unsharded_param()
         self._extension_gather_input_ref = None
         self._extension_gather_metadata = None

@@ -61,6 +61,7 @@ Configuration remains family-scoped. The public function determines the variant,
 |------|------|------|------|------|------|
 | `rms_norm` | `standard` | Standard RMSNorm | `torch_npu` | `native` | `native` |
 |  | `fp32_affine` | FP32 normalization and affine scaling | `torch_npu` | `native` | `native` |
+| `reciprocal_rms` | `standard` | Differentiable FP32 inverse RMS over the last dimension | `native` | `native` | `native` |
 | `swiglu` | `standard` | SwiGLU with packed gate/up inputs | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | Separate gate/up inputs with FP32 clamping | `torch_npu` | `native` | `native` |
 | `situ` | `standard` | SiTU with separate gate and up projections | `ascendc`, `native` | `native` | `native` |
@@ -100,6 +101,21 @@ Configuration remains family-scoped. The public function determines the variant,
 On NPU, `pooled_indexer`, `block_sparse_attention`, `block_sparse_mla` and `pooled_indexer_kl` also support an explicit `cann` selection. Their `auto` setting always uses `native`.
 
 `moe_token_permute` and `moe_token_unpermute` are independent families, each with a `standard` variant and its own backend setting. Split the former `ops.moe_token_reorder` setting into these two keys, and replace the public `moe_token_reorder` / `moe_token_restore` calls with `moe_token_permute` / `moe_token_unpermute`. Their shared slot mapping permits mixing native and torch_npu backends.
+
+### Optional norm optimizations
+
+Both options are disabled by default. Enable them independently or together on NPU.
+
+```yaml
+ops:
+  reciprocal_rms: torch_npu
+training:
+  batch_dense_grad_norm: true
+```
+
+The `reciprocal_rms` family uses `native` in `auto` mode. Explicitly selecting `torch_npu` enables fused inverse RMS in Engram gates. Existing `ops.rms_norm` settings do not affect it.
+
+`training.batch_dense_grad_norm` batches FP32 dense shard norms during joint dense and sparse gradient clipping. PyTorch deterministic mode retains the original accumulation order. Both optimizations can change rounding. Keep both defaults to preserve the original numerical path.
 
 ## Migrating operator configuration
 

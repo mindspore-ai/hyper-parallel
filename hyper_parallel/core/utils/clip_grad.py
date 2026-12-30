@@ -190,16 +190,41 @@ def _norm_scalar_device(parameter_device: Optional[torch.device], mesh_context: 
     return parameter_device if parameter_device is not None else torch.device("cpu")
 
 
+def _dense_l2_squared(grads: list[torch.Tensor], device: torch.device, *, batched: bool) -> torch.Tensor:
+    """Batch FP32 norms on the source device, transferring only the sum."""
+    total = torch.zeros((), device=device, dtype=torch.float32)
+    if not batched or torch.are_deterministic_algorithms_enabled():
+        # Norm then square introduces rounding, and grouping changes the
+        # accumulation order. Preserve the reference order for reproducibility.
+        for grad in grads:
+            total.add_(grad.float().square().sum().to(device))
+        return total
+
+    groups = defaultdict(list)
+    for grad in grads:
+        if grad.dtype == torch.float32 and grad.layout == torch.strided:
+            groups[grad.device].append(grad)
+        else:
+            # Keep FP32 accumulation without materializing all converted grads at once.
+            total.add_(grad.float().square().sum().to(device))
+    for source, bucket in groups.items():
+        norms = _per_tensor_norms(bucket, 2.0, source)
+        total.add_(torch.stack(norms).square().sum().to(device))
+    return total
+
+
 def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
                                 excluded_params: Iterable[torch.nn.Parameter],
                                 norm_shard_plan: NormShardPlan,
-                                mesh_context: Any) -> tuple[torch.Tensor, list[torch.Tensor]]:
+                                mesh_context: Any, *, batched: bool = False) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Sum each dense global shard once and return mutable effective gradients.
 
     Args:
         model: Model with final FSDP parameter layouts.
         excluded_params: Parameters managed by an external optimizer.
         norm_shard_plan: Validated coverage and one representative per shard.
+        batched: Batch FP32 norms unless deterministic algorithms are enabled.
+            This can change rounding relative to ordered sums of squares.
         mesh_context: Stage-local mesh and topology metadata.
     """
     excluded_ids = {id(param) for param in excluded_params}
@@ -211,7 +236,7 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
     device = _norm_scalar_device(device, mesh_context)
     infos, reduced = _effective_dense_grads(parameters)
     refs = []
-    local_sq = torch.zeros((), device=device, dtype=torch.float32)
+    representatives = []
     present = {}
     for index, (fqn, _) in enumerate(parameters):
         grad = infos[index][1]
@@ -220,8 +245,8 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
             continue
         refs.append(grad)
         if norm_shard_plan.representatives[fqn]:
-            view = reduced.get(index, grad)
-            local_sq.add_(view.float().square().sum().to(device))
+            representatives.append(reduced.get(index, grad))
+    local_sq = _dense_l2_squared(representatives, device, batched=batched)
     _check_dense_grad_presence(present, norm_shard_plan.replica_ranks)
     for name in getattr(getattr(mesh_context, "device_mesh", None), "mesh_dim_names", ()) or ():
         axis = mesh_context.device_mesh[name]
@@ -483,7 +508,7 @@ def _per_tensor_norms(
 
     norms: List[torch.Tensor] = []
     grouped = _group_tensors_by_device_and_dtype(
-        [[g.detach() for g in grads]],
+        [[g.detach() if g.requires_grad else g for g in grads]],
     )
     for (dev, _), ([dev_grads], _) in grouped.items():
         if dev_grads and _has_foreach_support(dev_grads, dev):
@@ -494,9 +519,10 @@ def _per_tensor_norms(
             except RuntimeError:
                 per_norms = None
             if per_norms is not None:
-                norms.extend(
-                    [n.to(device=device) for n in per_norms],
-                )
+                if dev == device:
+                    norms.extend(per_norms)
+                else:
+                    norms.extend(n.to(device=device) for n in per_norms)
                 continue
         norms.extend([
             torch.linalg.vector_norm(g, norm_type).to(device=device)

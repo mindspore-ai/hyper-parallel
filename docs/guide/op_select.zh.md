@@ -61,6 +61,7 @@ swiglu    standard     native
 |------|------|------|------|------|------|
 | `rms_norm` | `standard` | 常规 RMSNorm | `torch_npu` | `native` | `native` |
 |  | `fp32_affine` | FP32 归一化与仿射缩放 | `torch_npu` | `native` | `native` |
+| `reciprocal_rms` | `standard` | 沿最后一维计算可求导的 FP32 均方根倒数 | `native` | `native` | `native` |
 | `swiglu` | `standard` | 拼接 Gate/Up 输入的 SwiGLU | `torch_npu` | `native` | `native` |
 |  | `clamped_fp32` | 独立 Gate/Up 输入、FP32 裁剪 | `torch_npu` | `native` | `native` |
 | `situ` | `standard` | SiTU，独立的 gate 和 up 投影 | `ascendc`, `native` | `native` | `native` |
@@ -98,6 +99,21 @@ swiglu    standard     native
 |  | `packed_dense_teacher` | V3.2 packed dense warm-up teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 
 `moe_token_permute` 和 `moe_token_unpermute` 是两个独立算子族，均使用 `standard` variant，可分别配置后端。原 `ops.moe_token_reorder` 配置需拆为这两个键；原公共接口 `moe_token_reorder` / `moe_token_restore` 分别改为 `moe_token_permute` / `moe_token_unpermute`。两者共享槽位映射契约，可以混用 native 与 torch_npu 后端。
+
+### 可选范数优化
+
+两个开关默认均关闭，互相独立。下例在 NPU 上同时启用两项优化。
+
+```yaml
+ops:
+  reciprocal_rms: torch_npu
+training:
+  batch_dense_grad_norm: true
+```
+
+`reciprocal_rms` 在 `auto` 下使用 `native`。显式选择 `torch_npu` 后，Engram 门控使用融合算子计算均方根倒数。已有的 `ops.rms_norm` 配置不影响它。
+
+`training.batch_dense_grad_norm` 在稠密与稀疏梯度联合裁剪时批量计算稠密 FP32 分片范数。启用 PyTorch 确定性算法时仍按原顺序逐个累加。两项优化都可能改变浮点舍入结果。若需复现原有数值路径，请保持两项默认配置。
 
 ## 算子配置迁移
 

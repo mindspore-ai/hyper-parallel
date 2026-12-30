@@ -97,6 +97,21 @@ class TPExecutionOp:
     tensor_dim: Optional[int] = None
     reduce_op: str = "sum"
 
+    def _local_shard(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Select just this rank's view for even splits, preserving chunk semantics otherwise."""
+        # Autograd forbids in-place writes through a split output, even
+        # when there is only one chunk. A narrow view lacks this protection.
+        if tensor.requires_grad:
+            return torch.chunk(tensor, self.group_size, dim=self.tensor_dim)[self.group_rank]
+        if self.group_size == 1 and self.group_rank == 0:
+            tensor.size(self.tensor_dim)
+            return tensor.view_as(tensor)
+        length = tensor.size(self.tensor_dim)
+        if length % self.group_size or not 0 <= self.group_rank < self.group_size:
+            return torch.chunk(tensor, self.group_size, dim=self.tensor_dim)[self.group_rank]
+        width = length // self.group_size
+        return tensor.narrow(self.tensor_dim, self.group_rank * width, width)
+
     def execute(self, tensor: Any) -> Any:
         """Execute the differentiable operation selected during lowering.
 
@@ -107,8 +122,18 @@ class TPExecutionOp:
             Local tensor in the destination placement.
         """
         if self.kind == "local_shard":
-            # Preserve DTensor local slicing and its zero-padded backward.
-            return torch.chunk(tensor, self.group_size, dim=self.tensor_dim)[self.group_rank]
+            return self._local_shard(tensor)
+        if self.group_size == 1 and self.group_rank == 0 and self.reduce_op == "sum":
+            # A collective owns its output even when it can skip communication.
+            # contiguous() would alias an already contiguous input.
+            if self.kind == "all_reduce":
+                return tensor.clone(memory_format=torch.contiguous_format)
+            if self.kind in ("all_gather", "reduce_scatter", "all_reduce_shard"):
+                tensor.size(self.tensor_dim)
+                result = tensor.clone(memory_format=torch.contiguous_format)
+                if self.kind != "all_gather" and result.requires_grad:
+                    return self._local_shard(result)
+                return result
         if self.kind == "all_gather":
             return communication.differentiable_all_gather_concat(
                 tensor,
@@ -136,11 +161,7 @@ class TPExecutionOp:
                 self.reduce_op,
                 self.group,
             )
-            return torch.chunk(
-                reduced,
-                self.group_size,
-                dim=self.tensor_dim,
-            )[self.group_rank]
+            return self._local_shard(reduced)
         raise ValueError(f"Unsupported TP execution operation: {self.kind!r}")
 
 
