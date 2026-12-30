@@ -322,7 +322,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     @torch.no_grad()
     def initialize_weights(self) -> None:
-        """Initialize ordinary leaves before HP resets family-owned parameters on their final shards."""
+        """Apply the text initialization policy to embeddings and linear layers after family defaults."""
         std = self.config.text_config.initializer_range
         for module in self.modules():
             if isinstance(module, nn.Embedding):

@@ -37,7 +37,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from transformers import AutoConfig
+from transformers import AutoConfig, initialization as init
 from transformers.cache_utils import Cache
 from transformers.masking_utils import create_causal_mask, create_recurrent_attention_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -70,12 +70,15 @@ from hyper_parallel.components.modules import (
     OffsetRMSNorm,
     RotaryEmbedding,
 )
+from hyper_parallel.components.modules.attention.gated_delta_net import GatedDeltaNetModule
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import resolve_packed_sequence
+from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.distributed import inner_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText
 from hyper_parallel.models.materialization import register_rebuildable_buffer
+from hyper_parallel.models.qwen3_5.components.initialization import copy_head_values
 
 
 LINEAR_ATTENTION = "linear_attention"
@@ -276,6 +279,20 @@ class Qwen35PreTrainedModel(Qwen3_5PreTrainedModel):
     _supports_flex_attn = True
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        """Apply Qwen's special rules to the native local and CP module types."""
+        if isinstance(module, GatedDeltaNetModule):
+            init.ones_(module.dt_bias)
+            if not getattr(module.A_log, "_is_hf_initialized", False):
+                values = torch.empty(module.A_log.numel(), device=module.A_log.device).uniform_(0.01, 16).log_()
+                copy_head_values(module.A_log, values)
+        elif isinstance(module, OffsetRMSNormModule):
+            # The fused Q/K norms store direct scales and use the default value of one.
+            init.zeros_(module.weight)
+        else:
+            super()._init_weights(module)
 
     @classmethod
     def from_config(cls, config: Any, **kwargs: Any) -> Any:

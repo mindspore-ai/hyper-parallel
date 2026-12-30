@@ -30,7 +30,7 @@ Provider fields stay ``None`` until the family's adapter modules land
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Optional, Sequence
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
@@ -60,6 +60,9 @@ class ModelAdapterSpec:
         materialization: provider accepting the constructed model and registering
             deterministic derived buffers or state hooks before sharding and
             ``to_empty()``. This supports unmodified native HF model classes.
+        initialization_context: optional context manager adapting native initialization
+            to replaced components. Active only during fresh model initialization,
+            after sharding and storage allocation. Checkpoint loads bypass it.
         context_parallel: provider returning the family's CP wrappers.
         expert_parallel: provider returning the family's EP compute
             factories.
@@ -121,3 +124,4 @@ class ModelAdapterSpec:
     pipeline_parallel: Optional[Callable[..., Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
     stock_model_patches: Optional[Callable[[], None]] = None
+    initialization_context: Optional[Callable[[Any], ContextManager[None]]] = None

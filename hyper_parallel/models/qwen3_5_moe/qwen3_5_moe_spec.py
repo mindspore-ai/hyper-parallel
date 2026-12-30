@@ -23,6 +23,7 @@ from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
+from hyper_parallel.models.qwen3_5.components.initialization import hf_initialization_context, prepare_hf_moe_experts
 from hyper_parallel.models.qwen3_5.qwen3_5_spec import register_hf_rotary_buffers
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
@@ -146,19 +147,28 @@ def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
     return [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
 
 
+def _prepare_vlm(model: Any) -> None:
+    """Preserve rotary state and declare ownership of replaced text experts."""
+    register_hf_rotary_buffers(model)
+    prepare_hf_moe_experts(model)
+
+
 QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
     fsdp_plan=shared_first_fsdp_plan,
     checkpoint_export=_export_text_checkpoint,
     architecture="Qwen3_5MoeForCausalLM",
     model_type="qwen3_5_moe_text",
+    materialization=prepare_hf_moe_experts,
+    initialization_context=hf_initialization_context,
     loss=_load_loss,
     sharding_rules=_load_sharding_rules,
 )
 
 QWEN3_5_MOE_SPEC = ModelAdapterSpec(
-    materialization=register_hf_rotary_buffers,
+    materialization=_prepare_vlm,
     architecture="Qwen3_5MoeForConditionalGeneration",
     model_type="qwen3_5_moe",
+    initialization_context=hf_initialization_context,
     loss=_load_loss,
     encoder_parallel=_load_encoder_parallel,
     sharding_rules=_load_sharding_rules,

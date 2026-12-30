@@ -46,6 +46,31 @@ def _joint_model(k3_config):
     return model
 
 
+def test_model_initializes_main_and_draft_projections(k3_config, monkeypatch):
+    """Feature: K3 main and prediction tower initialization.
+    Description: Capture the model's projection weights before returning to the framework.
+    Expectation: Neither projection changes after the model returns.
+    """
+    k3_config.text_config.num_nextn_predict_layers = 1
+    with torch.device("meta"):
+        model = KimiK3ForConditionalGeneration(k3_config)
+    model.to_empty(device="cpu")
+    language = model.language_model
+    projections = (language.model.layers[0].self_attn.q_proj, language.mtp.mtp_block.self_attn.o_proj)
+    native_init = model.initialize_weights
+    expected = []
+
+    def _capture_model_values() -> None:
+        native_init()
+        expected.extend(layer.weight.detach().clone() for layer in projections)
+
+    monkeypatch.setattr(model, "initialize_weights", _capture_model_values)
+    _initialize_model_weights(model)
+    for projection, weight in zip(projections, expected, strict=True):
+        torch.testing.assert_close(projection.weight, weight, rtol=0, atol=0)
+    torch.testing.assert_close(language.mtp.enorm.weight, torch.ones_like(language.mtp.enorm.weight))
+
+
 def test_disabled_mtp_matches_default(k3_config):
     """The default and an explicit zero keep the same initialized backbone and output API."""
     torch.manual_seed(101)

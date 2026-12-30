@@ -29,6 +29,10 @@ class Glm5NextTrainingMoE(nn.Module):
         super().__init__()
         self.config = source.config
         self.experts = GroupedExperts(module=source.experts, context={"num_layers": num_layers})
+        # The text model may already have initialized both adopted parameters.
+        # Keep the outer multimodal post_init from drawing them a second time.
+        if getattr(source.experts, "_is_hf_initialized", False) and not self.experts.gate_up_proj.is_meta:
+            self.experts._is_hf_initialized = True  # pylint: disable=protected-access
         self.gate = source.gate
         self.shared_experts = source.shared_experts
 
