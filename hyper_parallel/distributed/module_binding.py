@@ -26,6 +26,7 @@ from typing import Any
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import _same_mesh, get_family_build_info
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.modules.moe.shared_expert_overlap import bind_shared_expert_overlap
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
@@ -152,19 +153,50 @@ def _validate_parallel_ports(sharding):
                 raise ValueError("explicit stages must restore non-TP ownership themselves")
 
 
+def _expert_parameter_shape(module: nn.Module, name: str, ep_size: int) -> tuple[int, ...]:
+    """Return the global shape after checking any already-localized expert shard.
+
+    Args:
+        module: Expert member being planned within its enclosing model.
+        name: Parameter with contiguous expert ownership on dimension zero.
+        ep_size: Number of expert owners.
+    """
+    parameter = module.get_parameter(name)
+    shape = tuple(parameter.shape)
+    info = get_family_build_info(module)
+    layout = info.layout if info is not None else None
+    if layout is None or not layout.applied:
+        return shape
+
+    # Validation keeps DTensors, whereas production unwraps them to local parameters.
+    logical = layout.parameter_shapes.get(name)
+    local = shape
+    if isinstance(parameter, DTensor):
+        if shape != logical:
+            raise ValueError(f"EP ownership for {name} records {logical}, got DTensor shape {shape}")
+        local = tuple(parameter.local_shape)
+    if not logical or not local or logical[0] != ep_size * local[0]:
+        raise ValueError(f"Invalid EP ownership for {name}: global={logical}, local={local}, ep_size={ep_size}")
+    # EP alone splits the expert axis and leaves each expert matrix intact.
+    if layout.sharding.params.get(name) == {"ep": Shard(0)} and local[1:] != logical[1:]:
+        raise ValueError(f"Invalid EP ownership for {name}: expected inner shape {logical[1:]}, got {local[1:]}")
+    return logical
+
+
 def _validate_expert_ownership(module, parallel, sharding, context):
     """Check the bound EP mesh against local and global expert ownership."""
     experts = parallel.options.get("num_experts")
     expert_type = type(experts)
-    if expert_type is not int or experts < 1 or experts % context.axis_sizes["ep"]:
+    ep_size = context.axis_sizes["ep"]
+    if expert_type is not int or experts < 1 or ep_size < 1 or experts % ep_size:
         raise ValueError("EP protocols must declare a divisible global num_experts")
     sharded = {name: named["ep"] for name, named in sharding.params.items()
                if isinstance(named.get("ep"), Shard)}
     if not sharded:
         raise ValueError("EP transport requires explicit DTensor expert ownership")
     for name, placement in sharded.items():
-        parameter = module.get_parameter(name)
-        if placement.dim != 0 or parameter.shape[0] != experts:
+        logical = _expert_parameter_shape(module, name, ep_size)
+        if placement.dim != 0 or not logical or logical[0] != experts:
             raise ValueError("EPContext supports balanced contiguous expert Shard(0) ownership")
 
 

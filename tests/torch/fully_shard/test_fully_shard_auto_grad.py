@@ -12,27 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""launch _test_fully_shard_auto_grad.py cases"""
-import os
+"""Launch autograd checks in one worker group per required world size."""
+from pathlib import Path
 
+import pytest
+
+from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
-from tests.common.parallel_case import parallel_run, TorchCase
 
-_TEST_FULLY_SHARD_AUTO_GRAD = os.path.join(os.path.dirname(__file__), "_test_fully_shard_auto_grad.py")
+# Bound each launcher including torchrun startup and worker collection.
+pytestmark = pytest.mark.timeout(420)
+
+_WORKER = str(Path(__file__).with_name("_test_fully_shard_auto_grad.py"))
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_fully_shard_auto_grad():
+def test_fully_shard_auto_grad() -> None:
+    """Feature: Two-rank FSDP and HSDP backward.
+    Description: Reuse two workers for fused and unfused chunk loss and HSDP forward-forward-backward-backward.
+    Expectation: Dense loss and gradient parity hold and reduce-scatter storage is released on time.
     """
-    Feature: parallel run case in fully_shard auto grad
-    Description:
-        Run Transformer chunk-loss accumulation and memory checks, single-rank
-        FSDP/HSDP parity, and two-rank HSDP FFBB parity on six devices.
-    Expectation: Every case completes with matching outputs and gradients.
+    torchrun_case(_WORKER, ("test_fsdp_transformer_chunkloss_ga_mem", "test_hsdp_ffbb_autograd_parity"),
+                  num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+def test_single_rank_fully_shard_auto_grad() -> None:
+    """Feature: Single-rank FSDP and HSDP backward.
+    Description: Exercise both mesh shapes in a real world of size one.
+    Expectation: Both outputs and accumulated gradients match standalone training.
     """
-    parallel_run([
-        TorchCase(_TEST_FULLY_SHARD_AUTO_GRAD, "test_fsdp_transformer_chunkloss_ga_mem", 12501, 2),
-        TorchCase(_TEST_FULLY_SHARD_AUTO_GRAD, "test_single_rank_fsdp_autograd_parity", 12502, 1),
-        TorchCase(_TEST_FULLY_SHARD_AUTO_GRAD, "test_single_rank_hsdp_autograd_parity", 12503, 1),
-        TorchCase(_TEST_FULLY_SHARD_AUTO_GRAD, "test_hsdp_ffbb_autograd_parity", 12504, 2),
-    ])
+    torchrun_case(_WORKER, ("test_single_rank_fsdp_autograd_parity", "test_single_rank_hsdp_autograd_parity"),
+                  num_proc=1)

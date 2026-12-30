@@ -13,21 +13,36 @@
 # limitations under the License.
 # ============================================================================
 """Test fully_shard autograd scheduling and standalone parity."""
-# pylint: disable=W0611,C0413,C0412
+import os
+from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import timedelta
+from math import prod
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch_npu
 from torch import nn, optim
 from torch.nn import functional
+
 from hyper_parallel import DTensor, init_device_mesh, SkipDTensorDispatch
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
-from tests.torch.common_net import SimpleTransformer
 from tests.common.fsdp_mem_tracker import MemTrackerWrapper, observe_fused_sources
-from tests.torch.utils import init_dist
+from tests.torch.common_net import SimpleTransformer
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _worker_group() -> Iterator[None]:
+    """Share one HCCL group across the cases launched for this world size."""
+    torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("hccl", timeout=timedelta(seconds=180))
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
 
 
 class TransformerWithChunkLoss(SimpleTransformer):
@@ -129,8 +144,9 @@ def _assert_accumulated_gradients_match(standalone_model, sharded_model, rank: i
 
 def _run_fully_shard_autograd_parity(mesh_shape, mesh_dim_names, forward_pass_count: int) -> None:
     """Run a shared standalone-parity flow for FSDP, HSDP, and FFBB."""
-    rank, _ = init_dist()
-    world_size = torch.distributed.get_world_size()
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    assert world_size == prod(mesh_shape), f"expected mesh={mesh_shape}, got world size={world_size}"
     mesh = init_device_mesh(device_type="npu", mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names)
 
     vocabulary_size = 32
@@ -222,8 +238,9 @@ def test_fsdp_transformer_chunkloss_ga_mem(comm_fusion: bool) -> None:
     Description: Reuse a sharded output head for sequence chunks over accumulated microbatches.
     Expectation: Loss and gradients match dense CE, and previous RS outputs are released promptly.
     """
-    rank, _ = init_dist()
-    world_size = torch.distributed.get_world_size()
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    assert world_size == 2, f"expected two reduce-scatter ranks, got {world_size}"
     mesh = init_device_mesh(device_type="npu", mesh_shape=(world_size,), mesh_dim_names=("dp",))
     local_batch_size, microbatches, training_steps, sequence_length = 2, 3, 2, 32
     global_batch_size = world_size * local_batch_size
