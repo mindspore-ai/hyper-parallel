@@ -30,6 +30,10 @@ from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.parameter_views import OptimizerParameterViews
+from hyper_parallel.core.optimizer.replica_dedup_planner import (
+    ReplicaDedupConfig, ReplicaPlanner, Shard as OptimizerShard,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -434,6 +438,31 @@ class TestGraphOptimizer(unittest.TestCase):
 class TestOptimizerParameterLayouts(unittest.TestCase):
     """Matrix layouts must describe unpadded logical shapes and ceil chunks."""
 
+    def test_replica_planner_uses_only_the_data_parallel_axis(self) -> None:
+        """A replicated TP placement must neither obscure nor replace the DP replica group."""
+        for prefix, domain in (("fsdp", "dense"), ("edp", "expert"), ("vdp", "vocab")):
+            with self.subTest(domain=domain):
+                axes = (f"{prefix}_replicate", f"{prefix}_shard")
+                mesh = init_device_mesh("cpu", (2, 1, 2), mesh_dim_names=(*axes, "tp"),
+                                        rank_list=(0, 1, 2, 3), init_backend=False)
+                model = nn.Linear(3, 2, bias=False)
+                compiler = GraphCompiler(model, lambda *_: None)
+                compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace(fsdp_sharded_param_names=set()))
+                compiler._parameter_meshes = {"weight": mesh[axes]}
+                compiler._parameter_shapes = {"weight": (2, 3)}
+                compiler.source_shard_info = {"weight": ((Replicate(),), mesh["tp"])}
+                layouts = compiler.optimizer_parameter_layouts
+                binding = OptimizerParameterViews.make_binding(
+                    model.weight, "weight", layouts, use_dtensor=True, fp32_main_params=False,
+                )
+                shard = OptimizerShard("weight", model.weight, binding)
+                planner = ReplicaPlanner(ReplicaDedupConfig(), False, {})
+                with patch.object(shard.view.device_mesh, "get_group") as get_group:
+                    _, ranks, actual_domain = planner._replica_axis(shard)
+                    get_group.assert_called_once_with(0)
+                self.assertEqual(ranks, (0, 2))
+                self.assertEqual(actual_domain, domain)
+
     def test_singleton_shard_only_changes_optimizer_view(self):
         """Match eager Muon grouping without changing storage or explicitly replicated weights."""
         model, _, optimizer = _optimizer()
@@ -472,6 +501,7 @@ class TestOptimizerParameterLayouts(unittest.TestCase):
         compiler.source_shard_info = {"weight": ((Shard(0),), mesh["ep"])}
 
         layout, local_shape = compiler.optimizer_parameter_layouts[model.weight]
+        self.assertIsNone(model.weight._hsdp_replica_mesh_dim)
         self.assertEqual(layout.placements, (StridedShard(0, split_factor=2), Shard(0)))
         self.assertEqual(layout.tensor_shape, (4, 3))
         self.assertEqual(local_shape, (2, 3))
