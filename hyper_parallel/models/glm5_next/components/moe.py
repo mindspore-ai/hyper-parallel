@@ -28,7 +28,12 @@ class Glm5NextTrainingMoE(nn.Module):
         """Adopt the initialized projections without allocating a second parameter tree."""
         super().__init__()
         self.config = source.config
-        self.experts = GroupedExperts(module=source.experts, context={"num_layers": num_layers})
+        mega = getattr(source.config, "use_megamoe", False)
+        context = {"num_layers": num_layers}
+        if mega:
+            # The HF expert weights do not carry the router's top-k.
+            context["module_configs"] = (source.config,)
+        self.experts = GroupedExperts(module=source.experts, context=context, megakernel=mega)
         # The text model may already have initialized both adopted parameters.
         # Keep the outer multimodal post_init from drawing them a second time.
         if getattr(source.experts, "_is_hf_initialized", False) and not self.experts.gate_up_proj.is_meta:

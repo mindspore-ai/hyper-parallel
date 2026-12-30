@@ -42,6 +42,7 @@ from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool
     CPKPoolSparseAttentionModule,
 )
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.components.ops import ops
 from hyper_parallel.data.parallel import DataLoaderParallelContext
@@ -51,7 +52,7 @@ from hyper_parallel.models.glm5_next import Glm5NextForConditionalGeneration
 from hyper_parallel.models.glm5_next.components.batch import Glm5NextBatch, Glm5NextOmniBatch
 from hyper_parallel.models.glm5_next.components.packed import Glm5NextPackedRuntime, document_scales
 from hyper_parallel.models.glm5_next.components.kpool_attention import CPGlmExpandedKPool, CPGlmKPool, GlmExpandedKPool
-from hyper_parallel.models.glm5_next.components.mhc import Glm5NextFusedHyperConnection
+from hyper_parallel.models.glm5_next.components.mhc import Glm5NextFusedHyperConnection, Glm5NextMegaHyperConnection
 from hyper_parallel.models.glm5_next.components.moe import Glm5NextTrainingMoE
 from hyper_parallel.models.glm5_next.components.linear_attention import CPGlmKimiDeltaAttentionModule
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
@@ -762,6 +763,81 @@ class TestGlmFlash(unittest.TestCase):
         torch.testing.assert_close(actual, expected)
         inputs = (hidden, head.weight, head.peer.weight)
         torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(expected, inputs))
+
+    def test_mega_selection(self) -> None:
+        """Keep the GLM parameters and routed top-k when promoting to CP2/EP2."""
+        text = self.config.text_config
+        text.use_grouped_experts = True
+        text.n_routed_experts = 24
+        text.num_experts_per_tok = 8
+        ops.set_backends({"kda": "mega", "causal_conv1d": "ascendc"})
+        text.mhc_backend = "mega"
+        text.use_megamoe = True
+        setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=2, ep_size=2, tp_size=1),
+                                module_replacement_requests=())
+        context = build_module_context(setup, config=self.config, model_spec=MODEL_SPEC)
+        with torch.device("meta"):
+            model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+            original = dict(model.named_parameters())
+            model, _ = prepare_model_components(model, context)
+        layers = model.model.language_model.layers
+        self.assertIsInstance(layers[0].self_attn, CPGlmKimiDeltaAttentionModule)
+        self.assertTrue(layers[0].self_attn.convolve_after_exchange)
+        self.assertIsInstance(layers[0].ffn_hc, Glm5NextMegaHyperConnection)
+        self.assertIsInstance(layers[1].mlp.experts, EPMegaGroupedExperts)
+        self.assertEqual(layers[1].mlp.experts.config.top_k, text.num_experts_per_tok)
+        self.assertEqual(layers[1].mlp.experts.config.routing_weight_mode, "output")
+        self.assertEqual(set(original), set(dict(model.named_parameters())))
+        for name, parameter in model.named_parameters():
+            self.assertIs(parameter, original[name])
+
+    def test_mega_kda_uses_public_op(self) -> None:
+        """The GLM local core must pass the original projections and packed boundaries to OpSelect."""
+        ops.set_backends({"kda": "mega"})
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+        layer = model.model.language_model.layers[0].self_attn
+        shape = (1, 16, layer.num_heads, layer.head_dim)
+        operands = tuple(torch.randn(shape) for _ in range(4)) + (torch.randn(shape[:-1]),)
+        info = PackedSequenceInfo((0, 5, 16), 0, 16)
+        with patch("hyper_parallel.components.modules.attention.kimi_delta_attention.kimi_delta_attention.kda") as op:
+            result = layer.run_local_core(operands, info)
+        self.assertIs(result, op.return_value)
+        op.assert_called_once_with(*operands, info=info, a_log=layer.A_log, dt_bias=layer.dt_bias,
+                                   lower_bound=layer.lower_bound, chunk_size=layer.chunk_size)
+
+    def test_mega_mhc_current_mix(self) -> None:
+        """Feature: GLM mixing with the shifted MegaMHC training interface.
+        Description: Make the shifted output distinct from the current weighted input.
+        Expectation: The unused normalization gets a nonzero mix and only current coefficients receive gradients.
+        """
+        config = SimpleNamespace(hidden_size=8, hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6, rms_norm_eps=1e-5)
+        module = Glm5NextMegaHyperConnection(hf.Glm5NextTextHyperConnection(config))
+        residual = torch.randn(1, 3, 4, 8, dtype=torch.bfloat16, requires_grad=True)
+        pre = torch.rand(1, 3, 4, requires_grad=True)
+        post, comb = torch.rand_like(pre), torch.rand(1, 3, 4, 4)
+        shifted = torch.zeros(1, 3, 8, dtype=torch.bfloat16, requires_grad=True)
+        with patch.dict("sys.modules", {"hyper_multicore.modules.mega_mhc.function": unittest.mock.Mock()}) as modules:
+            kernel = modules["hyper_multicore.modules.mega_mhc.function"].hyper_mega_mhc
+            kernel.return_value = (residual, pre, post, comb, shifted)
+            result = module(torch.ones_like(shifted), residual, post, comb)
+        torch.testing.assert_close(kernel.call_args.args[2], torch.full_like(post, 0.25))
+        self.assertIs(result[0], residual)
+        self.assertIs(result[1], post)
+        self.assertIs(result[2], comb)
+        expected = (residual.float() * pre.unsqueeze(-1)).sum(-2).bfloat16()
+        torch.testing.assert_close(result[3], expected)
+        result[3].float().sum().backward()
+        torch.testing.assert_close(pre.grad, residual.detach().float().sum(-1))
+        self.assertIsNone(shifted.grad)
+        self.assertEqual(kernel.call_args.kwargs["norm_eps"], config.rms_norm_eps)
+        self.assertEqual(kernel.call_args.kwargs["hc_eps"], config.hc_eps)
+
+    def test_mega_moe_requires_grouped_experts(self) -> None:
+        """Reject a contradictory top-level override instead of skipping the requested experts."""
+        self.config.use_megamoe = True
+        self.config.use_grouped_experts = False
+        with torch.device("meta"), self.assertRaisesRegex(ValueError, "requires use_grouped_experts"):
+            Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
 
     def test_hybrid_plan(self) -> None:
         """Feature: Combined CP, TP, EP and SP.

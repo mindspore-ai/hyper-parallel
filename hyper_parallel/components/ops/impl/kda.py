@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from importlib import import_module
 from typing import Protocol
 
@@ -374,12 +375,44 @@ def _load_ascendc() -> KdaFn:
     return _implementation("ascendc")
 
 
+def _load_mega() -> KdaFn:
+    """Load the optional zero-state MegaKDA kernel for local or Ulysses-partitioned heads."""
+    package = require_package("hyper_multicore.modules.mega_kda")
+    require_symbol(package, "MegaKdaChunk")
+
+    # MegaKdaChunk has no trainable state. Its head count is local after any Ulysses exchange.
+    @lru_cache(maxsize=16)
+    def kernel(heads: int, device: torch.device) -> torch.nn.Module:
+        return package.MegaKdaChunk(heads, device=device)
+
+    def run(
+        x: torch.Tensor, key: torch.Tensor, value: torch.Tensor, gate: torch.Tensor, beta: torch.Tensor,
+        *, a_log: torch.Tensor, dt_bias: torch.Tensor, lower_bound: float | None,
+        chunk_size: int = 64, scale: float | None = None, info: PackedSequenceInfo | None = None,
+    ) -> torch.Tensor:
+        """Keep raw gate and beta logits and pass local document offsets to MegaKDA."""
+        _validate_kda_shapes(x, key, value, gate, beta)
+        _validate_kda_gate_parameters(a_log, dt_bias, lower_bound, value.shape[-2:])
+        if value.shape != x.shape:
+            raise ValueError("MegaKDA requires matching Q/K/V shapes")
+        output, _ = kernel(x.size(2), x.device)(
+            x, key, value, gate, beta, layout="BSND", chunk_size=chunk_size,
+            scale=x.size(-1) ** -0.5 if scale is None else scale, lower_bound=lower_bound,
+            a_log=a_log.float().reshape(-1), dt_bias=dt_bias.float().reshape(-1),
+            cu_seqlens=None if info is None else info.local_offsets,
+        )
+        return output
+
+    return run
+
+
 def register_kda(registry: OpRegistry) -> None:
     """Register the local KDA contract and its optional NPU kernels."""
     registry.register_family("kda", specs=(KDA,))
     registry.register_impl(KDA, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native)
     registry.register_impl(KDA, name="triton_ascend", devices=("npu",), load=_load_triton)
     registry.register_impl(KDA, name="ascendc", devices=("npu",), load=_load_ascendc)
+    registry.register_impl(KDA, name="mega", devices=("npu",), load=_load_mega)
 
 
 def _validate_fused_inputs(

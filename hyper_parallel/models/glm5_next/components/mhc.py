@@ -26,8 +26,8 @@ from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.ops import mhc_post
 
 
-class Glm5NextFusedHyperConnection(Glm5NextTextHyperConnection):
-    """Preserve HF coefficient owners while using Ascend C pre/Sinkhorn backward."""
+class _Glm5NextHyperConnection(Glm5NextTextHyperConnection):
+    """Share the HF coefficient owners and normalization settings across mHC kernels."""
 
     def __init__(self, source: Glm5NextTextHyperConnection) -> None:
         """Adopt initialized HF parameters without allocating a second copy."""
@@ -35,6 +35,13 @@ class Glm5NextFusedHyperConnection(Glm5NextTextHyperConnection):
         self.input_norm = source.input_norm
         self.fn, self.base, self.scale = source.fn, source.base, source.scale
         self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps = source.hc_mult, source.hc_sinkhorn_iters, source.hc_eps
+        self.norm_eps = getattr(self.input_norm, "eps", None)
+        if self.norm_eps is None:
+            self.norm_eps = self.input_norm.variance_epsilon
+
+
+class Glm5NextFusedHyperConnection(_Glm5NextHyperConnection):
+    """Use Ascend C pre/Sinkhorn backward."""
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return the HF order: post gates, residual matrix, collapsed input.
@@ -44,21 +51,52 @@ class Glm5NextFusedHyperConnection(Glm5NextTextHyperConnection):
         """
         collapsed, post, comb, _ = mhc_pre(
             hidden_streams.flatten(2), self.fn, self.scale, self.base, self.hc_mult,
-            sinkhorn_iters=self.hc_sinkhorn_iters, norm_eps=self.input_norm.eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters, norm_eps=self.norm_eps,
             hc_eps=self.hc_eps, backend="cann")
         return post, comb, collapsed
+
+
+class Glm5NextMegaHyperConnection(_Glm5NextHyperConnection):
+    """Fuse the attention residual update with prediction of the FFN coefficients."""
+
+    def __init__(self, source: Glm5NextTextHyperConnection) -> None:
+        """Bind the source coefficients and check the fixed MegaMHC geometry."""
+        super().__init__(source)
+        if self.hc_mult != 4 or self.hc_sinkhorn_iters != 20:
+            raise ValueError("GLM MegaMHC requires four streams and 20 Sinkhorn iterations")
+
+    def forward(self, output: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
+                comb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Use the current FFN pre-mix, leaving the learned RMSNorm in the decoder."""
+        # Load the optional training kernel only when the user selects MegaMHC.
+        from hyper_multicore.modules.mega_mhc.function import hyper_mega_mhc  # pylint: disable=C0415
+
+        # The shifted kernel also normalizes a previous mix. GLM uses the current mix below,
+        # so give that unused branch a uniform input without adding a learned parameter.
+        previous_pre = torch.full_like(post, 1.0 / self.hc_mult)
+        updated, pre, next_post, next_comb, _ = hyper_mega_mhc(
+            output, residual, previous_pre, post, comb, self.fn, self.scale, self.base,
+            output.new_ones(output.size(-1)), hc_eps=self.hc_eps, norm_eps=self.norm_eps,
+            num_iters=self.hc_sinkhorn_iters,
+        )
+        collapsed = (updated.float() * pre.unsqueeze(-1)).sum(dim=-2).to(updated.dtype)
+        return updated, next_post, next_comb, collapsed
 
 
 class Glm5NextFusedDecoderLayer(Glm5NextTextDecoderLayer):
     """Use the source decoder equations with fused mHC before and after each block."""
 
-    def __init__(self, source: Glm5NextTextDecoderLayer) -> None:
+    def __init__(self, source: Glm5NextTextDecoderLayer, *, megakernel: bool = False) -> None:
         """Reuse source blocks and replace only the mHC execution boundary."""
         nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
         self.block_type, self.hidden_size = source.block_type, source.hidden_size
+        self.megakernel = megakernel
         for name, child in source.named_children():
-            self.add_module(name, Glm5NextFusedHyperConnection(child)
-                            if isinstance(child, Glm5NextTextHyperConnection) else child)
+            if megakernel and name == "ffn_hc":
+                child = Glm5NextMegaHyperConnection(child)
+            elif not megakernel and isinstance(child, Glm5NextTextHyperConnection):
+                child = Glm5NextFusedHyperConnection(child)
+            self.add_module(name, child)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
                 position_ids: torch.Tensor | None = None, cache: Any = None, use_cache: bool = False,
@@ -89,10 +127,12 @@ class Glm5NextFusedDecoderLayer(Glm5NextTextDecoderLayer):
                 cache=cache, use_cache=use_cache, position_embeddings=position_embeddings,
                 prev_topk_indices=prev_topk_indices, **kwargs)
         streams = self.attn_hc.hc_mult
-        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams).unflatten(
-            -1, (streams, self.hidden_size))
-        residual = hidden_states
-        post, comb, hidden_states = self.ffn_hc(hidden_states)
+        if self.megakernel:
+            residual, post, comb, hidden_states = self.ffn_hc(hidden_states, residual, post, comb)
+        else:
+            residual = mhc_post(hidden_states, residual.flatten(2), post, comb, streams).unflatten(
+                -1, (streams, self.hidden_size))
+            post, comb, hidden_states = self.ffn_hc(residual)
         hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
         hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams).unflatten(
             -1, (streams, self.hidden_size))

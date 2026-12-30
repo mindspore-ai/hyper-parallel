@@ -159,11 +159,11 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
             else:
                 layer.self_attn = build_kpool_attention(layer.self_attn)
         backend = getattr(config, "mhc_backend", "eager")
-        if backend not in ("eager", "cann"):
-            raise ValueError("GLM mhc_backend must be eager or cann")
-        if backend == "cann":
+        if backend not in ("eager", "cann", "mega"):
+            raise ValueError("GLM mhc_backend must be eager, cann or mega")
+        if backend in ("cann", "mega"):
             for index, layer in enumerate(self.layers):
-                self.layers[index] = Glm5NextFusedDecoderLayer(layer)
+                self.layers[index] = Glm5NextFusedDecoderLayer(layer, megakernel=backend == "mega")
 
         if getattr(config, "mtp_weight", 0.0):
             if getattr(config, "num_nextn_predict_layers", 1) != 1:
@@ -171,6 +171,12 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
             self.layers.append(Glm5NextMTP(config))
             self.post_init()
 
+        self._bind_grouped_experts(config)
+
+    def _bind_grouped_experts(self, config: Any) -> None:
+        """Apply the same expert implementation to the decoder and optional MTP layer."""
+        if getattr(config, "use_megamoe", False) and not getattr(config, "use_grouped_experts", True):
+            raise ValueError("GLM MegaMoE requires use_grouped_experts=True")
         if getattr(config, "use_grouped_experts", True):
             for layer in self.layers:
                 if isinstance(layer.mlp, Glm5NextTextMoE):
@@ -330,7 +336,8 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         """Use the original HF parameter names and initialization lifecycle."""
         # Skip the stock constructor: it would allocate a second vision/text tree.
         Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
-        for name in ("mhc_backend", "indexer_loss_coeff", "mtp_weight", "kpool_layout"):
+        for name in ("mhc_backend", "indexer_loss_coeff", "mtp_weight", "kpool_layout",
+                     "use_grouped_experts", "use_megamoe"):
             if hasattr(config, name):
                 setattr(config.text_config, name, getattr(config, name))
         self.mtp_weight = getattr(config.text_config, "mtp_weight", 0.0)

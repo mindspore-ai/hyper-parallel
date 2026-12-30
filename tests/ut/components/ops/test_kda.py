@@ -17,13 +17,71 @@
 
 from dataclasses import replace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.ops.impl.kda import _native
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
+from hyper_parallel.components.ops import kda, ops
+from hyper_parallel.components.ops.catalog import builtin_registry
+from hyper_parallel.components.ops.impl.kda import KDA, _native
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
+
+
+class TestMegaKda(unittest.TestCase):
+    """Exercise the optional kernel boundary without an NPU installation."""
+
+    def test_mega_is_npu_only(self) -> None:
+        """An explicit Mega request on CPU must fail without running native or loading the extension."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        case = precision_cases("kda", torch.bfloat16)[0]
+        ops.set_backends({"kda": "mega"})
+        with patch("hyper_parallel.components.ops.impl.kda.require_package") as package:
+            with self.assertRaisesRegex(RuntimeError, "not registered for this contract and device"):
+                kda(*case.args, **case.kwargs)
+            package.assert_not_called()
+        self.assertEqual(ops.used_backends(), ())
+        ops.set_backends({"kda": "auto"})
+        kda(*case.args, **case.kwargs)
+        self.assertEqual(ops.used_backends(), (("kda", "zero_state", "native"),))
+
+    def test_raw_logits_and_offsets(self) -> None:
+        """Forward packed boundaries and trainable gate parameters without pre-activating the logits."""
+        with patch("hyper_parallel.components.ops.impl.kda.require_package") as package:
+            name, operation = builtin_registry.resolve(KDA, "mega", SimpleNamespace(type="npu"))
+        self.assertEqual(name, "mega")
+        package.assert_called_once_with("hyper_multicore.modules.mega_kda")
+        constructor = package.return_value.MegaKdaChunk
+        kernel = constructor.return_value
+        query, key, value, gate = (torch.randn(1, 64, 2, 128, dtype=torch.bfloat16) for _ in range(4))
+        beta = torch.randn(1, 64, 2, dtype=torch.bfloat16)
+        a_log = torch.zeros(1, 2, 1, requires_grad=True)
+        bias = torch.ones(2, 128, requires_grad=True)
+        params = {"a_log": a_log, "dt_bias": bias, "lower_bound": -3.0}
+        kernel.return_value = (value, None)
+        info = PackedSequenceInfo((0, 16, 64), 0, 64)
+        result = operation(query, key, value, gate, beta, info=info, **params)
+        self.assertIs(result, value)
+        self.assertIs(kernel.call_args.args[3], gate)
+        self.assertIs(kernel.call_args.args[4], beta)
+        options = kernel.call_args.kwargs
+        self.assertEqual(options["cu_seqlens"], info.local_offsets)
+        self.assertEqual(options["layout"], "BSND")
+        self.assertEqual(options["scale"], 128 ** -0.5)
+        self.assertEqual(options["lower_bound"], -3.0)
+        self.assertEqual(options["a_log"].shape, (2,))
+        self.assertEqual(options["dt_bias"].shape, (256,))
+        (options["a_log"].sum() + options["dt_bias"].sum()).backward()
+        torch.testing.assert_close(a_log.grad, torch.ones_like(a_log))
+        torch.testing.assert_close(bias.grad, torch.ones_like(bias))
+        operation(query, key, value, gate, beta, scale=1.0, **params)
+        self.assertIsNone(kernel.call_args.kwargs["cu_seqlens"])
+        self.assertEqual(kernel.call_args.kwargs["scale"], 1.0)
+        constructor.assert_called_once_with(2, device=query.device)
+        with self.assertRaisesRegex(ValueError, "matching Q/K/V"):
+            operation(query[:, :, :1], key[:, :, :1], value, gate, beta, **params)
 
 
 class TestKdaPrecision(unittest.TestCase):
