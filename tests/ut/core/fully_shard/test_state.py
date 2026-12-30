@@ -17,14 +17,10 @@
 Covers _to_dtype_if_needed from hyper_parallel.core.fully_shard.hsdp_state:
 dtype no-op vs cast, and invalid input handling. All tests run on CPU.
 """
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
-# Force torch platform before any hyper_parallel imports
-
-# pylint: disable=C0413
 import torch
 
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext, HSDPSchedulerV2
@@ -33,7 +29,7 @@ from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy, DDPMeshInfo,
 from hyper_parallel.core.fully_shard.api import HSDPModule, _extend_module_with_hsdp_interface
 from hyper_parallel.core.fully_shard import hsdp_state as state_mod
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
-from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, HSDPParamGroup
+from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, DeferredReplicaAllReduce, HSDPParamGroup
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2, _to_dtype_if_needed
 
@@ -165,6 +161,8 @@ def _new_state(hsdp_params=None, replicate_params=None, *, comm_fusion=False, of
     state.reduce_grads = True
     state.reshard_after_backward = True
     state.requires_all_reduce = True
+    state._deferred_replica_groups = {}
+    state._root_replica_buckets = {}
     state._user_reduce_op_type = None
     state.reduce_op_type = torch.distributed.ReduceOp.AVG
     state.comm_fusion = comm_fusion
@@ -588,6 +586,179 @@ class TestHSDPStateV2(unittest.TestCase):
         self.assertIsNotNone(uninitialized.allgather_comm_ctx.allgather_handle)
         state.shard.assert_called_once()
 
+    def _replica_states(self, op):
+        """Create three units with an independent Indexer group on the same replica mesh."""
+        root = _new_state()
+        scheduler = _new_root_scheduler(root)
+        ctx = root.scheduler_ctx
+        ctx.root_module = SimpleNamespace(hsdp_scheduler=scheduler)
+        replica_group = _FakeGroup()
+        states = []
+        for index in range(3):
+            param = _FakeHSDPParam(unsharded_grad=torch.ones(2))
+            param.mesh_info.replicate_process_group = replica_group
+            module = torch.nn.Module()
+            module.deferred_replica_parameters = MagicMock(return_value=(param.sharded_param,))
+            state = _new_state([param])
+            state.modules = (module,)
+            state.scheduler_ctx = ctx
+            state.reduce_op_type = op
+            state.remaining_backward_calls = 1
+            state._register_deferred_replica_groups()
+            ctx.all_hsdp_schedulers.append(SimpleNamespace(hsdp_state=state))
+            states.append(state)
+
+            def _issue(
+                *, output_buffer: torch.Tensor, reduce_op: torch.distributed.ReduceOp,
+                current: _FakeHSDPParam = param, value: int = index + 1,
+            ) -> None:
+                """Write a distinct value into each simulated ReduceScatter output."""
+                self.assertEqual(reduce_op, op)
+                output_buffer.fill_(value)
+                current.reduce_scatter_output.return_value = output_buffer
+
+            param.reduce_scatter_grad.side_effect = _issue
+        return scheduler, states, replica_group
+
+    def test_reused_replica_unit_preserves_gradient_accumulation(self) -> None:
+        """
+        Feature: Repeated sharded units
+        Description: Reuse one unit, optionally skip an output, then run a single-use step.
+        Expectation: Both contributions accumulate and the next step resumes merging.
+        """
+        for visits in (2, 3):
+            with self.subTest(visits=visits):
+                scheduler, states, _ = self._replica_states(torch.distributed.ReduceOp.SUM)
+                states[1].remaining_backward_calls = visits
+                with patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce") as collective:
+                    for state in (states[2], states[1], states[0], states[1]):
+                        state.post_backward()
+                    scheduler._finalize_gradients()
+                    self.assertEqual(collective.call_count, 3)
+                    self.assertFalse(scheduler.scheduler_ctx.deferred_all_reduces)
+                    for state, value in zip(states, (1.0, 4.0, 3.0)):
+                        apply = state.hsdp_params[0].apply_reduced_grad
+                        apply.assert_called_once()
+                        torch.testing.assert_close(apply.call_args.args[0], torch.full((2,), value))
+
+                    # The fallback is local to this backward. A regular step still uses a single collective.
+                    for state in states:
+                        state.remaining_backward_calls = 1
+                    for state in states:
+                        state.post_backward()
+                    scheduler._finalize_gradients()
+                    self.assertEqual(collective.call_count, 4)
+
+    def test_deferred_replica_all_reduce_uses_one_buffer(self) -> None:
+        """
+        Feature: Shared replica reduction buffer
+        Description: Complete units in reverse order with previous microbatch contributions.
+        Expectation: One collective uses the shared storage and exposes gradients only after the wait.
+        """
+        for op in (torch.distributed.ReduceOp.SUM, torch.distributed.ReduceOp.AVG):
+            with self.subTest(op=op):
+                scheduler, states, replica_group = self._replica_states(op)
+                with patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce") as collective:
+                    for step in (1, 2):
+                        for state in states:
+                            state.remaining_backward_calls = 1
+                        for state in reversed(states):
+                            state.hsdp_params[0].reduce_partial_output = torch.full((2,), float(step))
+                            state.post_backward()
+                        self.assertEqual(collective.call_count, step - 1)
+                        scheduler.flush_reduce_scatter()
+                        self.assertEqual(collective.call_count, step)
+                        self.assertIs(collective.call_args.kwargs["group"], replica_group)
+                        self.assertTrue(collective.call_args.kwargs["async_op"])
+                        buffer = collective.call_args.args[0]
+                        ordered = torch.arange(1, 4, dtype=buffer.dtype).repeat_interleave(2) + step
+                        torch.testing.assert_close(buffer[:6], ordered)
+                        for state in states:
+                            param = state.hsdp_params[0]
+                            self.assertIsNone(param.all_reduce_comm_ctx.all_reduce_output)
+                            view = param.reduce_scatter_grad.call_args.kwargs["output_buffer"]
+                            self.assertEqual(view.untyped_storage().data_ptr(), buffer.untyped_storage().data_ptr())
+                        collective.return_value.wait.side_effect = lambda target=buffer: target.mul_(2)
+                        scheduler.wait_all_reduce()
+                        self.assertEqual(collective.return_value.wait.call_count, step)
+                        scheduler.apply_reduced_gradients()
+                        factor = 2 if op == torch.distributed.ReduceOp.SUM else 1
+                        for index, state in enumerate(states):
+                            param = state.hsdp_params[0]
+                            self.assertIsNone(param.reduce_partial_output)
+                            self.assertEqual(param.apply_reduced_grad.call_count, step)
+                            expected = torch.full((2,), float((index + 1 + step) * factor))
+                            torch.testing.assert_close(param.apply_reduced_grad.call_args.args[0], expected)
+
+    def test_deferred_replica_registration_preserves_mixed_groups(self) -> None:
+        """
+        Feature: Dedicated replica group registration
+        Description: Vary parameter ownership, placement, reduction dtype and communication policy.
+        Expectation: Only compatible, fully opted-in groups share a buffer.
+        """
+        root = _new_state()
+        scheduler = _new_root_scheduler(root)
+        root.scheduler_ctx.root_module = SimpleNamespace(hsdp_scheduler=scheduler)
+        common = _FakeGroup()
+        cases = (
+            "mixed", "plain", "single", "replicated", "fused", "offload", "pp", "frozen", "dedicated", "other", "bf16",
+        )
+        for tag in cases:
+            with self.subTest(tag=tag):
+                indexer = _FakeHSDPParam(
+                    shard_size=1 if tag == "replicated" else 2, dp_size=1 if tag == "single" else 2,
+                    requires_grad=tag != "frozen",
+                )
+                if tag not in ("other", "single"):
+                    indexer.mesh_info.replicate_process_group = common
+                trunk = _FakeHSDPParam()
+                trunk.mesh_info.replicate_process_group = common
+                if tag != "mixed":
+                    trunk.reduce_dtype = torch.float16
+                if tag == "bf16":
+                    indexer.reduce_dtype = torch.bfloat16
+                module = torch.nn.Module()
+                if tag != "plain":
+                    module.deferred_replica_parameters = MagicMock(return_value=(indexer.sharded_param,))
+                state = _new_state([indexer, trunk], comm_fusion=tag == "fused")
+                if tag == "offload":
+                    state.offload_policy = CPUOffloadPolicy()
+                state.modules = (module,)
+                state.scheduler_ctx = root.scheduler_ctx
+                state.scheduler_ctx.defer_grad_finalize = tag == "pp"
+                state._register_deferred_replica_groups()
+                self.assertEqual(len(state._deferred_replica_groups), int(tag in ("dedicated", "other", "bf16")))
+        self.assertEqual(len(root._root_replica_buckets), 3)
+
+    def test_deferred_replica_rejects_incomplete_or_repeated_shards(self) -> None:
+        """
+        Feature: Deferred replica readiness
+        Description: Register or complete a shard twice, then finish with a missing shard.
+        Expectation: Each invalid transition fails before a partial result can be published.
+        """
+        bucket = DeferredReplicaAllReduce()
+        first, second = _FakeHSDPParam(), _FakeHSDPParam()
+        bucket.register([first], lambda: True)
+        single = AllReduceParamGroup(_FakeGroup(), [first], torch.distributed.ReduceOp.SUM)
+        bucket.reserve(single, torch.device("cpu"))
+        self.assertIsNone(single.deferred_bucket)
+        self.assertIsNotNone(single.fused_buffer)
+        bucket.finish_backward()
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            bucket.register([first], lambda: True)
+        bucket.register([second], lambda: True)
+        group = AllReduceParamGroup(_FakeGroup(), [first], torch.distributed.ReduceOp.SUM)
+        bucket.reserve(group, torch.device("cpu"))
+        with self.assertRaisesRegex(RuntimeError, "repeated"):
+            bucket.reserve(group, torch.device("cpu"))
+        self.assertIsNone(bucket.mark_ready(group))
+        with self.assertRaisesRegex(RuntimeError, "repeated completion"):
+            bucket.mark_ready(group)
+        with self.assertRaisesRegex(RuntimeError, "1/2"):
+            bucket.finish_backward()
+        bucket.reset()
+        bucket.finish_backward()
+
     def test_reduce_interval_preserves_fifo_empty_slots_and_root_drain(self):
         """Delay RS/TP by module distance, then finish replica AR before delivery."""
         for interval in (1, 2, 1024):
@@ -946,12 +1117,17 @@ class TestHSDPStateV2(unittest.TestCase):
         self.assertIs(param.reduce_scatter_comm_ctx.reduce_scatter_output, queued_gradient)
 
     def test_pending_launch_reuses_replica_reduce_scatter_queue(self):
-        """A queued HSDP group can identify blocked work even with no direct RS parameters."""
+        """
+        Feature: Pending replica reduction
+        Description: Launch a queued group with no direct ReduceScatter parameters.
+        Expectation: The completed group launches once and the next group remains queued.
+        """
         param = _FakeHSDPParam(dp_size=2, unsharded_grad=torch.ones(2))
         state = _new_state([param])
         scheduler = _new_root_scheduler(state)
         completed_group = MagicMock(spec=AllReduceParamGroup)
         completed_group.defer_all_reduce = False
+        completed_group.deferred_bucket = None
         completed_group.hsdp_params = [param]
         context = state.scheduler_ctx
         context.pre_reduce_scatter_params.append([])

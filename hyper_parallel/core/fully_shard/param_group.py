@@ -42,7 +42,7 @@ Collective rows have 512-byte tail padding in the communication dtype.
 """
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -581,6 +581,7 @@ class HSDPParamGroup:
         enable_zero_copy: bool = True,
         comm_ctx: Optional[ParamGroupCommCtx] = None,
     ) -> None:
+        """Initialize the communication buckets for one managed parameter group."""
         self.device = device
         self.hsdp_params = hsdp_params
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
@@ -1174,6 +1175,7 @@ class AllReduceParamGroup:
         hsdp_params: List[HSDPParamV2],
         reduce_op: dist.ReduceOp,
     ) -> None:
+        """Describe shards sharing one replica collective and its reduction semantics."""
         self.defer_all_reduce = False
         self.replicate_group = replicate_group
         self.hsdp_params = hsdp_params
@@ -1181,6 +1183,7 @@ class AllReduceParamGroup:
         self.reduce_op = reduce_op
         self.replicate_world_size = replicate_group.size() if replicate_group else 1
         self.fused_buffer: Optional[torch.Tensor] = None
+        self.deferred_bucket: Optional[DeferredReplicaAllReduce] = None
         self.param_offsets: List[int] = []
         self.param_numels: List[int] = []
         self.all_reduce_handle: Optional[dist.Work] = None
@@ -1264,3 +1267,98 @@ class AllReduceParamGroup:
             reduced_grad = self.get_param_grad_view(index, hsdp_param.sharded_size)
             _accumulate_all_reduce_output(hsdp_param, reduced_grad)
         self.fused_buffer = None
+
+
+class DeferredReplicaAllReduce:
+    """Coalesce dedicated replica groups across a static sequence of sharded units.
+
+    Each unit keeps its own ReduceScatter handles. Only the completed aggregate
+    enters the tree's existing asynchronous AllReduce and gradient delivery queues.
+    """
+
+    def __init__(self) -> None:
+        """Keep a static parameter layout and separate per-backward readiness state."""
+        self._params: list[HSDPParamV2] = []
+        self._indices: dict[int, int] = {}
+        self._unit_checks: list[Callable[[], bool]] = []
+        self._merge: Optional[bool] = None
+        self._group: Optional[AllReduceParamGroup] = None
+        self._reserved: set[int] = set()
+        self._ready: set[int] = set()
+
+    def register(self, params: list[HSDPParamV2], can_merge: Callable[[], bool]) -> None:
+        """Fix offsets in registration order, independent of backward arrival order.
+
+        Args:
+            params: The dedicated replica group of one sharded unit.
+            can_merge: Check whether this unit contributes exactly once in this backward.
+        """
+        keys = {id(param) for param in params}
+        if not params or len(keys) != len(params) or not keys.isdisjoint(self._indices):
+            raise ValueError("Deferred replica reduction requires distinct trainable shards")
+        if self._merge is not None:
+            raise RuntimeError("Cannot register shards during an active deferred replica reduction")
+        for param in params:
+            self._indices[id(param)] = len(self._params)
+            self._params.append(param)
+        self._unit_checks.append(can_merge)
+
+    def reserve(self, group: AllReduceParamGroup, device: torch.device) -> None:
+        """Give one unit direct views into the shared buffer for its ReduceScatter outputs.
+
+        Args:
+            group: The current unit's replica reduction.
+            device: Device on which to allocate the output buffer.
+        """
+        # Decide once before any participating unit consumes its forward count.
+        # A reused unit needs its own buffer for each backward contribution.
+        if self._merge is None:
+            self._merge = len(self._unit_checks) > 1 and all(check() for check in self._unit_checks)
+        if not self._merge:
+            group.allocate_fused_buffer(device)
+            return
+        keys = [id(param) for param in group.hsdp_params]
+        if any(key not in self._indices or key in self._reserved for key in keys):
+            raise RuntimeError("Unexpected or repeated shard in deferred replica reduction")
+        if self._group is None:
+            self._group = AllReduceParamGroup(group.replicate_group, self._params, group.reduce_op)
+            self._group.allocate_fused_buffer(device)
+        combined = self._group
+        if (group.replicate_group is not combined.replicate_group or group.reduce_dtype != combined.reduce_dtype
+                or group.reduce_op != combined.reduce_op):
+            raise ValueError("Deferred replica reduction requires a common process group, dtype and operation")
+        self._reserved.update(keys)
+        group.deferred_bucket = self
+        group.fused_buffer = combined.fused_buffer
+        group.param_offsets = [combined.param_offsets[self._indices[key]] for key in keys]
+        group.param_numels = [combined.param_numels[self._indices[key]] for key in keys]
+
+    def mark_ready(self, group: AllReduceParamGroup) -> Optional[AllReduceParamGroup]:
+        """Track completed ReduceScatter outputs.
+
+        Args:
+            group: The unit whose ReduceScatter handles have all completed.
+
+        Returns:
+            The combined replica group when the last unit finishes, otherwise None.
+        """
+        keys = {id(param) for param in group.hsdp_params}
+        if group.deferred_bucket is not self or not keys <= self._reserved or keys & self._ready:
+            raise RuntimeError("Unexpected or repeated completion in deferred replica reduction")
+        self._ready.update(keys)
+        return self._group if len(self._ready) == len(self._params) else None
+
+    def finish_backward(self) -> None:
+        """Detect missing participants at the root drain before applying gradients."""
+        if self._group is not None and len(self._ready) != len(self._params):
+            raise RuntimeError(
+                f"Incomplete deferred replica reduction: {len(self._ready)}/{len(self._params)} shards ready"
+            )
+        self.reset()
+
+    def reset(self) -> None:
+        """Release this step's state while keeping the static layout for reuse."""
+        self._merge = None
+        self._group = None
+        self._reserved.clear()
+        self._ready.clear()

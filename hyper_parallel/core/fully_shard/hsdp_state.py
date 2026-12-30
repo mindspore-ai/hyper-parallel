@@ -16,25 +16,36 @@
 # pylint: disable=protected-access
 
 from collections import defaultdict
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional, Union
 
 import torch
 from torch import nn
 
 from hyper_parallel.tools.logging import get_logger
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     _get_param_module_infos,
 )
 from hyper_parallel.core.fully_shard.utils import (
+    CommFusionPolicy,
     CPUOffloadPolicy,
     DDPMeshInfo,
     FSDPMeshInfo,
     HSDPMeshInfo,
+    MixedPrecisionPolicy,
+    OffloadPolicy,
     SourceShardMetaInfo,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
-from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, FusedGradientReduction, HSDPParamGroup
+from hyper_parallel.core.fully_shard.param_group import (
+    AllReduceParamGroup,
+    DeferredReplicaAllReduce,
+    FusedGradientReduction,
+    HSDPParamGroup,
+)
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 logger = get_logger("FSDP")
@@ -61,18 +72,18 @@ class HSDPStateV2:
 
     def __init__(
         self,
-        cell,
-        mesh,
-        shard_placement_fn,
-        comm_fusion_policy,
-        mp_policy,
-        offload_policy,
-        raw_ignored_params,
-        raw_replicate_params,
-        scheduler_ctx,
-        device,
+        cell: Union[nn.Module, tuple[nn.Module, ...]],
+        mesh: DeviceMesh,
+        shard_placement_fn: Optional[Callable[[nn.Parameter], Optional[Shard]]],
+        comm_fusion_policy: CommFusionPolicy,
+        mp_policy: MixedPrecisionPolicy,
+        offload_policy: OffloadPolicy,
+        raw_ignored_params: Optional[set[nn.Parameter]],
+        raw_replicate_params: Optional[set[nn.Parameter]],
+        scheduler_ctx: HSDPSchedulerContext,
+        device: torch.device,
         source_shard_infos: Optional[Mapping[torch.nn.Parameter, SourceShardMetaInfo]] = None,
-    ):
+    ) -> None:
         """
         Initialize HSDPStateV2.
 
@@ -116,6 +127,8 @@ class HSDPStateV2:
         self.reshard_after_backward = True
         # Requires AllReduce for grad When HSDP
         self.requires_all_reduce = True
+        self._deferred_replica_groups = {}
+        self._root_replica_buckets = {}
         self.set_reduce_op_type("avg")
         self._reset_sharded_params = False
         self._init_param_group()
@@ -254,7 +267,7 @@ class HSDPStateV2:
                 f"{[(p._param_fqn, p.sharded_param.device) for p in hsdp_params_not_on_cpu]}\n"
             )
 
-    def lazy_init(self):
+    def lazy_init(self) -> None:
         """Deferred initialization: reset sharded params, validate devices, and set mixed-precision dtypes."""
         if self.is_shard and not self._reset_sharded_params:
             for hsdp_param in self.hsdp_params:
@@ -263,6 +276,51 @@ class HSDPStateV2:
         self._validate_no_meta_params()
         self._validate_cpu_offload_params()
         self._init_mp_dtypes()
+        self._register_deferred_replica_groups()
+
+    def _deferred_replica_parameter_ids(self) -> set[int]:
+        """Collect opt-in parameters only for sharded units with ordinary replica reduction."""
+        if (self.scheduler_ctx.defer_grad_finalize or self.comm_fusion_policy.enable_comm_fusion
+                or isinstance(self.offload_policy, CPUOffloadPolicy)):
+            return set()
+        if not any(p.replicate_world_size > 1 and p.shard_world_size > 1 for p in self.hsdp_params):
+            return set()
+        selected = set()
+        for module in self.modules:
+            for child in module.modules():
+                provider = getattr(child, "deferred_replica_parameters", None)
+                if callable(provider):
+                    selected.update(id(param) for param in provider())
+        return selected
+
+    def _register_deferred_replica_groups(self) -> None:
+        """Coalesce only dedicated replica collectives, keeping mixed trunk groups intact."""
+        root = self.scheduler_ctx.root_module
+        if root is None or not self.hsdp_params or self._deferred_replica_groups:
+            return
+        selected = self._deferred_replica_parameter_ids()
+        if not selected:
+            return
+        # Match the normal group key before unsharded gradients are materialized.
+        groups = defaultdict(list)
+        for param in self.hsdp_params:
+            if param.sharded_param.requires_grad and param.replicate_world_size > 1:
+                dtype = param.reduce_dtype or param.param_dtype or param.orig_dtype
+                groups[(id(param.mesh_info.replicate_process_group), dtype)].append(param)
+        registry = root.hsdp_scheduler.hsdp_state._root_replica_buckets
+        for key, params in groups.items():
+            if not all(p.shard_world_size > 1 and id(p.sharded_param) in selected for p in params):
+                continue
+            bucket_key = (*key, self.reduce_op_type, self.device)
+            if bucket_key not in registry:
+                registry[bucket_key] = DeferredReplicaAllReduce()
+            bucket = registry[bucket_key]
+            bucket.register(params, self._can_merge_replica_group)
+            self._deferred_replica_groups[key] = bucket
+
+    def _can_merge_replica_group(self) -> bool:
+        """Keep repeated and skipped units on the scheduler's per-unit accumulation path."""
+        return self.remaining_backward_calls == 1 and self.reduce_grads and self.requires_all_reduce
 
     def _validate_no_meta_params(self):
         param_names_on_meta = [
@@ -278,7 +336,7 @@ class HSDPStateV2:
                 "call module.reset_parameters() on each module to initialize values."
             )
 
-    def post_backward_for_comm_fusion(self):
+    def post_backward_for_comm_fusion(self) -> None:
         """post_backward_for_comm_fusion."""
         logger.debug("post_backward module=%s mode=comm_fusion enter", self)
         # Fused gradient reduction path: first apply any pending async reduction
@@ -482,8 +540,11 @@ class HSDPStateV2:
                 reduce_op=self.reduce_op_type,
             )
 
-            # Allocate fused buffer with 512-byte alignment
-            group.allocate_fused_buffer(self.device)
+            bucket = self._deferred_replica_groups.get(group_key)
+            if bucket is None:
+                group.allocate_fused_buffer(self.device)
+            else:
+                bucket.reserve(group, self.device)
 
             # Issue reduce_scatter with output directly into fused buffer views
             logger.debug(
@@ -545,6 +606,10 @@ class HSDPStateV2:
                 if not group.replica_buckets:
                     continue
             else:
+                if group.deferred_bucket is not None:
+                    group = group.deferred_bucket.mark_ready(group)
+                    if group is None:
+                        continue
                 group.accumulate_reduce_partial_outputs()
             # Only completed shards participate. Never modify an in-flight AR buffer.
             if group.defer_all_reduce or ctx.deferred_all_reduces:
@@ -598,6 +663,8 @@ class HSDPStateV2:
         for group in self.scheduler_ctx.pending_all_reduce_groups:
             group.wait_and_split_grads()
         self.scheduler_ctx.pending_all_reduce_groups.clear()
+        for bucket in self._root_replica_buckets.values():
+            bucket.finish_backward()
 
     def reset_backward_tracking(self) -> None:
         """Forget this unit's submissions once the backward pass ends or is discarded."""
@@ -605,13 +672,15 @@ class HSDPStateV2:
         self.remaining_backward_calls = 0
 
     def reset_iter_state(self) -> None:
-        """Clear Torch communication bookkeeping without clearing optimizer gradients."""
+        """Clear communication queues and replica buffers while keeping optimizer gradients."""
         self.reset_backward_tracking()
         self.scheduler_ctx.deferred_all_reduces.clear()
         self.scheduler_ctx.pre_reduce_scatter_params.clear()
         self.scheduler_ctx.pre_all_reduce_params.clear()
         self.scheduler_ctx.pre_all_reduce_groups.clear()
         self.scheduler_ctx.pending_all_reduce_groups.clear()
+        for bucket in self._root_replica_buckets.values():
+            bucket.reset()
         if self.param_group is not None:
             self.param_group.reset_iter_state()
         for hsdp_param in self.hsdp_params:
@@ -719,12 +788,15 @@ class HSDPStateV2:
                 param.wait_for_unshard()
         self.is_shard = False
 
-    def set_gradient_scaling_factor(self, factor):
+    def set_gradient_scaling_factor(self, factor: Optional[Union[float, int, torch.Tensor]]) -> None:
         """Propagate the gradient scaling factor to the layer that applies it.
 
         The factor is consumed on the reduce input: ``param_group.foreach_reduce``
         for the fused (comm_fusion) path, or per-parameter ``reduce_scatter_grad``
         / ``all_reduce_grad`` otherwise. The state does not hold a copy.
+
+        Args:
+            factor: Multiplier applied before gradient reduction, or None to skip scaling.
         """
         if self.param_group is not None:
             self.param_group.gradient_scaling_factor = factor

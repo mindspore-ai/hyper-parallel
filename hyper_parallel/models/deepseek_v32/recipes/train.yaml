@@ -14,7 +14,9 @@
 #     --dataset.model_assets.tokenizer.pretrained_model_name_or_path=/path/to/DeepSeek-V3.2
 
 model:
-  _target_: hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained
+  _target_: hyper_parallel.models.deepseek_v32.from_pretrained
+  experimental_attention_variant: dsa
+  dsa_layerwise_indexer_backward: false
   pretrained_model_name_or_path: deepseek-ai/DeepSeek-V3.2
   torch_dtype: bfloat16
   attn_implementation: eager
