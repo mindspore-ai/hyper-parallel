@@ -485,6 +485,8 @@ class EnvironMeterCallback(Callback):
             metric_name = name if name.startswith("training/") else f"training/{name}"
             train_metrics[metric_name] = self._reduce(self._scalar(value, name), op="mean")
         self._local_mean_metrics.clear()
+        # These values already have the optimizer step's denominator and reduction domain.
+        train_metrics.update(getattr(self.trainer, "step_global_metrics", {}))
 
         tokens_per_second = global_tokens / global_step_time if global_step_time > 0 else 0.0
         env_metrics = {

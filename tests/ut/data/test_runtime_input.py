@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
@@ -170,6 +171,58 @@ class TestRuntimeInputAdapter(unittest.TestCase):
             batch_runtime._build_runtime_inputs(  # pylint: disable=protected-access
                 parallel_batch
             )
+
+    def test_valid_runs_depend_on_physical_padding_only(self):
+        """Feature: Physical padding metadata for packed inputs.
+        Description: Shard rows with ignored labels and different valid lengths.
+        Expectation: Only physical padding is absent from local query ranges.
+        """
+        samples = [{"input_ids": torch.zeros(n, dtype=torch.long), "labels": torch.full((n,), -100)}
+                   for n in (7, 5)]
+        default = build_online_text_collate_fn(max_seq_len=8)
+        self.assertNotIn("token_valid_mask", default.collate_fixed_batch(samples))
+        collate = build_online_text_collate_fn(max_seq_len=8, emit_token_valid_mask=True)
+        batch = collate.collate_fixed_batch(samples)
+        self.assertEqual(batch["token_valid_mask"].sum(1).tolist(), [7, 5])
+        local = {key: value[:, 4:] if value.ndim == 2 else value for key, value in batch.items()}
+        runtime = PackedAttentionRuntime()
+        self.assertIn("packed_valid_query_ranges", runtime.runtime_input_fields())
+        inputs = runtime.build(batch=local, parallel_context=self._parallel_context(),
+                               options={"attention_mode": "compressed"})
+        self.assertEqual(inputs["packed_valid_query_ranges"], ((0, 3), (4, 5)))
+        self.assertEqual(inputs["cu_seq_lens_q"], (0, 7, 8, 13, 16))
+        for mask in (torch.ones(2, 4), torch.ones(4, dtype=torch.bool)):
+            with self.assertRaisesRegex(ValueError, "token_valid_mask"):
+                runtime.build(batch=dict(local, token_valid_mask=mask), parallel_context=self._parallel_context(),
+                              options={"attention_mode": "compressed"})
+
+    def test_packed_validity_preserves_short_real_document(self):
+        """Feature: Packed validity independent of document length.
+        Description: Pad by the length of the final real document.
+        Expectation: The final document remains valid.
+        """
+        samples = [{"input_ids": torch.zeros(n, dtype=torch.long), "labels": torch.full((n,), -100)}
+                   for n in (6, 5)]
+        batch = build_online_text_collate_fn(max_seq_len=16, emit_token_valid_mask=True)(samples)
+        self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 6, 11, 16])
+        self.assertEqual(batch["token_valid_mask"].tolist(), [[True] * 11 + [False] * 5])
+
+    def test_mixed_prepacked_validity_preserves_offsets(self) -> None:
+        """Feature: Mixed input masks.
+        Description: Batch a pre-padded sample with a sample without a mask.
+        Expectation: Each sample retains its own validity and malformed masks fail.
+        """
+        left = {"input_ids": torch.arange(4), "labels": torch.arange(4),
+                "token_valid_mask": torch.tensor([True, True, True, False]),
+                "cu_seq_lens": torch.tensor([0, 3, 4])}
+        right = {"input_ids": torch.arange(2), "labels": torch.tensor([-100, -100])}
+        collate = build_online_text_collate_fn(max_seq_len=8, emit_token_valid_mask=True)
+        batch = collate.collate_fixed_batch([left, right])
+        self.assertEqual(batch["token_valid_mask"].sum(dim=1).tolist(), [3, 2])
+        self.assertNotIn("token_valid_mask", right)
+        for mask in (torch.ones(4), torch.ones(2, dtype=torch.bool)):
+            with self.assertRaisesRegex(ValueError, "token_valid_mask"):
+                collate.collate_fixed_batch([dict(left, token_valid_mask=mask), right])
 
     def test_packed_text_keeps_global_bounds_without_a_dense_mask(self):
         """Feature: Compressed Trainer inputs preserve B2/CP document coordinates.

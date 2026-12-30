@@ -83,6 +83,7 @@ from hyper_parallel.trainer.runtime.logging import setup_logging
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.components.losses.indexer_kl import IndexerKLStep
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.ops import ops
 from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
@@ -344,6 +345,9 @@ class BaseTrainer(Stateful, ABC):
 
     # Callback system
     state: TrainerState
+
+    indexer_kl: IndexerKLStep | None = None
+    step_global_metrics: dict[str, float]
 
     # Default seed when training.seed is omitted.
     default_seed: int = 42
@@ -1256,7 +1260,9 @@ class BaseTrainer(Stateful, ABC):
             else nullcontext()
         )
         offload_context = getattr(self, "auto_offload_context", nullcontext())
-        with offload_context, micro_step_context, aux_loss_scale_context():
+        indexer = self.indexer_kl
+        kl_scope = indexer.microbatch() if indexer is not None else nullcontext()
+        with offload_context, micro_step_context, aux_loss_scale_context(), kl_scope:
             micro_batch, labels = self._prepare_micro_batch(
                 micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
             )
@@ -1460,17 +1466,52 @@ class BaseTrainer(Stateful, ABC):
     def begin_loss_step(self) -> None:
         """Reset scalar counters before reading the next optimizer step."""
         self.step_token_counts = {}
+        self.step_global_metrics = {}
+        training = self.config.training
+        policy = getattr(training, "indexer_kl_normalization", "legacy")
+        log_kl = getattr(training, "log_indexer_kl", False)
+        if policy == "legacy" and not log_kl:
+            self.indexer_kl = None
+            return
+        if policy not in ("legacy", "global_query_mean"):
+            raise ValueError(f"Unknown training.indexer_kl_normalization: {policy}")
+        global_mean = policy == "global_query_mean"
+        if self.indexer_kl is None or self.indexer_kl.global_query_mean != global_mean:
+            if self.graph_compiler is not None or getattr(self.mesh, "pp_size", 1) > 1:
+                raise ValueError("Indexer KL step normalization and logging require eager execution with PP=1")
+            if training.loss_aggregation != "token_weighted":
+                raise ValueError("Indexer KL step normalization and logging require token_weighted training")
+            self.indexer_kl = IndexerKLStep(
+                self.model, global_query_mean=global_mean,
+                data_size=self.mesh.dp_size * self.mesh.cp_size,
+            )
+        interval = training.logging_steps
+        self.indexer_kl.begin(log_kl and interval > 0 and (self.state.global_step + 1) % interval == 0)
 
     def _loss_denominator(self) -> float:
         """Return the optimizer-step valid-token count across DP/CP."""
         family = self.loss_names[0].split("_loss", maxsplit=1)[0]
         count = self.step_token_counts[f"{family}_tokens"].detach().clone()
         mesh = self.mesh.dp_cp_mesh
-        if mesh is not None and mesh.size() > 1:
-            count = all_reduce(count.to(self.device), op="sum", group=mesh.get_group())
+        distributed = mesh is not None and mesh.size() > 1
+        group = mesh.get_group() if distributed else None
+        indexer = getattr(self, "indexer_kl", None)
+        if indexer is not None and indexer.global_query_mean:
+            if indexer.queries is None:
+                raise RuntimeError("No Indexer KL was attached during the optimizer step")
+            counts = torch.stack((count.to(self.device, dtype=torch.int64), indexer.queries))
+            task_count, query_count = (
+                all_reduce(counts, op="sum", group=group) if distributed else counts.tolist()
+            )
+            indexer.query_divisor = max(query_count, 1)
         else:
-            count = count.item()
-        return max(count, 1)
+            task_count = all_reduce(count.to(self.device), op="sum", group=group) if distributed else count.item()
+            query_count = task_count
+        if indexer is not None and indexer.sample and query_count > 0:
+            local = indexer.local_objective(count.to(self.device))
+            total = all_reduce(local, op="sum", group=group) if distributed else local.item()
+            self.step_global_metrics["training/indexer_kl_loss"] = total / query_count
+        return max(task_count, 1)
 
     @torch.no_grad()
     def loss_normalize(self, loss: float, loss_dict: Dict[str, float], *, denominator: float | None = None) -> float:
@@ -1488,6 +1529,10 @@ class BaseTrainer(Stateful, ABC):
             denominator = self._loss_denominator()
         external = get_model_external_state(self.model)
         excluded = {id(param) for param in external.parameters.values()} if external is not None else set()
+        indexer = self.indexer_kl
+        students = indexer.student_ids if indexer is not None else set()
+        if students.intersection(excluded):
+            raise ValueError("Externally normalized parameters cannot be Indexer KL students")
         with SkipDTensorDispatch():
             for parameter in self.model.parameters():
                 if id(parameter) in excluded:
@@ -1498,7 +1543,7 @@ class BaseTrainer(Stateful, ABC):
                 if grad is not None:
                     if isinstance(grad, DTensor):
                         grad = grad.to_local()
-                    grad.div_(denominator)
+                    grad.div_(indexer.query_divisor if id(parameter) in students else denominator)
         for name in self.loss_names:
             if name not in loss_dict and self.graph_pipeline_enabled:
                 # Graph PP can drop loss_dict metrics it cannot export; the

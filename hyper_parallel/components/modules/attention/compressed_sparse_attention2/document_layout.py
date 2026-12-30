@@ -33,28 +33,32 @@ class KLQueryPartition:
     """Owner-local rows and the fraction of this pack's KL owned by the CP rank."""
 
     mask: torch.Tensor
-    fraction: torch.Tensor
+    fraction: torch.Tensor | None
     groups: tuple
     ranges: tuple | None
 
     @classmethod
-    def build(cls, mask: torch.Tensor, group: Any, *, compact: bool) -> KLQueryPartition:
+    def build(cls, mask: torch.Tensor, group: Any, *, compact: bool, local_only: bool = False) -> KLQueryPartition:
         """Share the CP denominator and eager query runs across layers and checkpoint replay."""
         if mask.ndim != 2 or mask.shape[0] != 1 or mask.dtype != torch.bool:
             raise ValueError("Packed KL requires a bool token_valid_mask of shape [1, local_queries]")
-        local = mask.sum(dtype=torch.float32)
-        total = local
-        if group is not None:
-            total = local.clone()
-            torch.distributed.all_reduce(total, group=group)
+        fraction = None
+        if not local_only:
+            local = mask.sum(dtype=torch.float32)
+            total = local
+            if group is not None:
+                total = local.clone()
+                torch.distributed.all_reduce(total, group=group)
+            # The tensor-only path leaves physical rows in place and masks their selected IDs.
+            numerator = local if compact else mask.numel()
+            fraction = numerator / total.clamp_min(1)
         ranges = None
         if compact:
             padded = torch.nn.functional.pad(mask[0].cpu(), (1, 1), value=False)
             edges = (padded[1:] != padded[:-1]).nonzero().flatten().tolist()
             ranges = tuple(zip(edges[::2], edges[1::2]))
-        # The tensor-only path leaves physical rows in place and masks their selected IDs.
-        numerator = local if compact else mask.numel()
-        return cls(mask, numerator / total.clamp_min(1), () if group is None else (group,), ranges)
+        groups = () if local_only or group is None else (group,)
+        return cls(mask, fraction, groups, ranges)
 
     def select(
             self, student: torch.Tensor, weights: torch.Tensor, teacher: torch.Tensor, ids: torch.Tensor,

@@ -296,6 +296,19 @@ class RuntimeInputAdapter(ABC):
         raise NotImplementedError
 
 
+def _packed_query_inputs(
+        mask: torch.Tensor | None, shape: Sequence[int],
+) -> dict[str, tuple[tuple[int, int], ...]]:
+    """Extract local batch-major runs once for all attention layers and checkpoint replay."""
+    if mask is None:
+        return {}
+    if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or tuple(mask.shape) != tuple(shape):
+        raise ValueError("token_valid_mask must be bool and match the local input_ids shape")
+    flat = torch.nn.functional.pad(mask.flatten().cpu(), (1, 1), value=False)
+    edges = (flat[1:] != flat[:-1]).nonzero().flatten().tolist()
+    return {"packed_valid_query_ranges": tuple(zip(edges[::2], edges[1::2]))}
+
+
 class PackedAttentionRuntime(RuntimeInputAdapter):
     """Share global document boundaries across attention layers without a dense mask.
 
@@ -305,8 +318,8 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     """
 
     def runtime_input_fields(self) -> tuple[str, ...]:
-        """Declare the two leading-zero FA length arguments."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
+        """Declare global FA lengths and optional local runs of physically valid queries."""
+        return ("cu_seq_lens_q", "cu_seq_lens_k", "packed_valid_query_ranges")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Read boundaries once per batch and preserve their global batch-major coordinates."""
@@ -331,7 +344,11 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
         tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
         if boundaries[-1] != tokens:
             raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        return {
+            "cu_seq_lens_q": boundaries,
+            "cu_seq_lens_k": boundaries,
+            **_packed_query_inputs(batch.get("token_valid_mask"), shape),
+        }
 
 
 class AttentionRuntime(RuntimeInputAdapter):

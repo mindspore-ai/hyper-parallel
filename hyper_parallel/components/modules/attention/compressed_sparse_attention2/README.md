@@ -140,12 +140,29 @@ with no compressed keys contributes zero to the numerator and one to the
 token count. An all-padding rank contributes zero local query gradients and
 still participates in the CP collectives.
 
-With the mask, each owner contributes its sum divided by the pack's real
+With the default `training.indexer_kl_normalization: legacy` and a mask,
+each owner contributes its sum divided by the pack's real
 token count. CP sums that count once per shared forward state and sums the
 Trainer's auxiliary backward seed once per microstep. This retains the
 Trainer's weighting of microsteps by supervised tokens. Omit the mask to
 keep the previous local physical-query mean. The eager path builds valid
 runs on the host once per state. Tensor-only native execution masks slots.
+
+Set `training.indexer_kl_normalization: global_query_mean` for eager PP1
+training with token weighting to use the real queries over the full optimizer
+step. This requires the physical validity mask. The local seed cancels the
+kernel divisor and the DP × CP gradient average. Only KL-exclusive student
+gradients use the step query count before clipping. Full and Reindex
+contribute their own weighted losses. Reuse adds no new supervision.
+The shared query count enters the step denominator once per microbatch.
+This mode skips the KL-specific CP pack count and task seed reductions.
+It retains teacher head reduction and reverse Index K traffic.
+
+Set `training.log_indexer_kl: true` to publish `training/indexer_kl_loss`
+at `training.logging_steps` intervals under either policy. It measures
+the sum of weighted layer objectives with the actual backward multiplier.
+An empty denominator produces no sample. Logging defaults to off and does
+not change the task loss. Keep the same normalization setting on resume.
 
 The CANN student returns probabilities. Recover a valid zero probability
 with FP32 selected logits and log-softmax, checking the entire packed call

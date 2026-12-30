@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.indexer_kl import current_indexer_kl
 from hyper_parallel.components.ops import (
     DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
@@ -596,6 +597,11 @@ class CompressedSparseAttention2Module(nn.Module):
                 )
         return index_key, compressed_kv, selected, query_segments
 
+    def indexer_kl_student(self) -> nn.Module | None:
+        """Only Full and Reindex layers own student parameters."""
+        indexer = getattr(self, "indexer", None)
+        return indexer if self.is_index_source and indexer is not None and indexer.loss_coeff else None
+
     def kl_group(self) -> Any:
         """Local and TP-only Indexers see all queries in a pack."""
         return None
@@ -620,10 +626,13 @@ class CompressedSparseAttention2Module(nn.Module):
                 indexer_output, compressed_kv, query_segments, main_key_offset,
             )
             student, weights, teacher = indexer_output.index_query, indexer_output.merge_weight, query
+            step = current_indexer_kl()
             if partition is not None:
                 if partition.ranges == ():
                     # Keep all three gradients connected, including the reverse Index K collective.
                     zero = sum(t[..., :0].sum(dtype=torch.float32) for t in (student, index_key, weights))
+                    if step is not None:
+                        return step.attach(query, zero, rows=0, valid=partition.mask, groups=partition.groups)
                     return aux_loss_auto_scale(query, zero, scale_reduce_groups=partition.groups)
                 student, weights, teacher, selected, query_segments = partition.select(
                     student, weights, teacher, selected, query_segments, self.compress_ratio,
@@ -645,12 +654,18 @@ class CompressedSparseAttention2Module(nn.Module):
                     candidate_pool=self.candidate_source_layer_idx is not None,
                 ) if query_segments is not None else None,
             )
-            if partition is not None:
+            if partition is not None and (step is None or not step.global_query_mean):
                 indexer_loss = indexer_loss * partition.fraction
             if self.indexer_gradient_divisor > 1:
                 # Split the replicated seed across a TP SUM while retaining the original scalar value.
                 value = indexer_loss.detach()
                 indexer_loss = value + (indexer_loss - value) / self.indexer_gradient_divisor
+            if step is not None:
+                return step.attach(
+                    query, indexer_loss, rows=student.shape[0] * student.shape[1],
+                    valid=None if partition is None else partition.mask,
+                    groups=() if partition is None else partition.groups,
+                )
             if partition is None:
                 query = aux_loss_auto_scale(query, indexer_loss)
             else:
@@ -727,8 +742,10 @@ class CompressedSparseAttention2Module(nn.Module):
         mask = kwargs.get("kl_token_valid_mask", kwargs.get("token_valid_mask"))
         if (mask is not None and self.training and inputs.indexer_output is not None
                 and self.indexer.loss_coeff and shared.kl_partition is None):
+            step = current_indexer_kl()
             shared.kl_partition = KLQueryPartition.build(
                 mask, self.kl_group(), compact=document.query_segments is not None,
+                local_only=step is not None and step.global_query_mean,
             )
         query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
                                         document.query_segments, main_offset, shared.kl_partition)
