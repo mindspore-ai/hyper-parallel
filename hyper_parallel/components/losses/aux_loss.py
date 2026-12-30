@@ -437,7 +437,8 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             ctx: Any,
             output: torch.Tensor,
             aux_loss: torch.Tensor,
-            scale_reduce_groups: tuple[Any, ...] = (),
+            scale_reduce_groups: tuple[Any, ...],
+            backward_scale: float | None,
     ) -> torch.Tensor:
         """Save the auxiliary loss and return the output unchanged.
 
@@ -447,8 +448,12 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             aux_loss: Scalar objective whose gradient is injected in backward.
             scale_reduce_groups: Optional groups over which to sum the scalar
                 backward multiplier when ``aux_loss`` is a local linear partial.
+            backward_scale: Explicit multiplier for a separately normalized objective.
         """
         ctx.save_for_backward(aux_loss)
+        ctx.backward_scale = backward_scale
+        if backward_scale is not None:
+            return output
         # Reentrant replay may run on a worker without the forward ContextVar.
         # Keep the reference so bind_aux_loss_scale can update it before backward.
         checkpoint = get_recompute_state()
@@ -463,7 +468,7 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         return output
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None, None]:
         """Pass through the output gradient and inject the auxiliary-loss gradient.
 
         Args:
@@ -471,6 +476,8 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             grad_output: Unchanged gradient returned to the forward tensor.
         """
         (aux_loss,) = ctx.saved_tensors
+        if ctx.backward_scale is not None:
+            return grad_output, torch.full_like(aux_loss, ctx.backward_scale), None, None
         raw_scale = (
             ctx.scale_state.scale if ctx.scale_state is not None
             else _AuxLossAutoScaler.main_loss_backward_scale
@@ -479,7 +486,7 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             raw_scale, aux_loss, ctx.scale_state, ctx.scale_reduce_groups,
         )
         aux_loss_grad = torch.ones_like(aux_loss) * scale
-        return grad_output, aux_loss_grad, None
+        return grad_output, aux_loss_grad, None, None
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
@@ -496,6 +503,7 @@ def aux_loss_auto_scale(
         aux_loss: torch.Tensor,
         *,
         scale_reduce_groups: tuple[Any, ...] = (),
+        backward_scale: float | None = None,
 ) -> torch.Tensor:
     """Attach an auxiliary-loss gradient to an unchanged forward tensor.
 
@@ -505,11 +513,14 @@ def aux_loss_auto_scale(
         scale_reduce_groups: Optional groups over which to sum the scalar
             backward multiplier (cached once per microstep) when ``aux_loss``
             is a local linear partial across those groups.
+        backward_scale: Use this independent seed instead of the task-loss multiplier.
 
     Returns:
         ``output`` unchanged in value, with an autograd edge to ``aux_loss``.
     """
-    return _AuxLossAutoScaler.apply(output, aux_loss, scale_reduce_groups)
+    if backward_scale is not None and scale_reduce_groups:
+        raise ValueError("An explicit auxiliary seed cannot also request task-scale reduction")
+    return _AuxLossAutoScaler.apply(output, aux_loss, scale_reduce_groups, backward_scale)
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

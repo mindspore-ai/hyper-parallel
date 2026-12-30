@@ -44,6 +44,10 @@ class TrainingConfig:
     max_grad_norm: float = 1.0
     init_device: Literal["meta", "cpu", "cuda", "npu"] = "meta"
     loss_aggregation: Literal["token_weighted", "rank_average"] = "token_weighted"
+    indexer_kl_normalization: Literal["legacy", "global_query_mean"] = "legacy"
+    """Use task weights or average DSA/CSA2 supervision over real queries in the full step."""
+    log_indexer_kl: bool = False
+    """Report the weighted Indexer objective on logging steps without adding it to CE."""
     seed: Optional[int] = None
     enable_full_determinism: bool = False
     gc_steps: int = 0

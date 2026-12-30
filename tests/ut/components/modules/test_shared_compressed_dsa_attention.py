@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 
+from hyper_parallel.components.losses.indexer_kl import IndexerKLStep
 from hyper_parallel.components.modules.linear import LowPrecisionLinear
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
@@ -152,6 +153,35 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
             self.assertEqual(zero.item(), 0)
             for grad in torch.autograd.grad(zero, inputs):
                 self.assertEqual(grad.count_nonzero().item(), 0)
+
+    def test_step_kl_uses_true_count_with_compact_and_masked_kernels(self) -> None:
+        """The kernel divisor may include masked rows even though the step denominator excludes them."""
+        module = CompressedSparseAttention2(module=_source(True))
+        step = IndexerKLStep(module, global_query_mean=True, data_size=2)
+        query = torch.randn(1, 1, 4, 4)
+        main = torch.randn(1, 4, 4)
+        inputs = [torch.randn(1, *shape, requires_grad=True) for shape in ((4, 2, 4), (4, 4), (4, 2))]
+        ids = torch.tensor([[[-1, -1], [0, 1], [2, -1], [2, 3]]])
+        inputs_kl = CSA2IndexerOutput(ids, inputs[1], None, inputs[0], inputs[2])
+        mask = torch.tensor([[True, True, False, False]])
+        segments = ((0, 2, 0, 2, 0), (2, 4, 2, 4, 0))
+        reference = loss_impl.native_dsa_indexer_kl(
+            inputs[0][:, :2], inputs[1], inputs[2][:, :2], query[:, :, :2], main, ids[:, :2], module.sinks,
+            attention_scale=module.scaling, loss_coeff=module.indexer.loss_coeff,
+        )
+        expected = torch.autograd.grad(reference, inputs)
+        for compact, valid in ((False, mask), (True, mask), (True, torch.zeros_like(mask))):
+            step.begin(True)
+            with step.microbatch(), patch("torch.distributed.all_reduce") as reduce:
+                part = attention_impl.KLQueryPartition.build(valid, object(), compact=compact, local_only=True)
+                out = module._apply_indexer_loss(inputs_kl, query, main, segments, partition=part)
+                gradients = torch.autograd.grad(out.sum() * 0, inputs)
+            reduce.assert_not_called()
+            count = int(valid.sum())
+            self.assertEqual(step.queries.item(), count)
+            torch.testing.assert_close(step.local_objective(query), reference.detach() * count)
+            for grad, ref in zip(gradients, expected):
+                torch.testing.assert_close(grad, ref * (count * 2))
 
     def test_native_tp_teacher_matches_full_heads_and_student_gradients(self) -> None:
         """Combine unequal sink masses before normalization without reducing replicated student scores."""

@@ -85,6 +85,22 @@ class TestEnvironMeterCallback(unittest.TestCase):
 
     @patch.object(environ_meter_module, "get_device_type", return_value="cpu")
     @patch.object(environ_meter_module, "get_world_size_safe", return_value=1)
+    def test_step_global_metrics_bypass_callback_reduction(self, mock_world: Mock, mock_device: Mock) -> None:
+        """Do not reduce or microbatch-average the already weighted Indexer objective."""
+        del mock_world, mock_device
+        trainer = self._build_trainer()
+        trainer.step_global_metrics = {"training/indexer_kl_loss": 0.125}
+        meter = EnvironMeterCallback(trainer)
+        state = TrainerState(global_step=2)
+        meter.on_step_begin(state)
+        with patch.object(meter, "_reduce", wraps=meter._reduce) as reduce:
+            meter.on_step_end(state, loss=4., loss_dict={}, grad_norm=1.)
+        self.assertEqual(trainer.step_train_metrics["training/indexer_kl_loss"], 0.125)
+        self.assertEqual(trainer.step_env_metrics["training/indexer_kl_loss"], 0.125)
+        self.assertNotIn(0.125, [call.args[0] for call in reduce.call_args_list])
+
+    @patch.object(environ_meter_module, "get_device_type", return_value="cpu")
+    @patch.object(environ_meter_module, "get_world_size_safe", return_value=1)
     def test_registered_metrics_average_observed_microbatches(self, mock_world: Mock, mock_device: Mock) -> None:
         """Average registered observations while preserving counts and training losses."""
         del mock_world, mock_device
