@@ -1031,7 +1031,11 @@ def _replacement_dtype_scheme(
     implementation = entry.replace.implementation
     target = (implementation.requested_target if isinstance(implementation, ReplacementTarget)
               else implementation.callable)
-    consumes_direct_format = not direct_formats.isdisjoint(getattr(target, "low_precision_formats", ()))
+    # CSA2 selects its projections independently of cache formats and any named expert scheme.
+    consumes_direct_format = (
+        (isinstance(implementation, ReplacementTarget) and bool(implementation.selectors.get("linear_format")))
+        or not direct_formats.isdisjoint(getattr(target, "low_precision_formats", ()))
+    )
     scheme_name = getattr(implementation, "low_precision_dtype_scheme", None)
     if consumes_direct_format and (entry.low_precision_dtype_scheme is not None or scheme_name is not None):
         raise ValueError(
@@ -1087,6 +1091,15 @@ def entries_to_module_replacements(
                 exact_type=entry.replace.exact_type,
                 declaration_id=f"plan_override:{entry_index}:replace",
                 replacement_target=serialized_target["_target_"],
+                precision_family=(
+                    entry.replace.implementation.requested_target
+                    if isinstance(entry.replace.implementation, ReplacementTarget)
+                    and (serialized_target.get("linear_format") or (
+                        policy is not None and entry.replace.implementation.low_precision_dtype_scheme is not None
+                        and set(serialized_target) <= {"_target_", "low_precision_dtype_scheme", "fused"}
+                    ))
+                    else None
+                ),
                 static_arguments={
                     key: value
                     for key, value in serialized_target.items()

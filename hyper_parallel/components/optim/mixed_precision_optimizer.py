@@ -65,6 +65,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         self.model_param_by_optimizer_param: dict[nn.Parameter, nn.Parameter] = {}
         self.optimizer_param_by_model_param: dict[nn.Parameter, nn.Parameter] = {}
         self._main_param_by_fqn: dict[str, nn.Parameter] = {}
+        self._quantized_masters: list[nn.Parameter] = []
         if optimizer.parameter_views is not None:
             return
         self._build_model_and_main_param_groups()
@@ -104,6 +105,16 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         self.float16_groups.append([binding.local_view(binding.model.detach()) for binding in owned])
         self.fp32_from_float16_groups.append([binding.optimizer for binding in owned])
         self._main_param_by_fqn = {binding.model.model_name: binding.optimizer for binding in owned}
+        for binding in views.bindings:
+            master = binding.model
+            if not hasattr(master, "_graph_quantized_shard"):
+                continue
+            local = to_local_if_dtensor(binding.optimizer)
+            if (binding.owns_storage or local.data_ptr() != master.data_ptr()
+                    or local.shape != master.shape or local.dtype != torch.float32):
+                raise RuntimeError(f"Expected a shared, unpadded FP32 master for {master.model_name}")
+            self._main_param_by_fqn[master.model_name] = binding.optimizer
+            self._quantized_masters.append(master)
 
     def _build_model_and_main_param_groups(self) -> None:
         """Build Megatron-compatible model and main-parameter group views."""
@@ -188,6 +199,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         ):
             for model_param, main_param in zip(model_group, main_group):
                 _copy_tensor(model_param, main_param)
+        # DTensor optimizer views may update storage without bumping the model version.
+        for master in self._quantized_masters:
+            master._graph_quantized_shard.refresh(master, force=True)
 
     @torch.no_grad()
     def _copy_model_params_to_main_params(self) -> None:
@@ -268,8 +282,13 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def state_dict(self) -> dict[str, Any]:
         """Append fp32 main weights to the existing optimizer FQN state."""
         state_dict = self.optimizer.state_dict()
+        main_params = dict(self._main_param_by_fqn)
+        # Identity-bound masters carry the runtime cache as a Python attribute.
+        for master in self._quantized_masters:
+            if main_params[master.model_name] is master:
+                main_params[master.model_name] = master.detach()
         state_dict[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = {
-            FP32_MAIN_PARAM_STATE_KEY: dict(self._main_param_by_fqn),
+            FP32_MAIN_PARAM_STATE_KEY: main_params,
         }
         return state_dict
 

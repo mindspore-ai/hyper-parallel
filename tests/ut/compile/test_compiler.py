@@ -51,6 +51,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
     SharedCompressedAttentionState,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import GraphPackedSequence
+from hyper_parallel.components.modules.linear import LowPrecisionLinear
+from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.mesh import MeshContext
@@ -79,6 +81,18 @@ def _fixed_batch():
 
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
+
+    def test_quantized_weights_reject_fusion_before_capture(self) -> None:
+        """Graph weight lowering requires an independent AllGather for each quantized parameter."""
+        for bucketing, fusion in ((True, False), (False, True)):
+            with self.subTest(bucketing=bucketing, fusion=fusion):
+                model = LowPrecisionLinear(64, 64, bias=False, strategy=MXFP8LinearStrategy()).bfloat16()
+                passes = PassConfig(fsdp_bucketing=bucketing)
+                config = SimpleNamespace(fsdp_config=FSDP2Config(comm_fusion=fusion))
+                with self.assertRaisesRegex(ValueError, "comm_fusion"):
+                    GraphCompiler(model, _mse_train_fn, passes, config, quantized_weights=True)
+                self.assertEqual(model.weight.dtype, torch.bfloat16)
+                GraphCompiler(_make_model(), _mse_train_fn, passes, config)
 
     def test_static_input_guards(self) -> None:
         """Reject changed constants or tensor metadata before a static graph runs."""

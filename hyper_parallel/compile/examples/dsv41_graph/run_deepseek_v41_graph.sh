@@ -41,7 +41,11 @@ if (( NPROC_PER_NODE % TP_SIZE || NPROC_PER_NODE % EP_SIZE )); then
     exit 1
 fi
 DP_SIZE=$((NPROC_PER_NODE / TP_SIZE))
-EDP_SIZE=$((NPROC_PER_NODE / EP_SIZE))
+EDP_SIZE="${EDP_SIZE:-$((NPROC_PER_NODE / EP_SIZE))}"
+if [[ ! "${EDP_SIZE}" =~ ^[1-9][0-9]*$ ]] || (( (NPROC_PER_NODE / EP_SIZE) % EDP_SIZE )); then
+    echo "EDP_SIZE must be a positive divisor of the expert data parallel size" >&2
+    exit 1
+fi
 SEQUENCE_PARALLEL=false
 if (( TP_SIZE > 1 )); then
     SEQUENCE_PARALLEL=true
@@ -52,7 +56,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-1}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-600}"
-export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-HOST}"
+# Keep the runtime default unless explicitly selected. Ascend 950 rejects HOST.
 export HCCL_DETERMINISTIC="${HCCL_DETERMINISTIC:-true}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"

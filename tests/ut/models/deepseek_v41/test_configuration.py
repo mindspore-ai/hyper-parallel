@@ -17,6 +17,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,6 +28,9 @@ from safetensors.torch import save_file
 from hyper_parallel.components.checkpoint.quantized_hf_storage import build_quantized_hf_reader
 from hyper_parallel.components.modules import Engram
 from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.quantization.functional import linear_strategy_factory, strategy_factory
+from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
+from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
 from hyper_parallel.models.deepseek_v41.engram_assets import _released_engram_assets
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
@@ -36,9 +40,16 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41MoE,
     load_model,
+    model_factory,
 )
 from hyper_parallel.models.module_build import build_module_context, construct_family_model, prepare_model_components
 from hyper_parallel.models.registry import get_model_adapter
+from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
+from hyper_parallel.trainer.config.parser import load_training_config
+
+
+_MXFP8_RECIPE = (Path(__file__).resolve().parents[4] / "hyper_parallel/compile/examples/dsv41_graph"
+                 / "train_deepseek_v41_graph_mxfp8.yaml")
 
 
 def _write_engram_assets(
@@ -114,6 +125,68 @@ def _write_released_config(directory: str) -> Path:
 
 class TestDeepseekV41Configuration(unittest.TestCase):
     """Build declared model layouts with native and optimized decoder members."""
+
+    def test_projection_override_retains_native_cp_options(self) -> None:
+        """Conditional and unconditional projection rules preserve the model's CP communication and balancing."""
+        options = {
+            "main_kv_comm": "all_to_all_v", "index_k_comm": "all_to_all_v",
+            "indexer_load_balance": "hybrid", "indexer_balance_block_size": 128,
+            "indexer_zigzag_min_length": 512,
+        }
+        cfg = load_training_config(_MXFP8_RECIPE)
+        attention = next(entry for entry in cfg.plan_overrides if entry.match.endswith(".self_attn"))
+        policy = cfg.training.low_precision
+        policy.dtype_schemes = {"swa_kv": policy.swa_kv}
+        with tempfile.TemporaryDirectory() as directory, patch.object(linear_strategy_factory, "validate_npu_runtime"):
+            config = build_config(_layout(v41_engram_layer_ids=[]), str(_write_engram_assets(directory)))
+            for when in (None, "low_precision"):
+                with self.subTest(when=when), torch.device("meta"):
+                    setup = SimpleNamespace(low_precision_config=policy, mesh_context=SimpleNamespace(cp_size=2))
+                    cfg.plan_overrides = [replace(attention, when=when)]
+                    normalize_distributed_setup_overrides(setup, cfg)
+                    context = build_module_context(setup, config=config)
+                    model = construct_family_model(model_factory(options), config, context=context)
+                    prepare_model_components(model, context)
+                    for index, layer in enumerate(model.model.layers):
+                        attn = layer.self_attn
+                        self.assertIsInstance(attn.q_b_proj.strategy, MXFP8LinearStrategy)
+                        self.assertEqual(attn.layer_idx, index)
+                        for name, value in options.items():
+                            self.assertEqual(getattr(attn, name), value)
+
+    def test_projection_formats_without_cache_schemes(self) -> None:
+        """Native CSA2 projections select their own format even with a named expert scheme and no caches."""
+        with tempfile.TemporaryDirectory() as directory, patch.object(strategy_factory, "validate_npu_gmm_runtime"), \
+                patch.object(linear_strategy_factory, "validate_npu_runtime"), \
+                patch.object(linear_strategy_factory, "validate_hifloat8_runtime"):
+            config = build_config(_layout(v41_engram_layer_ids=[]), str(_write_engram_assets(directory)))
+            for fmt, strategy, experts in (("mxfp8", MXFP8LinearStrategy, False),
+                                          ("mxfp8", MXFP8LinearStrategy, True),
+                                          ("hif8", HiFloat8LinearStrategy, True)):
+                cfg = load_training_config(_MXFP8_RECIPE)
+                policy = cfg.training.low_precision
+                for name in policy.active_direct_formats():
+                    del policy.dtype_schemes[name]
+                attention = next(entry for entry in cfg.plan_overrides if entry.match.endswith(".self_attn"))
+                target = attention.replace.implementation.replace(linear_format=fmt)
+                attention.replace = replace(attention.replace, implementation=target)
+                if not experts:
+                    cfg.plan_overrides = [attention]
+                setup = SimpleNamespace(low_precision_config=policy)
+                normalize_distributed_setup_overrides(setup, cfg)
+                for graph in (False, True):
+                    with self.subTest(fmt=fmt, experts=experts, graph=graph), torch.device("meta"):
+                        context = build_module_context(setup, config=config, graph_compiler=graph)
+                        model = DeepseekV41ForCausalLM(config, context=context)
+                        original = dict(model.named_parameters())
+                        prepare_model_components(model, context)
+                        for layer in model.model.layers:
+                            self.assertIsInstance(layer.self_attn.q_b_proj.strategy, strategy)
+                            self.assertIsNone(layer.self_attn._main_kv_qat_strategy)
+                            self.assertIsNone(layer.self_attn._swa_kv_qat_strategy)
+                            self.assertEqual(hasattr(layer.mlp.experts, "quantized_parameter_specs"), experts)
+                        for name, parameter in original.items():
+                            self.assertIs(model.get_parameter(name), parameter)
 
     def test_recipe_constructs_csa2_once_with_the_requested_topology(self) -> None:
         """Feature: Direct CSA2 construction.

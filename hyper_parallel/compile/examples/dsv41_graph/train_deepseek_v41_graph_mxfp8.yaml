@@ -1,0 +1,156 @@
+# Two-rank CSA2 and MoE low-precision example. Supply a prepared DSV4.1 model, tokenizer and aligned Engram assets.
+model:
+  _target_: hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained
+  model_factory:
+    _target_: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.model_factory
+  pretrained_model_name_or_path: ./model
+  load_base_model: false
+  torch_dtype: bfloat16
+  attn_implementation: eager
+  config_overrides:
+    moe_aux_loss_coeff: 0.0001
+    v41_indexer_loss_coeff: 0.001
+    v41_candidate_source_layer_id: -1
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.Muon
+  fp32_main_params: true
+  muon_config:
+    muon_lr: 0.0001
+    muon_weight_decay: 0.0
+    muon_momentum: 0.95
+    muon_nesterov: true
+    muon_ns_steps: 5
+    muon_ns_variant: asym5
+  adamw_config:
+    adamw_lr: 0.0001
+    adamw_weight_decay: 0.0
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 0.0001
+    lr_warmup_steps: 0
+training:
+  epochs: 1
+  max_steps: 10
+  global_batch_size: 2
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  logging_steps: 1
+  seed: 42
+  enable_full_determinism: false
+  low_precision:
+    enabled: true
+    dtype_schemes:
+      indexer_qk:
+        act_format: mxfp4
+      main_kv:
+        act_format: fp4_e2m1
+        scale_format: e4m3
+      swa_kv:
+        act_format: fp8_e4m3
+        scale_format: e8m0
+      experts_mxfp8:
+        weight_format: mxfp8
+        act_format: mxfp8
+        block_size: 32
+        enable_2d_quantization: false
+plan_overrides:
+  - match: "model.layers.*.mlp.experts"
+    when: low_precision
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        low_precision_dtype_scheme: experts_mxfp8
+        fused: false
+  - match: "model.layers.*.self_attn"
+    when: low_precision
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        linear_format: mxfp8
+        # Each MXFP8 matrix shard must contain a multiple of 64 output rows.
+        quantized_linears: [q_b_proj, o_b_proj, indexer.q_b_proj, kv_proj]
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 2
+  edp_shard_size: 1
+  comm_fusion: false
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+activation_checkpoint:
+  mode: full
+compile:
+  enabled: true
+  use_joint_graph: true
+  fsdp_allgather_prefetch: false
+  fsdp_overlap_grad_reduce: false
+  dynamic: true
+dataset:
+  model_assets:
+    chat_template: null
+    tokenizer:
+      _target_: hyper_parallel.data.text.build_tokenizer.AutoTokenizer.from_pretrained
+      pretrained_model_name_or_path: ./tokenizer
+      local_files_only: true
+      use_fast: true
+      trust_remote_code: false
+  data_transform:
+    _target_: hyper_parallel.models.deepseek_v41.data.text_transform.build_deepseek_v41_text_transform
+    data_type: plaintext
+    text_keys: text
+    drop_ragged_tail: false
+    # lcm of the model's active compress ratios: blocks never cross a document.
+    sample_alignment_size: 2
+  _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
+  data_path: ./output/datasets/wikitext-train.jsonl
+  data_config:
+    max_seq_len: 2304
+    create_attention_mask_in_dataloader: true
+    labels_are_shifted: true
+    cache_dir: ./output/dsv41_graph/wikitext_mxfp8_cache
+dataloader:
+  _target_: hyper_parallel.data.batching.TokenBatchLoader
+  min_buffered_samples: 200
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    # Fixed packed row length: one captured graph replays for every batch and
+    # eager keeps the identical shape contract.
+    pad_to_length: true
+    # Keep the Indexer and router masks present even for rows without alignment padding.
+    emit_token_valid_mask: true
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: online
+    attention_mode: compressed
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.deepseek_v41.data.processor.DeepseekV41Runtime
+      include_position_ids: false
+      include_image_sequence_start: false
+      # Every active model compress ratio; the graph boundary prepares
+      # per-ratio compressed-key metadata from this list.
+      compress_ratios:
+      - 1
+      - 2
+  # Packing can consume several source documents per row; retain the natural
+  # source instead of capping it at train_iters * global_batch_size.
+  sampler_type: cyclic
+checkpoint:
+  save_ckpt: false
+  save_hf_weights: false
+model_init_dtype: bfloat16
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native

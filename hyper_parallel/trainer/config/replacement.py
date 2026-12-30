@@ -19,7 +19,6 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from hyper_parallel.components.modules.module_family import (
-    FamilyRequest,
     SelectorSpec,
     build_family,
     get_family_selector_specs,
@@ -28,6 +27,7 @@ from hyper_parallel.components.modules.module_family import (
     resolve_module_family_target,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionDtypeScheme
+from hyper_parallel.models.replacement import _replacement_family_request
 from hyper_parallel.trainer.config.target import Target, _build_nested_targets
 
 
@@ -38,7 +38,7 @@ class ReplacementTarget(Target):
     def uses_quantization(self) -> bool:
         """Return whether this declaration explicitly selects a quantization recipe."""
         return bool(self.low_precision_dtype_scheme or self.selectors.get("weight_format")
-                    or self.selectors.get("use_mxfp8"))
+                    or self.selectors.get("use_mxfp8") or self.selectors.get("linear_format"))
 
     def __init__(self, _target_: Callable, *, target_path: str,
                  low_precision_dtype_scheme: str | None = None, **kwargs: Any) -> None:
@@ -94,9 +94,10 @@ class ReplacementTarget(Target):
             return super().build(**runtime_kwargs)
         arguments = {name: _build_nested_targets(value) for name, value in self._kwargs.items()}
         arguments.update(self.selectors)
+        module = runtime_kwargs.get("module")
         return build_family(
-            FamilyRequest(self.requested_target, arguments),
-            module=runtime_kwargs.get("module"),
+            _replacement_family_request(module, self.requested_target, arguments),
+            module=module,
             module_fqn=runtime_kwargs.get("module_fqn", ""),
             context=runtime_kwargs.get("context"),
         )

@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -35,7 +35,7 @@ import logging
 import math
 import random
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -68,6 +68,7 @@ from .pass_config import (
     build_pass_config_from_trainer_config,
     normalize_dp_mode,
 )
+from .mxfp8 import GraphMXFP8Weights
 from .passes.pipeline import PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
@@ -160,6 +161,7 @@ class GraphCompiler:
         mesh_context: Optional[Any] = None,
         dynamic: Optional[bool] = None,
         source_shard_info: Optional[dict] = None,
+        quantized_weights: bool = False,
     ) -> None:
         """
         Args:
@@ -181,15 +183,14 @@ class GraphCompiler:
             dynamic: Enable symbolic tracing of marked dimensions. Defaults to trainer_config.compile.dynamic.
             source_shard_info: Source placements and meshes returned by apply_sharding_plan,
                 before FSDP cuts the localized parameters.
+            quantized_weights: Lower quantized Linear and expert weights to persistent per-shard payloads.
         """
         if (getattr(mesh_context, "vp_size", 1) > 1
                 or any("vp" in (getattr(mesh, "mesh_dim_names", ()) or ())
                        for _, mesh in (source_shard_info or {}).values())):
             raise ValueError("Graph compilation does not yet support vocabulary row or storage sharding")
         compile_config = getattr(trainer_config, "compile", None)
-        self.dynamic = (
-            getattr(compile_config, "dynamic", False) if dynamic is None else dynamic
-        )
+        self.dynamic = getattr(compile_config, "dynamic", False) if dynamic is None else dynamic
         if not isinstance(self.dynamic, bool):
             raise ValueError("dynamic must be a bool")
         self.model = model
@@ -207,12 +208,13 @@ class GraphCompiler:
         )
         self._mesh_context = mesh_context
         self.source_shard_info = source_shard_info
+        self._fsdp_config = _get_graph_fsdp_config(trainer_config)
+        self._mx_weights = self._build_quantized_weights() if quantized_weights else None
         self._fsdp_mesh = None
         self._expert_fsdp_mesh = None
         self._expert_shard_degree: Optional[int] = None
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
-        self._fsdp_config = _get_graph_fsdp_config(trainer_config)
         # Set by ``forward_backward_micro_batches`` before the lazy compile:
         # that whole-step entry follows the Trainer loss contract (every
         # microbatch loss is a token-weighted numerator, normalized later by
@@ -461,6 +463,15 @@ class GraphCompiler:
                 "Dynamic shapes with pipeline parallel are not supported yet; disable PP or dynamic shapes"
             )
 
+    def _build_quantized_weights(self) -> GraphMXFP8Weights:
+        """Check backend and collective compatibility before preparing quantized weights."""
+        config = self.pass_config
+        if config.pp_enabled or config.inductor_mode != "off" or config.aclgraph_mode != "off":
+            raise ValueError("Graph weight quantization requires PP=1, Inductor off and ACLGraph off")
+        if config.fsdp_bucketing or getattr(self._fsdp_config, "comm_fusion", False):
+            raise ValueError("Graph weight quantization requires fsdp_bucketing=false and comm_fusion=false")
+        return GraphMXFP8Weights(self.model)
+
     def _build_mixed_precision(self) -> Optional[GraphMixedPrecision]:
         """Reuse eager precision and reject combinations requiring a different sync schedule."""
         config = self._fsdp_config
@@ -580,9 +591,12 @@ class GraphCompiler:
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
-        joint_graph = trace_model_graph(
-            self.model, self.train_fn, inputs, **self._trace_kwargs()
-        )
+        with self._mx_weights.trace() if self._mx_weights else nullcontext():
+            joint_graph = trace_model_graph(
+                self.model, self.train_fn, inputs, **self._trace_kwargs()
+            )
+        if self._mx_weights:
+            self._mx_weights.mark_weight_reads(joint_graph.graph_module, joint_graph.state_fqns)
 
         config = self.pass_config
         if config.defer_shard_reduction:
@@ -602,6 +616,8 @@ class GraphCompiler:
         self._replica_sync_prepared = pass_kwargs.get("defer_replica_all_reduce", False)
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        if self._mx_weights:
+            self._mx_weights.lower(joint_graph.graph_module, self.model, joint_graph.state_fqns)
 
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
@@ -2272,6 +2288,8 @@ class GraphCompiler:
 
         # The joint graph's parameters/buffers are static inputs: feed the
         # live (FSDP-sharded) model state in FQN order each step.
+        if self._mx_weights:
+            self._mx_weights.refresh()
         return run_traced_graph(
             self._joint_graph,
             self.model,

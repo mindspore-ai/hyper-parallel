@@ -36,6 +36,7 @@ class MXFP8GroupedLinear(GroupedLinear):
     def __init__(self, quantizer: Optional[MXFP8Quantizer] = None) -> None:
         """Create one reusable MXFP8 strategy and own its quantizer."""
 
+        self.trace_weight_quantization = False
         self.quantizer = quantizer if quantizer is not None else MXFP8Quantizer()
 
     def output_features(self, weight: torch.Tensor) -> int:
@@ -92,6 +93,10 @@ class MXFP8GroupedLinear(GroupedLinear):
             rowwise: Require row-wise data and scales.
             colwise: Require column-wise data and scales.
         """
+        if self.trace_weight_quantization and not isinstance(weight, QuantizedTensor):
+            if self.quantizer.enable_2d_quantization:
+                return self.quantizer.quantize_parameter(weight)
+            return self.quantizer.quantize(weight, rowwise=rowwise, colwise=colwise)
         return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,

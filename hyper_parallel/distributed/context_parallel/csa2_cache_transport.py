@@ -29,6 +29,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
 from hyper_parallel.distributed.context_parallel.compressed_document import _bank_slots
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import _dispatch_gradient
 
@@ -51,10 +52,12 @@ class _PackedSequenceDispatch(torch.autograd.Function):
         ctx.route = route
         ctx.group = group
         ctx.sequence_dim = sequence_dim
-        ctx.exchanged = handle is not None
+        ctx.exchanged = received is not None
         if handle is not None:
             handle.wait()
-        if received is not None and received.shape[0]:
+        elif received is not None:
+            received = torch.ops._c10d_functional.wait_tensor(received)
+        if received is not None and (handle is None or received.shape[0]):
             before = route.local_output_start
             assembled = torch.cat((received[:before], local, received[before:]), dim=0)
         else:
@@ -123,6 +126,13 @@ def launch_packed_sequence_dispatch(cache: CSA2CacheTensor, sequence_dim: int,
     parts = [local.detach().narrow(0, offset, count)
              for offset, count in route.owner_ranges() if count]
     send = torch.cat(parts, dim=0) if parts else local.detach()[:0]
+    if _is_tracing_or_compiling():
+        # A Python Work.wait() is invisible to FX. Keep the async result and
+        # its wait in the dataflow, including ranks that only send rows.
+        received = torch.ops._c10d_functional.all_to_all_single(
+            send, list(route.output_splits), list(route.input_splits), group.group_name,
+        )
+        return _AsyncPackedSequenceDispatch(cache, local, send, received, None, route, group, sequence_dim)
     received = local.new_empty((sum(route.output_splits), *local.shape[1:]))
     handle = dist.all_to_all_single(
         received, send, output_split_sizes=list(route.output_splits),
@@ -145,7 +155,10 @@ class _PackedBankGather(torch.autograd.Function):
         ctx.slots = slots
         ctx.original_rows = original_rows
         ctx.padded_total = output.shape[0]
-        work.wait()
+        if work is None:
+            output = torch.ops._c10d_functional.wait_tensor(output)
+        else:
+            work.wait()
         gathered = output.movedim(0, gather_dim)
         if slots is not None:
             gathered = gathered.index_select(gather_dim, slots)
@@ -162,11 +175,17 @@ class _PackedBankGather(torch.autograd.Function):
         else:
             padded = grad
         send = padded.movedim(gather_dim, 0).contiguous()
-        received = grad.new_empty((ctx.padded_total // ctx.world_size, *send.shape[1:]))
-        work = dist.reduce_scatter_tensor(
-            received, send, op=dist.ReduceOp.SUM, group=ctx.group, async_op=True,
-        )
-        work.wait()
+        if _is_tracing_or_compiling():
+            received = torch.ops._c10d_functional.reduce_scatter_tensor(
+                send, "sum", ctx.world_size, ctx.group.group_name,
+            )
+            received = torch.ops._c10d_functional.wait_tensor(received)
+        else:
+            received = grad.new_empty((ctx.padded_total // ctx.world_size, *send.shape[1:]))
+            work = dist.reduce_scatter_tensor(
+                received, send, op=dist.ReduceOp.SUM, group=ctx.group, async_op=True,
+            )
+            work.wait()
         local = received.movedim(0, gather_dim).contiguous()
         local = local.narrow(gather_dim, 0, ctx.original_rows)
         return local, None, None, None, None, None, None, None, None
@@ -218,8 +237,12 @@ def launch_packed_bank_gather(cache: CSA2CacheTensor, counts: tuple[int, ...] | 
             send = torch.cat((send, send.new_zeros((capacity - send.shape[0], *send.shape[1:]))), dim=0)
     else:
         capacity = original_rows
-    output = send.new_empty((capacity * world_size, *send.shape[1:]))
-    work = dist.all_gather_into_tensor(output, send, group=group, async_op=True)
+    if _is_tracing_or_compiling():
+        output = torch.ops._c10d_functional.all_gather_into_tensor(send, world_size, group.group_name)
+        work = None
+    else:
+        output = send.new_empty((capacity * world_size, *send.shape[1:]))
+        work = dist.all_gather_into_tensor(output, send, group=group, async_op=True)
     slots = _bank_slots(counts, cache.device) if counts is not None else None
     return _AsyncPackedBankGather(cache, work, output, group, world_size, slots, gather_dim, original_rows)
 
