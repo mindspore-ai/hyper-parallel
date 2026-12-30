@@ -335,6 +335,11 @@ class GraphCompiler:
                 layout = copy(layout)
                 layout.set_tensor_meta(tuple(shape), make_contiguous_strides_for(shape), parameter.dtype)
             result[parameter] = (layout, local_shape)
+        # _build_parameter_layout puts the DP mesh first: DDP/HSDP replicate on axis 0,
+        # while shard-only meshes have no replica axis. Never deduplicate over appended TP/EP axes.
+        for parameter, (layout, _) in result.items():
+            # pylint: disable-next=protected-access
+            parameter._hsdp_replica_mesh_dim = 0 if layout.placements[0].is_replicate() else None
         self._optimizer_layout_source = layouts
         self._optimizer_parameter_layouts = result
         return result

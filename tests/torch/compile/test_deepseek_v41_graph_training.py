@@ -46,7 +46,7 @@ def test_deepseek_v41_vlm_graph_training() -> None:
 
 @arg_mark(
     plat_marks=["platform_ascend910b"],
-    level_mark="level1",
+    level_mark="level0",
     card_mark="allcards",
     essential_mark="essential",
 )
