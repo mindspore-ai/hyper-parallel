@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from torch import nn
 
 from hyper_parallel.core.optimizer import get_hyper_optimizer
+from hyper_parallel.core.optimizer.adamw import configure_coalesced_adamw
 from hyper_parallel.components.optim.parameter_groups import (
     _DEFAULT_ADAMW_NAME_KEYWORDS,
     get_adamw_param_groups,
@@ -48,12 +49,16 @@ class AdamW:
             model: nn.Module,
             no_decay_params: Optional[List[str]] = None,
             excluded_param_ids: Optional[Sequence[int]] = None,
+            *, coalesce_adamw: bool = False,
+            scale_local_gradients_in_bf16: bool = False,
     ) -> None:
         """Initialize AdamW optimizer configuration.
 
         Args:
             adamw_config: AdamW hyperparameters resolved from YAML.
             model: Module whose trainable parameters are optimized.
+            coalesce_adamw: Pack adjacent BF16 updates on zero-copy FSDP units.
+            scale_local_gradients_in_bf16: Scale eligible local gradients without a collective.
             no_decay_params: Optional names excluded from weight decay.
         """
         self.config = adamw_config
@@ -74,6 +79,14 @@ class AdamW:
             adamw_params=adamw_groups,
             adamw_kwargs=adamw_config,
         )
+        if coalesce_adamw is True:
+            configure_coalesced_adamw(self.model, self.optimizer)
+        if scale_local_gradients_in_bf16 is True:
+            for module in self.model.modules():
+                state = getattr(getattr(module, "hsdp_scheduler", None), "hsdp_state", None)
+                for param in getattr(state, "hsdp_params", ()):
+                    if param.shard_world_size == param.replicate_world_size == 1:
+                        param.scale_local_gradients_in_bf16 = True
 
     @staticmethod
     def get_adamw_param_groups(

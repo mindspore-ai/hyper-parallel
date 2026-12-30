@@ -121,6 +121,8 @@ class AllGatherBucket:
     metadata: AllGatherMetadata
     all_gather_result: Optional[AllGatherResult] = None
     flat_param_buffer: Optional[torch.Tensor] = None
+    batch_copy: bool = False
+    _copy_out_cache: Optional[tuple] = None
 
     def init_flat_param_buffer(self, device: Optional[torch.device]) -> None:
         """Rebase this bucket's homogeneous shards into one persistent flat buffer.
@@ -215,6 +217,23 @@ class AllGatherBucket:
             all_gather_result.handle = None
         all_gather_output = all_gather_result.all_gather_output
         metadata = self.metadata
+        if self.batch_copy and self._copy_out_cache is not None:
+            buffers, rows, counters, sizes = self._copy_out_cache
+            if len(buffers) == len(self.hsdp_params) and all(
+                len(param.unsharded_param_buffers) == 1 and param.unsharded_param_buffers[0] is buffer
+                for param, buffer in zip(self.hsdp_params, buffers)
+            ):
+                for param in self.hsdp_params:
+                    param.alloc_unsharded_param_buffers()
+                with torch.autograd._unsafe_preserve_version_counter(counters):
+                    torch.split_with_sizes_copy(
+                        all_gather_output.view(self.shard_world_size, -1), sizes, dim=1, out=rows,
+                    )
+                all_gather_result.all_gather_input = None
+                all_gather_result.all_gather_output = None
+                self.all_gather_result = None
+                return
+            self._copy_out_cache = None
         split_with_sizes_out = []
         for input_numels, input_dtypes, hsdp_param in zip(
             metadata.param_input_numels,
@@ -253,6 +272,19 @@ class AllGatherBucket:
                     # Keep the input rows contiguous for the fused copy-out kernel.
                     input_split_sizes = [*input_split_sizes, padding]
                     output_rows.append(gathered_rows.new_empty((self.shard_world_size, padding)))
+                if (self.batch_copy and self.flat_param_buffer is not None and non_inference_outputs
+                        and all(not p.uses_fsdp_extension and p.hsdp_placement.dim == 0 for p in self.hsdp_params)
+                        and all(len(n) == 1 for n in metadata.param_input_numels)):
+                    counters = tuple(non_inference_outputs)
+                    try:
+                        with torch.autograd._unsafe_preserve_version_counter(counters):
+                            pass
+                    except (AssertionError, TypeError, AttributeError):
+                        self.batch_copy = False
+                    else:
+                        self._copy_out_cache = (
+                            tuple(split_with_sizes_out), tuple(output_rows), counters, tuple(input_split_sizes),
+                        )
                 torch.split_with_sizes_copy(
                     gathered_rows,
                     input_split_sizes,
@@ -584,6 +616,7 @@ class HSDPParamGroup:
         self.device = device
         self.hsdp_params = hsdp_params
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
+        self.coalesce_grad_casts = False
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
         self.requires_all_reduce = True
@@ -629,6 +662,9 @@ class HSDPParamGroup:
             for key, params in dense.items()
         }
         self.all_gather_buckets = list(buckets.values())
+        if self.coalesce_grad_casts:
+            for bucket in self.all_gather_buckets:
+                bucket.batch_copy = True
         self._gather_plan = []
         if len(plan) > len(buckets):
             self._gather_plan = [buckets[item] if isinstance(item, tuple) else item for item in plan]
@@ -1026,11 +1062,18 @@ class HSDPParamGroup:
         if self.all_reduce_buckets:
             self.comm_ctx.all_reduce_param_group = self
 
-    @staticmethod
-    def _apply_final_reduce_scatter_bucket(bucket: ReduceScatterBucket) -> None:
+    def _apply_final_reduce_scatter_bucket(self, bucket: ReduceScatterBucket) -> None:
         """Apply final FSDP gradients and finish any copies to the host."""
         # Take ownership of the output before releasing the bucket. Each gradient below is a view of it.
         output = bucket.move_reducescatter_output()
+        if (self.coalesce_grad_casts
+                and output.dtype == torch.float32
+                and all(p.get_source_replicate_process_group() is None
+                        and not p.apply_grad_on_fp32_main_grad
+                        and not p.offload_to_cpu
+                        and p.orig_dtype == torch.bfloat16
+                        for p in bucket.hsdp_params)):
+            output = output.bfloat16()
         need_synchronize = False
         for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
             grad_view = output.narrow(0, offset, numel)

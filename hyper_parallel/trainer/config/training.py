@@ -54,6 +54,7 @@ class TrainingConfig:
     eval_epochs: int = 0
     logging_steps: int = 1
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
+    coalesce_grad_scaling: bool = field(default=False, kw_only=True)
     manual_gc: bool = False
     """Suspend automatic cyclic GC during train() and collect at entry and every gc_steps updates."""
     minor_gc_steps: int = 0

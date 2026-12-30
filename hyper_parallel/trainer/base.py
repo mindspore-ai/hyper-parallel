@@ -56,6 +56,7 @@ from hyper_parallel.core.optimizer import ReplicaDedupConfig, ShardedOptimizer
 from hyper_parallel.core.optimizer.optimizer import defer_replica_planning
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
+from hyper_parallel.core.utils.clip_grad import GradClipCache, gradient_spans
 from hyper_parallel.high_availability.group_registry import is_recovery_enabled
 from hyper_parallel.trainer.config import (
     OptimizerSwapConfig,
@@ -452,6 +453,11 @@ class BaseTrainer(Stateful, ABC):
         self.distributed_setup = create_distributed_setup_from_config(self.config)
         timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
+        self._grad_clip_cache = None
+        if self.config.training.coalesce_grad_scaling:
+            if self.config.accelerator.pp_size > 1 or self.config.compile.enabled:
+                raise ValueError("Grouped gradient scaling requires eager, non-pipeline training")
+            self._grad_clip_cache = GradClipCache()
         self.mesh = self.distributed_setup.mesh_context
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
@@ -1488,6 +1494,8 @@ class BaseTrainer(Stateful, ABC):
             denominator = self._loss_denominator()
         external = get_model_external_state(self.model)
         excluded = {id(param) for param in external.parameters.values()} if external is not None else set()
+        compact = isinstance(getattr(self, "_grad_clip_cache", None), GradClipCache) and external is None
+        gradients = []
         with SkipDTensorDispatch():
             for parameter in self.model.parameters():
                 if id(parameter) in excluded:
@@ -1498,6 +1506,12 @@ class BaseTrainer(Stateful, ABC):
                 if grad is not None:
                     if isinstance(grad, DTensor):
                         grad = grad.to_local()
+                    if compact:
+                        gradients.append(grad)
+                    else:
+                        grad.div_(denominator)
+            if compact:
+                for grad in gradient_spans(gradients):
                     grad.div_(denominator)
         for name in self.loss_names:
             if name not in loss_dict and self.graph_pipeline_enabled:
@@ -1547,6 +1561,9 @@ class BaseTrainer(Stateful, ABC):
         if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:
+            cache = getattr(self, "_grad_clip_cache", None)
+            if isinstance(cache, GradClipCache):
+                clip_kwargs["cache"] = cache
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
 
             if self.model_integration.runtime_enabled:
