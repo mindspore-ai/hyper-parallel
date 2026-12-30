@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import wraps
 import logging
 import os
 import sys
@@ -154,6 +155,98 @@ def _make_dry_run_halo_exchange(original, get_backend):
         # An empty reduction retains the gradient edge without reading tail values.
         zero = input_tensor[:0].sum()
         return zero.expand(recv_rows, *input_tensor.shape[1:]).clone()
+
+    return exchange
+
+
+def _normalize_one_way_splits(splits, rows, size):
+    """Validate explicit splits or infer the native equal-split default."""
+    if size <= 0:
+        raise ValueError("all-to-all requires a non-empty process group")
+    if splits is None or len(splits) == 0:
+        if rows % size:
+            raise ValueError("equal all-to-all splits require divisible tensor rows")
+        return (rows // size,) * size
+    if len(splits) != size or any(
+            not isinstance(count, int) or isinstance(count, bool) or count < 0 for count in splits):
+        raise ValueError(f"all-to-all splits must have {size} non-negative integer entries")
+    if sum(splits) != rows:
+        raise ValueError("all-to-all splits must sum to the tensor row count")
+    return tuple(splits)
+
+
+def _validate_one_way_splits(input_rows, output_rows, input_splits, output_splits, group, dist):
+    """Reject malformed local geometry rather than hiding it in a placeholder."""
+    size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    sends = _normalize_one_way_splits(input_splits, input_rows, size)
+    receives = _normalize_one_way_splits(output_splits, output_rows, size)
+    if not 0 <= rank < size or sends[rank] != receives[rank]:
+        raise ValueError("one-way all-to-all has inconsistent local rank or self split")
+    return size
+
+
+def _make_dry_run_eager_all_to_all(original, dist, is_tracing_or_compiling):
+    """Patch the public Torch collective only for valid eager fake receive-only calls."""
+    # The patch module must remain importable without torch.
+    import torch  # pylint: disable=C0415
+
+    @wraps(original)
+    def exchange(output, input, output_split_sizes=None, input_split_sizes=None,  # pylint: disable=redefined-builtin
+                 group=None, async_op=False):
+        """Fill absent peer rows while preserving the native work handle and API."""
+        # A reference imported by another module during the scope must not
+        # continue substituting peer values after the public interface is restored.
+        if (dist.all_to_all_single is not exchange or is_tracing_or_compiling()
+                or not torch.is_tensor(input) or not torch.is_tensor(output)
+                or torch.overrides.has_torch_function((input, output))  # pylint: disable=not-callable
+                or input.ndim == 0 or output.ndim == 0 or input.shape[0] or not output.shape[0]
+                or group == dist.GroupMember.NON_GROUP_MEMBER or dist.get_backend(group) != "fake"):
+            return original(output, input, output_split_sizes=output_split_sizes,
+                            input_split_sizes=input_split_sizes, group=group, async_op=async_op)
+        size = _validate_one_way_splits(input.shape[0], output.shape[0],
+                                       input_split_sizes, output_split_sizes, group, dist)
+        if (output.shape[1:] != input.shape[1:] or output.dtype != input.dtype
+                or output.device != input.device):
+            raise ValueError("all-to-all receive buffer does not match input shape, dtype and device")
+        # Preserve the real destination. A zero-row view performs no peer transfer
+        # but gives async callers a native FakeWork without allocating a padded send.
+        with torch.no_grad():
+            output.zero_()
+        zeros = [0] * size
+        return original(output[:0], input, output_split_sizes=zeros,
+                        input_split_sizes=zeros, group=group, async_op=async_op)
+
+    return exchange
+
+
+def _make_dry_run_differentiable_all_to_all(original, dist, is_tracing_or_compiling):
+    """Preserve both directions of one-way variable-split autograd exchanges."""
+    # The patch module must remain importable without torch.
+    import torch  # pylint: disable=C0415
+
+    class _OneWayAllToAll(torch.autograd.Function):
+        """Allocate independent output and inverse-gradient buffers, with no peer values."""
+
+        @staticmethod
+        def forward(ctx, input_tensor, recv_rows):  # pylint: disable=arguments-differ
+            """Materialize the output without retaining the input storage."""
+            ctx.input_shape = input_tensor.shape
+            return input_tensor.new_zeros((recv_rows, *input_tensor.shape[1:]))
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """The inverse exchange cannot supply real peer gradients."""
+            return grad_output.new_zeros(ctx.input_shape), None
+
+    def exchange(input_tensor, input_splits, output_splits, group):
+        """Handle one-way traffic before the native autograd inverse can fail."""
+        recv_rows = sum(output_splits)
+        if (is_tracing_or_compiling() or input_tensor.ndim == 0
+                or bool(input_tensor.shape[0]) == bool(recv_rows) or dist.get_backend(group) != "fake"):
+            return original(input_tensor, input_splits, output_splits, group)
+        _validate_one_way_splits(input_tensor.shape[0], recv_rows, input_splits, output_splits, group, dist)
+        return _OneWayAllToAll.apply(input_tensor, recv_rows)
 
     return exchange
 
@@ -406,6 +499,21 @@ def _install(patcher: _Patcher) -> None:
         "differentiable_all_to_all_single",
         _make_dry_run_halo_exchange(
             cp_convolution.differentiable_all_to_all_single, cp_convolution.dist.get_backend),
+    )
+    # The public eager collective also backs the synchronous autograd wrapper.
+    # Functional async collectives bypass it, so handle their inverse separately.
+    patcher.patch(
+        communication.dist, "all_to_all_single",
+        _make_dry_run_eager_all_to_all(
+            communication.dist.all_to_all_single, communication.dist, communication._is_tracing_or_compiling),
+        aliases=True,
+    )
+    patcher.patch(
+        communication, "differentiable_all_to_all_single_async",
+        _make_dry_run_differentiable_all_to_all(
+            communication.differentiable_all_to_all_single_async,
+            communication.dist, communication._is_tracing_or_compiling),
+        aliases=True,
     )
     patcher.patch(
         build_dataset, "_discover_indexed_paths", _dry_run_discover_indexed_paths, aliases=True)

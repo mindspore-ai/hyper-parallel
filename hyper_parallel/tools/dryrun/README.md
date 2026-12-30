@@ -111,6 +111,15 @@ rejected at configuration time; level 0 keeps its original validation in
 the FakeTensor runner's refusals (for example `compile`, PEFT or
 `auto_offload`), and level 0 never inherits the level-1 refusals.
 
+In level-1 eager execution, the scoped Torch `dist.all_to_all_single`
+patch preserves the existing destination and native work handle for valid
+receive-only fake exchanges by filling unavailable peer rows with zeros.
+It also covers the synchronous autograd helper's inverse exchange. The
+shared differentiable async helper needs a separate patch because it uses
+functional collectives. Other traffic and real process groups use the
+original collectives. These patches do not simulate numerical equivalence;
+direct functional collectives in compiled/FX paths are not covered.
+
 For level 0, `memory.enable: true` with the simulated rank in
 `memory.dump_ranks` writes `<memory.save_path>/rank_{rank}/memory.pickle`, and
 the logical memory summary is logged in the real-run per-step format
