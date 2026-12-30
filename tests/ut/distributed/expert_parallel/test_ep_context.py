@@ -36,6 +36,23 @@ def _mesh(size: int, rank: int = 0) -> MagicMock:
 class TestEPContext(unittest.TestCase):
     """Verify slot metadata and the second EP permutation on CPU."""
 
+    def test_per_expert_counts_reconstruct_slots(self):
+        """Receive two peer-major sequences and restore source order without transferring IDs."""
+        context = EPContext(_mesh(2), num_experts=4, exchange_expert_counts=True)
+        hidden = torch.tensor([[10.0], [20.0], [30.0]])
+        received = torch.tensor([[10.0], [11.0], [40.0]])
+        counts = torch.tensor([[1, 1, 0], [1, 0, 0]])
+        with patch("hyper_parallel.distributed.expert_parallel.ep_context.ep_exchange_counts", return_value=counts), \
+                patch.object(context, "_exchange", side_effect=(received, received)) as exchange:
+            out, hist, weights, send, recv, inverse = context.dispatch(hidden, torch.tensor([0, 1, 3]))
+            context.combine(out, send, recv, inverse)
+        torch.testing.assert_close(out, torch.tensor([[10.0], [40.0], [11.0]]))
+        self.assertEqual(hist.tolist(), [2, 1])
+        self.assertIsNone(weights)
+        self.assertEqual(exchange.call_count, 2)
+        torch.testing.assert_close(exchange.call_args.args[0], received)
+        self.assertFalse(EPContext(_mesh(2), num_experts=4).exchange_expert_counts)
+
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",

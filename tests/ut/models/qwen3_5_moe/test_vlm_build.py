@@ -91,6 +91,23 @@ def _tiny_vlm_config() -> Qwen3_5MoeConfig:
 class Qwen35MoeVlmBuildTest(unittest.TestCase):
     """The build adapter must survive the vision rotary materialization contract."""
 
+    def test_layer_fsdp_is_opt_in_and_keeps_experts_separate(self) -> None:
+        """Check the dense parent and nested expert ownership on a two-layer VLM."""
+        with torch.device("meta"):
+            model = Qwen3_5MoeForConditionalGeneration(_tiny_vlm_config())
+        default = QWEN3_5_MOE_SPEC.fsdp_plan(model)
+        self.assertNotIn("decoder_layer", [unit.role for unit in default])
+        model.config.hp_layer_fsdp = True
+        grouped = QWEN3_5_MOE_SPEC.fsdp_plan(model)
+        parents = [unit for unit in grouped if unit.role == "decoder_layer"]
+        experts = [unit for unit in grouped if unit.role == "experts"]
+        self.assertEqual(len(parents), 2)
+        self.assertTrue(all(unit.comm_fusion for unit in parents))
+        self.assertEqual([unit.fqn for unit in experts], [unit.fqn + ".mlp.experts" for unit in parents])
+        self.assertEqual(experts, [unit for unit in default if unit.role == "experts"])
+        model.config.hp_layer_fsdp = False
+        self.assertEqual(QWEN3_5_MOE_SPEC.fsdp_plan(model), default)
+
     def test_meta_rotary_buffers_match_initialized_model(self) -> None:
         """Full meta loading must restore exact non-persistent RoPE frequencies."""
         reference = Qwen3_5MoeForConditionalGeneration(_tiny_vlm_config())

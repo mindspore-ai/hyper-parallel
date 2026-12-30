@@ -104,11 +104,14 @@ class ParameterHookMigrator:
 
     def __init__(self) -> None:
         """Initialize hook storage shared by sharded and unsharded parameter views."""
+        self.check_local_hooks = False
         self._orig_param_hooks: List[Callable] = []
         self._saved_hook_ids: set[int] = set()
 
     def _save_backward_hooks(self, param: nn.Parameter) -> None:
         """Save backward hooks from a parameter, deduplicated by hook identity."""
+        if self.check_local_hooks and isinstance(param, DTensor) and param._local_tensor._backward_hooks is None:
+            return
         if not hasattr(param, "_backward_hooks") or param._backward_hooks is None:
             return
 
@@ -1256,6 +1259,19 @@ class HSDPParamV2:
             or self.reduce_scatter_comm_ctx.reduce_scatter_output is not None
         ):
             raise RuntimeError("Consume the previous ReduceScatter before reusing its communication slot")
+        if (getattr(self, "scale_local_gradients_in_bf16", False)
+                and self.shard_world_size == 1 and self.replicate_world_size == 1
+                and not self.apply_grad_on_fp32_main_grad and self.orig_dtype == torch.bfloat16
+                and self.reduce_dtype == torch.float32 and self.gradient_scaling_factor == 0.125
+                and output_buffer is None and self.unsharded_accumulated_grad is None
+                and self.unsharded_param.grad is not None):
+            grad = self.unsharded_grad_data
+            if grad.dtype == torch.bfloat16:
+                ctx = self.reduce_scatter_comm_ctx
+                ctx.reduce_scatter_output = grad.contiguous().mul(self.gradient_scaling_factor).view(-1)
+                self.unsharded_param.grad = None
+                self._grad = None
+                return
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None

@@ -360,3 +360,44 @@ NPROC_PER_NODE=1 bash hyper_parallel/models/qwen3_5_moe/recipe/run.sh --vlm \
 - [Trainer YAML 配置说明](../../../docs/guide/trainer/yaml_config.md)
 - 实现入口：`modeling_qwen3_5_moe.py`、`qwen3_5_moe_spec.py`；回归测试在
   `tests/ut/models/qwen3_5_moe/`。
+
+## 可选的 VLM 整层通信分组
+
+在 8 卡 VLM 命令中追加以下参数。每个解码层的稠密参数集中通信，路由专家仍单独分片。
+该组合面向 TP、CP、PP 均为 1，EP 和 DP 分片均为 8，EDP 分片为 1 的 HF 模型。
+已有模型配置覆盖项时，请合并到同一个字典中。手动指定 FSDP 包装类时请勿同时启用。
+
+```bash
+  --model.config_overrides='{hp_layer_fsdp: true}' \
+  --fsdp_config.comm_fusion_modules='[root]' --fsdp_config.comm_fusion_zero_copy=true
+```
+
+如需同时启用专家计数交换、AdamW 合并更新和分组梯度处理，请先按 4.5 节配置
+`HP_MODEL_DIR` 和 `HP_DATA_PATH`。以下命令从原配方读取完整的模块替换规则，
+仅为 GroupedExperts 添加计数交换选项，保留 GatedDeltaNet 和 CP 规则。
+
+```bash
+recipe=hyper_parallel/models/qwen3_5_moe/recipe
+rules=$(python - "$recipe/qwen3_5_moe_vlm.yaml" <<'PY'
+import sys
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    rules = yaml.safe_load(stream)["plan_overrides"]
+for rule in rules:
+    impl = rule["replace"]["implementation"]
+    if isinstance(impl, dict) and impl.get("_target_") == "hyper_parallel.components.modules.GroupedExperts":
+        impl["exchange_expert_counts"] = True
+print(yaml.safe_dump(rules, sort_keys=False))
+PY
+)
+NPROC_PER_NODE=8 bash "$recipe/run.sh" --vlm \
+  --accelerator.ep_size=8 --fsdp_config.edp_shard_size=1 \
+  --model.config_overrides='{hp_layer_fsdp: true}' \
+  --fsdp_config.comm_fusion_modules='[root]' --fsdp_config.comm_fusion_zero_copy=true \
+  --plan_overrides="$rules" --optimizer.coalesce_adamw=true \
+  --optimizer.scale_local_gradients_in_bf16=true --training.coalesce_grad_scaling=true
+```
+
+合并更新限于满足连续布局要求的参数。仅对无需跨卡归约且缩放因子为 1/8 的适用
+BF16 梯度进行本地缩放。分组梯度处理保留先归一化、再裁剪的舍入顺序。

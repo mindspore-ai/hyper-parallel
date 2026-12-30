@@ -1017,6 +1017,29 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
 class TestParameterHookMigrator(unittest.TestCase):
     """Verify parameter backward hooks retain their existing migration semantics."""
 
+    def test_dtensor_hook_registered_after_first_save(self):
+        """A later DTensor hook must be migrated even if the first save was empty."""
+        module, _ = _new_materialized_single_shard_param()
+        source = module.weight
+        self.assertIsInstance(source, DTensor)
+        migrator = ParameterHookMigrator()
+        self.assertFalse(migrator.check_local_hooks)
+        migrator.check_local_hooks = True
+        migrator._save_backward_hooks(source)
+        self.assertFalse(migrator._orig_param_hooks)
+        hook = MagicMock(side_effect=lambda grad: grad)
+        handle = source.register_hook(hook)
+        try:
+            migrator._save_backward_hooks(source)
+            migrator._save_backward_hooks(source)
+            self.assertEqual(migrator._orig_param_hooks, [hook])
+            target = torch.nn.Parameter(torch.ones(1))
+            migrator._migrate_backward_hooks(target)
+            target.sum().backward()
+            hook.assert_called_once()
+        finally:
+            handle.remove()
+
     def test_save_deduplicates_hooks_and_migrate_runs_once(self):
         """Repeated saves should deduplicate hooks and each target should migrate once."""
         hook_a = MagicMock()

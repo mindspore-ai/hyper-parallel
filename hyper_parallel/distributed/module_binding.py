@@ -179,7 +179,8 @@ def _build_ep_context(mesh_binding: MeshBinding, parallel: ParallelModuleSpec) -
         return MoonEPContext(mesh, num_experts=parallel.options["num_experts"],
                              replica_capacity=parallel.options.get("moonep_replica_capacity"),
                              overlap_shared_expert=overlap)
-    return EPContext(mesh, num_experts=parallel.options["num_experts"], overlap_shared_expert=overlap)
+    return EPContext(mesh, num_experts=parallel.options["num_experts"], overlap_shared_expert=overlap,
+                     exchange_expert_counts=parallel.options.get("exchange_expert_counts", False))
 
 
 def bind_parallel_modules(model: nn.Module, plan: Any, mesh_context: Any) -> None:
