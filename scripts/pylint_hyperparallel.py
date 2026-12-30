@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 import re
 from typing import Any, Iterable, Optional, Tuple
@@ -43,6 +44,17 @@ def _normalize_path(path: str) -> str:
     return path.replace("\\", "/")
 
 
+def _protected_access_exemptions() -> Tuple[Path, ...]:
+    """Read the Jenkins protected-access paths once per Pylint run."""
+    root = Path(__file__).resolve().parents[1]
+    filters = root / ".jenkins/check/config/filter_pylint.txt"
+    if not filters.is_file():
+        return ()
+    rules = filters.read_text(encoding="utf-8")
+    paths = re.findall(r'^\s*"hyper-parallel/([^"]+)"\s+"protected-access"', rules, re.MULTILINE)
+    return tuple(root / path for path in paths)
+
+
 def _iter_function_arguments(node: nodes.FunctionDef) -> Iterable[nodes.AssignName]:
     """Yield explicit function arguments that should carry type hints."""
     arguments = node.args
@@ -61,13 +73,8 @@ def _has_complete_type_hints(node: nodes.FunctionDef) -> bool:
     positional = list(arguments.posonlyargs or []) + list(arguments.args or [])
     positional_annotations = list(arguments.posonlyargs_annotations or []) + list(arguments.annotations or [])
 
-    for arg, annotation in zip(positional, positional_annotations):
-        if arg.name in {"self", "cls"}:
-            continue
-        if annotation is None:
-            return False
-
-    for arg, annotation in zip(arguments.kwonlyargs or [], arguments.kwonlyargs_annotations or []):
+    keyword_only = zip(arguments.kwonlyargs or [], arguments.kwonlyargs_annotations or [])
+    for arg, annotation in chain(zip(positional, positional_annotations), keyword_only):
         if arg.name in {"self", "cls"}:
             continue
         if annotation is None:
@@ -132,6 +139,7 @@ class HyperParallelChecker(BaseChecker):
     def open(self) -> None:
         """Reset per-module state before processing."""
         self._module_path = ""
+        self._protected_access_paths = _protected_access_exemptions()
 
     def visit_module(self, node: nodes.Module) -> None:
         """Check file-level style requirements.
@@ -143,6 +151,10 @@ class HyperParallelChecker(BaseChecker):
         self._module_path = path
         if not path.endswith(".py"):
             return
+        # Module scope keeps the exemption local when Pylint checks mixed batches.
+        source = Path(path).resolve()
+        if any(source.is_relative_to(entry) for entry in self._protected_access_paths):
+            self.linter.disable("protected-access", scope="module", line=1)
         self._check_apache_header(node, path)
 
     def visit_call(self, node: nodes.Call) -> None:

@@ -25,6 +25,7 @@ degradation).
 import ast
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -69,7 +70,6 @@ PYLINT_DISABLE = ",".join([
     "W0511",  # fixme (TODO is normal dev marker)
     "W0718",  # broad-exception-caught
     "W0105",  # pointless-string-statement
-    "W0212",  # protected-access
     "W0221",  # arguments-differ
     "W0223",  # abstract-method
     "W0231",  # super-init-not-called
@@ -239,6 +239,9 @@ def run_pylint(files: List[str],
     result = _run_cmd(cmd)
     output = (result.stdout + result.stderr).strip()
 
+    if result.returncode and not _has_pylint_issues(output):
+        return False, f"[pylint] exited with status {result.returncode}\n{output}\n"
+
     if filter_file and os.path.isfile(filter_file):
         output = _apply_filter(output, filter_file)
 
@@ -255,17 +258,9 @@ def _has_pylint_issues(output: str) -> bool:
     Args:
         output: Combined stdout/stderr from pylint.
     """
-    for line in output.split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        # Issue line format: filename.py:line:col: X0000: message
-        if ": " in line and any(
-            line.split(": ")[0].endswith(f":{c}")
-            for c in "0123456789"
-        ):
-            return True
-    return False
+    # Both the default and repository templates include path:line:column.
+    # A column can span several digits. Informational messages do not fail Pylint.
+    return bool(re.search(r":\d+:\d+:\s+\[?[FEWRC]\d{4}\b", output))
 
 
 def _parse_filter_rules(filter_file: str) -> List[Tuple[str, str]]:
@@ -281,7 +276,9 @@ def _parse_filter_rules(filter_file: str) -> List[Tuple[str, str]]:
             if not raw or raw.startswith("#"):
                 continue
             parts = re.findall(r'"([^"]+)"', raw)
-            if len(parts) >= 2:
+            # The repository checker applies protected-access exemptions by path
+            # before reporting. A second substring match can hide sibling files.
+            if len(parts) >= 2 and parts[1] != "protected-access":
                 # Strip repo name prefix (e.g. "hyper-parallel/..." -> "...")
                 path = parts[0]
                 slash_idx = path.find("/")
@@ -633,7 +630,7 @@ def run_arg_mark_check(
     files: List[str],
     changed_lines: Optional[Dict[str, Set[int]]] = None,
 ) -> Tuple[bool, str]:
-    """Check that test functions have an ``@arg_mark`` decorator.
+    """Check that system tests have an ``@arg_mark`` decorator.
 
     Only validates ``test_*`` functions whose definition overlaps with
     changed lines. If ``changed_lines`` is None, checks all test
@@ -643,9 +640,11 @@ def run_arg_mark_check(
         files: Python file paths to check.
         changed_lines: Per-file sets of added line numbers from diff.
     """
+    unit_tests = Path("tests/ut").resolve()
     test_files = [
         f for f in files
         if os.path.basename(f).startswith("test_") and f.endswith(".py")
+        and not Path(f).resolve().is_relative_to(unit_tests)
     ]
     if not test_files:
         return True, ""
