@@ -593,6 +593,20 @@ class TestMPipeTransposeOwnerBackward(unittest.TestCase):
         assert mock_dist.all_reduce.call_count == 2
 
     @patch.object(mpipe_base, "dist")
+    def test_idle_owner_contributes_fp32_zero_for_bf16_shard(self, mock_dist):
+        """An idle MPipe rank must match the active owners' main_grad dtype."""
+        tower = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        tower.hsdp_scheduler = MagicMock()
+        tower.hsdp_scheduler.hsdp_state.hsdp_params = [
+            MagicMock(sharded_param=tower.weight, apply_grad_on_fp32_main_grad=True),
+        ]
+        executor = _make_executor(tower, num_transpose=1, owner_backward=True)
+        mock_dist.all_reduce.side_effect = lambda data, group: data.add_(1)
+        executor.reduce_tower_grads(_step(0), _Ctx(arg_mbs=[]))
+        self.assertIsNone(tower.weight.grad)
+        torch.testing.assert_close(tower.weight.main_grad, torch.ones(4, 4, dtype=torch.float32))
+
+    @patch.object(mpipe_base, "dist")
     def test_reduce_tower_grads_reduces_only_delta_under_accum(self, mock_dist):
         """
         Feature: MPipe owner-backward tower-grad reduction under accumulation.
@@ -701,21 +715,23 @@ class TestMPipeTransposeOwnerBackward(unittest.TestCase):
             back on the local shard -- the accumulated total is not re-reduced, and
             the DTensor wrapper is preserved.
         Expectation: an all_reduce that doubles its input yields local shard =
-            snapshot + 2*delta (not 2*(snapshot+delta)); ``param.grad`` stays the DTensor.
+            snapshot + 2*delta in the original ``grad`` or ``main_grad`` DTensor.
         """
         mock_dist.all_reduce.side_effect = lambda data, group: data.mul_(2)
         snap = torch.randn(4, 4)
         delta = torch.randn(4, 4)
-        dgrad = _FakeDTensorGrad((snap + delta).clone())  # accumulated local grad
-        param = _FakeShardedParam(dgrad)
-        executor = _make_executor(torch.nn.Linear(4, 4), num_transpose=2,
-                                  has_trainable=True, owner_backward=True)
-        # pylint: disable=protected-access
-        executor._preprocess = _FakeShardedPreprocess([param])
-        executor._grad_snapshot = [snap.clone()]  # prior reduced accumulation (local shard)
-        executor.reduce_tower_grads(_step(0), _Ctx(arg_mbs=[]))
-        assert param.grad is dgrad
-        assert torch.allclose(dgrad.to_local(), snap + 2 * delta, atol=1e-5)
+        for field in ("grad", "main_grad"):
+            with self.subTest(field=field):
+                dgrad = _FakeDTensorGrad(snap.clone())
+                param = _FakeShardedParam(None)
+                setattr(param, field, dgrad)
+                executor = _make_executor(_FakeShardedPreprocess([param]), num_transpose=2,
+                                          has_trainable=True, owner_backward=True)
+                executor.reset()
+                dgrad.to_local().add_(delta)
+                executor.reduce_tower_grads(_step(0), _Ctx(arg_mbs=[]))
+                self.assertIs(getattr(param, field), dgrad)
+                torch.testing.assert_close(dgrad.to_local(), snap + 2 * delta)
 
 
 class TestMPipeTransposeOwnerBackwardSchedule(unittest.TestCase):
@@ -939,8 +955,19 @@ class TestMPipeBackwardRetainFlag(unittest.TestCase):
         sched = object.__new__(ScheduleMPipeTranspose)
         # pylint: disable=protected-access
         sched._has_trainable_preprocess = has_trainable
-        sched.stages = [type("S", (), {})() for _ in range(nstages)]
+        sched._preprocess_module = torch.nn.Linear(2, 2)
+        sched.stages = [type("S", (), {"is_first_stage": i == 0})() for i in range(nstages)]
         return sched
+
+    def test_independent_prefix_only_retains_connected_input_stage(self):
+        """A detached or downstream decoder graph cannot feed a visual backward."""
+        sched = self._schedule(has_trainable=True)
+        # pylint: disable=protected-access
+        sched._preprocess_module.supports_mpipe_fsdp_owner_backward = True
+        for owner in (True, False):
+            sched._owner_backward = owner
+            sched._apply_backward_retain_flag()
+            assert [stage.retain_backward_graph for stage in sched.stages] == [owner, False, False, False]
 
     def test_trainable_tower_flags_all_stages(self):
         """A trainable tower marks every stage to retain its backward graph."""

@@ -94,6 +94,21 @@ def pooled_image_lengths(grid: torch.Tensor, merge: int | tuple[int, int]) -> to
     return (grid[:, 1] // height) * (grid[:, 2] // width)
 
 
+def validate_patches(
+    pixels: torch.Tensor, grid: torch.Tensor, patch_size: tuple[int, int],
+) -> None:
+    """Validate RGB patches against the vision tower and the declared media grid."""
+    if (not isinstance(pixels, torch.Tensor) or not pixels.is_floating_point() or pixels.ndim != 4
+            or pixels.size(1) != 3 or min(pixels.shape[2:]) < 1):
+        raise ValueError("K3 requires pixel_values to be floating point RGB patches [patches, 3, height, width]")
+    if pixels.shape[2:] != tuple(patch_size):
+        raise ValueError(f"K3 expects patch size {patch_size}, got {tuple(pixels.shape[2:])}")
+    if not isinstance(grid, torch.Tensor) or not grid.numel() or grid.dtype not in (torch.int32, torch.int64):
+        raise ValueError("K3 vision geometry requires nonempty integer time/height/width")
+    if int(grid.prod(-1).sum()) != pixels.size(0):
+        raise ValueError("K3 vision patch count differs from the declared media geometry")
+
+
 def expand_media_placeholders(
     input_ids: torch.Tensor, grid: torch.Tensor, config: Any, attention_mask: torch.Tensor | None,
     labels: torch.Tensor | None,

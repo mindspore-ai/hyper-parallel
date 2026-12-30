@@ -21,7 +21,7 @@ hyper_parallel/models/kimi_k3/
 ├── __init__.py                      # 模型注册查询入口
 ├── kimi_k3_spec.py                   # 模型注册、权重导出和 FSDP 计划
 ├── modeling_kimi_k3.py               # 组装视觉塔、投影层、语言模型和输出头
-├── pipeline.py                       # 划分流水线阶段
+├── pipeline.py                       # PP 分段、虚拟流水线与 MPipe 视觉前处理
 ├── data/
 │   ├── __init__.py
 │   ├── batch.py                      # 整理图文样本，在 CP 切分前对齐标签和掩码
@@ -143,9 +143,15 @@ Embedding、词表输出头、KDA 短卷积、AttnRes 投影和一维参数走 A
 Nesterov 和 RMS 匹配系数 0.2。如需覆盖 Muon 参数，可在 `optimizer` 内添加 `muon_config`。
 切回 AdamW 时一并移除额外的 `muon_config`。两种优化器的状态结构不同，完整续训需使用相同优化器的断点。
 
+### 纯文本训练
+
+`model.config_overrides.k3_vision_enabled` 默认为 `true`。设为 `false` 时，模型仅构建语言部分，
+不保存视觉塔和投影层的权重，也不为它们创建优化器状态。请移除视觉冻结配置，使用纯文本输入，
+并关闭 Encoder Parallel 和 MPipe。严格续训时保持该开关与保存时一致。
+
 ### 视觉注意力
 
-两份 recipe 均用 `model.config_overrides.vision_config.attn_implementation` 选择[视觉塔](components/vision.py)
+各配方均用 `model.config_overrides.vision_config.attn_implementation` 选择[视觉塔](components/vision.py)
 所有层的注意力实现，默认值为 `sdpa`。单独修改顶层 `model.attn_implementation` 不会切换视觉塔。
 
 - `sdpa` 按图像或视频片段调用公共 `vision_attention`，再按原顺序拼接输出。
@@ -172,9 +178,42 @@ K3 在 [模型注册](kimi_k3_spec.py)中使用公共 [transformer_fsdp_plan](..
 FSDP 通信融合。流水线并行暂不支持通信融合，K3 在分段后保留预取并关闭计划中的融合。前向与反向预取深度由
 `fsdp_config.forward_prefetch_depth` 和 `fsdp_config.backward_prefetch_depth` 控制，默认均为 1。
 
+### 解码器上下文并行
+
+`accelerator.cp_size` 设置总并行度。两份配方在 `model.config_overrides.text_config` 下分别配置
+`kda_cp` 和 `mla_cp`，默认均为纯 Ulysses。CP1 使用本地实现。下例在 TP1、CP2 上使用 KDA State CP
+和 Gated MLA 的 latent KV AllGather。启用 MTP 时，预测层沿用 `mla_cp`。
+
+```yaml
+accelerator:
+  tp_size: 1
+  cp_size: 2
+model:
+  config_overrides:
+    text_config:
+      kda_cp:
+        ulysses_degree: 1
+        state_backend: ascendc
+        state_cp_method: p2p
+      mla_cp:
+        strategy: latent_kv_head
+        ulysses_degree: 1
+        kv_exchange: all_gather
+        overlap: true
+```
+
+两类注意力各自的 `ulysses_degree` 须整除 CP，剩余并行度分别用于 KDA 状态传递和 MLA 的 KV 交换。
+
+- **KDA**　省略整个配置块、留空或设 `ulysses_degree: null` 时，先交换再卷积。非空配置未写该字段时默认为 1。
+  显式指定并行度时先卷积再交换。State CP 使用 `ascendc` 或 `triton`，与本地算子 `ops.kda` 独立。
+  通信方式可选 `p2p`、`allgather`、`alltoallv`、`recursive_doubling`、`grouped_allgather_p2p`。
+- **[Gated MLA](../../components/modules/attention/gated_multi_latent_attention/README.md)**　`strategy` 可选
+  `expanded_ulysses`（默认）或 `latent_kv_head`，`overlap` 控制通信计算重叠。省略 `ulysses_degree`
+  或设为 `null` 时取 CP。小于 CP 时要求 TP1，`kv_exchange` 可选 `all_gather` 或 `all_to_all_v`。
+
 ### 视觉并行
 
-裁剪版默认关闭视觉并行。设为 `enabled: true` 后，[框架](../../distributed/encoder_parallel/runtime.py)
+裁剪配方默认关闭视觉并行。设为 `accelerator.encoder_parallel.enabled: true` 后，[框架](../../distributed/encoder_parallel/runtime.py)
 在每个外层 DP 副本内复用解码器的 CP 和 TP 进程组。视觉数据并行度由框架根据 `encoder_cp_size` 推导，
 YAML 不接受单独的 `encoder_dp_size` 字段。
 
@@ -202,7 +241,8 @@ Encoder DP 将不同图像或视频片段分配给各组，Encoder CP 在组内�
 再按解码器各分片的 token 区间回填特征。
 `wqkv` 和 `wo` 仍属于原视觉 block，单卡与并行模式共用权重键。
 当前请使用 `leader`、`balance_cost: attention`、`overlap: false`，关闭编译、布局验证和视觉重计算。
-视觉并行要求 PP=1。全量版默认 PP=4，启用视觉并行前需重新规划并行配置。
+普通 PP 和 VPP 仅在首个物理段内执行视觉并行。MPipe 按微批分配视觉计算，开启视觉并行时，
+由负责该微批的物理段切分图片，按解码器的本地序列区间将投影特征送到首段融合。PP 不计入 Encoder DP 或 Encoder CP。
 
 ## 3. 准备环境和数据
 
@@ -254,9 +294,13 @@ JSONL
    最后一条消息必须来自 `assistant`。SFT 只监督最后一轮回答，图像和提示词不计入损失。
    文本和图像展开后的所有真实 token 都参与 QB 路由统计。使用自定义数据源时，需为每条样本提供与
    `input_ids` 同形的布尔字段 `token_valid_mask`，真实位置为 `True`，打包时新增的填充位置自动补为 `False`。
-2. [OmniPackingLoader](../../data/batching/build_dataloader.py) 将多条对话打包。每条对话末尾的标签已屏蔽，避免跨文档预测。
+2. [OmniPackingLoader](../../data/batching/build_dataloader.py) 将多条对话打包。
+   [K3 数据层](data/batch.py) 记录图像所在行，在 CP 切分前对齐监督掩码。已移位的标签直接复用，原始标签按文档移位。
 3. [KimiK3PackedRuntime](data/packed_runtime.py) 为 KDA 和 Gated MLA 提供文档边界，按有效 token 生成路由掩码，
    并为当前 CP/SP 分片生成 `image_feature_indices`。非图像位置的索引为 `-1`。
+
+自定义 YAML 时，图文入口沿用配方的 `KimiK3OmniCollator` 和 `KimiK3OmniBatch`。
+单独接入 Text Trainer 时，使用 `KimiK3TextBatch`，并按数据是否已移位设置 `labels_are_shifted`。
 
 两份 YAML 的 `dataset.data_config.max_seq_len` 均为 **4096**。上限包含对话模板、文本和图像展开后的全部 token。
 单条对话超过上限时，数据转换会报错。可缩短对话、减少图像 token，或调整该配置。
@@ -295,8 +339,47 @@ bash hyper_parallel/models/kimi_k3/recipe/run.sh --distributed
 添加 `--model.config_overrides.text_config.moonep=false` 可切换到常规 all-to-all。
 
 默认关闭[视觉并行](#视觉并行)，视觉塔和投影层在 TP、CP 上保留完整输入。解码器按图像的全局位置，
-将对应特征写入当前 CP 和 SP 片段。纯文本批次跳过视觉分支。[QB](components/quantile_balancing.py) 在统计路由时排除 padding，
+将对应特征写入当前 CP 和 SP 片段。启用视觉模块时，纯文本批次使用占位输入保持视觉分支的零梯度。[QB](components/quantile_balancing.py) 在统计路由时排除 padding，
 Trainer 在每次优化器更新后同步统计并更新专家偏置。
+
+### 虚拟流水线与 MPipe
+
+VPP 在每个 PP 进程上交错执行多个解码器分段，MPipe 按微批分配视觉前向，首段完成图文融合。
+两者可单独使用或组合。以 [13 层裁剪版](recipe/kimi_k3_crop.yaml)为例，设置 `accelerator.pp_size: 2`，
+再按下表选择调度和切点。使用 MPipe 时同时开启 `dataloader.get_batch.mpipe`。
+
+| 训练方式 | `pipeline.schedule` | `pipeline.virtual_stages_per_rank` | `pipeline.split_points` | `dataloader.get_batch.mpipe` |
+| --- | --- | ---: | --- | --- |
+| 普通 PP | `1f1b` | 1 | `[6]` | `false` |
+| VPP | `interleaved_1f1b` | 2 | `[3, 6, 10]` | `false` |
+| MPipe | `mpipe` | 1 | `[6]` | `true` |
+| MPipe + VPP | `mpipe` | 2 | `[3, 6, 10]` | `true` |
+
+切点表示下一段的起始层号，从 0 开始。各段按全局层号传递残差、AttnRes 历史及可选的 MTP 嵌入。
+MPipe 只在首段保存和更新视觉权重，可叠加 DP 和 FSDP，需关闭编译。TP 或 CP 大于 1 时，视觉并行可选。
+
+- `accelerator.encoder_parallel.enabled: true` 时，使用展平的图文序列，在段内分配视觉计算。例如 TP2、CP2、Encoder CP2 对应 Encoder DP2。
+- `accelerator.encoder_parallel.enabled: false` 时，负责该微批的段内各 TP/CP 进程重复计算完整图像，首段按本地 token 位置回填特征。
+
+`pipeline.owner_backward` 控制视觉反向的位置。
+
+- `false`（默认）时，首段重算视觉前向并执行反向。
+- `true` 时，各段保留所负责微批的视觉计算图，收到特征梯度后执行反向，沿 PP 组求和视觉参数梯度。
+
+两种模式均支持 Decoder 激活 Swap，视觉前缀常驻设备。将裁剪配方的 `activation_checkpoint` 替换为以下配置，
+可卸载每个虚拟段内前 3 层的注意力激活。层号从各段的 0 开始。
+
+```yaml
+activation_checkpoint:
+  mode: selective
+  selective:
+    swap:
+      self_attn: [0, 1, 2]
+```
+
+同一段、同一微批的反向与前向计算序号之差至少为 4 才会触发 Swap。普通两段 1F1B 达不到该间隔。
+PP2 使用 MPipe 时，每卡 1 段至少需要 4 个微批才有卸载机会，每卡 2 段至少需要 2 个微批。
+切换分段方式续训时使用 Trainer 的 DCP 检查点，并保持全局批量和样本顺序一致。
 
 ### 全量多机
 
@@ -366,9 +449,8 @@ python -m hyper_parallel.codegen generate \
 
 ## 6. 限制与后续计划
 
-- 修改并行度时，注意力头数须能被 TP × CP 整除，路由专家数须能被 EP 整除。序列长度上限也须能被 TP × CP 整除。
+- 修改并行度时，各类注意力头数须能被 TP × 对应的 Ulysses 并行度整除，路由专家数须能被 EP 整除。序列长度上限也须能被 TP × CP 整除。
 - PP 训练使用 Trainer 分布式检查点，暂不支持从各流水线阶段直接导出完整 Hugging Face 权重。
-- [K3 流水线适配](pipeline.py)支持连续分层，暂不支持 MPipe 预处理副本。
 
 遇到启动问题时，先检查模型与处理器版本、训练数据、图像文件以及展开后的序列长度。
 常见问题见 [HyperParallel FAQ](../../../docs/faq.zh.md)。

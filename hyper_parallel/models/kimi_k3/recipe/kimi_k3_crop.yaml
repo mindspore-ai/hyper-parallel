@@ -8,12 +8,22 @@ model:
   torch_dtype: float32
   attn_implementation: eager
   config_overrides:
+    k3_vision_enabled: true  # Set to false for text-only training without the vision tower or projector.
     # Both HF configs describe the released MXFP4 weights. Train from scratch without quantization.
     quantization_config: null
     text_config:
       quantization_config: null
       use_cache: false
       moonep: false
+      kda_cp:
+        ulysses_degree: null  # Pure Ulysses. Set to 1 for State CP.
+        state_backend: ascendc
+        state_cp_method: p2p
+      mla_cp:
+        strategy: expanded_ulysses
+        ulysses_degree: null  # Use all CP ranks for Ulysses.
+        kv_exchange: all_gather
+        overlap: false
       num_nextn_predict_layers: 0  # Set to 1 for joint MTP training.
       mtp_loss_scaling_factor: 0.3
 

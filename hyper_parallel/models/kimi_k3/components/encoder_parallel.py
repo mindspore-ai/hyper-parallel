@@ -25,9 +25,47 @@ from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderFeature, EncoderLocalInputs, EncoderParallelAdapterSpec, EncoderSegment, EncoderWorkItem,
 )
+from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelPlan
 from hyper_parallel.models.kimi_k3.components.vision import tpool_patch_merger
 from hyper_parallel.models.kimi_k3.components.vision_attention import KimiK3VisionAttention
-from hyper_parallel.models.kimi_k3.data.packed_runtime import pooled_image_lengths
+from hyper_parallel.models.kimi_k3.data.packed_runtime import pooled_image_lengths, validate_patches
+
+
+def _local_span(item: EncoderWorkItem, start: int, stop: int) -> tuple[int, int]:
+    first = item.decoder_token_start + item.feature_row_start
+    return max(start, first), min(stop, first + item.output_rows)
+
+
+def pack_mpipe_features(plan: EncoderParallelPlan, patches: torch.Tensor, width: int) -> torch.Tensor:
+    """Send only the projected rows consumed at this CP coordinate, in token order."""
+    records, anchor = plan.encode_and_route(EncoderLocalInputs(patches))
+    layout = plan.decoder_layout
+    rows = []
+    # The encoder exchange already returns records in decoder token order.
+    for item, features in records:
+        left, right = _local_span(item, layout.global_start, layout.global_stop)
+        first = item.decoder_token_start + item.feature_row_start
+        rows.append(features[left - first:right - first])
+    # A send-only rank still participates in the encoder collectives during backward.
+    if not rows:
+        return anchor.expand(1, width).contiguous()
+    packed = torch.cat(rows)
+    return packed + anchor.to(packed.dtype)
+
+
+def merge_mpipe_features(embeds: torch.Tensor, plan: EncoderParallelPlan, features: torch.Tensor) -> torch.Tensor:
+    """Recover local decoder positions from the same plan without transferring indices."""
+    if embeds.size(0) != 1:
+        raise ValueError("K3 encoder requires flattened decoder embeddings")
+    layout = plan.decoder_layout
+    layout.validate_hidden(embeds)
+    start = layout.global_start
+    spans = sorted(_local_span(item, start, layout.global_stop) for bucket in plan.buckets for item in bucket)
+    positions = [torch.arange(left - start, right - start, device=embeds.device)
+                 for left, right in spans if left < right]
+    if not positions:
+        return embeds + features[0, 0].to(embeds.dtype) * 0.0
+    return embeds.index_copy(1, torch.cat(positions), features.to(embeds.dtype).unsqueeze(0))
 
 
 def merge_encoder_features(
@@ -88,15 +126,11 @@ class KimiK3VisionBridge:
         pixels, grid, starts = (batch.get(name) for name in self.input_fields)
         if pixels is None and grid is None and starts is None:
             return ()
-        if not all(isinstance(x, torch.Tensor) for x in (pixels, grid, starts)):
-            raise ValueError("K3 requires pixel_values, image_grid_thw and image_token_starts together")
-        if tuple(pixels.shape[1:]) != self.empty_payload_shape or not torch.is_floating_point(pixels):
-            raise ValueError(f"K3 requires floating point patches with shape {self.empty_payload_shape}")
-        if grid.dtype not in (torch.int32, torch.int64) or starts.dtype not in (torch.int32, torch.int64):
-            raise ValueError("K3 image grids and starts must be integer tensors")
+        validate_patches(pixels, grid, self.tower.patch_embed.patch_size)
         lengths = pooled_image_lengths(grid, self.merge).tolist()
-        if starts.ndim != 1 or len(lengths) != starts.numel():
-            raise ValueError("K3 needs one start per image grid")
+        if (not isinstance(starts, torch.Tensor) or starts.dtype not in (torch.int32, torch.int64)
+                or starts.shape != (len(lengths),)):
+            raise ValueError("K3 needs one integer image_token_starts entry per image grid")
         rope = self.tower.encoder.rope_2d
         limit = self.tower.patch_embed.pos_emb.num_frames
         items = []
@@ -115,8 +149,6 @@ class KimiK3VisionBridge:
             ))
             offset += length
             previous_end = start + rows
-        if offset != pixels.shape[0]:
-            raise ValueError("K3 patch count differs from the declared media geometry")
         return tuple(items)
 
     def pack_payload(self, batch: Mapping[str, Any], segments: Sequence[EncoderSegment],
@@ -164,4 +196,6 @@ def get_kimi_k3_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
         attention_pattern="vision_tower.encoder.blocks.*.attn",
         replacement_attention_type=KimiK3VisionAttention,
         bind=KimiK3VisionBridge,
+        supports_pipeline=True,
+        supports_mpipe=True,
     )

@@ -35,11 +35,11 @@ from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalIn
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelPlan
 from hyper_parallel.models import HyperAutoModelForCausalLM
 from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_parallel
-from hyper_parallel.models.kimi_k3.components.encoder_parallel import merge_encoder_features
+from hyper_parallel.models.kimi_k3.components.encoder_parallel import merge_encoder_features, merge_mpipe_features
 from hyper_parallel.models.kimi_k3.components.latent_moe import KimiLatentMoE
 from hyper_parallel.models.kimi_k3.components.mtp import MTPInputs, build_k3_mtp
 from hyper_parallel.models.kimi_k3.components.spatial_patch_projection import SpatialPatchProjection
-from hyper_parallel.models.kimi_k3.components.vision import TemporalVisionTransformer
+from hyper_parallel.models.kimi_k3.components.vision import TemporalVisionTransformer, prepare_media_inputs, project_media
 from hyper_parallel.models.kimi_k3.data.packed_runtime import (
     decoder_attention_inputs, expand_media_placeholders, supervised_targets,
 )
@@ -59,11 +59,13 @@ class KimiDecoderLayer(nn.Module):
         norm = {"hidden_size": width, "eps": config.rms_norm_eps, "context": context}
         if self.is_linear_attn:
             kda = config.linear_attn_config
+            # Absent or empty keeps post-exchange convolution. A state-only request uses the family's degree 1.
+            kda_cp = getattr(config, "kda_cp", None) or {"ulysses_degree": None}
             self.self_attn = KimiDeltaAttention(
                 hidden_size=width, num_heads=kda["num_heads"], head_k_dim=kda["head_dim"],
                 head_v_dim=kda["head_dim"], conv_kernel_size=kda["short_conv_kernel_size"],
                 gate_lower_bound=kda["gate_lower_bound"], use_full_rank_gate=kda["use_full_rank_gate"],
-                rms_norm_eps=config.rms_norm_eps, layer_idx=layer_idx, context=context, ulysses_degree=None,
+                rms_norm_eps=config.rms_norm_eps, layer_idx=layer_idx, context=context, **kda_cp,
             )
         else:
             if not (config.mla_use_nope and config.mla_use_output_gate):
@@ -73,7 +75,8 @@ class KimiDecoderLayer(nn.Module):
             mla.dtype = None
             # The released Q/KV bottlenecks use a fixed epsilon, independent of the decoder.
             mla.rms_norm_eps = 1e-6
-            self.self_attn = GatedMultiLatentAttention(config=mla, context=context)
+            mla_cp = getattr(config, "mla_cp", None) or {}
+            self.self_attn = GatedMultiLatentAttention(config=mla, context=context, **mla_cp)
 
         self.is_moe = (config.num_experts is not None and layer_idx >= config.first_k_dense_replace
                        and layer_idx % getattr(config, "moe_layer_freq", 1) == 0)
@@ -281,7 +284,7 @@ def _checkpoint_conversions(decoder: KimiLinearModel) -> list[WeightConverter | 
 
 
 class KimiK3ForConditionalGeneration(nn.Module):
-    """K3 training model with a replicated temporal vision path and a partitionable language path."""
+    """K3 training model with an optional temporal vision path and a partitionable language path."""
 
     @classmethod
     def from_config(cls, config: Any, **kwargs: Any) -> "KimiK3ForConditionalGeneration":
@@ -301,8 +304,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if text.hidden_act != "situ":
             raise ValueError("K3 requires SiTU feed-forward layers")
         text.dtype = None
-        self.vision_tower = TemporalVisionTransformer(config=config, context=context)
-        self.mm_projector = SpatialPatchProjection(config=config, context=context)
+        self.vision_enabled = getattr(config, "k3_vision_enabled", True)
+        if not isinstance(self.vision_enabled, bool):
+            raise ValueError("k3_vision_enabled must be a boolean")
+        self.vision_tower = None
+        self.mm_projector = None
+        if self.vision_enabled:
+            self.vision_tower = TemporalVisionTransformer(config=config, context=context)
+            self.mm_projector = SpatialPatchProjection(config=config, context=context)
         self.language_model = KimiLinearForCausalLM(text, context=context)
         self._weight_conversions = _checkpoint_conversions(self.language_model.model)
 
@@ -338,37 +347,59 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
-    def _embed_packed_media(
-        self, embeds: Tensor, pixels: Tensor | None, grid: Tensor | None, indices: Tensor,
+    def _encode_and_merge(
+        self, input_ids: Tensor | None, embeds: Tensor | None,
+        plan: EncoderParallelPlan, local_inputs: EncoderLocalInputs | None,
     ) -> Tensor:
-        """Use global image rows with the CP-local token-to-feature mapping."""
-        if (pixels is None) != (grid is None):
-            raise ValueError("K3 requires pixel_values and image_grid_thw together")
-        if grid is None:
-            # Text-only VLM ranks must participate in the same visual FSDP collectives.
-            vision = self.config.vision_config
-            height, width = vision.merge_kernel_size
-            grid = torch.tensor([[1, height, width]], device="cpu")
-            pixels = embeds.new_zeros((height * width, 3, vision.patch_size, vision.patch_size))
-        vision_features = self.vision_tower(pixels, grid.cpu())
-        features = torch.cat(self.mm_projector(vision_features), dim=0)
-        indices = indices.to(features.device)
-        visual = features.index_select(0, indices.clamp_min(0).flatten()).view_as(embeds)
-        return torch.where(indices.view(*embeds.shape[:2], 1) >= 0, visual.to(embeds.dtype), embeds)
-
-    def _embed_encoder_media(
-        self, plan: EncoderParallelPlan, local_inputs: EncoderLocalInputs | None,
-        input_ids: Tensor | None, inputs_embeds: Tensor | None,
-    ) -> Tensor:
-        """Route local encoder outputs into this decoder rank's token interval."""
+        """Run the stage-local encoder and merge its routed features into decoder embeddings."""
         if local_inputs is None:
             raise ValueError("Active K3 encoder parallel plan requires local encoder inputs")
         records, anchor = plan.encode_and_route(local_inputs)
-        if inputs_embeds is None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)
+        if embeds is None:
+            embeds = self.get_input_embeddings()(input_ids)
         layout = plan.decoder_layout
-        layout.validate_hidden(inputs_embeds)
-        return merge_encoder_features(inputs_embeds, records, layout.global_start, anchor)
+        layout.validate_hidden(embeds)
+        return merge_encoder_features(embeds, records, layout.global_start, anchor)
+
+    def _prepare_embeddings(
+        self, input_ids: Tensor | None, embeds: Tensor | None, pipeline_inputs: tuple[Tensor, ...],
+        pixels: Tensor | None, grid: Tensor | None, indices: Tensor | None,
+        plan: EncoderParallelPlan | None, local_inputs: EncoderLocalInputs | None,
+    ) -> tuple[Tensor | None, Tensor | None, tuple[Tensor, ...]]:
+        """Fuse media once on the input stage, before the decoder captures MTP embeddings."""
+        partition = self.language_model.model.pipeline_partition
+        if partition is not None and not partition.is_first:
+            return input_ids, embeds, pipeline_inputs
+
+        mpipe = partition is not None and partition.mpipe
+        if plan is not None and mpipe:
+            features, = pipeline_inputs
+            if embeds is None:
+                embeds = self.get_input_embeddings()(input_ids)
+            if plan.active:
+                embeds = merge_mpipe_features(embeds, plan, features)
+            return None, embeds, ()
+        if plan is not None and plan.active:
+            return None, self._encode_and_merge(input_ids, embeds, plan, local_inputs), pipeline_inputs
+
+        if not mpipe and pixels is None and grid is None and indices is None:
+            return input_ids, embeds, pipeline_inputs
+        if indices is None:
+            raise ValueError("K3 images require expanded tokens and image_feature_indices from the K3 runtime")
+        if embeds is None:
+            embeds = self.get_input_embeddings()(input_ids)
+        if mpipe:
+            features, = pipeline_inputs
+            pipeline_inputs = ()
+            if grid is None and not features.requires_grad:
+                return None, embeds, pipeline_inputs
+        else:
+            pixels, grid = prepare_media_inputs(self.vision_tower, embeds, pixels, grid)
+            features = project_media(self.vision_tower, self.mm_projector, pixels, grid)
+        indices = indices.to(features.device)
+        visual = features.index_select(0, indices.clamp_min(0).flatten()).view_as(embeds)
+        fused = torch.where(indices.view(*embeds.shape[:2], 1) >= 0, visual.to(embeds.dtype), embeds)
+        return None, fused, pipeline_inputs
 
     def forward(
         self, input_ids: Tensor | None = None, pixel_values: Tensor | list[Tensor] | None = None,
@@ -391,6 +422,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
             raise ValueError("K3 training kernels do not return attention maps")
         if use_cache or past_key_values is not None:
             raise ValueError("K3 training does not support cached decoding")
+        if not self.vision_enabled:
+            encoder_active = encoder_parallel_plan is not None and encoder_parallel_plan.active
+            if (pixel_values is not None or grid_thws is not None or image_grid_thw is not None
+                    or encoder_active or encoder_parallel_inputs is not None):
+                raise ValueError("K3 image inputs and encoder parallelism require k3_vision_enabled=true")
+            # Omni also emits a placeholder index map for text-only batches.
+            image_feature_indices = None
         if grid_thws is not None:
             expanded = (inputs_embeds, shift_labels, image_grid_thw, image_feature_indices, packed_sequence_info)
             if input_ids is None or pixel_values is None or any(value is not None for value in expanded):
@@ -401,22 +439,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
             input_ids, attention_mask, labels, image_feature_indices = expand_media_placeholders(
                 input_ids, grid_thws, self.config, attention_mask, labels,
             )
-        if encoder_parallel_plan is not None and encoder_parallel_plan.active:
-            inputs_embeds = self._embed_encoder_media(
-                encoder_parallel_plan, encoder_parallel_inputs, input_ids, inputs_embeds,
-            )
-            input_ids = None
-        # A globally text-only VLM batch retains the original zero-gradient visual path.
-        elif self.vision_tower is not None and (image_feature_indices is not None or pixel_values is not None):
-            if image_feature_indices is None:
-                raise ValueError("K3 images require expanded tokens and image_feature_indices from KimiK3PackedRuntime")
-            if inputs_embeds is None:
-                inputs_embeds = self.get_input_embeddings()(input_ids)
-            inputs_embeds = self._embed_packed_media(
-                inputs_embeds, pixel_values, image_grid_thw, image_feature_indices,
-            )
-            input_ids = None
-
+        input_ids, inputs_embeds, pipeline_inputs = self._prepare_embeddings(
+            input_ids, inputs_embeds, pipeline_inputs, pixel_values, image_grid_thw, image_feature_indices,
+            encoder_parallel_plan, encoder_parallel_inputs,
+        )
         return self.language_model(
             input_ids=input_ids, inputs_embeds=inputs_embeds, labels=labels, shift_labels=shift_labels,
             supervision_mask=supervision_mask,

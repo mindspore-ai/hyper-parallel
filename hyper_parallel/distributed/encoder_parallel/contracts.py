@@ -86,3 +86,7 @@ class EncoderParallelAdapterSpec:
     attention_pattern: str
     replacement_attention_type: type[nn.Module]
     bind: Callable[[nn.Module], Any]
+    # The model must consume encoder inputs only on the first global decoder stage.
+    supports_pipeline: bool = False
+    # Each physical stage can bind its local MPipe replica and route decoder-local rows.
+    supports_mpipe: bool = False

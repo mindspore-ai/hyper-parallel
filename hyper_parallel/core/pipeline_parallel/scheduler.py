@@ -206,7 +206,7 @@ class PipelineScheduleRuntime(ABC):
         self.fsdp_comm_controller = FSDPCommController(self.stages, micro_batch_num)
         if self.fsdp_comm_controller.stage_contexts:
             has_wrapped_stage = any(stage.all_hsdp_schedulers and stage.has_activation_swap for stage in self.stages)
-            supported_schedule = type(self) in (ScheduleGPipe, Schedule1F1B, ScheduleInterleaved1F1B)
+            supported_schedule = isinstance(self, (ScheduleGPipe, Schedule1F1B, ScheduleInterleaved1F1B))
             if (swap or has_wrapped_stage) and not (supported_schedule and swap):
                 raise ValueError(
                     "HSDP pipeline stages require swap=True with ScheduleGPipe, "

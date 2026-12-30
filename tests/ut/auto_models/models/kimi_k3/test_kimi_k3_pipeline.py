@@ -19,7 +19,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
+from hyper_parallel.distributed.encoder_parallel import EncoderParallelConfig, build_encoder_parallel_runtime
 from hyper_parallel.distributed.fsdp_plan import prefetch_links
+from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.kimi_k3.kimi_k3_spec import MODEL_SPEC
 from hyper_parallel.models.kimi_k3.modeling_kimi_k3 import KimiK3ForConditionalGeneration
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
@@ -109,3 +112,49 @@ def test_k3_pipeline_rejects_missing_history(k3_config):
     partition_model(model, SimpleNamespace(pp_rank=1, pp_size=2))
     with pytest.raises(ValueError, match="requires 2 activation tensors"):
         model.language_model.model(pipeline_inputs=(torch.randn(1, 4, 4),))
+
+
+@pytest.mark.parametrize("schedule", ["interleaved_1f1b", "mpipe"])
+def test_interleaved_ownership(k3_config, schedule):
+    """Check uneven chunks, MTP placement and one vision owner under each schedule."""
+    k3_config.text_config.num_hidden_layers = 5
+    k3_config.text_config.num_nextn_predict_layers = 1
+    full = KimiK3ForConditionalGeneration(k3_config)
+    config = PipelineConfig(schedule=schedule, split_points=[1, 3, 4])
+    mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
+                            rank_list=(0,), init_backend=False)
+    keys = []
+    for rank, layers in enumerate((["0", "3"], ["1", "2", "4"])):
+        context = MeshContext(pp_rank=rank, pp_size=2, device_mesh=mesh)
+        parts = deepcopy(full), deepcopy(full)
+        for index, part in enumerate(parts):
+            partition_model(part, context, config, index)
+            assert part.language_model.model.carry_mtp_embeddings
+        tower = parts[0].vision_tower
+        if schedule == "mpipe":
+            units = tuple(unit.fqn + "." for unit in MODEL_SPEC.fsdp_plan(parts[0]))
+            assert all(f"vision_tower.{name}".startswith(units) for name, _ in tower.named_parameters())
+
+        model = MODEL_SPEC.pipeline_parallel().combine_chunks(parts, None).eval()
+        keys.extend(model.state_dict())
+        assert list(model.language_model.model.layers) == layers
+        assert (model.language_model.model.embed_tokens is not None) == (rank == 0)
+        assert (model.language_model.mtp is not None) == (rank == 1)
+        assert all(not part.training for part in parts)
+        runtime = build_encoder_parallel_runtime(
+            config=EncoderParallelConfig(enabled=True), mesh_context=context, model=model,
+            model_adapter_spec=MODEL_SPEC, execution_options={},
+        )
+        assert (runtime is not None) == (rank == 0 or schedule == "mpipe")
+        if runtime is not None:
+            assert runtime.bridge.tower is tower
+        if schedule == "mpipe":
+            visual = runtime.model
+            owned = set(model.parameters())
+            assert all((p in owned) == (rank == 0) for p in visual.parameters())
+            text = {"input_ids": torch.ones(1, 4, dtype=torch.long)}
+            visual.prepare_mpipe_step([text], context)
+            assert not visual.mpipe_active
+            visual.prepare_mpipe_step([{"image_grid_thw": torch.tensor([[1, 2, 2]])}, text], context)
+            assert visual.mpipe_active
+    assert sorted(keys) == sorted(full.state_dict())

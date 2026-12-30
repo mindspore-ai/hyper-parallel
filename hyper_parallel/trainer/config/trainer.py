@@ -117,9 +117,9 @@ class TrainerConfig:
         pipeline_parallel = self.accelerator.pp_size > 1
         if self.compile.enabled and not graph_mode and pipeline_parallel:
             raise ValueError("compile is not supported together with pipeline parallelism")
-        if self.pipeline.schedule == "mpipe":
-            self._validate_mpipe(pipeline_parallel and not graph_mode)
-        elif self.pipeline.schedule == "interleaved_1f1b" and not pipeline_parallel:
+        if self.pipeline.schedule == "mpipe" and (not pipeline_parallel or graph_mode):
+            raise ValueError("mpipe requires eager Trainer PP with pp_size > 1")
+        if self.pipeline.schedule == "interleaved_1f1b" and not pipeline_parallel:
             raise ValueError("interleaved_1f1b requires pp_size > 1")
         self._validate_graph_pipeline_topology(graph_mode, pipeline_parallel)
         if self.checkpoint.save_hf_weights and pipeline_parallel:
@@ -139,14 +139,6 @@ class TrainerConfig:
                 "graph-mode pipeline parallelism cannot be combined with encoder "
                 "parallelism, which requires pp_size=1"
             )
-
-    def _validate_mpipe(self, eager_pipeline: bool) -> None:
-        """Validate the eager-only MPipe VLM topology constraints."""
-        if not eager_pipeline:
-            raise ValueError("mpipe requires eager Trainer PP with pp_size > 1")
-        if (self.accelerator.tp_size != 1 or self.accelerator.cp_size != 1
-                or self.accelerator.encoder_parallel.enabled):
-            raise ValueError("MPipe VLM training requires TP1, CP1 and encoder_parallel disabled")
 
     def _validate_dry_run(self) -> None:
         """Select the fake backend and run the refusals owned by this level.

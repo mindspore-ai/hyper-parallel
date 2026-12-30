@@ -22,6 +22,8 @@ distributed runtime, GPU, or preprocess module.  Schedules are built via
 """
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from hyper_parallel.core.pipeline_parallel.scheduler import (
     MetaStep,
@@ -552,16 +554,21 @@ class TestMPipeTransposeBodyPreserved(unittest.TestCase):
 class TestMPipeTransposeValidation(unittest.TestCase):
     """Constructor argument validation that runs before any distributed setup."""
 
-    def test_swap_rejected_before_other_constructor_work(self):
-        """MPipe rejects swap before inspecting stages or preprocess state."""
-        with self.assertRaisesRegex(ValueError, "activation swap is not yet supported"):
-            ScheduleMPipeTranspose(
-                stages=None,
-                micro_batch_num=0,
-                preprocess_module=None,
-                num_transpose_layers=0,
-                swap=True,
-            )
+    def test_sharded_preprocess_requires_independent_owner_backward(self):
+        """Only independent FSDP prefixes can reduce owner gradients during the schedule."""
+        scheduler = SimpleNamespace(mesh=SimpleNamespace(size=lambda: 2))
+        stage = SimpleNamespace(all_hsdp_schedulers=[scheduler])
+        with patch.object(ScheduleMPipeTranspose, "_check_stages", return_value=[stage]):
+            with self.assertRaisesRegex(ValueError, "singleton"):
+                ScheduleMPipeTranspose([stage], 4, SimpleNamespace(), 1)
+            prefix = SimpleNamespace(supports_mpipe_dp=True, parameters=lambda: [SimpleNamespace(requires_grad=True)])
+            with self.assertRaisesRegex(ValueError, "stage-zero"):
+                ScheduleMPipeTranspose([stage], 4, prefix, 1, owner_backward=True)
+            prefix.supports_mpipe_fsdp_owner_backward = True
+            with patch.object(ScheduleInterleaved1F1B, "__init__", return_value=None), \
+                    patch.object(ScheduleMPipeTranspose, "_setup_mpipe_execution"):
+                schedule = ScheduleMPipeTranspose([stage], 4, prefix, 1, owner_backward=True)
+            self.assertTrue(schedule.owner_backward)
 
     def test_negative_transpose_layers_rejected(self):
         """

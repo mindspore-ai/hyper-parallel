@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.data.parallel import TPBatchBroadcaster
+from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
 from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout, build_segments
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelPlan, EncoderParallelRuntime
@@ -80,10 +81,16 @@ class EncoderParallelBatchTransport:
         if bool(invalid.item()):
             raise ValueError(f"invalid encoder CPU input: {error or 'another source rank rejected its batch'}")
 
-    def __call__(self, batch: Mapping[str, Any] | None,
-                 broadcaster: TPBatchBroadcaster) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Broadcast ordinary inputs, agree on a plan, and materialize local patches."""
-        source = self._prepare_source(batch) if batch is not None else None
+    def __call__(
+        self, batch: Mapping[str, Any] | None, broadcaster: TPBatchBroadcaster, *, mpipe_owner: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Share decoder fields and image descriptors, keeping pixels on the visual owner."""
+        owner = mpipe_owner is None or self.runtime.mesh_context.pp_rank == mpipe_owner
+        source = self._prepare_source(batch) if owner and batch is not None else None
+        # Only loader ranks have a batch to share across PP. TP peers receive it within their stage.
+        if mpipe_owner is not None and broadcaster.parallel_context.build_on_rank():
+            pp_group = self.runtime.mesh_context.pp_mesh.get_group()
+            source = broadcast_batch_mapping(source, pp_group, mpipe_owner, broadcaster.device)
         device_batch = broadcaster.broadcast(source, broadcast_all_fields=True)
         items, dtype, error = device_batch.pop(_METADATA_FIELD)
         self._check_source_errors(error, broadcaster.device)
@@ -92,7 +99,7 @@ class EncoderParallelBatchTransport:
         )
         plan = self.runtime.finalize_plan(items, layout)
         inputs = {"encoder_parallel_plan": plan}
-        if plan.active:
+        if plan.active and owner:
             inputs["encoder_parallel_inputs"] = EncoderLocalInputs(
                 self._transport_patches(batch, plan, dtype, broadcaster),
             )

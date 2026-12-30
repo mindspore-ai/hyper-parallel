@@ -113,6 +113,7 @@ class OmniParallelBatch:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read on source owners, slice for CP, and distribute only if needed."""
         self._batch_index += 1
+        source_batch = None
         local_batch = None
 
         if self.parallel_context.build_on_rank():
@@ -122,16 +123,9 @@ class OmniParallelBatch:
                 raise TypeError("Omni DataLoader must yield a mapping batch")
 
             if self.mpipe_mesh is not None:
-                if mpipe_owner is None:
-                    raise ValueError("MPipe batch requires its visual owner rank")
-                fields = None
-                pixels = None
-                if self.mpipe_mesh.get_local_rank() == mpipe_owner:
-                    fields = dict(source_batch)
-                    pixels = fields.pop("pixel_values", None)
-                source_batch = broadcast_batch_mapping(fields, self.mpipe_mesh.get_group(), mpipe_owner, self.device)
-                if pixels is not None:
-                    source_batch["pixel_values"] = pixels
+                source_batch = self._mpipe_source_batch(source_batch, mpipe_owner)
+
+        if source_batch is not None:
             normalized_batch = self._normalize_source_batch(source_batch)
             report_statistics("dataset", self, batch=normalized_batch)
             adapter = self.runtime_input_adapter
@@ -154,6 +148,10 @@ class OmniParallelBatch:
 
         if self.batch_transport is None:
             device_batch = self.tp_broadcaster.broadcast(local_batch, broadcast_all_fields=True)
+        elif self.mpipe_mesh is not None:
+            device_batch, transport_inputs = self.batch_transport(
+                local_batch, self.tp_broadcaster, mpipe_owner=mpipe_owner,
+            )
         else:
             device_batch, transport_inputs = self.batch_transport(local_batch, self.tp_broadcaster)
 
@@ -174,6 +172,21 @@ class OmniParallelBatch:
         )
 
         return model_inputs, loss_inputs
+
+    def _mpipe_source_batch(self, batch: Mapping[str, Any], owner: int | None) -> Mapping[str, Any] | None:
+        """Share decoder fields across stages while keeping image patches on the owner."""
+        if owner is None:
+            raise ValueError("MPipe batch requires its visual owner rank")
+        is_owner = self.mpipe_mesh.get_local_rank() == owner
+        if self.batch_transport is not None:
+            # Encoder transport needs the owner's original CPU metadata before sharding.
+            return batch if is_owner else None
+        fields = dict(batch) if is_owner else None
+        pixels = fields.pop("pixel_values", None) if fields is not None else None
+        shared = broadcast_batch_mapping(fields, self.mpipe_mesh.get_group(), owner, self.device)
+        if pixels is not None:
+            shared["pixel_values"] = pixels
+        return shared
 
     @staticmethod
     def _normalize_source_batch(source_batch: Mapping[str, Any]) -> dict[str, Any]:

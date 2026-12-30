@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 
+from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel import DataLoaderParallelContext, TPBatchBroadcaster
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
@@ -126,6 +127,37 @@ class TestEncoderTransport(unittest.TestCase):
             EncoderParallelBatchTransport(runtime=runtime)(self.batch, broadcaster)
         runtime.finalize_plan.assert_called_once_with(items, layout)
 
+    def test_mpipe_only_loader_ranks_broadcast_across_stages(self) -> None:
+        """Receive a remote owner's batch on TP0 and relay it to TP1 without a second PP broadcast."""
+        runtime = self._runtime(tp_size=2)
+        runtime.mesh_context.pp_rank = 0
+        runtime.mesh_context.pp_mesh = Mock()
+        runtime.mesh_context.pp_mesh.get_local_rank.return_value = 0
+        runtime.finalize_plan.return_value = SimpleNamespace(active=True)
+        transport = EncoderParallelBatchTransport(runtime=runtime)
+        remote = transport._prepare_source(self.batch)  # pylint: disable=protected-access
+        with patch("hyper_parallel.distributed.encoder_parallel.transport.broadcast_batch_mapping",
+                   return_value=remote) as across_pp:
+            for rank in range(2):
+                runtime.mesh_context.tp_rank = rank
+                loader = DataLoaderParallelContext(
+                    distributed_enabled=True, tp_world_size=2, tp_rank=rank, build_on_rank=Mock(return_value=rank == 0),
+                )
+                get_batch = OmniParallelBatch(mesh_context=runtime.mesh_context, device="cpu",
+                                              dataloader_context=loader, mpipe=True)
+                get_batch.batch_transport = transport
+                if rank == 0:
+                    with self.assertRaisesRegex(ValueError, "visual owner"):
+                        get_batch(iter([self.batch]))
+                with patch.object(get_batch.tp_broadcaster, "broadcast", return_value=remote.copy()) as within_tp:
+                    inputs, loss = get_batch(iter([self.batch]), mpipe_owner=1)
+                within_tp.assert_called_once_with(remote if rank == 0 else None, broadcast_all_fields=True)
+                self.assertIs(inputs["encoder_parallel_plan"], runtime.finalize_plan.return_value)
+                torch.testing.assert_close(loss["labels"], self.batch["labels"])
+                self.assertNotIn("pixel_values", inputs)
+                self.assertNotIn("encoder_parallel_inputs", inputs)
+        across_pp.assert_called_once_with(None, runtime.mesh_context.pp_mesh.get_group(), 1, "cpu")
+
     def test_peer_error_stops_planning_on_valid_rank(self) -> None:
         """A locally valid source must honor a peer's failure before planning."""
         runtime = self._runtime()
@@ -134,6 +166,7 @@ class TestEncoderTransport(unittest.TestCase):
         broadcaster = TPBatchBroadcaster(DataLoaderParallelContext(), "cpu")
 
         def reject_on_peer(flag: torch.Tensor, *, op: Any, group: Any) -> None:
+            """Simulate another source rank reporting an invalid image batch."""
             self.assertEqual(flag.item(), 0)
             self.assertEqual(op, torch.distributed.ReduceOp.MAX)
             self.assertIs(group, runtime.global_mesh.get_group())

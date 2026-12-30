@@ -91,6 +91,7 @@ def test_training_recipe(monkeypatch, filename, expected):
     built = training.model.build()
     assert not built["load_base_model"], f"{filename} must not load the released MXFP4 checkpoint"
     config = built["hf_config"]
+    assert config.k3_vision_enabled is True, f"{filename} must enable vision by default"
     backend = getattr(config.vision_config, "_attn_implementation", None)
     assert backend == "sdpa", f"{filename} expected sdpa vision attention, got {backend}"
     assert config.text_config.vocab_size == 163840, f"{filename} lost the original vocabulary"
@@ -101,6 +102,19 @@ def test_training_recipe(monkeypatch, filename, expected):
     assert actual == expected, f"{filename} dimensions mismatch, expected {expected}, got {actual}"
     for owner in (config, text):
         assert getattr(owner, "quantization_config", None) is None, f"{filename} retained checkpoint quantization"
+
+
+def test_mpipe_replicated_vision() -> None:
+    """Allow a TP and CP sharded decoder to use a replicated vision tower."""
+    recipe = Path(kimi_k3.__file__).with_name("recipe") / "kimi_k3_crop.yaml"
+    training = load_training_config(recipe, cli_overrides=[
+        "--training.global_batch_size=8", "--accelerator.pp_size=2", "--accelerator.tp_size=2",
+        "--accelerator.cp_size=2", "--fsdp_config.dp_shard_size=2", "--pipeline.schedule=mpipe",
+        "--pipeline.owner_backward=true", "--dataloader.get_batch.mpipe=true",
+    ])
+    parallel = training.accelerator
+    assert training.pipeline.owner_backward and training.dataloader.get_batch.mpipe
+    assert parallel.tp_size == parallel.cp_size == 2 and not parallel.encoder_parallel.enabled
 
 
 def test_recipe_backend_overrides(k3_config):
@@ -115,6 +129,34 @@ def test_recipe_backend_overrides(k3_config):
     tower = TemporalVisionTransformer(config=PretrainedConfig(**vars(vision)))
     actual = [block.attn_implementation for block in tower.encoder.blocks]
     assert actual == ["eager", "eager"], f"Unexpected attention backends {actual}"
+
+
+def test_attention_cp_overrides(k3_config):
+    """Route independent recipe options to KDA, trunk MLA and the optional MTP MLA."""
+    recipe = Path(kimi_k3.__file__).with_name("recipe") / "kimi_k3_crop.yaml"
+    training = load_training_config(recipe, cli_overrides=[
+        "--accelerator.cp_size=4", "--model.config_overrides.text_config.kda_cp.ulysses_degree=1",
+        "--model.config_overrides.text_config.kda_cp.state_cp_method=allgather",
+        "--model.config_overrides.text_config.mla_cp.strategy=latent_kv_head",
+        "--model.config_overrides.text_config.mla_cp.ulysses_degree=2",
+        "--model.config_overrides.text_config.mla_cp.kv_exchange=all_to_all_v",
+        "--model.config_overrides.text_config.mla_cp.overlap=true",
+    ])
+    options = training.model.config_overrides["text_config"]
+    text = k3_config.text_config
+    text.kda_cp, text.mla_cp = options["kda_cp"], options["mla_cp"]
+    text.num_nextn_predict_layers = 1
+    model = KimiK3ForConditionalGeneration(k3_config, context={"cp_size": training.accelerator.cp_size})
+    kda, mla = model.language_model.model.layers
+    attn = kda.self_attn
+    actual = (attn.ulysses_degree, attn.convolve_after_exchange, attn.state_backend, attn.state_cp_method)
+    expected = (1, False, "ascendc", "allgather")
+    assert actual == expected, f"KDA CP mismatch, {expected=}, {actual=}"
+    for block in (mla, model.language_model.mtp.mtp_block):
+        plan = block.self_attn.cp_plan
+        actual = (plan.ulysses_degree, plan.strategy, plan.overlap, plan.all_gather_degree, plan.kv_exchange)
+        expected = (2, "latent_kv_head", True, 2, "all_to_all_v")
+        assert actual == expected, f"MLA CP mismatch, {expected=}, {actual=}"
 
 
 @pytest.mark.parametrize("cp_size", [1, 2])
@@ -278,6 +320,21 @@ def test_text_only_vision_rank(k3_config):
     assert grad is not None and torch.count_nonzero(grad) == 0
 
 
+def test_vision_disabled(k3_config):
+    """Text batches train without vision parameters and reject image inputs."""
+    k3_config.k3_vision_enabled = False
+    del k3_config.vision_config
+    model = KimiK3ForConditionalGeneration.from_config(k3_config)
+    assert model.vision_tower is None and model.mm_projector is None
+    assert all(key.startswith("language_model.") for key in model.state_dict())
+    ids = torch.tensor([[1, 2, 3]])
+    result = model(input_ids=ids, image_feature_indices=torch.full_like(ids, -1), labels=ids)
+    result.loss.backward()
+    assert torch.isfinite(model.get_input_embeddings().weight.grad).all()
+    with pytest.raises(ValueError, match="k3_vision_enabled"):
+        model(input_ids=ids, pixel_values=torch.randn(4, 3, 2, 2))
+
+
 @pytest.mark.parametrize("ep, loader", [(1, "legacy"), (2, "dcp")])
 def test_direct_checkpoint_roundtrip(k3_config, tmp_path, ep, loader):
     """Export and load source names without a replacement plan, including unequal latent sections."""
@@ -331,7 +388,8 @@ def test_registry_prepares_experts_after_construction(k3_config, monkeypatch, ep
         k3_config.text_config.routing_weight_mode = mode
     setup = SimpleNamespace(mesh_context=SimpleNamespace(ep_size=ep))
 
-    def prepare(model, **_kwargs):
+    def prepare(model: KimiK3ForConditionalGeneration, **_kwargs: object) -> KimiK3ForConditionalGeneration:
+        """Verify that the EP variant keeps the original expert weights."""
         moe = model.language_model.model.layers[1].block_sparse_moe
         original = moe.experts
         assert moe.ep_size == 1

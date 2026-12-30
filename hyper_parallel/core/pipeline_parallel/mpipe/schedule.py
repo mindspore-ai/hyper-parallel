@@ -75,27 +75,16 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
     **transposing** the forward of a model's first ``T`` layers (the
     *preprocess* block, which logically belongs to stage 0's first chunk).
 
-    Instead of stage 0 computing the preprocess forward serially for every
-    micro-batch, the preprocess parameters are broadcast to all ``PP`` ranks
-    and, for the first ``NT = min(PP, micro_batch_num)`` micro-batches, each
-    rank ``i`` computes the preprocess forward of micro-batch ``i`` in parallel
-    during what would otherwise be its warmup idle time.  Each rank ``i > 0``
-    then ships to stage 0:
+    MPipe broadcasts trainable preprocess parameters across PP ranks. By
+    default, ranks take turns running the preprocess forward on micro-batches.
+    With ``overflow_mode="min"``, stage 0 handles extra micro-batches after
+    each rank has taken one. Owners send their outputs to stage 0 for the
+    interleaved pipeline body.
 
-      * the preprocess **output** (``MPIPE_FWD_SEND`` / ``MPIPE_FWD_RECV``) so
-        stage 0 can run its body forward, and
-      * the preprocess **input** (``MPIPE_GRAPH_SEND`` / ``MPIPE_GRAPH_RECV``)
-        so the preprocess backward can run centrally on stage 0
-        (gradients accumulate on stage 0 only).
-
-    The remaining ``micro_batch_num - NT`` micro-batches run the preprocess
-    forward inline on stage 0 (graph-connected to the body, so their backward
-    is automatic), exactly as ordinary Interleaved 1F1B.
-
-    The body model (stage 0 = the layers after the preprocess block, all other
-    stages unchanged) is scheduled by the inherited Interleaved 1F1B logic; the
-    preprocess steps are layered around it: a transpose-phase prefix per rank,
-    plus inline preprocess forward / stage-0 backward steps.
+    For a trainable prefix, the default path also sends inputs to stage 0,
+    which recomputes the prefix for backward. With ``owner_backward=True``,
+    each owner keeps its graph and receives feature gradients from stage 0.
+    The owners sum parameter gradients across PP ranks after backward.
 
     Args:
         stages (list[PipelineStage], PipelineStage): The body pipeline stages,
@@ -120,13 +109,17 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
         output_concat_dim (int, optional): See ``PipelineScheduleRuntime``.
         overlap_p2p (bool, optional): See ``ScheduleInterleaved1F1B``.
             Default ``False``.
-        swap (bool, optional): Reserved for API compatibility. MPipe activation
-            swap is not supported and ``True`` raises ``ValueError``.
+        swap (bool, optional): Swap activations in the pipeline body while
+            keeping the transpose prefix on device in both backward modes.
+        owner_backward (bool, optional): Run trainable prefix backward on each
+            micro-batch owner. Defaults to ``False``.
 
     Note:
         This class builds the schedule ordering and registers the ``MPIPE_*``
         execution handlers implemented by :class:`MPipeTransposeExecutor`.
-        HSDP decoder stages require a singleton sharding mesh and prefix backward on stage zero.
+        Sharded stages require a preprocess with identical module calls on all
+        data replicas, even for text-only micros. Owner backward also requires
+        the prefix to finalize its FSDP gradients independently of the body.
     """
 
     # Each rank runs one transposed preprocess forward, so every rank needs its
@@ -163,7 +156,7 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
             kwargs_batch_dim (Optional[BatchDimSpec]): Keyword-arg batch-dim spec (forwarded to the base).
             output_concat_dim (Optional[int]): Output concatenation dim (forwarded to the base).
             overlap_p2p (bool): Whether to overlap P2P (forwarded to the base).
-            swap (bool): Reserved for API compatibility. Must be ``False``.
+            swap (bool): Enable activation swap for the pipeline body.
             output_consumer: Optional ``(ctx, micro, out_tuple) -> None`` callback
                 routing a transposed micro-batch's preprocess output (``None`` =
                 default, the output becomes stage 0's body input).
@@ -183,10 +176,6 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
                 overflow (saves inter-rank P2P at the cost of a longer rank-0
                 ViT phase).
         """
-        if swap:
-            raise ValueError(
-                "MPipe Transpose with pipeline activation swap is not yet supported."
-            )
         if not isinstance(num_transpose_layers, int) or num_transpose_layers < 0:
             raise ValueError(
                 f"Argument 'num_transpose_layers' must be a non-negative int, "
@@ -197,10 +186,18 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
                 f"overflow_mode must be 'full' or 'min', got {overflow_mode!r}"
             )
         stages = self._check_stages(stages)
+        # Opt in only if visual FSDP units enter the same collectives across DP
+        # replicas, independent of the presence or number of images.
+        supports_dp = getattr(preprocess_module, "supports_mpipe_dp", False)
+        independent_backward = getattr(preprocess_module, "supports_mpipe_fsdp_owner_backward", False)
         for stage in stages:
             for scheduler in stage.all_hsdp_schedulers:
-                if owner_backward or scheduler.mesh is None or scheduler.mesh.size() != 1:
-                    raise ValueError("MPipe HSDP stages require singleton meshes and stage-zero prefix backward")
+                if scheduler.mesh is None:
+                    raise ValueError("MPipe HSDP stages require a mesh")
+                if owner_backward and not independent_backward:
+                    raise ValueError("MPipe requires stage-zero backward or an independent FSDP prefix")
+                if scheduler.mesh.size() != 1 and not supports_dp:
+                    raise ValueError("MPipe requires singleton meshes for variable-call visual preprocessors")
         self._overflow_mode = overflow_mode
         # ``preprocess_module`` is the resolved block to transpose (first T text
         # layers, the visual tower, or a param-free identity for dataload-only).
@@ -295,19 +292,13 @@ class ScheduleMPipeTranspose(ScheduleInterleaved1F1B):
             self.register_custom_function(step_type, handler)
 
     def _apply_backward_retain_flag(self) -> None:
-        """Flag the stages to retain their body-backward graph for a TRAINABLE tower.
-
-        A trainable transposed tower + FSDP shares one all-gather node across the
-        micro graphs that back-propagate into it (the connected micro-0 body graph
-        plus the deferred owner/stage-0 tower backwards). The first backward to
-        traverse that shared node frees it, so a later one raises "backward through
-        the graph a second time" (surfaces at ``vpp >= 2``). Retaining the body
-        graph keeps the shared node alive. A frozen tower (no shared trainable
-        node) and plain PP (no flag) are unaffected.
-        """
+        """Retain shared FSDP nodes only where a later prefix backward can reuse them."""
         if self._has_trainable_preprocess:
+            # An independent prefix only connects to the input stage's local owner graphs.
+            # Replay uses detached features, and other decoder stages never enter the tower.
+            independent = getattr(self._preprocess_module, "supports_mpipe_fsdp_owner_backward", False)
             for stage in self.stages:
-                stage.retain_backward_graph = True
+                stage.retain_backward_graph = not independent or (self._owner_backward and stage.is_first_stage)
 
     def run_microbatches(self, arg_mbs: list, kwarg_mbs: list, losses: list) -> None:
         """Reset the executor's per-step caches, then run the schedule.

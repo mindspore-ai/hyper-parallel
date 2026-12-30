@@ -241,6 +241,21 @@ class TestMPipeTransposeRealConstructor(unittest.TestCase):
         for order in frozen.exec_order.values():
             assert _count(order, MpipeStepType.MPIPE_GRAD_REDUCE) == 0
 
+    def test_owner_backward_with_body_swap(self):
+        """Pair each decoder offload with a reload while owners retain the prefix graphs."""
+        schedule, _ = _build_real_schedule(
+            4, nn.Linear(DIM, DIM), _LossBody(), stage_num=4, owner_backward=True, swap=True)
+        order = [step for step in schedule.exec_order[0] if step is not None]
+        offloads = {(step.stage_index, step.micro_index) for step in order
+                    if step.type == MetaStepType.SWAP_LAUNCH_OFFLOAD}
+        reloads = {(step.stage_index, step.micro_index) for step in order
+                   if step.type == MetaStepType.SWAP_WAIT_LOAD}
+        self.assertTrue(offloads)
+        self.assertEqual(offloads, reloads)
+        self.assertTrue(all(stage == 0 for stage, _ in offloads))
+        self.assertEqual(_count(order, MpipeStepType.MPIPE_GRAD_REDUCE), 1)
+        self.assertEqual(_count(order, MpipeStepType.MPIPE_TRANSPOSE_BWD), 0)
+
     def test_constructor_forwards_optional_knobs(self):
         """
         Feature: ScheduleMPipeTranspose constructor knob forwarding.
