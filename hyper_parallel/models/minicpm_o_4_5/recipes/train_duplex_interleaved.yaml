@@ -146,3 +146,31 @@ profiler:
   level: 1
   with_stack: false
   data_simplification: false
+
+plan_overrides:
+  - match: "llm.model.layers.*.self_attn"
+    replace:
+      kind: module
+      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3Attention
+      exact_type: true
+      implementation:
+        _target_: hyper_parallel.models.minicpm_o_4_5.replacement.replace_minicpmo_text_attention
+
+  - match: "llm.model.layers.*.mlp"
+    replace:
+      kind: module
+      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3MLP
+      exact_type: true
+      implementation:
+        _target_: hyper_parallel.components.modules.MLP
+
+  - match:
+      - "llm.model.layers.*.input_layernorm"
+      - "llm.model.layers.*.post_attention_layernorm"
+      - "llm.model.norm"
+    replace:
+      kind: module
+      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm
+      exact_type: true
+      implementation:
+        _target_: hyper_parallel.components.modules.RMSNorm
