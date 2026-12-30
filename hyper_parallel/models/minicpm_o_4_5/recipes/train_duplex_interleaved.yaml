@@ -154,7 +154,7 @@ plan_overrides:
       source_type: transformers.models.qwen3.modeling_qwen3.Qwen3Attention
       exact_type: true
       implementation:
-        _target_: hyper_parallel.models.minicpm_o_4_5.replacement.replace_minicpmo_text_attention
+        _target_: hyper_parallel.models.minicpm_o_4_5.modeling.module_replacement.replace_minicpmo_text_attention
 
   - match: "llm.model.layers.*.mlp"
     replace:

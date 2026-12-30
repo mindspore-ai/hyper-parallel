@@ -2,9 +2,9 @@
 
 本目录是 HyperParallel 对 [`openbmb/MiniCPM-o-4_5`](https://huggingface.co/openbmb/MiniCPM-o-4_5)
 的训练接入，
-训练入口使用 HP 注册的本地 `MiniCPMO`（`model_type=minicpmo`，`architectures=["MiniCPMO"]`），
+训练入口使用 HyperParallel 注册的本地 `MiniCPMO`（`model_type=minicpmo`，`architectures=["MiniCPMO"]`），
 复用模型自带的 Qwen3 文本解码器、SigLIP 视觉编码器、感知机 Resampler、Whisper 音频编码器与
-TTS 分支。
+TTS 分支。当前版本实现了音视频独立训练和全双工音频流试训练。
 
 ## 目录结构
 
@@ -31,7 +31,7 @@ hyper_parallel/models/minicpm_o_4_5/
 |   └── prepare_emilia_duplex_stream_minicpmo_data.py # EmiliaDuplex数据集离线转换处理脚本
 └── recipes/
     ├── train.yaml                       # 单机 8 卡 FSDP SFT 配置
-    ├── run.sh                           # 单机启动脚本
+    ├── run.sh                           # 音视频独立训练启动脚本
     ├── train_duplex_interleaved.yaml    # EmiliaDuplex 全双工音频训练配置
     └── run_duplex.sh                    # 全双工训练启动脚本
 ```
@@ -91,7 +91,7 @@ Qwen3 文本解码器沿用通用 planner 命名规则；多模态外围子树�
 字段原样交给 `MiniCPMO.forward`；`BaseTrainer.preforward` 对嵌套 list/tuple 的设备搬运保证
 逐样本的视觉 slice 列表也会移动到训练设备。
 
-## 一般多模态训练
+## 音视频独立训练
 
 准备本地 HF checkpoint（包含上游 remote-code 文件、processor 和全部权重）以及包含
 `messages`、可选 `images`/`audios`/`videos` 的 JSON/JSONL SFT 数据。将
@@ -175,6 +175,12 @@ bring-up。
 当前 p000 数据的监督族为 assistant 文本 CE 与 yield 决策 BCE（逐 token 支持
 `duplex_frame_weights`）；p000 的 `timeline_slots` 不含 audio-code 目标，因此未启用
 audio-code 监督族。
+
+## 性能
+| 训练 | 模型规格 | 训练规模 | 性能(s) | 峰值显存(GB)|
+| --- | --- | --- | ---: | ---:|
+| 全双工音频 | seq_len:2k | fsdp:8 | 25.4s | 47.0 |
+| 全双工音频高性能模块 | seq_len:2k | fsdp:8 | 20.8s | 47.6 |
 
 ## 验证说明
 
