@@ -21,9 +21,11 @@ import numpy as np
 import torch
 
 from tests.common.shard_signature import check_torch_signature
-from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
-from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
+from hyper_parallel.core.dtensor.dtensor import DTensor, _build_layout, _LAYOUT_CACHE
+from hyper_parallel.core.dtensor.placement_types import Partial, Shard, Replicate
+from hyper_parallel.core.shard._op_dispatch import LayoutCacheManager
 from hyper_parallel.core.shard.ops.parallel_split import (
+    ChunkDistributedOp,
     SplitDistributedOp,
     SplitWithSizeDistributedOp,
     SplitTensorDistributedOp,
@@ -38,7 +40,7 @@ from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 class TestParallelSplit(unittest.TestCase):
     """Unit tests for SplitDistributedOp, SplitWithSizeDistributedOp, and SplitTensorDistributedOp."""
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures before each test method.
 
         Clears global caches to ensure test isolation and initializes
@@ -58,7 +60,7 @@ class TestParallelSplit(unittest.TestCase):
         self._mock_utils.get_created_group.return_value = MagicMock()
         self.addCleanup(self._utils_patcher.stop)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up after each test method."""
         EXISTING_COMM_GROUPS.clear()
         _DEVICE_MESH_MAP.clear()
@@ -83,6 +85,137 @@ class TestParallelSplit(unittest.TestCase):
             mesh_dim_names=("dp", "mp", "cp"),
             init_backend=False
         )
+
+    def test_chunk_public_signatures(self) -> None:
+        """Check the method, function and keyword forms on repeated dispatch."""
+        data = torch.arange(20).reshape(4, 5)
+        check_torch_signature(lambda x: x.chunk(2, dim=-1), data)
+        check_torch_signature(lambda x: torch.chunk(input=x, chunks=3, dim=0), data)
+        check_torch_signature(lambda x: x.chunk(3), data)
+        check_torch_signature(lambda x: x.chunk(2, dim=1), torch.empty(4, 0))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_backward(self, mock_platform) -> None:
+        """Check that both output views contribute to the correct input slice."""
+        self._setup_mock_platform(mock_platform, world_size=2)
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",), init_backend=False)
+        local = torch.ones(2, 5, requires_grad=True)
+        tensor = DTensor.from_local(local, mesh, (Shard(0),))
+        left, right = tensor.chunk(2, dim=-1)
+        (left.to_local().sum() - 2 * right.to_local().sum()).backward()
+        torch.testing.assert_close(local.grad, torch.tensor([[1., 1., 1., -2., -2.]] * 2))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_explicit_metadata(self, mock_platform) -> None:
+        """Keep view strides and update both output shapes without changing the input."""
+        self._setup_mock_platform(mock_platform, world_size=2)
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",), init_backend=False)
+        for width, chunks in ((5, 2), (4, 3), (0, 3)):
+            full = torch.empty(4, width)
+            tensor = DTensor.from_local(full[:2], mesh, (Shard(0),), shape=full.shape, stride=full.stride())
+            parts = tensor.chunk(chunks, dim=-1)
+            expected = full.chunk(chunks, dim=-1)
+            self.assertEqual(len(parts), len(expected))
+            for part, ref in zip(parts, expected):
+                self.assertEqual(part.shape, ref.shape)
+                self.assertEqual(part.layout.tensor_shape, ref.shape)
+                self.assertEqual(part.layout.tensor_stride, ref.stride())
+                self.assertEqual(part.layout.tensor_dtype, ref.dtype)
+            self.assertEqual(tensor.layout.tensor_shape, full.shape)
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_shape_only_cache(self, mock_platform) -> None:
+        """The same local rows and split width can belong to different global shapes."""
+        self._setup_mock_platform(mock_platform, world_size=2)
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",), init_backend=False)
+        placement = (Shard(0, uneven_shard=True),)
+        local = torch.arange(15).reshape(3, 5)
+        for rows in (5, 6, 5):
+            tensor = DTensor.from_local(local, mesh, placement, shape=(rows, 5))
+            left, right = tensor.chunk(2, dim=1)
+            self.assertEqual(left.shape, (rows, 3))
+            self.assertEqual(right.shape, (rows, 2))
+            self.assertEqual(left.placements, placement)
+            self.assertEqual(right.placements, placement)
+            torch.testing.assert_close(left.to_local(), local[:, :3])
+            torch.testing.assert_close(right.to_local(), local[:, 3:])
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_negative_shard_cold_cache(self, mock_platform) -> None:
+        """A positive placement must not prime the cache for a negative one."""
+        self._setup_mock_platform(mock_platform, world_size=2)
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",), init_backend=False)
+        cache = LayoutCacheManager.get_instance()
+        self.addCleanup(cache.clear_cache)
+        full = torch.arange(16).reshape(4, 4)
+        replicated = DTensor.from_local(full, mesh, (Replicate(),))
+        for dim in (-1, 1):
+            _LAYOUT_CACHE.clear()
+            cache.clear_cache()
+            for axis in (-1, 1, -1):
+                tensor = DTensor.from_local(full[:, :2], mesh, (Shard(axis),))
+                with patch.object(DTensor, "redistribute", return_value=replicated) as gather:
+                    left, right = tensor.chunk(2, dim=dim)
+                gather.assert_called_once_with(mesh, (Replicate(),))
+                self.assertEqual(left.placements, (Replicate(),))
+                self.assertEqual(right.placements, (Replicate(),))
+                torch.testing.assert_close(left.to_local(), full[:, :2])
+                torch.testing.assert_close(right.to_local(), full[:, 2:])
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_layouts(self, mock_platform) -> None:
+        """Check chunk count, negative dimensions and layout independence against torch.chunk."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        op = ChunkDistributedOp("chunk")
+        for placements in ((Shard(0), Replicate(), Replicate()), (Replicate(),) * 3):
+            layout = _build_layout(mesh, placements, 2)
+            for width, chunks in ((4, 2), (5, 2), (4, 3), (3, 5), (0, 3), (4, 1)):
+                with self.subTest(width=width, chunks=chunks, placements=placements):
+                    local = torch.empty(2, width)
+                    tensor = MagicMock(layout=layout, shape=(4, width))
+                    tensor.to_local.return_value = local
+                    args, kwargs, cache = op.preprocess((), {"input": tensor, "chunks": chunks, "dim": -1})
+                    self.assertIs(args[0], local)
+                    self.assertEqual(args[1:], (chunks, -1))
+                    self.assertEqual(kwargs, {})
+                    result = op.infer_layout(cache)
+                    self.assertEqual(len(result[0]), len(torch.chunk(local, chunks, dim=-1)))
+                    for out in result[0]:
+                        self.assertEqual(tuple(out.layout.placements), placements)
+                        self.assertIsNot(out.layout, layout)
+                    # The output axis is local, so no collective is required.
+                    self.assertIsNone(op.get_expand_impl(torch.chunk, result, cache))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_preserves_unrelated_mesh_axes(self, mock_platform) -> None:
+        """Gather only the mesh axis partitioning the split dimension."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        op = ChunkDistributedOp("chunk")
+        layout = _build_layout(mesh, (Shard(0), Shard(1), Replicate()), 2)
+        cache = [layout, -1, 3, (4, 4)]
+        result = op.infer_layout(cache)
+        self.assertEqual(len(result[0]), 2)
+        for out in result[0]:
+            self.assertEqual(tuple(out.layout.placements), (Shard(0), Replicate(), Replicate()))
+            self.assertEqual(out.shape, (4, 2))
+        self.assertEqual(tuple(layout.placements), (Shard(0), Shard(1), Replicate()))
+        self.assertTrue(callable(op.get_expand_impl(torch.chunk, result, cache)))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_chunk_rejects_invalid_inputs(self, mock_platform) -> None:
+        """Reject invalid requests before communication or native execution."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        op = ChunkDistributedOp("chunk")
+        layout = _build_layout(mesh, (Replicate(),) * 3, 2)
+        for dim in (-3, 2):
+            with self.assertRaisesRegex(ValueError, "dimension should be in range"):
+                op.infer_layout([layout, dim, 2, (4, 4)])
+        for chunks in (0, -1):
+            with self.assertRaisesRegex(ValueError, "chunks should be positive"):
+                op.infer_layout([layout, 0, chunks, (4, 4)])
+        partial = _build_layout(mesh, (Partial(), Replicate(), Replicate()), 2)
+        with self.assertRaisesRegex(ValueError, "has Partial status"):
+            op.infer_layout([partial, 0, 2, (4, 4)])
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
     def test_infer_layout_normal(self, mock_platform):

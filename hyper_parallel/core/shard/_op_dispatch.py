@@ -233,7 +233,7 @@ class OpDispatcher:
                                     "DistCommBatchIsendIrecv",
                                     "DistCommReduceScatter", "requires_grad_", "item", "__get__", "__set__",
                                     "register_hook",
-                                    "is_complex", "chunk", "__bool__", "__len__", "__format__", "dim",
+                                    "is_complex", "__bool__", "__len__", "__format__", "dim",
                                     "_has_compatible_shallow_copy_type", "is_floating_point", "is_contiguous",
                                     "get_device", "clamp_", "foreach_mul", "_foreach_mul", "_foreach_mul_",
                                     "_foreach_add_", "_foreach_norm", "fused_adamw", "_fused_adamw_", "is_pinned",

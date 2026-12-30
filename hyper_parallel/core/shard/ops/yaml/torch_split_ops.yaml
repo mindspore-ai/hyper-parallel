@@ -1,3 +1,8 @@
+chunk:
+  dist_op_name: _torch_chunk_dist_op
+  distributed_op_class: ChunkDistributedOp
+  distributed_op_file: parallel_split
+
 split:
   dist_op_name: _torch_split_dist_op
   distributed_op_class: SplitDistributedOp
