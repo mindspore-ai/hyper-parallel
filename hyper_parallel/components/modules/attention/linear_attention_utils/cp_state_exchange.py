@@ -22,6 +22,7 @@ reused by the Triton KDA protocol without importing either kernel backend.
 from __future__ import annotations
 from bisect import bisect_left
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -101,6 +102,25 @@ class NativeStateAllGather:
         dist.all_gather_into_tensor(output, packed, group=self.group)
         return output.reshape(self.size, *packed.shape)
 
+    def gather_with_work(self, packed: torch.Tensor, local_work: Callable[[], tuple]) -> tuple:
+        """Run independent local work before consuming this invocation's state maps.
+
+        Args:
+            packed: Contiguous local maps with a leading batch axis.
+            local_work: Local computation independent of the incoming state.
+
+        Returns:
+            Gathered maps and the local computation's outputs.
+        """
+        output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
+        handle = dist.all_gather_into_tensor(output, packed, group=self.group, async_op=True)
+        try:
+            result = local_work()
+        finally:
+            # Both buffers must outlive the collective even if local recomputation fails.
+            handle.wait()
+        return output.reshape(self.size, *packed.shape), result
+
 
 def native_state_intervals(info: Any, tokens: int, rank: int, size: int) -> tuple:
     """Return tail/head windows and document-bounded exclusive scan lengths."""
@@ -168,6 +188,12 @@ class NativeStateExchange:
             raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
         return tuple((index * self.heads // p2p_head_chunks, (index + 1) * self.heads // p2p_head_chunks)
                      for index in range(p2p_head_chunks))
+
+    @property
+    def can_overlap_gather(self) -> bool:
+        """Only the ordinary all-rank gather has a single independent transfer."""
+        return (isinstance(self.executor, NativeStateAllGather) and self.width == self.size
+                and self.sparse is None)
 
     def peer(self, forward: bool, receiving: bool) -> int | None:
         """Return a chronological peer, pruning disconnected ordinary P2P edges.
@@ -310,17 +336,26 @@ class NativeStateExchange:
             return incoming.unsqueeze(0), None, None
         if self.width == self.size:
             maps = self.executor.gather_packed(packed.reshape(self.batch_size, self.heads, 128, 256))
-            incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
-            if count:
-                # The native merge has no sample axis. Each call scans ranks for
-                # one sample, without converting independent samples into heads.
-                for sample in range(self.batch_size):
-                    self._merge(ops, incoming[sample], maps[:, sample], count, self.rank, forward)
-            return incoming, None, None
+            return self.merge_gathered(ops, maps, count, forward), None, None
         incoming, pending = reception
         if self.width > 1:
             return self._grouped_exchange(packed, incoming, pending, forward)
         return self._p2p_exchange(packed, incoming, pending, forward)
+
+    def merge_gathered(self, ops: Any, maps: torch.Tensor, count: int, forward: bool) -> torch.Tensor:
+        """Merge a completed gather over ranks independently for each sample.
+
+        Args:
+            ops: Backend summary operations.
+            maps: Ready maps shaped [ranks, batch, heads, 128, 256].
+            count: Number of maps in the document prefix or suffix.
+            forward: Select the chronological or reverse scan.
+        """
+        incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
+        if count:
+            for sample in range(self.batch_size):
+                self._merge(ops, incoming[sample], maps[:, sample], count, self.rank, forward)
+        return incoming
 
     @staticmethod
     def _merge(ops, incoming, maps, count, rank, forward):

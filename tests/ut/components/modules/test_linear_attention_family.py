@@ -16,6 +16,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -24,6 +25,7 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from tests.common.mark_utils import arg_mark
 
 from hyper_parallel.components.modules import KimiDeltaAttention, GatedDeltaNet
+from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import NativeStateAllGather
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
 from hyper_parallel.components.ops import ops
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
@@ -176,3 +178,40 @@ class TestLinearAttentionFamily(unittest.TestCase):
                     for first, second in zip(baseline.parameters(), candidate.parameters()):
                         torch.testing.assert_close(first, second, rtol=0, atol=0, msg=f"{kind}/step={step}")
                     self.assertEqual(get_family_build_info(candidate).resolved.variant, "local")
+
+    def test_gather_with_local_work(self):
+        """Feature: Overlap state gathering with local computation.
+        Description: Run nested gathers and a failing callback.
+        Expectation: Each invocation waits for its own transfer, including on failure.
+        """
+        protocol = NativeStateAllGather(object(), 0, 2)
+        data = torch.arange(8).view(2, 1, 2, 2)
+        events = []
+
+        def launch(output, source, group, async_op):
+            self.assertIs(group, protocol.group)
+            self.assertTrue(async_op)
+            tag = source.flatten()[0].item()
+            events.append(("post", tag))
+
+            def wait():
+                events.append(("wait", tag))
+                output.copy_(torch.cat((source, source + 1)))
+
+            return SimpleNamespace(wait=wait)
+
+        def local_work():
+            nested, _ = protocol.gather_with_work(data + 2, tuple)
+            return (nested,)
+
+        def fail():
+            raise RuntimeError("local failure")
+
+        with patch.object(torch.distributed, "all_gather_into_tensor", launch):
+            result, (nested,) = protocol.gather_with_work(data, local_work)
+            self.assertEqual(events, [("post", 0), ("post", 2), ("wait", 2), ("wait", 0)])
+            torch.testing.assert_close(result, torch.stack((data, data + 1)))
+            torch.testing.assert_close(nested, result + 2)
+            with self.assertRaisesRegex(RuntimeError, "local failure"):
+                protocol.gather_with_work(data, fail)
+            self.assertEqual(events[-2:], [("post", 0), ("wait", 0)])
