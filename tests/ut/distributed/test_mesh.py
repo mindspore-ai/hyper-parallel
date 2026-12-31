@@ -12,14 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Vocabulary topology tests independent of communication backends."""
+"""Parallel topology tests independent of communication backends."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hyper_parallel.distributed.mesh import (
     LogicalDeviceMesh, MeshContext, ParallelTopologySpec, infer_minimum_world_size, resolve_parallel_layout,
 )
+
+
+class TestSequenceParallel(unittest.TestCase):
+    """Check the effective SP flag without changing the requested configuration."""
+
+    def test_sequence_parallel_requires_tensor_parallelism(self) -> None:
+        """Feature: Effective sequence parallelism in the parallel topology.
+        Description: Vary the requested SP flag and TP degree with both CP and EP enabled.
+        Expectation: Only TP1 with SP requested warns and disables SP, preserving the original config.
+        """
+        fsdp = SimpleNamespace(dp_shard_size=1, edp_shard_size=1)
+        for tp, requested in ((1, True), (1, False), (8, True), (8, False)):
+            with self.subTest(tp=tp, requested=requested):
+                accelerator = SimpleNamespace(
+                    tp_size=tp, cp_size=2, pp_size=1, ep_size=8, sequence_parallel=requested, loss_parallel=False,
+                )
+                config = SimpleNamespace(accelerator=accelerator, fsdp_config=fsdp)
+                capture = self.assertLogs if tp == 1 and requested else self.assertNoLogs
+                with capture("hyper_parallel.distributed.mesh", level="WARNING"):
+                    spec = ParallelTopologySpec.from_config(config)
+                self.assertEqual(spec.sequence_parallel, tp > 1 and requested)
+                self.assertEqual(accelerator.sequence_parallel, requested)
 
 
 class TestVocabMesh(unittest.TestCase):
