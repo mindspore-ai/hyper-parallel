@@ -92,6 +92,13 @@ def _uses_attention_grad_metadata(device: torch.device) -> bool:
     return any(marker in device_name for marker in _A5_DEVICE_MARKERS)
 
 
+@lru_cache(maxsize=16)
+def _swa_cmp_mask_mode(device: torch.device) -> int:
+    """A2/A3 require causal mode even for SWA. A5 requires no mask when compressed KV is absent."""
+    device_name = torch.npu.get_device_name(device)
+    return 0 if any(marker in device_name for marker in _A5_DEVICE_MARKERS) else 3
+
+
 def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int, topk: int = 512) -> bool:
     """Check the validated attention input contract without importing operators.
 
@@ -133,7 +140,7 @@ def _attention_metadata(
         "cmp_residual_kv": residue if ratio > 1 else None, "batch_size": batch, "max_seqlen_q": length,
         "max_seqlen_ori_kv": raw_length, "max_seqlen_cmp_kv": main_length, "ori_topk": 0, "cmp_topk": topk,
         "cmp_ratio": ratio, "ori_mask_mode": 4,
-        "cmp_mask_mode": 3 if main_length else 0,
+        "cmp_mask_mode": 3 if main_length else _swa_cmp_mask_mode(device),
         "ori_win_left": window-1, "ori_win_right": 0,
         "layout_q": "BSND", "layout_kv": "BSND", "has_ori_kv": True, "has_cmp_kv": bool(main_length),
     }
@@ -160,7 +167,7 @@ class _SparseFlashMla(torch.autograd.Function):
             0 if indices is None else indices.shape[-1], ratio, residual, window,
         )
         options = {"softmax_scale": scale, "cmp_ratio": ratio, "ori_mask_mode": 4,
-                   "cmp_mask_mode": 3 if main is not None else 0,
+                   "cmp_mask_mode": 3 if main is not None else _swa_cmp_mask_mode(query.device),
                    "ori_win_left": window-1, "ori_win_right": 0, "layout_q": "BSND", "layout_kv": "BSND"}
         attention, _, _ = _load_attention_ops()
         output, lse = attention(
@@ -246,7 +253,8 @@ def _tnd_attention_metadata(plan, device, heads, dim, raw_ranges, ratio, window,
     cu_raw = torch.tensor((0, *accumulate(raw_lengths)), device=device, dtype=torch.int32)
     _, _, metadata_op = _load_attention_ops()
     options = {"layout_q": "TND", "layout_kv": "TND", "cmp_ratio": ratio, "ori_mask_mode": 4,
-               "cmp_mask_mode": 3 if has_keys else 0, "ori_win_left": window-1, "ori_win_right": 0}
+               "cmp_mask_mode": 3 if has_keys else _swa_cmp_mask_mode(device),
+               "ori_win_left": window-1, "ori_win_right": 0}
     metadata_args = (heads, 1, dim)
     metadata_kwargs = {
         "cu_seqlens_q": cu_q, "cu_seqlens_ori_kv": cu_raw,
@@ -278,7 +286,8 @@ class _SparseFlashMlaTND(torch.autograd.Function):
             0 if indices is None else indices.shape[-1],
         )
         options = {"layout_q": "TND", "layout_kv": "TND", "softmax_scale": scale, "cmp_ratio": ratio,
-                   "ori_mask_mode": 4, "cmp_mask_mode": 3 if main is not None else 0,
+                   "ori_mask_mode": 4,
+                   "cmp_mask_mode": 3 if main is not None else _swa_cmp_mask_mode(query.device),
                    "ori_win_left": window-1, "ori_win_right": 0}
         forward, _, _ = _load_attention_ops()
         output, lse = forward(
