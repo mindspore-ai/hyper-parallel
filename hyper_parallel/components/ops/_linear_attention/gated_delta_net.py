@@ -14,16 +14,21 @@
 # ============================================================================
 """Local GDN math, state application and explicit backend selection."""
 from __future__ import annotations
+
 import importlib
 import importlib.metadata
 import importlib.util
 import re
+from functools import lru_cache
 from typing import Optional
 
 import torch
 from torch.nn import functional as F
 
-from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import packed_eager
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
+    packed_eager,
+)
+
 from .gated_delta_net_ascendc import chunk_gated_delta_rule_ascendc
 
 
@@ -212,6 +217,12 @@ def is_triton_gdn_available(
         query, key, value, g, beta,
     ):
         return False
+    return _triton_gdn_dependencies_available()
+
+
+@lru_cache(maxsize=1)
+def _triton_gdn_dependencies_available() -> bool:
+    """Probe process-wide Triton-Ascend and FLA dependencies once across layers and recomputation."""
     try:
         version_text = importlib.metadata.version("triton-ascend")
     except importlib.metadata.PackageNotFoundError:
