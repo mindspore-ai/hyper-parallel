@@ -1,0 +1,7 @@
+# Overlay for the native DeepSeek-V3 recipe. Use BF16 compute without autocast.
+model:
+  config_overrides:
+    moe_chunk_size: 2048
+    moe_chunk_overlap: both
+activation_checkpoint:
+  mode: 'off'

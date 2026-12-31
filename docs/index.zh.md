@@ -22,6 +22,7 @@
 | [KDA 递归倍增与 Ulysses 混合 CP](./guide/kda_recursive_doubling.md) | RD 状态扫描、TND reset 剪枝与转移缓存 |
 | [线性注意力 TND 上下文并行](./guide/linear_attention_tnd_cp.md) | KDA / GDN 的文档边界、配置、状态交换与数值语义 |
 | [EP 专家并行](./guide/expert_parallel.zh.md) | MoE recipe 和 token 派发 |
+| [Chunk MoE 分块训练](./guide/ChunkMoE分块训练.md) | 固定源 token 分块、完整反向、EP 和有界通信覆盖 |
 | [算子后端选型与接入](./guide/op_select.zh.md) | YAML 配置、参考实现、后端支持矩阵与算子注册 |
 | [Activation Checkpoint / Swap](./guide/activation_checkpoint.zh.md) | checkpoint_wrapper、swap_wrapper、swap_tensor_wrapper、协同配置 |
 | [Optimizer](./guide/optimizer.zh.md) | AdamW、Muon、ChainedOptimizer、学习率调度器 |
