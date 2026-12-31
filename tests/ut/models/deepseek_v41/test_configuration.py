@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -114,6 +114,25 @@ def _write_released_config(directory: str) -> Path:
 
 class TestDeepseekV41Configuration(unittest.TestCase):
     """Build declared model layouts with native and optimized decoder members."""
+
+    def test_independent_vocabulary_head(self) -> None:
+        """Feature: Independent vocabulary head in DeepSeek V4.1.
+        Description: Toggle the VP head in a model with Engram and a shared vocabulary mesh.
+        Expectation: The head is opt-in, keeps global parameter dimensions and rejects DSpark.
+        """
+        with tempfile.TemporaryDirectory() as directory, torch.device("meta"):
+            assets = _write_engram_assets(directory)
+            config = build_config(_layout(tie_word_embeddings=False), str(assets))
+            context = {"vp_size": 2, "vp": True}
+            original = DeepseekV41ForCausalLM(config, context=context)
+            self.assertFalse(hasattr(original.lm_head, "vp_backend"))
+            context["vp_lm_head"] = "native"
+            model = DeepseekV41ForCausalLM(config, context=context)
+            self.assertEqual(model.lm_head.vp_backend, "native")
+            self.assertEqual(model.lm_head.weight.shape, original.lm_head.weight.shape)
+            config.v41_dspark_depth = 1
+            with self.assertRaisesRegex(ValueError, "DSpark"):
+                DeepseekV41ForCausalLM(config, context=context)
 
     def test_recipe_constructs_csa2_once_with_the_requested_topology(self) -> None:
         """Feature: Direct CSA2 construction.

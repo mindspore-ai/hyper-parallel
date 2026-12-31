@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 # Copyright 2025 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,11 +18,13 @@
 Upstream: https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/qwen3/modeling_qwen3.py
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 from math import log
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -48,7 +50,11 @@ from hyper_parallel.components.modules import GroupedQueryAttention, MLP, RMSNor
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
+from hyper_parallel.components.modules.common.vp_lm_head import build_vp_lm_head
 from hyper_parallel.models import HyperAutoModelForCausalLM
+
+if TYPE_CHECKING:
+    from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput
 
 
 @dataclass(frozen=True)
@@ -318,6 +324,14 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+        if context is not None and context.get("vp_lm_head") is not None:
+            if config.tie_word_embeddings:
+                raise ValueError("vp_lm_head requires untied embedding and output weights")
+            self.lm_head = build_vp_lm_head(
+                config.hidden_size, config.vocab_size, context=context, weight=self.lm_head.weight,
+            )
+            self.supports_chunked_loss = True
+
         # Initialize weights and apply final processing
         self.post_init()
 
@@ -334,8 +348,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ) -> CausalLMOutputWithPast | ChunkedCausalLMOutput:
         r"""
+        Args:
+            labels (`LongTensor`, *optional*):
+                Ordinary labels for a dense projection. With a VP head, the Trainer passes aligned
+                `chunk_loss_targets` and an optional `chunk_loss_mask` instead.
+            logits_to_keep (`int` or `Tensor`, *optional*, defaults to 0):
+                Select positions for inference logits. Training with aligned targets requires 0.
+
         Example:
 
         ```python
@@ -352,6 +373,18 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
+        targets = kwargs.pop("chunk_loss_targets", None)
+        if targets is not None:
+            if labels is not None or kwargs.get("shift_labels") is not None:
+                raise ValueError("Chunk Loss requires only pre-shifted chunk_loss_targets")
+            if past_key_values is not None or use_cache:
+                raise ValueError("Chunk Loss does not support KV cache")
+            if isinstance(logits_to_keep, torch.Tensor) or logits_to_keep != 0:
+                raise ValueError("Chunk Loss requires logits_to_keep=0")
+            use_cache = False
+            loss_mask = kwargs.pop("chunk_loss_mask", None)
+            chunk_size = kwargs.pop("chunk_loss_chunk_size", 1024)
+            ignore_index = kwargs.pop("chunk_loss_ignore_index", -100)
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -363,6 +396,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         )
 
         hidden_states = outputs.last_hidden_state
+        if targets is not None:
+            result = self.lm_head(
+                hidden_states, targets=targets, loss_mask=loss_mask, chunk_size=chunk_size, ignore_index=ignore_index,
+            )
+            if outputs.hidden_states is not None:
+                result["hidden_states"] = outputs.hidden_states
+            if outputs.attentions is not None:
+                result["attentions"] = outputs.attentions
+            return result
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.lm_head(hidden_states[:, slice_indices, :])

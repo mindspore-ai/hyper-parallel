@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -543,6 +543,7 @@ class DistributedSetup:
     pipeline_chunk_index: int = 0
     loss_reads_head_weight: bool = False
     ep_config: Any = None
+    vp_lm_head: str | None = None
 
     @classmethod
     def from_config(
@@ -558,10 +559,13 @@ class DistributedSetup:
         Returns:
             Setup with common model-build policies populated.
         """
+        vp_lm_head = getattr(getattr(config, "accelerator", None), "vp_lm_head", None)
         return cls(
             mesh_context=mesh_context,
             strategy_config=config.fsdp_config if strategy_enabled else None,
-            loss_reads_head_weight=getattr(
+            vp_lm_head=vp_lm_head,
+            # A VP head is called through its own forward so VDP FSDP can unshard its weight.
+            loss_reads_head_weight=vp_lm_head is None and getattr(
                 getattr(getattr(config, "loss_fn", None), "callable", None), "reads_lm_head_weight", False
             ) is True,
             low_precision_config=getattr(

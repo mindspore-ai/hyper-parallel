@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -78,10 +78,16 @@ class AcceleratorConfig:
     encoder_parallel: EncoderParallelConfig = field(default_factory=EncoderParallelConfig)
     vp_size: int = 1
     ep_config: ExpertParallelConfig = field(default_factory=ExpertParallelConfig)
+    vp_lm_head: Optional[Literal["native", "ascendc", "ascendc_full"]] = None
 
     def __post_init__(self) -> None:
         """Validate the degree for explicitly declared vocabulary-parallel parameters."""
         validate_vocab_degree("vp_size", self.vp_size)
+        if self.vp_lm_head is not None:
+            if self.vp_lm_head not in ("native", "ascendc", "ascendc_full"):
+                raise ValueError("vp_lm_head must be native, ascendc or ascendc_full")
+            if self.vp_size < 2 or self.tp_size != 1 or self.pp_size != 1 or self.loss_parallel:
+                raise ValueError("vp_lm_head requires vp_size > 1, tp_size=pp_size=1 and loss_parallel=false")
 
 
 _LAYER_RANGE_PATTERN = re.compile(r"^(\d+)-(\d+)$")
