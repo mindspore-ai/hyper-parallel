@@ -78,7 +78,7 @@ from hyper_parallel.distributed import inner_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText
 from hyper_parallel.models.materialization import register_rebuildable_buffer
-from hyper_parallel.models.qwen3_5.components.initialization import copy_head_values
+from hyper_parallel.models.qwen3_5.components.initialization import GDN_A_LOG_INIT, copy_head_values
 
 
 LINEAR_ATTENTION = "linear_attention"
@@ -286,7 +286,8 @@ class Qwen35PreTrainedModel(Qwen3_5PreTrainedModel):
         if isinstance(module, GatedDeltaNetModule):
             init.ones_(module.dt_bias)
             if not getattr(module.A_log, "_is_hf_initialized", False):
-                values = torch.empty(module.A_log.numel(), device=module.A_log.device).uniform_(0.01, 16).log_()
+                values = torch.empty(module.A_log.numel(), device=module.A_log.device)
+                values.uniform_(GDN_A_LOG_INIT.low, GDN_A_LOG_INIT.high).log_()
                 copy_head_values(module.A_log, values)
         elif isinstance(module, OffsetRMSNormModule):
             # The fused Q/K norms store direct scales and use the default value of one.

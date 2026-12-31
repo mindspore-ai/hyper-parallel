@@ -31,7 +31,9 @@ from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
-from hyper_parallel.models.qwen3_5.components.initialization import hf_initialization_context
+from hyper_parallel.models.qwen3_5.components.initialization import (
+    hf_initialization_context, native_text_initialization,
+)
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
@@ -119,6 +121,7 @@ QWEN3_5_TEXT_SPEC = ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="Qwen3_5ForCausalLM",
     model_type="qwen3_5_text",
+    initialization=native_text_initialization,
     initialization_context=hf_initialization_context,
     checkpoint_export=export_text_checkpoint,
     materialization=register_hf_rotary_buffers,

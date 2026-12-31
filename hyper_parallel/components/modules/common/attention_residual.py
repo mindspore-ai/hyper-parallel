@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.ops import block_attention_residuals
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
@@ -105,6 +106,11 @@ class AttentionResidualModule(nn.Module):
         self.projection = nn.Parameter(torch.empty(1, hidden_size, dtype=torch.float32))
         self.norm_weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32))
         self.reset_parameters()
+
+    @staticmethod
+    def initialization_rules() -> dict[str, init_rules.InitializationRule]:
+        """Start with a neutral projection and unit normalization scale."""
+        return {"projection": init_rules.zeros(), "norm_weight": init_rules.ones()}
 
     @torch.no_grad()
     def reset_parameters(self) -> None:

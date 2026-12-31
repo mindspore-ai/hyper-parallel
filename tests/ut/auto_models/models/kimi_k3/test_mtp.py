@@ -24,12 +24,15 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import DefaultDeviceType
 
 from hyper_parallel.components.modules import MTPLayer
-from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
+from hyper_parallel.components.modules import initialization as init_rules
+from hyper_parallel.models._transformers.checkpoint_loader import load_pretrained_weights
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights, apply_model_infrastructure
 from hyper_parallel.models.kimi_k3.components.mtp import KimiMTPSequence
 from hyper_parallel.models.kimi_k3.kimi_k3_spec import (
     MODEL_SPEC, export_checkpoint, export_hf_backbone, initialize_from_hf_backbone,
 )
 from hyper_parallel.models.kimi_k3.modeling_kimi_k3 import KimiK3ForConditionalGeneration
+from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 
@@ -41,9 +44,51 @@ def _joint_model(k3_config):
     k3_config.text_config.num_nextn_predict_layers = 1
     with torch.device("meta"):
         model = KimiK3ForConditionalGeneration(k3_config)
-    model.to_empty(device="cpu")
-    _initialize_model_weights(model)
-    return model
+    return apply_model_infrastructure(model, is_meta_device=True, device=torch.device("cpu"))
+
+
+def test_mixed_initialization_rules(k3_config):
+    """Keep the text, patch, KDA, attention residual and depth-scaled expert rules distinct."""
+    assert MODEL_SPEC.initialization(SimpleNamespace(config=k3_config)) is None
+    text, vision = k3_config.text_config, k3_config.vision_config
+    text.initializer_range = 0.018
+    vision.initializer_range = 0.013
+    vision.norm_type = "layernorm"
+    vision.patch_embed_proj_bias = True
+    with torch.device("meta"):
+        model = KimiK3ForConditionalGeneration(k3_config)
+    model = apply_model_infrastructure(model, is_meta_device=True, device=torch.device("cpu"))
+    report = vars(model)["_hp_initialization_report"]
+    rules = {name: item.rule for item in report for name in item.names}
+    assert len(report) == len(rules) == len(model.state_dict())
+    assert rules["vision_tower.patch_embed.pos_emb.weight"] == init_rules.normal(std=1)
+    assert rules["vision_tower.patch_embed.proj.weight"] == init_rules.normal(std=0.013)
+    assert rules["vision_tower.encoder.blocks.0.wo.weight"] == init_rules.normal(std=0.018)
+    assert rules["language_model.model.layers.0.self_attn.A_log"] == init_rules.uniform(a=1, b=16, take_log=True)
+    assert rules["language_model.model.layers.0.self_attention_res.projection"] == init_rules.zeros()
+    assert rules["language_model.model.layers.1.block_sparse_moe.experts.down_proj"] == init_rules.normal(std=0.009)
+    assert not model.vision_tower.patch_embed.proj.bias.count_nonzero()
+    assert not model.get_input_embeddings().weight[text.pad_token_id].count_nonzero()
+    assert not model.language_model.model.layers[0].self_attention_res.projection.count_nonzero()
+
+
+def test_partial_import_only_initializes_missing_mtp(joint_model, tmp_path):
+    """A same-layout partial import must not resample any of the loaded backbone."""
+    state = joint_model.state_dict()
+    backbone = {name: value.clone() for name, value in state.items() if ".mtp." not in name}
+    actions = {name: "initialize" for name in state if ".mtp." in name}
+    path = str(tmp_path / "model.safetensors")
+    save_file(backbone, path)
+    for value in state.values():
+        value.fill_(float("nan"))
+    result = load_pretrained_weights(joint_model, path, strict=False, missing_actions=actions)
+    assert set(result.missing_keys) == set(actions)
+    assert {key for item in vars(joint_model)["_hp_initialization_report"]
+            if item.rule is not None for key in item.names} == set(actions)
+    for name, value in backbone.items():
+        torch.testing.assert_close(state[name], value, rtol=0, atol=0)
+    assert all(state[name].isfinite().all() for name in actions)
+    assert not joint_model.language_model.mtp.mtp_block.block_sparse_moe.gate.e_score_correction_bias.count_nonzero()
 
 
 def test_model_initializes_main_and_draft_projections(k3_config, monkeypatch):
@@ -179,9 +224,19 @@ def test_auxiliary_media_gradient(joint_model):
 def test_pipeline_mtp_ownership(joint_model):
     """The final stage trains the branch and sends both embedding gradients back to the first."""
     ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
-    stages = [deepcopy(joint_model) for _ in range(2)]
-    for rank, stage in enumerate(stages):
+    stages = []
+    state = joint_model.state_dict()
+    for rank in range(2):
+        with torch.device("meta"):
+            stage = KimiK3ForConditionalGeneration(joint_model.config)
+        context = build_module_context(model_spec=MODEL_SPEC, config=stage.config)
+        stage, _ = prepare_model_components(stage, context)
         partition_model(stage, SimpleNamespace(pp_rank=rank, pp_size=2), PipelineConfig(split_points=[1]))
+        stage = apply_model_infrastructure(stage, is_meta_device=True, device=torch.device("cpu"))
+        local_names = {name for item in vars(stage)["_hp_initialization_report"] for name in item.names}
+        assert local_names == set(stage.state_dict())
+        stage.load_state_dict({name: state[name] for name in local_names}, strict=True)
+        stages.append(stage)
     assert stages[0].language_model.mtp is None
     plan = MODEL_SPEC.fsdp_plan(stages[1])
     assert not any(unit.role == "head" for unit in plan)
@@ -211,7 +266,9 @@ def test_mtp_checkpoint_policy(joint_model, tmp_path):
     assert any(".mtp." in key for key in state)
     path = str(tmp_path / "model.safetensors")
     save_file({k: t.contiguous() for k, t in backbone.items()}, path)
-    fresh = KimiK3ForConditionalGeneration(joint_model.config)
+    with torch.device("meta"):
+        fresh = KimiK3ForConditionalGeneration(joint_model.config)
+    fresh = apply_model_infrastructure(fresh, is_meta_device=True, device=torch.device("cpu"))
     initial = deepcopy(fresh.language_model.mtp.state_dict())
     initialize_from_hf_backbone(fresh, path)
     torch.testing.assert_close(fresh.language_model.mtp.state_dict(), initial, rtol=0, atol=0)

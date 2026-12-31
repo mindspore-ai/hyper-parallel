@@ -31,6 +31,7 @@ from hyper_parallel.components.modules.config import resolve_optimized_modules
 
 if TYPE_CHECKING:
     from torch import nn
+    from hyper_parallel.components.modules.initialization import InitializationRule
 
 
 __all__ = [
@@ -85,6 +86,8 @@ class ModuleFamily:
     option_mapper: Callable | None = None
     # Model settings which must be resolved before a member allocates its parameters.
     construction_options: tuple[str, ...] = ()
+    # Relative logical targets, shared by local and distributed implementations.
+    initialization: Callable[[nn.Module], Mapping[str, InitializationRule]] | None = None
 
     @property
     def replacement_signature(self) -> inspect.Signature:
@@ -221,6 +224,8 @@ def register_module_family(family: ModuleFamily) -> None:
         raise TypeError("ModuleFamily member_builder must be callable")
     if family.option_mapper is not None and not callable(family.option_mapper):
         raise TypeError("ModuleFamily option_mapper must be callable")
+    if family.initialization is not None and not callable(family.initialization):
+        raise TypeError("ModuleFamily initialization must be callable")
     snapshot = replace(
         family,
         variants=MappingProxyType(dict(family.variants)),

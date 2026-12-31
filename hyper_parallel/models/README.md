@@ -31,6 +31,39 @@ The current main Trainer path uses the following configuration sections in [`Tra
 
 See [YAML Trainer Configuration](../../docs/guide/trainer/yaml_config.md) for field parsing, `Target`, and CLI dotted override rules, and the [Extension Guide](../../docs/guide/trainer/custom_component.md) for integrating external components.
 
+## Declaring initializers
+
+Set `ModelAdapterSpec.initialization` to a function returning an [InitializationPolicy](initialization.py).
+It reads the source model before replacement and names targets in the final logical model.
+Return `None` to keep the original initialization path. See [Kimi K3](kimi_k3/kimi_k3_spec.py)
+and [Qwen3.5 text](qwen3_5/components/initialization.py).
+
+Components can declare defaults relative to themselves through `initialization_rules()` or
+`ModuleFamily.initialization`. For example, a component with three parameters could use
+
+```python
+from hyper_parallel.components.modules import initialization as init_rules
+
+def initialization_rules(self):
+    return {
+        "proj.weight": init_rules.normal(mean=0.0, std=self.config.initializer_range),
+        "proj.bias": init_rules.zeros(),
+        "A_log": init_rules.uniform(a=0.01, b=16.0, take_log=True),
+    }
+```
+
+[These declarations](../components/modules/initialization.py) also support `ones()` and `constant(value=...)`.
+Model overrides take precedence over source rules, component defaults and leaf defaults, in that order.
+The plan writes a tied tensor once after materialization and clears the embedding padding row on its owning shard.
+Loaded and externally owned tensors are preserved.
+
+For a formula based on shape or depth, compute its arguments and return a built-in declaration.
+For other operations, `init_rules.custom(nn.init.orthogonal_)` accepts a callable such as a PyTorch initializer.
+It must fill only the supplied tensor in place under `no_grad`, keep its storage and layout, and return it or `None`.
+Avoid capturing model state and reuse one declaration for tied names. Custom initializers accept ordinary tensors
+by default. Use `init_rules.custom(fn, supports_dtensor=True)` only if `fn` handles the DTensor directly,
+including shard placement and random draws. The framework does not gather weights or roll back callback writes.
+
 ## Module Structure
 
 ```text

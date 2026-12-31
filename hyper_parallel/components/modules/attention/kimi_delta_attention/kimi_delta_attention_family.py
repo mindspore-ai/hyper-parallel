@@ -22,6 +22,7 @@ from torch import nn
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, VariantRule, build_family, register_module_family,
 )
@@ -164,8 +165,18 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
 
 
+def _initialization(_module: nn.Module) -> dict[str, init_rules.InitializationRule]:
+    """Local and CP members share the decay law and the output scale."""
+    return {
+        "A_log": init_rules.uniform(a=1.0, b=16.0, take_log=True),
+        "dt_bias": init_rules.zeros(),
+        "o_norm.weight": init_rules.ones(),
+    }
+
+
 register_module_family(ModuleFamily(
     name="kimi_delta_attention", baseline=KimiDeltaAttention,
+    initialization=_initialization,
     variants={
         "local": ("hyper_parallel.components.modules.attention.kimi_delta_attention."
                   "kimi_delta_attention_family._build_local"),

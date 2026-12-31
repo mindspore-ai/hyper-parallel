@@ -29,6 +29,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.ops import vision_attention
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment
@@ -534,6 +535,17 @@ class TemporalVisionTransformerModule(nn.Module):
             },
         )
         self.reset_parameters()
+
+    def initialization_rules(self) -> dict[str, init_rules.InitializationRule]:
+        """The patch convolution and spatial grid retain their own laws after the text linear policy."""
+        std = float(getattr(self.config, "initializer_range", 0.02))
+        rules = {
+            "patch_embed.proj.weight": init_rules.normal(std=std),
+            "patch_embed.pos_emb.weight": init_rules.normal(std=1.0),
+        }
+        if self.patch_embed.proj.bias is not None:
+            rules["patch_embed.proj.bias"] = init_rules.zeros()
+        return rules
 
     def reset_parameters(self) -> None:
         """Initialize all learned vision state, including bare positions and normalization scales.

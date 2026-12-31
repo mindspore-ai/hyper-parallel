@@ -46,8 +46,10 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
 
 from hyper_parallel.models._transformers.checkpoint_loader import (
     _finalize_model_loading,
+    _mark_modules_initialized,
 )
 from hyper_parallel.models.build_options import CompileConfig
+from hyper_parallel.models.initialization import initialize_planned_state, uses_initialization_plan
 from hyper_parallel.models.pipeline import partition_model
 from hyper_parallel.models.materialization import (
     MaterializationContext,
@@ -416,7 +418,11 @@ def _clear_initialization_flags(model: nn.Module) -> None:
 
 @torch.no_grad()
 def _initialize_model_weights(model: nn.Module) -> None:
-    """Apply component defaults before the native model policy, which owns final values."""
+    """Run one initialization path per model, retaining the native order by default."""
+    if uses_initialization_plan(model):
+        initialize_planned_state(model)
+        _mark_modules_initialized(model)
+        return
     _clear_initialization_flags(model)
     initialize_weights = getattr(model, "initialize_weights", None)
     if not callable(initialize_weights):
@@ -588,8 +594,12 @@ def _materialize_and_load_model(
         _attach_source_checkpoint_layouts(model)
         state = {"model": model}
         timers("pretrained_weights_load").start()
+        options = {}
+        if external_result is not None and uses_initialization_plan(model):
+            options.update(external_target_fqns=external_result.target_fqns,
+                           claimed_source_keys=external_result.source_keys)
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
-            pretrained_path, state, strict_model=False,
+            pretrained_path, state, strict_model=False, **options,
         )
         timers("pretrained_weights_load").stop()
         load_report = state["load_report"]

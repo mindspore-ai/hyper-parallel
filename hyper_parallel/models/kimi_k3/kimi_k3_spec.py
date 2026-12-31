@@ -28,12 +28,20 @@ from hyper_parallel.components.checkpoint.weight_conversion import revert_weight
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
+from hyper_parallel.models.initialization import InitializationPolicy
 from hyper_parallel.models.kimi_k3.components.encoder_parallel import get_kimi_k3_encoder_parallel_spec
 from hyper_parallel.models.kimi_k3.pipeline import get_pipeline_spec
 from hyper_parallel.models.module_build import model_weight_mapping
-from hyper_parallel.models.registry import register_custom_model
+from hyper_parallel.models.registry import is_registered_custom_model, register_custom_model
 
 _MTP_PREFIX = "language_model.mtp."
+
+
+def _initialization(model: nn.Module) -> InitializationPolicy | None:
+    """The text std applies to all linear layers, including the projector and MTP."""
+    if not is_registered_custom_model(model):
+        return None
+    return InitializationPolicy(weight_std=model.config.text_config.initializer_range)
 
 
 def _fsdp_plan(model: nn.Module) -> list[FSDPUnitSpec]:
@@ -106,6 +114,7 @@ def export_checkpoint(
 MODEL_SPEC = ModelAdapterSpec(
     architecture="KimiK3ForConditionalGeneration",
     model_type="kimi_k3",
+    initialization=_initialization,
     pipeline_parallel=get_pipeline_spec,
     encoder_parallel=get_kimi_k3_encoder_parallel_spec,
     checkpoint_export=export_checkpoint,
