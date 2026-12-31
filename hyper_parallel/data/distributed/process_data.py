@@ -41,6 +41,7 @@ import torch.distributed as dist
 from torch.utils._import_utils import import_dill
 
 from hyper_parallel.data.distributed.balance_logging import logger as balance_logger
+from hyper_parallel.data.distributed.shared_memory_buffer import SharedWindowBuffer
 from hyper_parallel.data.distributed.transport import DataGroups, DataPlaneTransport
 
 _SOURCE_PICKLE = import_dill() or pickle
@@ -139,6 +140,8 @@ def _worker_main(source_path: Path, bootstrap: dict[str, Any], connection: Conne
                 except StopIteration:
                     connection.send(("EOF", None))
                 else:
+                    if value is not None:
+                        batch.batches = bootstrap["window_writer"].pack(batch.batches, value)
                     connection.send(("BATCH", batch))
             elif command == "EPOCH":
                 source.set_epoch(value)
@@ -194,6 +197,8 @@ class ProcessDataWorker:
         self._deadline = None
         self._closed = False
         self._failed = False
+        self._buffer = None
+        self._slot = None
         self._source_path = Path(directory) / "source.pkl"
         try:
             bootstrap = {"ranks": transport.ranks, "planner_rank": transport.planner_rank,
@@ -222,6 +227,21 @@ class ProcessDataWorker:
         except BaseException:
             self.close()
             raise
+
+    def enable_shared_memory(self, slot_mib: int, threshold: int) -> None:
+        """Reserve two native window slots before starting the data process.
+
+        Args:
+            slot_mib: Host memory budget per slot in MiB.
+            threshold: Minimum tensor size in bytes.
+        """
+        try:
+            self._buffer = SharedWindowBuffer(slot_mib, threshold)
+        except OSError as exc:
+            balance_logger.warning("Cannot reserve shared window buffers, using tensor IPC: %s", exc)
+            return
+        self._resources.callback(self._buffer.close)
+        self._bootstrap["window_writer"] = self._buffer
 
     def _start(self) -> None:
         """Spawn the producer once and wait until it has bound its data transport."""
@@ -272,7 +292,8 @@ class ProcessDataWorker:
         """Start one CPU result without waiting for preparation or communication."""
         self._start()
         if not self._pending:
-            self._send("NEXT")
+            self._slot = self._buffer.available_slot() if self._buffer is not None else None
+            self._send("NEXT", self._slot)
             self._pending = True
             self._deadline = time.monotonic() + _REPLY_TIMEOUT
 
@@ -301,6 +322,8 @@ class ProcessDataWorker:
             raise StopIteration
         if status != "BATCH":
             raise RuntimeError(f"Expected a CPU batch, received {status}.")
+        if self._slot is not None:
+            result.batches = self._buffer.unpack(result.batches, self._slot)
         return result
 
     def _send(self, command: str, value: Any = None) -> None:

@@ -1081,6 +1081,44 @@ Reader-private shards with metadata routing are no longer supported by this
 builder. Compose multiple datasets and their metadata in the same global index
 order, then let the native BatchSampler own DP slicing and shuffling.
 
+#### Window reads and shared CPU buffers
+
+Native metadata loaders automatically fetch each Constructor's assigned
+samples in one request per planned window. The default `balance_window_size=1`
+reads one micro-batch at a time. Larger windows let multiple workers read in
+parallel even when each micro-batch contains just one sample. Online loading
+is unchanged.
+
+For example, to read up to eight micro-batches together and also enable the
+optional shared CPU buffers, use this configuration with `build_distributed_dataloader`:
+
+```python
+config = DistributedDatasetConfig(
+    seq_len=16384,
+    local_batch_size=1,
+    metadata_mode=True,
+    balance_window_size=8,
+    use_data_process=True,
+    shared_memory_slot_mib=640,
+    shared_memory_min_tensor_bytes=1 << 20,
+)
+```
+
+- `balance_window_size` limits both planning and reading. HP constructs and
+  delivers each micro-batch in plan order. A window ends early at an optimizer
+  boundary or the end of the epoch.
+  Budget for all local samples in that window. Worker assignment can change,
+  so seed stochastic transforms by sample if exact replay matters.
+- `shared_memory_slot_mib` sets the capacity of **each** of two reusable slots
+  per Constructor. It requires `use_data_process=True`. The example reserves
+  1.25 GiB per Constructor in Linux `/dev/shm`, in addition to worker and pinned
+  memory. The default of zero keeps ordinary tensor IPC with the same window reads.
+  The producer copies eligible contiguous CPU tensors into a free slot and
+  sends their offsets, shapes and dtypes. The default threshold is 1 MiB.
+  Smaller or unsupported tensors and leaves that do not fit use normal IPC.
+  Retaining a CPU view keeps its slot busy. When both slots are busy or the
+  reservation fails, the loader uses normal IPC without waiting for a slot.
+
 ### External online steps
 
 The source API separates the external producer from HP's distributed data
