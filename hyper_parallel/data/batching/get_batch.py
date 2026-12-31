@@ -129,8 +129,10 @@ class OmniParallelBatch:
             normalized_batch = self._normalize_source_batch(source_batch)
             report_statistics("dataset", self, batch=normalized_batch)
             adapter = self.runtime_input_adapter
+            # Even one row needs next-token targets aligned before a CP boundary splits it.
+            align_before_cp = self.parallel_context.cp_world_size > 1 and "shift_labels" not in normalized_batch
             if (adapter is not None and adapter.requires_flattened_packed_batch
-                    and normalized_batch["input_ids"].shape[0] > 1):
+                    and (normalized_batch["input_ids"].shape[0] > 1 or align_before_cp)):
                 normalized_batch = flatten_packed_batch(
                     adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
                     reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
@@ -199,7 +201,7 @@ class OmniParallelBatch:
             raise ValueError("Omni batch must contain labels")
 
         if "loss_mask" not in batch:
-            batch["loss_mask"] = batch["labels"] >= 0
+            batch["loss_mask"] = batch.get("shift_labels", batch["labels"]) >= 0
         if "cu_seq_lens" in batch:
             batch["cu_seq_lens"] = batch["cu_seq_lens"].reshape(-1)
         return batch

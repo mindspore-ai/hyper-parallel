@@ -31,6 +31,7 @@ from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParal
 from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
 from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.components.vision_attention import build_deepseek_v41_work_items
+from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 
 
 class TestPackedBatchFlattening(unittest.TestCase):
@@ -261,6 +262,64 @@ class TestPackedOmniBatch(unittest.TestCase):
         for field in ("position_ids", "shift_labels"):
             torch.testing.assert_close(model[field], batch[field].reshape(1, -1))
         torch.testing.assert_close(loss["loss_mask"], batch["loss_mask"].reshape(1, -1))
+
+    def test_single_row_targets_before_cp(self):
+        """Count every caption target once, including the first token of the next CP shard."""
+        labels = torch.tensor([[-100] * 6 + list(range(8, 17)) + [1]])
+        batch = {"input_ids": torch.arange(16).reshape(1, 16), "labels": labels,
+                 "cu_seq_lens": torch.tensor([0, 16], dtype=torch.int32),
+                 "stream_loss_mask": labels.ne(-100).long()}
+        expected = torch.tensor([[-100] * 5 + list(range(8, 17)) + [1, -100]])
+        for cp in (1, 2, 4):
+            for rank in range(cp):
+                runtime = OmniParallelBatch(
+                    mesh_context=SimpleNamespace(sequence_parallel=False), device="cpu",
+                    runtime_input_adapter=DeepseekV41Runtime(),
+                    dataloader_context=DataLoaderParallelContext(cp_world_size=cp, cp_rank=rank),
+                )
+                model, loss = runtime(iter([batch]))
+                if cp == 1:
+                    self.assertNotIn("shift_labels", model)
+                    continue
+                local = expected.chunk(cp, dim=1)[rank]
+                torch.testing.assert_close(model["shift_labels"], local)
+                torch.testing.assert_close(loss["loss_mask"], local.ne(-100))
+                torch.testing.assert_close(loss["stream_loss_mask"], local.ne(-100).long())
+                self.assertIs(model["shift_labels"], loss["shift_labels"])
+                aligned = dict(batch, shift_labels=expected, loss_mask=expected.ne(-100))
+                prealigned, _ = runtime(iter([aligned]))
+                torch.testing.assert_close(prealigned["shift_labels"], local)
+        self.assertNotIn("shift_labels", batch)
+
+    def test_prealigned_targets_default_mask_before_cp(self):
+        """Infer masks from prealigned labels while preserving explicit target weights."""
+        labels = torch.tensor([[-100] * 6 + list(range(8, 17)) + [1]])
+        shifted = torch.tensor([[-100] * 5 + list(range(8, 17)) + [1, -100]])
+        batch = {"input_ids": torch.arange(16).reshape(1, 16), "labels": labels,
+                 "shift_labels": shifted, "cu_seq_lens": torch.tensor([0, 16], dtype=torch.int32)}
+        default_mask = shifted.ge(0)
+        explicit_mask = default_mask.float() * 0.25
+        explicit_mask[:, 5] = 0
+        for cp in (1, 2, 4):
+            counts = [0, 0, 0]
+            for rank in range(cp):
+                with self.subTest(cp=cp, rank=rank):
+                    runtime = OmniParallelBatch(
+                        mesh_context=SimpleNamespace(sequence_parallel=False), device="cpu",
+                        runtime_input_adapter=DeepseekV41Runtime(),
+                        dataloader_context=DataLoaderParallelContext(cp_world_size=cp, cp_rank=rank),
+                    )
+                    for index, (source, mask) in enumerate((
+                            (batch, default_mask),
+                            (dict(batch, loss_mask=default_mask), default_mask),
+                            (dict(batch, loss_mask=explicit_mask), explicit_mask))):
+                        model, loss = runtime(iter([source]))
+                        torch.testing.assert_close(model["shift_labels"], shifted.chunk(cp, dim=1)[rank])
+                        torch.testing.assert_close(loss["loss_mask"], mask.chunk(cp, dim=1)[rank])
+                        counts[index] += count_loss_token(loss)["foundation_tokens"].item()
+            self.assertEqual(counts, [10, 10, 9], f"CP={cp}: expected [10, 10, 9], got {counts}")
+        self.assertNotIn("loss_mask", batch)
+        torch.testing.assert_close(batch["shift_labels"], shifted)
 
     def test_invalid_image_row_fails_before_transport(self):
         """Do not silently place a malformed image in the next packed row."""
