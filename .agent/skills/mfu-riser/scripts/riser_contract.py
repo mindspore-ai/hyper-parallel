@@ -185,6 +185,9 @@ def series_transition(parent: dict, child: dict) -> dict:
     require(original["flops_accounting"] == requested["flops_accounting"], "Linked series changed FLOPs accounting")
     tunable = set(original.get("tunable_workload_fields", []))
     require(set(requested.get("tunable_workload_fields", [])) <= tunable, "Linked series expanded workload tuning")
+    for field, default in (("target_mfu_percent", None), ("noise_fraction", None),
+                           ("min_measurement_steps", 20), ("evolution", None)):
+        require(parent.get(field, default) == child.get(field, default), f"Linked series changed {field}")
     before, after = parent["workload"], child["workload"]
     changed = {key for key in before.keys() | after.keys()
                if key not in before or key not in after or before[key] != after[key]}
@@ -376,6 +379,12 @@ def validate_measurement(data: dict, context: dict, root: Path, reference: dict 
                "min_measurement_steps": config.get("min_measurement_steps", 20)}
     if data.get("executed_work") is not None:
         metrics.update(_executed_work_metrics(data["executed_work"], samples, peak, root, artifacts))
+    if "evolution" in config and "memory_peak" in data:
+        memory = data["memory_peak"]
+        require(isinstance(memory, dict), "Invalid memory receipt")
+        _verified_evidence(root, memory, "memory_peak", artifacts)
+        require(memory.get("scope") == "max_over_all_ranks", "Expected all-rank peak memory")
+        metrics["peak_bytes"] = positive(memory["bytes"], "peak_bytes")
     if data.get("allocation") is not None:
         allocation = data["allocation"]
         require(isinstance(allocation, dict), "Invalid allocation receipt")

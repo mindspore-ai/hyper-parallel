@@ -144,7 +144,10 @@ def inventory(repo: Path) -> dict:
 
 
 def _words(text: str) -> set[str]:
-    return set(re.findall(r"[a-z][a-z0-9_]{2,}", text.lower()))
+    tokens = set(re.findall(r"[a-z][a-z0-9_]{2,}", text.lower()))
+    for phrase in re.findall(r"[\u3400-\u9fff]+", text):
+        tokens.update(phrase[index:index + 2] for index in range(len(phrase) - 1))
+    return tokens
 
 
 def related(repo: Path, current: dict, lesson: dict) -> list[dict]:
