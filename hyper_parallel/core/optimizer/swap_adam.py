@@ -298,6 +298,21 @@ class AdamSwapAdapter(StateSwapAdapter):
             return param.device
         return "cpu"
 
+    def _checkpoint_state_keys(self, group: Dict[str, Any]) -> Tuple[str, ...]:
+        """Include AMSGrad conditionally and native Adam's per-parameter step."""
+        keys = ("exp_avg", "exp_avg_sq")
+        if group.get("amsgrad", False):
+            keys += ("max_exp_avg_sq",)
+        if not self.is_new_adamw:
+            keys += ("step",)
+        return keys
+
+    def _make_checkpoint_placeholder(self, param: Any, key: str) -> Any:
+        """Keep native Adam's scalar counter independent of the parameter layout."""
+        if key == "step":
+            return torch.zeros((), dtype=torch.float32, device="cpu")
+        return super()._make_checkpoint_placeholder(param, key)
+
     def _init_param_state(self, param: Any, group: Dict[str, Any]) -> None:
         """Initialize missing Adam state and swap slots for one parameter."""
         state = self.optimizer.state[param]
@@ -369,6 +384,7 @@ class TorchNewAdamWAdapter(AdamSwapAdapter):
 
     functional_name = "adamw"
     is_new_adamw = True
+    uses_shared_step = True
 
     @classmethod
     def matches(cls, optimizer: Any) -> bool:

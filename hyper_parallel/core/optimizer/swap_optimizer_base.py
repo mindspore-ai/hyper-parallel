@@ -1523,6 +1523,8 @@ class StateSwapAdapter:
     :meth:`prepare_step`, :meth:`iter_update_units` and :meth:`step_batch`.
     """
 
+    uses_shared_step = False
+
     @staticmethod
     def default_state_keys() -> Tuple[str, ...]:
         """Return the family's default swap state keys.
@@ -1656,9 +1658,11 @@ class StateSwapAdapter:
         """Allocate one host receiver matching the optimizer broadcast contract."""
         local_param = self.runtime._storage_tensor(param)
         try:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
+            cpu_tensor = torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
         except RuntimeError:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu")
+            cpu_tensor = torch.empty_like(local_param, dtype=torch.float32, device="cpu")
+        # An owner without initialized state also uses this buffer as its source.
+        return cpu_tensor.zero_()
 
     def _publish_checkpoint_cpu_state(self) -> None:
         """Expose CPU mirrors and host receivers to the fused state broadcast.
@@ -1876,6 +1880,35 @@ class StateSwapAdapter:
         self._refresh_packed_state_bindings()
         self.runtime.synchronize_cpu_mirrors(self.all_slots())
         return self.export_swappable_state(self.optimizer.state_dict())
+
+    def add_checkpoint_placeholders(self, state_dict: Dict[str, Any]) -> None:
+        """Complete the exported DCP target without initializing live state or slots.
+
+        Args:
+            state_dict: Exported optimizer state keyed by saved parameter ids.
+        """
+        # DCP discovers its read targets before calling load_state_dict().
+        # Include all logical states, even those not selected for swapping.
+        for group, saved_group in zip(self.optimizer.param_groups, state_dict["param_groups"]):
+            if self.uses_shared_step:
+                saved_group.setdefault("step", 0)
+            keys = self._checkpoint_state_keys(group)
+            for param, param_id in zip(group["params"], saved_group["params"]):
+                saved_state = state_dict["state"].setdefault(param_id, {})
+                for key in keys:
+                    if key not in saved_state:
+                        saved_state[key] = self._make_checkpoint_placeholder(param, key)
+
+    def _checkpoint_state_keys(self, group: Dict[str, Any]) -> Tuple[str, ...]:
+        """Return all state fields required to resume this parameter group."""
+        del group
+        return self.default_state_keys()
+
+    def _make_checkpoint_placeholder(self, param: Any, key: str) -> Any:
+        """Allocate a zero CPU shard with the parameter's checkpoint layout."""
+        del key
+        local = self.runtime.make_zero_cpu_tensor_like(param)
+        return _restore_dtensor_metadata(param, local)
 
     @contextlib.contextmanager
     def checkpoint_load_context(self, state_dict: Dict[str, Any], flatten: bool) -> Iterable[None]:
@@ -2441,11 +2474,13 @@ class SwapOptimizer(torch.optim.Optimizer):
             raise RuntimeError("Optimizer parameter reset has not completed; retry reset before step or checkpoint.")
 
     def state_dict(self) -> Dict[str, Any]:
-        """Return optimizer state dict using CPU mirrors for swappable tensors."""
+        """Export CPU mirrors and zero DCP targets for uninitialized states."""
         self._check_reset_complete()
         self._export_active = True
         try:
-            return self._export_state_dict()
+            state_dict = self._export_state_dict()
+            self.adapter.add_checkpoint_placeholders(state_dict)
+            return state_dict
         finally:
             self._export_active = False
 
