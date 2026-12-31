@@ -22,6 +22,7 @@ reused by the Triton KDA protocol without importing either kernel backend.
 from __future__ import annotations
 from bisect import bisect_left
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -100,6 +101,25 @@ class NativeStateAllGather:
         output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
         dist.all_gather_into_tensor(output, packed, group=self.group)
         return output.reshape(self.size, *packed.shape)
+
+    def gather_with_work(self, packed: torch.Tensor, local_work: Callable[[], tuple]) -> tuple:
+        """Run independent local work before consuming this invocation's state maps.
+
+        Args:
+            packed: Contiguous local maps with a leading batch axis.
+            local_work: Local computation independent of the incoming state.
+
+        Returns:
+            Gathered maps and the local computation's outputs.
+        """
+        output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
+        handle = dist.all_gather_into_tensor(output, packed, group=self.group, async_op=True)
+        try:
+            result = local_work()
+        finally:
+            # Both buffers must outlive the collective even if local recomputation fails.
+            handle.wait()
+        return output.reshape(self.size, *packed.shape), result
 
 
 def native_state_intervals(info: Any, tokens: int, rank: int, size: int) -> tuple:

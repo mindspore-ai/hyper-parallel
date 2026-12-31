@@ -124,6 +124,13 @@ def _assert_native_summary_contract(length: int, heads: int) -> None:
         k=key, w=weight, u=value, gk=gate, initial_state=None,
         output_final_state=True, chunk_size=64)[2]
     scale = 128 ** -.5
+    if ops.chunk_kda_bwd_dv is not None:
+        # Splitting the local gradients must preserve the joint FLA kernel's rounding.
+        matrix = query[..., :64].contiguous()
+        expected_da, expected_dv = ops.chunk_kda_bwd_dav(
+            q=query, k=key, v=value, do=grad_output, A=matrix, scale=scale, chunk_size=64)
+        torch.testing.assert_close(ops.chunk_kda_bwd_dv(matrix, grad_output), expected_dv, rtol=0, atol=0)
+        torch.testing.assert_close(ops.chunk_kda_bwd_da(value, grad_output, scale), expected_da, rtol=0, atol=0)
     gradient = kda_state_gradient_summary_from_prepared(
         query, key, weight, gate, grad_output, grad_value, scale)
     expected_gradient = ops.chunk_gated_delta_rule_bwd_dhu(
