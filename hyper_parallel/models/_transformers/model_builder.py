@@ -251,7 +251,14 @@ def _init_model(
 
 
 def _has_module_owned_layouts(model):
-    """Family/native declarations remain active even for a size-one job."""
+    """Family/native declarations remain active even for a size-one job.
+
+    ``force_hf`` loads the stock Transformers model, whose family adapter still
+    describes the custom implementation, so those declarations must not trigger
+    planning for that model.
+    """
+    if getattr(model, "_hp_force_hf", False):
+        return False
     spec = resolve_model_adapter(model)
     if spec is not None and (spec.sharding is not None or spec.native_parallel is not None):
         return True

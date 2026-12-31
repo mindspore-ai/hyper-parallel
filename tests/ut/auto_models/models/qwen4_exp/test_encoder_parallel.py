@@ -62,8 +62,8 @@ from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment
 from hyper_parallel.distributed.encoder_parallel.planning import build_destinations, build_segments
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.qwen4_exp.components.batch import Qwen4ExpParallelBatch
-from hyper_parallel.models.qwen4_exp.components.encoder_parallel import (
+from hyper_parallel.models.qwen4_exp.data.batch import Qwen4ExpParallelBatch
+from hyper_parallel.models.qwen4_exp.components.vision_attention import (
     Qwen4ExpEncoderParallelAttention,
     Qwen4ExpVisionBridge,
     fuse_vision_features,

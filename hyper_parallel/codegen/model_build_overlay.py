@@ -344,6 +344,7 @@ def _codegen_build_model(
             validate_placement,
             activation_checkpoint,
         )
+        force_hf = bool(kwargs.pop("force_hf", False))
         factory, context = auto_model._resolve_module_construction(  # pylint: disable=protected-access
             kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype, compile_config,
         )
@@ -365,6 +366,8 @@ def _codegen_build_model(
                     *model_args, **init_kwargs,
                 )
                 auto_model.attach_build_context(model, context)
+                # Stock HF model under force_hf must not inherit the family's module-owned layouts.
+                model._hp_force_hf = force_hf  # pylint: disable=protected-access
         _record_source(
             session,
             model,
