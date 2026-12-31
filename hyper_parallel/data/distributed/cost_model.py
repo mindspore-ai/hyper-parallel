@@ -83,6 +83,86 @@ def _integer(value: Any, name: str, minimum: int = 1) -> int:
     return value
 
 
+class TransformerTextCostModel:
+    """Relative causal text work, including token-wise matmuls.
+
+    Args:
+        model_config: Trainer configuration or a mapping. With only hidden size H,
+            estimate a document of length L as 6HL + L². With full dimensions,
+            count causal attention, SwiGLU, optional top-k routed experts and the LM head.
+        hidden_size: Explicitly select the simple 6H proxy instead of inspecting the model.
+        compute_padding: Count each appended independent PAD segment. Disable only
+            when both attention and token-wise kernels skip the padding.
+
+    Note:
+        This estimates arithmetic, not routing skew, communication or device time.
+    """
+
+    def __init__(self, model_config: Any = None, *, hidden_size: int | None = None,
+                 compute_padding: bool = True) -> None:
+        if not isinstance(compute_padding, bool):
+            raise ValueError("compute_padding must be a bool.")
+        self.compute_padding = compute_padding
+        if hidden_size is not None:
+            self._linear, self._square = 6 * _integer(hidden_size, "hidden_size"), 1
+        else:
+            config = _configuration_dict(model_config)
+            self._linear, self._square = self._weights(_configuration_dict(config.get("text_config", config)))
+
+    @staticmethod
+    def _weights(config: dict[str, Any]) -> tuple[int, int]:
+        """Keep integer coefficients to avoid rounding differences between equivalent layouts."""
+        hidden = _integer(config.get("hidden_size"), "hidden_size")
+        if (config.get("kv_lora_rank") or config.get("use_sliding_window") or config.get("n_shared_experts")
+                or (config.get("sliding_window") and config.get("use_sliding_window", True))
+                or config.get("n_routed_experts") or config.get("shared_expert_intermediate_size")
+                or any(kind != "full_attention" for kind in (config.get("layer_types") or ()))):
+            raise ValueError("Unsupported text architecture. Supply a custom cost_model or explicit hidden_size proxy.")
+        if not any(name in config for name in ("num_attention_heads", "intermediate_size", "num_experts")):
+            return 6 * hidden, 1
+        heads = _integer(config.get("num_attention_heads"), "num_attention_heads")
+        kv_heads = _integer(config.get("num_key_value_heads", heads), "num_key_value_heads")
+        if heads % kv_heads or (config.get("head_dim") is None and hidden % heads):
+            raise ValueError("Inconsistent query/KV heads or missing head_dim.")
+        dim = hidden // heads if config.get("head_dim") is None else _integer(config["head_dim"], "head_dim")
+        layers = _integer(config.get("num_hidden_layers", 1), "num_hidden_layers")
+        if config.get("vocab_size") and "num_hidden_layers" not in config:
+            raise ValueError("num_hidden_layers is required to amortize the LM head.")
+        vocab = _integer(config.get("vocab_size", 0), "vocab_size", 0)
+        projection = 2 * hidden * dim * (heads + kv_heads)
+        experts = _integer(config.get("num_experts", 0), "num_experts", 0)
+        sparse = 0
+        expert_mac = 0
+        if experts:
+            top_k = _integer(config.get("num_experts_per_tok"), "num_experts_per_tok")
+            if top_k > experts:
+                raise ValueError("num_experts_per_tok cannot exceed num_experts.")
+            width = _integer(config.get("moe_intermediate_size"), "moe_intermediate_size")
+            step = _integer(config.get("decoder_sparse_step", 1), "decoder_sparse_step")
+            dense_ids = set(config.get("mlp_only_layers") or ())
+            if any(_integer(idx, "mlp_only_layers", 0) >= layers for idx in dense_ids):
+                raise ValueError("mlp_only_layers indices must be smaller than num_hidden_layers.")
+            sparse = sum(i not in dense_ids and (i + 1) % step == 0 for i in range(layers))
+            expert_mac = hidden * (3 * width * top_k + experts)
+        dense_mac = 0
+        if sparse < layers:
+            dense_mac = 3 * hidden * _integer(config.get("intermediate_size"), "intermediate_size")
+        linear = layers * projection + sparse * expert_mac + (layers - sparse) * dense_mac + hidden * vocab
+        return linear, layers * heads * dim
+
+    def __call__(self, metadata: SampleMetadata) -> WorkloadCost:
+        """Score one document without counting ignored labels as padding."""
+        if metadata.features.get("D", 0):
+            raise ValueError("TransformerTextCostModel requires causal text documents.")
+        length = metadata.pack_tokens
+        return WorkloadCost(llm=length * (self._linear + self._square * length))
+
+    def padding_cost(self, padding_tokens: int) -> WorkloadCost:
+        """Use the same units for the independent PAD segment as for documents."""
+        length = padding_tokens if self.compute_padding else 0
+        return WorkloadCost(llm=length * (self._linear + self._square * length))
+
+
 @dataclass(frozen=True)
 class BackboneFlopsConfig:
     """Latent-attention decoder dimensions, independent of model libraries.
@@ -289,4 +369,4 @@ def resolve_cost_model(cost_model: CostModel | None, model_config: Any = None) -
     return cost_model
 
 
-__all__ = ["BackboneFlopsConfig", "CostModel", "DefaultCostModel"]
+__all__ = ["BackboneFlopsConfig", "CostModel", "DefaultCostModel", "TransformerTextCostModel"]
