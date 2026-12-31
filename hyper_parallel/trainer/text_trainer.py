@@ -37,7 +37,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_loop,
     recovery_train_step,
 )
-from hyper_parallel.trainer.base import BaseTrainer, guard_router_step
+from hyper_parallel.trainer.base import BaseTrainer, _read_step_losses, guard_router_step
 from hyper_parallel.trainer.callbacks import GarbageCollectionCallback
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
@@ -325,15 +325,22 @@ class TextTrainer:
             batches = (self.base.get_batch(data_iterator) for _ in range(num_micro_steps))
             total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
         else:
+            compiler = getattr(self.base, "graph_compiler", None)
+            deferred_losses = [] if compiler is not None and compiler.pass_config.defer_shard_reduction else None
             for micro_step in range(num_micro_steps):
                 self.base.prepare_micro_step(micro_step, num_micro_steps)
                 loss, loss_dict = self.forward_backward_step(
                     data_iterator,
                 )
 
+                if deferred_losses is not None:
+                    deferred_losses.append((loss, loss_dict))
+                    continue
                 total_loss += loss.item()
                 for loss_name, loss_value in loss_dict.items():
                     total_loss_dict[loss_name] += loss_value.item()
+            if deferred_losses:
+                total_loss, total_loss_dict = _read_step_losses(deferred_losses)
 
         total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
         self.base.step_optimizers_and_schedulers()
@@ -376,6 +383,10 @@ class TextTrainer:
             try:
                 self.train_step(data_iterator)
             except StopIteration:
+                # A batch fetch may fail between graph calls, before the next step can reset state.
+                compiler = getattr(self.base, "graph_compiler", None)
+                if compiler is not None:
+                    compiler.discard_step()
                 if balanced_loader:
                     optimizers = self.base.optimizer
                     for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:

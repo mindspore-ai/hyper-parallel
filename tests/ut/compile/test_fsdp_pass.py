@@ -43,9 +43,12 @@ No real distributed communication happens at pass time: collectives are
 inserted as FX nodes only, so ``torch.distributed`` is mocked throughout.
 """
 
+import copy
+import operator
 import unittest
 from contextlib import contextmanager
-from typing import Iterator
+from types import SimpleNamespace
+from typing import Any, Iterator
 from unittest.mock import MagicMock, call, patch
 
 
@@ -53,7 +56,10 @@ import torch
 from torch import fx, nn
 from torch._subclasses import FakeTensorMode
 
-from hyper_parallel.compile.compiler import GraphCompiler
+from hyper_parallel.compile.compiler import GraphCompiler, _reusable_shard_slots
+from hyper_parallel.compile.gradient_accumulation import (
+    GradientSchedule, _fuse_weight_gradient, _owns_gradient_storage,
+)
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
@@ -64,12 +70,14 @@ from hyper_parallel.compile.passes.bucketing.bucketing_pass import (
 from hyper_parallel.compile.passes.bucketing.planner import plan_unit_reduce_scatters
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass, FsdpParamSpec, FsdpPlan, SourceGradientReductionPass,
-    _GradReductionInfo, _PaddedParam,
+    _GradReductionInfo, _PaddedParam, _free_tensor_storage,
 )
-from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
+from hyper_parallel.compile.passes.pipeline import PassPipeline
+from hyper_parallel.compile.tracer.graph_tracer import _build_accumulation_graph, trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 
 _DIST_PATH = "hyper_parallel.compile.passes.parallel.fsdp_pass.dist"
 _RESOLVE_PG_PATH = (
@@ -362,6 +370,130 @@ class TestFSDPPassRunGuards(unittest.TestCase):
         )
 
 
+def _mock_gather(x, degree, group):
+    del group
+    return torch.cat([x] * degree, dim=0)
+
+
+def _mock_scatter(x, op, degree, group):
+    del group
+    return x.chunk(degree)[0] * (degree if op == "sum" else 1)
+
+
+def _mock_source(x, op, group):
+    del op, group
+    return x * 2
+
+
+def _poison_storage(tensor: torch.Tensor, *_aliases) -> None:
+    """Expose stale reads through any alias without actually freeing CPU storage."""
+    tensor.fill_(float("nan"))
+
+
+class _SavedViewLoss(torch.autograd.Function):
+    """Return a saved alias directly for a scalar loss with unit cotangent."""
+
+    @staticmethod
+    def forward(ctx: Any, weight: torch.Tensor, case: str) -> torch.Tensor:
+        """Exercise aliases created before a sibling write or after the last computation."""
+        saved = weight
+        if case in ("read_saved", "read_weight"):
+            saved = torch.ops.aten._unsafe_view.default(weight, [2])
+            torch.ops.aten._unsafe_view.default(weight, [2]).add_(1.0)
+        loss = (saved if case == "read_saved" else weight).square().sum() / 2
+        ctx.save_for_backward(weight[:] if case == "late_slice" else saved)
+        return loss
+
+    @staticmethod
+    def backward(ctx: Any, cotangent: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Return the original storage as the gradient."""
+        del cotangent
+        return ctx.saved_tensors[0], None
+
+
+class _LateSliceLoss(nn.Module):
+    """Keep the late slice inside a traced forward scope."""
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        """Compute the scalar before creating the slice."""
+        return _SavedViewLoss.apply(weight, "late_slice")
+
+
+class _CrossProduct(torch.autograd.Function):
+    """Return two independent views of the same storage in reverse order."""
+
+    @staticmethod
+    def forward(ctx: Any, a: torch.Tensor, b: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """Save both operands of each product without copying."""
+        ctx.save_for_backward(a, b, x, y)
+        return (a * y + b * x).sum()
+
+    @staticmethod
+    def backward(ctx: Any, cotangent: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The scalar root receives a unit cotangent."""
+        del cotangent
+        return ctx.saved_tensors[::-1]
+
+
+def _binding_loss(model, case, source=None):
+    """Rebind caller, gathered or temporary storage without differentiating through set."""
+    weight = model.w
+    if case == "bind_input":
+        with torch.no_grad():
+            source.set_(weight)
+        return (source + weight).sum()
+    if case in ("clone", "external"):
+        with torch.no_grad():
+            weight.set_(weight.clone() if source is None else source)
+        return weight.sum()
+    with torch.no_grad():
+        if case == "set_":
+            bound = torch.empty_like(weight).set_(weight)
+        else:
+            base = model.other if hasattr(model, "other") else torch.empty_like(weight)
+            bound = torch.ops.aten.set.source_Tensor(base, weight)
+    loss = (bound * weight).sum()
+    return loss + model.other.sum() if hasattr(model, "other") else loss
+
+
+def _view_loss(model, case):
+    """Exercise views whose storage must survive until backward or escape via the output."""
+    if case == "late_slice":
+        return model.loss(model.w)
+    if case in ("loss", "metric"):
+        view = model.w[0]
+        other = torch.ones_like(model.w).add_(model.w)[1]
+        return (other, {"aux": view}) if case == "metric" else (view, {"aux": other})
+    aten = torch.ops.aten
+    view = aten._unsafe_view.default(model.w, [2])
+    if case == "shared":
+        return _CrossProduct.apply(model.a, model.b, view, aten._unsafe_view.default(model.w, [2]))
+    if case == "unsafe":
+        return _SavedViewLoss.apply(view, case)
+    if case == "dequantize":
+        return (view.detach().dequantize() * model.w).sum()
+    if case == "lift":
+        return aten.lift.default(view).square().sum() / 2
+    if case == "split":
+        left, right = aten.unsafe_split.Tensor(view, 1)
+    else:
+        left, right = aten.unsafe_split_with_sizes.default(view, [1, 1])
+    return (left.square().sum() + right.square().sum()) / 2
+
+
+def _sibling_loss(model, case):
+    """Write through a sibling, or only read it as the source of an in-place update."""
+    if case in ("direct", "list", "readonly"):
+        view = torch.ops.aten._unsafe_view.default(model.w, [2])
+        if case == "list":
+            torch._foreach_add_([view], 1.0)
+        elif case == "direct":
+            view.add_(1.0)
+        else:
+            torch.ones_like(model.w).add_(view)
+    return _SavedViewLoss.apply(model.w, case)
+
+
 class TestFSDPPassRunSharding(unittest.TestCase):
     """``FSDPPass.run`` shards the live model and inserts collectives."""
 
@@ -633,6 +765,660 @@ class TestFSDPPassRunSharding(unittest.TestCase):
             bridge.meta.get("fsdp_grad_reduction_prepare"),
             "the source bridge must let PpPass reach the primary reduce_scatter",
         )
+
+    @staticmethod
+    def _joint_with_source_reduction(model, train):
+        """Reduce both shards and apply a final TP reduction to the bias."""
+        joint = trace_model_graph(model, train, {"x": torch.randn(2, 4)})
+        with _patch_dist():
+            FSDPPass().run(
+                joint.graph_module, PassConfig(fsdp_degree=2), model=model, fsdp_group_name="fsdp",
+                gradient_reductions={"bias": GradientReduction("sum", 2)}, source_gradient_groups={"bias": "tp"},
+            )
+        return joint
+
+    def test_accumulation_uses_final_wait_after_shard_and_source_reduction(self) -> None:
+        """Add immediately after the final wait without reordering collectives."""
+        joint = self._joint_with_source_reduction(nn.Linear(4, 3), lambda m, x: m(x).sum())
+        variant = _build_accumulation_graph(joint)
+        original = list(joint.graph_module.graph.nodes)
+        nodes = list(variant.graph.nodes)
+        adds = [n for n in nodes if n.target == torch.ops.aten.add_.Tensor]
+        self.assertEqual(len(adds), 2)
+        self.assertEqual(len(nodes[-1].args[0]), 1)
+        self.assertEqual(len(original[-1].args[0]), 3)
+        self.assertEqual(
+            [n.target for n in nodes if n.op == "call_function" and n not in adds],
+            [n.target for n in original if n.op == "call_function"],
+        )
+        self.assertEqual([n.args[1].name for n in adds], [n.name for n in original[-1].args[0][1:]])
+        for add in adds:
+            self.assertIn("wait_tensor", str(add.args[1].target))
+            self.assertIs(add.prev, add.args[1])
+        self.assertEqual(adds[0].args[1].args[0].meta["comm_type"], "fsdp_reduce_scatter")
+        self.assertEqual(adds[1].args[1].args[0].meta["comm_type"], "source_all_reduce")
+
+    def test_first_microbatch_adopts_only_final_owned_shards(self) -> None:
+        """Reuse a private shard once, copying aliased or incompatible layouts."""
+        model = nn.Linear(4, 4)
+        compiler = GraphCompiler(model, lambda m, x: m(x).sum(), PassConfig(), device=torch.device("cpu"))
+        joint = self._joint_with_source_reduction(model, compiler.train_fn)
+        compiler._joint_graph = joint
+        compiler._reusable_grad_slots = _reusable_shard_slots(joint)
+        self.assertEqual(compiler._reusable_grad_slots, {0, 1})
+        compiler.set_requires_replica_sync(None, new_step=True)
+        weight, bias = torch.ones_like(model.weight), torch.ones_like(model.bias)
+        compiler._accumulate_grads([weight, bias])
+        self.assertIs(model.weight.grad, weight)
+        self.assertIs(model.bias.grad, bias)
+        model.bias.grad = None
+        compiler.set_requires_replica_sync(None, new_step=False)
+        next_bias = torch.ones_like(bias)
+        compiler._accumulate_grads([torch.ones_like(weight), next_bias])
+        self.assertIs(model.weight.grad, weight)
+        torch.testing.assert_close(weight, torch.full_like(weight, 2))
+        self.assertIsNot(model.bias.grad, next_bias)
+
+        model.zero_grad(set_to_none=True)
+        compiler.set_requires_replica_sync(None, new_step=True)
+        transposed = torch.empty_strided((2, 4), (1, 2)).normal_()
+        bucket_view = torch.ones(6)[:2]
+        compiler._accumulate_grads([transposed, bucket_view])
+        self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+        torch.testing.assert_close(model.weight.grad, transposed)
+        bucket_view.zero_()
+        torch.testing.assert_close(model.bias.grad, torch.ones_like(bias))
+
+        output = joint.graph_module.graph.find_nodes(op="output")[0]
+        loss, weight_wait, bias_wait = output.args[0]
+        output.args = ((loss, weight_wait, bias_wait, weight_wait),)
+        self.assertEqual(_reusable_shard_slots(joint), {1})
+        with joint.graph_module.graph.inserting_before(output):
+            joint.graph_module.graph.call_function(torch.ops.aten.alias.default, (bias_wait,))
+        self.assertFalse(_reusable_shard_slots(joint))
+
+    def test_parameter_alias_edges(self) -> None:
+        """Only propagate storage through matching arguments and selected results."""
+        graph = fx.Graph()
+        weight = graph.placeholder("weight")
+        other = graph.placeholder("other")
+        aten = torch.ops.aten
+        view = graph.call_function(aten.view.default, (weight, [2]))
+        unsafe = graph.call_function(aten._unsafe_view.default, (), {"self": view, "size": [2]})
+        parts = graph.call_function(aten.split.Tensor, (unsafe, 1))
+        pick = graph.call_function(operator.getitem, (parts, 0))
+        write = graph.call_function(aten.add_.Tensor, (pick, other))
+        graph.call_function(aten.clone.default, (write,))
+        outputs = graph.call_function(aten.sort.values, (other,), {"values": weight, "indices": other})
+        values = graph.call_function(operator.getitem, (outputs, 0))
+        graph.call_function(operator.getitem, (outputs, -1))
+        graph.call_function(operator.getitem, (other, weight))
+        selected = graph.call_function(operator.getitem, ((weight, other), 0))
+        graph.call_function(operator.getitem, ((weight, other), 1))
+        for args, kwargs in (((other, unsafe), {}), ((other,), {"other": unsafe})):
+            read = graph.call_function(aten.add_.Tensor, args, kwargs)
+            graph.call_function(aten.sum.default, (read,))
+            order = {node: i for i, node in enumerate(graph.nodes)}
+            fsdp = FSDPPass()
+            aliases = {view, unsafe, parts, pick, write, outputs, values, selected}
+            self.assertEqual(fsdp._alias_descendants(weight), aliases)
+            self.assertFalse(fsdp._cloneable(write))
+            self.assertIs(fsdp._last_data_reader(weight, order, backward=False), read)
+
+        fsdp = FSDPPass()
+        for target in (aten.set.source_Tensor, aten.set_.source_Tensor):
+            binding = graph.call_function(target, (), {"self": other, "source": weight})
+            self.assertIn(binding, fsdp._alias_descendants(weight))
+            self.assertNotIn(binding, fsdp._alias_descendants(other))
+            self.assertFalse(fsdp._cloneable(binding))
+            order = {node: i for i, node in enumerate(graph.nodes)}
+            if target is aten.set_.source_Tensor:
+                self.assertIsNone(fsdp._last_data_reader(other, order, backward=False))
+                self.assertIsNone(fsdp._last_data_reader(weight, order, backward=False))
+            else:
+                self.assertIs(fsdp._last_data_reader(other, order, backward=False), binding)
+
+    def test_set_target_ownership(self) -> None:
+        """Only an independent temporary can give up the rebound storage."""
+        graph = fx.Graph()
+        source = graph.placeholder("weight")
+        state = graph.get_attr("buffer")
+        temporary = graph.call_function(torch.ops.aten.empty_like.default, (source,))
+        updated = graph.call_function(torch.ops.aten.zero_.default, (state,))
+        identity = graph.call_function(torch.ops.aten.dequantize.self, (state,))
+        for target in (temporary, state, updated, identity):
+            binding = graph.call_function(torch.ops.aten.set_.source_Tensor, (target, source))
+            order = {node: i for i, node in enumerate(graph.nodes)}
+            reader = FSDPPass()._last_data_reader(source, order, backward=False)
+            self.assertIs(reader, binding if target is temporary else None)
+            graph.erase_node(binding)
+
+    def test_dequantize_storage(self) -> None:
+        """Only the identity conversion shares input storage."""
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        result = graph.call_function(torch.ops.aten.dequantize.self, (), {"self": source})
+        for dtype in (torch.float32, torch.float16):
+            value = torch.ones(2, dtype=dtype)
+            source.meta["val"] = value
+            shares = torch._C._is_alias_of(value, value.dequantize())
+            self.assertEqual(shares, dtype == torch.float32)
+            self.assertEqual(result in FSDPPass()._alias_descendants(source), shares)
+
+    def test_parameter_storage_bindings(self) -> None:
+        """Rebinding either operand must preserve caller-owned and saved storage."""
+        cases = ("temporary", "self_first", "source_first", "clone", "external", "bind_input", "set_")
+        for case in cases:
+            with self.subTest(case=case):
+                self._check_saved_views(case, _binding_loss, self._check_binding)
+
+    def _check_binding(self, module, case, phase):
+        """Never replay a binding on backward or release a rebound external input."""
+        del phase
+        nodes = list(module.graph.nodes)
+        aten = torch.ops.aten
+        binding, = [n for n in nodes if n.target in (aten.set.source_Tensor, aten.set_.source_Tensor)]
+        if case in ("clone", "external", "bind_input"):
+            wait = binding.args[1] if case == "bind_input" else binding.args[0]
+            self.assertEqual(wait.target, torch.ops._c10d_functional.wait_tensor)
+            self.assertFalse(any(n.meta.get("comm_type", "").startswith("fsdp_reshard_free") for n in wait.users))
+        else:
+            readers = [n for n in nodes if n in binding.users and n.target == aten.mul.Tensor]
+            self.assertEqual([bool(n.meta.get("autograd_backward")) for n in readers], [False, True])
+            for user in binding.args[1].users:
+                if user.target is _free_tensor_storage:
+                    self.assertLess(readers[-1], user)
+
+    def test_saved_view_lifetimes(self) -> None:
+        """Check rematerialization and escaping views for single and delayed reduction."""
+        cases = ("unsafe", "shared", "split", "split_with_sizes", "lift", "dequantize", "late_slice", "loss", "metric")
+        for case in cases:
+            with self.subTest(case=case):
+                self._check_saved_views(case, _view_loss, self._check_view_lifetime)
+
+    def _check_view_lifetime(self, module, case, phase):
+        """Check the FX ordering constraints that synchronous CPU collectives cannot detect."""
+        nodes = list(module.graph.nodes)
+        if case in ("loss", "metric"):
+            metric = 1 if phase == "first" else 2
+            view = nodes[-1].args[0][0 if case == "loss" else metric]
+            self.assertEqual(view.target, torch.ops.aten.select.int)
+            self.assertNotIn(_free_tensor_storage, {n.target for n in view.args[0].users})
+            return
+        if case in ("unsafe", "shared"):
+            self._check_saved_gradients(nodes, phase, 2 if case == "shared" else 1)
+            return
+        self._check_rematerialized_view(nodes, case)
+
+    def _check_rematerialized_view(self, nodes, case):
+        """Both copies of a saved view and its readers must precede the corresponding release."""
+        aten = torch.ops.aten
+        target = {
+            "split": aten.unsafe_split.Tensor, "split_with_sizes": aten.unsafe_split_with_sizes.default,
+            "lift": aten.lift.default, "dequantize": aten.dequantize.self, "late_slice": aten.slice.Tensor,
+        }[case]
+        forward, backward = [n for n in nodes if n.target == target]
+        if case == "late_slice":
+            self.assertLess(nodes[-1].args[0][0], forward)
+        for view, suffix in ((forward, ""), (backward, "_backward")):
+            wait = view.args[0]
+            while wait.target in (aten._unsafe_view.default, aten.alias.default, aten.detach.default):
+                wait = wait.args[0]
+            self.assertEqual(wait.args[0].meta["comm_type"], "fsdp_all_gather" + suffix)
+            free, = [n for n in wait.users if n.target is _free_tensor_storage]
+            self.assertTrue(wait < view < free)
+            self.assertTrue(all(user < free for user in view.users))
+            if not suffix:
+                self.assertLess(free, backward)
+
+    def _check_saved_gradients(self, nodes, phase, count):
+        """Wait for every reduction reading a saved alias before freeing its common root."""
+        aten = torch.ops.aten
+        free, = [n for n in nodes if n.target is _free_tensor_storage and len(n.args) > 1]
+        self.assertEqual(len(free.args) - 1, count)
+        for source in free.args[1:]:
+            if phase != "single":
+                target = aten._to_copy.default if phase == "first" else aten.add_.Tensor
+                source, = [n for n in source.users if n.target == target]
+                self.assertLess(source, free)
+            if phase != "first":
+                scatter = torch.ops._c10d_functional.reduce_scatter_tensor
+                launch, = [n for n in nodes if n.target == scatter and n.args[0].args[0] is source]
+                wait, = launch.users
+                self.assertEqual(wait.target, torch.ops._c10d_functional.wait_tensor)
+                self.assertLess(wait, free)
+
+    def test_saved_parameter_sibling_writes(self) -> None:
+        """A sibling write must precede the first copy and all later additions."""
+        for case in ("list", "direct", "readonly", "read_weight", "read_saved"):
+            for reshard in (True, False):
+                with self.subTest(case=case, reshard=reshard):
+                    self._check_saved_views(case, _sibling_loss, self._check_sibling_write, reshard)
+
+    def _check_sibling_write(self, module, case, phase):
+        """A fresh backward gather would discard writes to the saved parameter."""
+        nodes = list(module.graph.nodes)
+        if case == "readonly" or phase == "single":
+            return
+        aten = torch.ops.aten
+        self.assertNotIn("fsdp_all_gather_backward", {n.meta.get("comm_type") for n in nodes})
+        target = aten._to_copy.default if phase == "first" else aten.add_.Tensor
+        update, = [n for n in nodes if n.target == target and n.meta.get("autograd_backward")]
+        writer, = [n for n in nodes if n.target in (aten.add_.Tensor, aten._foreach_add_.Scalar) and n is not update]
+        self.assertLess(writer, update)
+        self.assertEqual(update.args[-1].target, aten.alias.default)
+
+    def _check_saved_views(self, case, loss, check, reshard=True):
+        """Run each cached phase against eager autograd on two identical simulated ranks."""
+        model = nn.Module()
+        if case == "self_first":
+            model.other = nn.Parameter(torch.ones(4))
+        if case == "shared":
+            model.a = nn.Parameter(torch.ones(2))
+            model.b = nn.Parameter(torch.ones(2))
+        model.w = nn.Parameter(torch.ones(2))
+        if case == "source_first":
+            model.other = nn.Parameter(torch.ones(4))
+        if case == "late_slice":
+            model.loss = _LateSliceLoss()
+        inputs = {"source": torch.ones(2)} if case in ("external", "bind_input") else {}
+
+        def train(module, **kwargs):
+            return loss(module, case, **kwargs)
+
+        reference = copy.deepcopy(model)
+        joint = trace_model_graph(model, train, inputs)
+        config = PassConfig(fsdp_degree=2, defer_shard_reduction=True, fsdp_reshard_after_forward=reshard)
+        with _patch_dist():
+            PassPipeline.from_config(config).run(joint.graph_module, model=model, fsdp_group_name="fsdp")
+        plan = GradientSchedule(joint, config)
+        for phase in ("single", "first", "last"):
+            module = plan.module if phase == "single" else plan._build(phase)
+            module.graph.lint()
+            if case == "readonly":
+                gathers = [n for n in module.graph.nodes if n.meta.get("comm_type") == "fsdp_all_gather_backward"]
+                self.assertEqual(len(gathers), int(reshard))
+            check(module, case, phase)
+            plan.graphs[phase] = module
+        for module in plan.graphs.values():
+            self._replace_collectives(module, poison=True)
+        for count in (1, 2):
+            for weight in (1.0, 0.75):
+                self._compare_view_step(model, copy.deepcopy(reference), train, case, weight, count, plan)
+
+    def _compare_view_step(self, model, reference, train, case, weight, count, plan):
+        """Include loss, metrics, caller input mutations and every published gradient."""
+        inputs = {"source": torch.full((2,), weight + 1)} if case in ("external", "bind_input") else {}
+        with torch.no_grad():
+            model.w.fill_(weight)
+            reference.w.fill_(weight)
+        eager_inputs = copy.deepcopy(inputs)
+        result = train(reference, **eager_inputs)
+        loss, metrics = result if isinstance(result, tuple) else (result, {})
+        gradients = torch.autograd.grad(loss, tuple(reference.parameters()))
+        with torch.no_grad():
+            for index in range(count):
+                outputs, publish = plan.run([*model.parameters(), *inputs.values()], index, count)
+                self.assertEqual(publish, index + 1 == count)
+                torch.testing.assert_close(outputs[0], loss, rtol=0, atol=0)
+                if metrics:
+                    torch.testing.assert_close(outputs[-1], metrics["aux"], rtol=0, atol=0)
+                torch.testing.assert_close(inputs, eager_inputs, rtol=0, atol=0)
+                self.assertEqual(model.w.item(), weight)
+            for actual, grad in zip(outputs[1:1 + len(gradients)], gradients, strict=True):
+                torch.testing.assert_close(actual, grad.chunk(2)[0] * count, rtol=0, atol=0)
+
+    def test_delayed_reduction_schedule(self) -> None:
+        """Run one, two and four microbatches with either parameter lifetime."""
+        for reshard in (False, True):
+            with self.subTest(reshard=reshard):
+                self._check_delayed_schedule(reshard)
+
+    def _check_delayed_schedule(self, reshard: bool) -> None:
+        """Compare delayed gradients with a reference step for the selected parameter lifetime."""
+        model = nn.Linear(4, 3)
+        x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+
+        def _train(module, x):
+            # mHC initializes the first stream through a view. Its write has
+            # no direct users, but every microbatch must see the initialized mix.
+            mix = torch.zeros((x.shape[0], 2), dtype=x.dtype, device=x.device)
+            mix[:, 0].fill_(1.0)
+            loss = module(x * mix[:, :1]).sum()
+            return loss, {"metric": loss + 1}
+
+        joint = trace_model_graph(model, _train, {"x": x})
+        config = PassConfig(
+            fsdp_degree=2, fsdp_reshard_after_forward=False,
+            defer_shard_reduction=True, fsdp_reshard_after_backward=reshard,
+        )
+        with _patch_dist():
+            FSDPPass().run(
+                joint.graph_module, config, model=model, fsdp_group_name="fsdp",
+                gradient_reductions={"bias": GradientReduction("sum", 2)}, source_gradient_groups={"bias": "tp"},
+            )
+        plan = GradientSchedule(joint, config)
+        self._mock_delayed_collectives(plan)
+        with torch.no_grad():
+            for count in (1, 2, 4):
+                expected = []
+                for index in range(count):
+                    inputs = [model.weight, model.bias, x + index]
+                    reference = joint.graph_module(*inputs)
+                    expected.append(reference[1:3])
+                    state = plan._state
+                    outputs, publish = plan.run(inputs, index, count)
+                    if count > 1 and 0 < index < count - 1:
+                        self.assertIs(state, plan._state)
+                        self.assertEqual(len(state), 2 if reshard else 4)
+                    if index == count - 1:
+                        self.assertFalse(state)
+                    self.assertEqual(publish, index == count - 1)
+                    torch.testing.assert_close(outputs[0], reference[0], rtol=0, atol=0)
+                    torch.testing.assert_close(outputs[-1], reference[-1], rtol=0, atol=0)
+                for grad, values in zip(outputs[1:-1], zip(*expected)):
+                    torch.testing.assert_close(grad, sum(values), rtol=0, atol=0)
+                self.assertFalse(plan._state)
+            plan.run(inputs, 0, 4)
+            with self.assertRaisesRegex(ValueError, "Out-of-order"):
+                plan.run(inputs, 2, 4)
+            self.assertFalse(plan._state)
+
+    def _mock_delayed_collectives(self, plan: GradientSchedule) -> None:
+        """Check collective placement in all phases before replacing communication with CPU ops."""
+        c10d = torch.ops._c10d_functional
+        for phase in ("first", "repeat", "last"):
+            plan.graphs[phase] = plan._build(phase)
+        for phase, module in plan.graphs.items():
+            targets = [node.target for node in module.graph.nodes]
+            self.assertIn(torch.ops.aten.fill_.Scalar, targets)
+            gathers = 2 if plan.config.fsdp_reshard_after_backward or phase == "first" else 0
+            self.assertEqual(targets.count(c10d.all_gather_into_tensor), gathers)
+            self.assertEqual(targets.count(c10d.reduce_scatter_tensor), 2 if phase == "last" else 0)
+            self.assertEqual(targets.count(c10d.all_reduce), int(phase == "last"))
+        for module in [plan.module, *plan.graphs.values()]:
+            self._replace_collectives(module)
+
+    @staticmethod
+    def _replace_collectives(module: fx.GraphModule, *, poison: bool = False) -> None:
+        """Simulate identical peers for an FSDP graph on CPU."""
+        c10d = torch.ops._c10d_functional
+        replacements = {
+            c10d.all_gather_into_tensor: _mock_gather,
+            c10d.reduce_scatter_tensor: _mock_scatter,
+            c10d.all_reduce: _mock_source,
+            c10d.wait_tensor: torch.clone,
+        }
+        if poison:
+            replacements[_free_tensor_storage] = _poison_storage
+        for node in module.graph.nodes:
+            node.target = replacements.get(node.target, node.target)
+        module.recompile()
+
+    def _compile_deferred(self, model, train, policy, input_dtype, *, fuse=False):
+        """Trace a sharded step with the same per-parameter precision policy as eager."""
+        fsdp = FSDP2Config(dp_shard_size=2, requires_grad_sync=False, wrapper_class=["Linear"], mix_precision=policy)
+        config = PassConfig(
+            fsdp_degree=2, defer_shard_reduction=True, fuse_wgrad_accumulation=fuse,
+        )
+        compiler = GraphCompiler(
+            model, train, config, trainer_config=SimpleNamespace(fsdp_config=fsdp), device=torch.device("cpu"),
+        )
+        self.addCleanup(compiler.close)
+        with _patch_dist():
+            compiler.compile(x=torch.ones(1, 4, dtype=input_dtype))
+        self._replace_collectives(compiler.joint_graph.graph_module)
+        return compiler
+
+    def test_deferred_bfloat16_rounds_each_microbatch(self) -> None:
+        """Round FP32 weight gradients before both the repeat and last additions."""
+        model = nn.Sequential(nn.Linear(4, 4, bias=False))
+        nn.init.ones_(model[0].weight)
+        reference = copy.deepcopy(model)
+        policy = FSDP2MixedPrecisionConfig(reduce_dtype="bfloat16")
+        compiler = self._compile_deferred(model, lambda module, x: module(x).sum(), policy, torch.float32, fuse=True)
+        for values in ((1., -1.001), (1., -1.001, 0.25), (0.25, 1., -1.001)):
+            total = torch.zeros_like(reference[0].weight, dtype=torch.bfloat16)
+            for index, value in enumerate(values):
+                x = torch.full((1, 4), value)
+                expected = reference(x).sum()
+                grad, = torch.autograd.grad(expected, reference[0].weight)
+                total.add_(grad.bfloat16())
+                compiler.set_microbatch(index, len(values))
+                loss, _ = compiler.forward_backward(x=x)
+                torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+                if index < len(values) - 1:
+                    self.assertIsNone(model[0].weight.grad)
+                    state = compiler._gradient_schedule._state
+                    self.assertEqual(len(state), 1)
+                    torch.testing.assert_close(state[0], total, rtol=0, atol=0)
+            torch.testing.assert_close(model[0].weight.grad, total[:2].float(), rtol=0, atol=0)
+            model.zero_grad(set_to_none=True)
+
+    def test_deferred_precision_preserves_module_casts(self) -> None:
+        """Trace output-only and matching weight policies, including FP32 input conversion."""
+        for policy, input_dtype, output_dtype in (
+            (FSDP2MixedPrecisionConfig(output_dtype="float32"), torch.bfloat16, torch.float32),
+            (FSDP2MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="bfloat16"), torch.float32, torch.bfloat16),
+        ):
+            model = nn.Sequential(nn.Linear(4, 4, bias=False, dtype=torch.bfloat16))
+            nn.init.ones_(model[0].weight)
+            reference = copy.deepcopy(model)
+
+            def train(module, x):
+                output = module(x)
+                return output.float().sum(), {"output": output}
+
+            compiler = self._compile_deferred(model, train, policy, input_dtype)
+            self.assertFalse(compiler._mixed_precision.has_param_or_grad_casts)
+            for index in range(3):
+                x = torch.full((1, 4), index + 1, dtype=input_dtype)
+                expected = reference(x.bfloat16()).to(output_dtype)
+                expected.float().sum().backward()
+                compiler.set_microbatch(index, 3)
+                loss, metrics = compiler.forward_backward(x=x)
+                torch.testing.assert_close(metrics["output"], expected, rtol=0, atol=0)
+                torch.testing.assert_close(loss, expected.float().sum(), rtol=0, atol=0)
+            torch.testing.assert_close(model[0].weight.grad, reference[0].weight.grad[:2], rtol=0, atol=0)
+
+    def test_deferred_per_parameter_reduce_dtype(self) -> None:
+        """Only FP32 pairs delay promotion. The BF16 bias loses the small contribution in either schedule."""
+        model = nn.Sequential(nn.Linear(4, 4, dtype=torch.bfloat16))
+        policy = FSDP2MixedPrecisionConfig(reduce_dtype="float32", custom_params={"*.bias": {"reduce_dtype": None}})
+
+        def train(module, x):
+            return (module(torch.ones_like(x)) * x).sum()
+
+        compiler = self._compile_deferred(model, train, policy, torch.bfloat16)
+        for values, weight, bias in (((256, 1), 257., 256.), ((256, 1, -256), 1., 0.)):
+            for index, value in enumerate(values):
+                compiler.set_microbatch(index, len(values))
+                # Inspect reduction outputs before writeback casts the weight gradient back to BF16.
+                _, grads, _ = compiler._run_graph(x=torch.full((1, 4), value, dtype=torch.bfloat16))
+                if index == 0:
+                    state = compiler._gradient_schedule._state
+                    self.assertEqual(state[0].dtype, torch.bfloat16 if len(values) == 2 else torch.float32)
+                    self.assertEqual(state[1].dtype, torch.bfloat16)
+            torch.testing.assert_close(grads[0], torch.full((2, 4), weight), rtol=0, atol=0)
+            torch.testing.assert_close(grads[1], torch.full((2,), bias, dtype=torch.bfloat16), rtol=0, atol=0)
+            self.assertFalse(compiler._gradient_schedule._state)
+
+    def test_fp32_pair_reduces_each_private_gradient_early(self) -> None:
+        """Do not retain all second-microbatch gradients until the traced casts at backward exit."""
+        model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)).bfloat16()
+        policy = FSDP2MixedPrecisionConfig(reduce_dtype="float32")
+        compiler = self._compile_deferred(model, lambda m, x: m(x).sum(), policy, torch.bfloat16)
+        plan = compiler._gradient_schedule
+        nodes = list(plan._build("last_pair").graph.nodes)
+        first, _ = [n for n in nodes if n.meta.get("comm_type") == "fsdp_reduce_scatter"]
+        _, second = [n for n in nodes if n.target == torch.ops.aten.add_.Tensor]
+        self.assertLess(nodes.index(first), nodes.index(second.args[1]))
+
+    def test_deferred_shared_gradient_with_distinct_reduction_dtypes(self) -> None:
+        """Two weights receive the same backward tensor but require independent rounding."""
+        model = nn.Sequential(*(nn.Linear(4, 4, bias=False, dtype=torch.bfloat16) for _ in range(2)))
+        policy = FSDP2MixedPrecisionConfig(custom_params={"0.weight": {"reduce_dtype": "float32"}})
+
+        def train(module, x):
+            return ((module[0].weight + module[1].weight) * x).sum()
+
+        compiler = self._compile_deferred(model, train, policy, torch.bfloat16)
+        for index, value in enumerate((256, 1)):
+            compiler.set_microbatch(index, 2)
+            _, grads, _ = compiler._run_graph(x=torch.full((1, 4), value, dtype=torch.bfloat16))
+            if index == 0:
+                state = compiler._gradient_schedule._state
+                self.assertNotEqual(state[0].data_ptr(), state[1].data_ptr())
+        torch.testing.assert_close(grads[0], torch.full((2, 4), 257.), rtol=0, atol=0)
+        torch.testing.assert_close(grads[1], torch.full((2, 4), 256., dtype=torch.bfloat16), rtol=0, atol=0)
+
+    def test_first_gradient_reuse_isolates_aliases(self) -> None:
+        """Adopt a private transpose, but protect inputs, gathered parameters, metrics and sibling views."""
+        aten = torch.ops.aten
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        gather = graph.call_function(aten.clone.default, (x,))
+        gather.meta["comm_type"] = "fsdp_all_gather"
+        param = graph.call_function(torch.ops._c10d_functional.wait_tensor, (gather,))
+        private = graph.call_function(aten.clone.default, (x,))
+        owned = graph.call_function(aten.t.default, (private,))
+        shared = graph.call_function(aten.clone.default, (x,))
+        sibling = graph.call_function(aten.t.default, (shared,))
+        metric = graph.call_function(aten.clone.default, (x,))
+        metric_view = graph.call_function(aten.view.default, (metric, [3, 3]))
+        scalar = graph.call_function(aten.sum.dim_IntList, (x, [0, 1]))
+        expanded = graph.call_function(aten.expand.default, (scalar, [3, 3]))
+        raw = (owned, x, param, shared, sibling, metric_view, expanded)
+        reduced = [graph.call_function(aten.mul.Tensor, (value, 1.0)) for value in raw]
+        for node in reduced:
+            node.meta["fsdp_grad_reduction_prepare"] = True
+        graph.output((metric, *reduced))
+        joint = MagicMock(graph_module=fx.GraphModule({}, graph), param_names=range(len(raw)), example_inputs=())
+        config = PassConfig(fsdp_reshard_after_forward=False, fsdp_reshard_after_backward=False)
+        plan = GradientSchedule(joint, config)
+        data = torch.arange(9, dtype=torch.float32).view(3, 3)
+        original = data.clone()
+
+        first = plan._build("first")
+        outputs = first.graph.find_nodes(op="output")[0].args[0]
+        self.assertEqual(outputs[2].target, aten.t.default)
+        self.assertTrue(all(node.target == aten._to_copy.default for node in outputs[3:]))
+        self._replace_collectives(first)
+        plan.graphs["first"] = first
+        (loss,), _ = plan.run([data], 0, 3)
+        gathered_param = plan._state[0]
+        plan.run([data], 1, 3)
+        result, _ = plan.run([data], 2, 3)
+        for value in (data, loss, gathered_param):
+            torch.testing.assert_close(value, original, rtol=0, atol=0)
+        expected = (original.t(), original, original, original, original.t(), original, original.sum().expand(3, 3))
+        for actual, value in zip(result[1:], expected):
+            torch.testing.assert_close(actual, value * 3, rtol=0, atol=0)
+
+    def test_transposed_gradient_updates_producer_layout(self) -> None:
+        """Accumulate into the original dense buffer and transpose only the result view."""
+        graph = fx.Graph()
+        source, buffer = graph.placeholder("source"), graph.placeholder("buffer")
+        grad = graph.call_function(torch.ops.aten.transpose.int, (source, -2, -1))
+        first = GradientSchedule._accumulate(graph, grad, None, promote=False, owned=True)
+        self.assertIs(first, grad)
+        updated = GradientSchedule._accumulate(graph, grad, buffer, promote=False, owned=True)
+        self.assertIs(updated.args[0].args[1], source)
+        self.assertTrue(updated.args[0].args[0].meta["aclgraph_eager"])
+        graph.output(updated)
+
+        data = torch.arange(24, dtype=torch.bfloat16).view(2, 3, 4)
+        dest = torch.ones_like(data).transpose(-2, -1)
+        output = fx.GraphModule({}, graph)(data, dest)
+        self.assertEqual(output.data_ptr(), dest.data_ptr())
+        torch.testing.assert_close(dest, (data + 1).transpose(-2, -1), rtol=0, atol=0)
+
+    def test_wgrad_fusion_preserves_accumulator_and_single_use(self) -> None:
+        """Only fuse a private rank-two matrix product and preserve its accumulation destination."""
+        graph = fx.Graph()
+        lhs, rhs, buffer = (graph.placeholder(name) for name in ("lhs", "rhs", "buffer"))
+        product = graph.call_function(torch.ops.aten.mm.default, (lhs, rhs))
+        sink = graph.call_function(torch.ops.aten.add_.Tensor, (buffer, product))
+        output = graph.output((sink, product))
+        x, y, z = torch.arange(6.).view(2, 3), torch.arange(12.).view(3, 4), torch.ones(2, 4)
+        for node, value in ((lhs, x), (rhs, y), (product, x @ y)):
+            node.meta["val"] = value
+        self.assertFalse(_fuse_weight_gradient(graph, sink))
+        output.args = (sink,)
+        with graph.inserting_before(sink):
+            release = graph.call_function(_free_tensor_storage, (lhs,))
+            release.meta["comm_type"] = "fsdp_reshard_free_backward"
+        self.assertFalse(_fuse_weight_gradient(graph, sink))
+        graph.erase_node(release)
+        self.assertTrue(_fuse_weight_gradient(graph, sink))
+        graph.lint()
+        expected = z + x @ y
+        result = fx.GraphModule(nn.Module(), graph)(x, y, z)
+        self.assertIs(result, z)
+        torch.testing.assert_close(z, expected, atol=0, rtol=0)
+
+    def test_linear_backward_fuses_only_the_weight_output(self) -> None:
+        """Replace dy.T @ x and leave the original input-gradient consumer and mask intact for dX."""
+        graph = fx.Graph()
+        dy, x, wt, buffer = (graph.placeholder(n) for n in ("dy", "x", "wt", "buffer"))
+        backward = graph.call_function(torch.ops.aten.matmul_backward.default, (dy, x, wt, [True, True]))
+        dx = graph.call_function(operator.getitem, (backward, 0))
+        dwt = graph.call_function(operator.getitem, (backward, 1))
+        grad = graph.call_function(torch.ops.aten.t.default, (dwt,))
+        sink = graph.call_function(torch.ops.aten.add_.Tensor, (buffer, grad))
+        graph.output((dx, sink))
+        for node, shape in ((dy, (2, 5, 3)), (x, (2, 5, 7)), (grad, (3, 7))):
+            node.meta["val"] = torch.empty(shape)
+        self.assertTrue(_owns_gradient_storage(grad, {sink}))
+        duplicate = graph.call_function(operator.getitem, (backward, 1))
+        self.assertFalse(_owns_gradient_storage(grad, {sink}))
+        graph.erase_node(duplicate)
+        self.assertTrue(_fuse_weight_gradient(graph, sink))
+        graph.lint()
+        self.assertEqual(list(backward.args[-1]), [True, False])
+        self.assertEqual(list(backward.users), [dx])
+        self.assertEqual(sink.target, torch.ops.aten.addmm_.default)
+        self.assertIs(sink.args[0], buffer)
+        self.assertEqual(sink.args[1].target, torch.ops.aten.t.default)
+        for op, source in ((sink.args[1].args[0], dy), (sink.args[2], x)):
+            self.assertEqual(op.target, torch.ops.aten.flatten.using_ints)
+            self.assertEqual(op.args, (source, 0, -2))
+
+    def test_capture_uses_remaining_budget_and_fake_step_state(self) -> None:
+        """Pass fake gradient buffers into the next capture and release the cached graphs on close."""
+        plan = GradientSchedule.__new__(GradientSchedule)
+        plan.config = PassConfig(aclgraph_mode="dynamic", aclgraph_max_capture_regions=3)
+        first, last = _linear_joint_graph(), _linear_joint_graph()
+        first.meta["aclgraph_partition_stats"] = {"capture_regions": 1}
+        plan.graphs = {"first": first}
+        plan.module, plan.model = first, None
+        mode = FakeTensorMode()
+        plan.examples = (mode.from_tensor(torch.ones(4)),)
+        grad = torch.ones(4, 4, dtype=torch.bfloat16)
+        plan._state = {0: grad}
+        with patch("hyper_parallel.compile.gradient_accumulation.ACLGraphPass.run", return_value=last) as capture:
+            plan.graphs["last"] = plan._prepare(last)
+        self.assertEqual(capture.call_args.args[1].aclgraph_max_capture_regions, 2)
+        plan.config = PassConfig(aclgraph_mode="dynamic", aclgraph_max_capture_regions=1)
+        with patch("hyper_parallel.compile.gradient_accumulation.ACLGraphPass.run") as exhausted:
+            self.assertIs(plan._prepare(last), last)
+            exhausted.assert_not_called()
+        fake = capture.call_args.kwargs["example_inputs"][-1][0]
+        self.assertIs(fake.fake_mode, mode)
+        self.assertEqual((fake.shape, fake.dtype), (grad.shape, grad.dtype))
+        self.assertIs(plan._state[0], grad)
+        with patch("hyper_parallel.compile.gradient_accumulation.teardown_aclgraph") as teardown:
+            plan.close()
+        self.assertEqual(teardown.call_args_list, [call(first), call(last)])
+        self.assertFalse(plan._state)
+        self.assertFalse(plan.graphs)
+
+    def test_invalid_accumulation_policies(self) -> None:
+        """Fusion requires a boolean and the delayed reduction schedule."""
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            PassConfig(fuse_wgrad_accumulation="auto")
+        with self.assertRaisesRegex(ValueError, "require deferred FSDP"):
+            PassConfig(fuse_wgrad_accumulation=True)
 
     def test_unit_binding_overrides_default_group(self) -> None:
         """Bound parameters use their unit group; others retain the dense group."""

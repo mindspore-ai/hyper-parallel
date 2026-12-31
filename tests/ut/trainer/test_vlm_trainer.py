@@ -313,6 +313,31 @@ class TestVLMTrainer(unittest.TestCase):
         self.assertEqual(trainer.base.state.global_step, 0)
         trainer.base.step_optimizers_and_schedulers.assert_not_called()
 
+    def test_discard_incomplete_graph_step(self) -> None:
+        """Feature: Streaming VLM training with deferred synchronization.
+        Description: Exhaust the real iterator after the first of two microbatches.
+        Expectation: Drop the partial graph state before leaving the epoch without an update.
+        """
+        trainer = self._make_trainer(2)
+        base = trainer.base
+        base.train_iters = base.train_steps = 1
+        base.train_dataloader = [(
+            {"input_ids": torch.ones((1, 4), dtype=torch.long)},
+            {"labels": torch.ones((1, 4), dtype=torch.long)},
+        )]
+        base.config = SimpleNamespace(dataloader=SimpleNamespace(drop_last=True))
+        base.get_batch = next
+        base.forward_backward_step = Mock(return_value=(torch.tensor(0.5), {}))
+        base.graph_compiler = SimpleNamespace(pass_config=SimpleNamespace(pp_enabled=False), discard_step=Mock())
+        base.optimizer.zero_grad = Mock()
+
+        self.assertTrue(trainer._train_epoch(0, False))  # pylint: disable=protected-access
+        base.forward_backward_step.assert_called_once()
+        base.graph_compiler.discard_step.assert_called_once_with()
+        base.optimizer.zero_grad.assert_called_once_with()
+        base.step_optimizers_and_schedulers.assert_not_called()
+        self.assertEqual(base.state.global_step, 0)
+
     def test_backward_failure_does_not_fetch_later_micro_batches(self) -> None:
         """Stop reading input when the current micro-step fails.
 

@@ -34,7 +34,7 @@ from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from tests.common.offline_trainer_plan import OfflineTrainerPlan
 
 
-def _load_text_trainer() -> type:
+def _load_text_trainer() -> ModuleType:
     """Load TextTrainer without requiring the unrelated stateful dataloader dependency."""
     torchdata_module = ModuleType("torchdata")
     stateful_dataloader_module = ModuleType("torchdata.stateful_dataloader")
@@ -47,10 +47,11 @@ def _load_text_trainer() -> type:
             },
     ):
         trainer_module = importlib.import_module("hyper_parallel.trainer.text_trainer")
-    return trainer_module.TextTrainer
+    return trainer_module
 
 
-TextTrainer = _load_text_trainer()
+text_module = _load_text_trainer()
+TextTrainer = text_module.TextTrainer
 
 
 class TestTextTrainer(unittest.TestCase):
@@ -151,6 +152,38 @@ class TestTextTrainer(unittest.TestCase):
                 state = TrainerState()
                 self._train_until(loader, limit, state, epoch_ends=expected[0])
                 self.assertEqual((state.epoch, state.global_step), expected)
+
+    def test_loss_readout_follows_reduction_schedule(self) -> None:
+        """Read reused eager scalars immediately and deferred graph outputs together at step end."""
+        trainer = TextTrainer.__new__(TextTrainer)
+        base = trainer.base = Mock(graph_compiler=None, graph_pipeline_enabled=False, num_micro_batches=2)
+        base.model = torch.nn.Linear(1, 1)
+        base.state.global_step = 0
+        base.prepare_optimizer_step.return_value = (3.0, 0.5)
+        trainer.on_step_begin = Mock()
+        trainer.on_step_end = Mock()
+        loss = torch.zeros(())
+        metric = torch.zeros(())
+
+        def run_micro(iterator):
+            value = next(iterator)
+            return loss.fill_(value), {"aux": metric.fill_(2 * value)}
+
+        trainer.forward_backward_step = run_micro
+        with patch.object(text_module, "synchronize"), \
+                patch.object(text_module.memory_profiler, "step"), \
+                patch.object(text_module, "_read_step_losses", wraps=text_module._read_step_losses) as read:
+            result = trainer.train_step(iter([1.0, 2.0]))
+            read.assert_not_called()
+            base.prepare_optimizer_step.assert_called_once_with(3.0, {"aux": 6.0})
+            self.assertEqual(result, {"loss": 3.0, "grad_norm": 0.5})
+
+            base.graph_compiler = Mock(pass_config=SimpleNamespace(defer_shard_reduction=True))
+            rows = [(torch.tensor(v), {"tokens": torch.tensor(2)}) for v in (2.0, 3.0)]
+            trainer.forward_backward_step = next
+            trainer.train_step(iter(rows))
+            read.assert_called_once_with(rows)
+            base.prepare_optimizer_step.assert_called_with(5.0, {"tokens": 4})
 
     def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
         """Feature: Online mapping data with native sampler balancing.

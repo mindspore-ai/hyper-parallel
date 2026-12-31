@@ -140,6 +140,9 @@ class CompileConfig:
     the largest device regions by FX node count; zero means unlimited.
     ``aclgraph_min_capture_nodes`` leaves smaller complete device regions eager
     before applying that budget; zero disables the minimum node count.
+    ``aclgraph_max_tensor_mib`` keeps producers and direct consumers of larger
+    statically sized tensors outside capture. Zero disables this filter.
+    ``fuse_wgrad_accumulation`` fuses eligible weight-gradient additions during deferred reduction.
     """
 
     enabled: bool = False
@@ -157,6 +160,8 @@ class CompileConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    aclgraph_max_tensor_mib: int = 0
+    fuse_wgrad_accumulation: bool = False
 
     def selects_graph_compiler(self) -> bool:
         """Return whether this config selects the graph-compiler trainer path."""
@@ -180,7 +185,7 @@ class CompileConfig:
         """Validate that every flag field is a real bool."""
         boolean_fields = (
             "enabled", "use_joint_graph", "fullgraph", "dynamic", "fsdp_allgather_prefetch",
-            "fsdp_overlap_grad_reduce",
+            "fsdp_overlap_grad_reduce", "fuse_wgrad_accumulation",
             "dvm",
         )
         for name in boolean_fields:
@@ -220,12 +225,10 @@ class CompileConfig:
             raise ValueError("compile.aclgraph_mode must be 'off', 'static', or 'dynamic'")
         if self.aclgraph_mode != "off" and not self.selects_graph_compiler():
             raise ValueError("compile.aclgraph_mode requires enabled=True and use_joint_graph=True")
-        count = self.aclgraph_max_capture_regions
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise ValueError("compile.aclgraph_max_capture_regions must be a non-negative integer")
-        minimum = self.aclgraph_min_capture_nodes
-        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
-            raise ValueError("compile.aclgraph_min_capture_nodes must be a non-negative integer")
+        for name in ("aclgraph_max_capture_regions", "aclgraph_min_capture_nodes", "aclgraph_max_tensor_mib"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"compile.{name} must be a non-negative integer")
 
     def _validate_max_in_flight_gb(self) -> None:
         """Validate the GiB bound on speculative FSDP all-gather replicas."""

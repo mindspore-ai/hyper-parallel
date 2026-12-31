@@ -18,6 +18,8 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -60,6 +62,7 @@ from hyper_parallel.trainer.config import (
     TrainerConfig,
     TrainingConfig,
 )
+from hyper_parallel.trainer.config.parser import load_training_config
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
@@ -659,6 +662,66 @@ class TestGraphModeIntegration(unittest.TestCase):
 
             apply_model_infrastructure(model, activation_checkpoint=checkpoint)
             apply_checkpoint.assert_called_once_with(model, checkpoint, False)
+
+    def test_gradient_accumulation_yaml(self) -> None:
+        """Eager and graph share FSDP timing, independent of graph optimization settings."""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "train.yaml"
+            path.write_text(
+                "model: {_target_: torch.nn.Identity}\n"
+                "optimizer: {_target_: torch.optim.SGD, lr: 0.01}\n"
+                "fsdp_config: {dp_shard_size: 4}\n"
+                "training: {global_batch_size: 8, micro_batch_size: 1}\n"
+                "compile: {enabled: true, use_joint_graph: true}\n",
+                encoding="utf-8",
+            )
+            def policy(*overrides, dp_size=4):
+                return build_pass_config_from_trainer_config(load_training_config(path, overrides), dp_size=dp_size)
+
+            delay = "--fsdp_config.requires_grad_sync=false"
+            self.assertFalse(policy().defer_shard_reduction)
+            with self.assertRaisesRegex(ValueError, "require deferred FSDP"):
+                policy("--compile.fuse_wgrad_accumulation=true")
+            self.assertTrue(policy(delay, "--compile.fuse_wgrad_accumulation=true").fuse_wgrad_accumulation)
+            self.assertFalse(policy(delay, dp_size=8).defer_shard_reduction)
+            delayed = policy(delay)
+            self.assertTrue(delayed.defer_shard_reduction)
+            self.assertTrue(delayed.fsdp_reshard_after_backward)
+            reuse = policy(
+                delay, "--fsdp_config.reshard_after_forward=false", "--fsdp_config.reshard_after_backward=false"
+            )
+            self.assertTrue(reuse.defer_shard_reduction)
+            self.assertFalse(reuse.fsdp_reshard_after_forward)
+            self.assertFalse(reuse.fsdp_reshard_after_backward)
+
+    def test_gradient_accumulation_with_replicas(self) -> None:
+        """Enable delayed reduction and its optimizations only for fully sharded domains."""
+        for tp, cp, ep, shards, expert_shards, deferred in (
+            (1, 1, 1, 1, 1, False),  # No shards
+            (1, 1, 1, 1, 2, False),  # Only expert parameters sharded
+            (1, 1, 1, 2, 1, False),  # HSDP
+            (2, 1, 2, 4, 2, False),  # Only experts have replicas
+            (2, 1, 2, 4, 4, True),
+            (1, 1, 2, 4, 2, True),
+            (1, 2, 1, 4, 1, False),  # CP participates in the dense group
+        ):
+            with self.subTest(tp=tp, cp=cp, ep=ep, shards=shards, expert_shards=expert_shards):
+                config = SimpleNamespace(
+                    accelerator=SimpleNamespace(tp_size=tp, cp_size=cp, ep_size=ep),
+                    fsdp_config=FSDP2Config(
+                        dp_shard_size=shards, edp_shard_size=expert_shards, requires_grad_sync=False,
+                    ),
+                    training=SimpleNamespace(global_batch_size=12, micro_batch_size=1),
+                    compile=CompileConfig(),
+                )
+                policy = build_pass_config_from_trainer_config(config, dp_size=4)
+                self.assertEqual(policy.defer_shard_reduction, deferred)
+                config.compile = CompileConfig(fuse_wgrad_accumulation=True)
+                if deferred:
+                    self.assertTrue(build_pass_config_from_trainer_config(config).fuse_wgrad_accumulation)
+                else:
+                    with self.assertRaisesRegex(ValueError, "require deferred FSDP"):
+                        build_pass_config_from_trainer_config(config, dp_size=4)
 
     def test_build_pass_config_projects_parallel_topology(self):
         """Trainer topology and inferred FSDP intent are copied to PassConfig."""

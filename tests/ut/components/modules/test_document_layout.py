@@ -174,6 +174,22 @@ class TestGraphDocumentBlocks(unittest.TestCase):
                 if tensor is not starts:
                     self.assertFalse(getattr(tensor, "_dynamo_dynamic_indices", None))
 
+    def test_graph_kl_rows_follow_valid_tokens_and_preserve_chunk_count(self):
+        """Move padding out of the KL reduction without losing a traced chunk on short packs."""
+        self.attention.indexer = SimpleNamespace(query_chunk_size=8, loss_coeff=0.001)
+        self._configure_indexed(self.runtime)
+        inputs = self._inputs([0, 4, 12])
+        mask = torch.ones(1, 12, dtype=torch.bool)
+        inputs["kl_token_valid_mask"] = mask
+        mask[0, 2] = False
+        rows = self.runtime.prepare_graph_inputs(inputs)["kl_query_indices"]
+        self.assertEqual(rows.tolist(), mask[0].nonzero().flatten().tolist())
+        self.assertEqual(getattr(rows, "_dynamo_dynamic_indices", None), {0})
+        mask.zero_()
+        rows = self.runtime.prepare_graph_inputs(inputs)["kl_query_indices"]
+        self.assertEqual(rows.unique().numel(), 10)
+        self.assertFalse(mask[:, rows].any())
+
     def test_token_metadata_follows_marked_sequence(self) -> None:
         """A producer mark on the sequence axis propagates only to per-token packing tensors."""
         inputs = self._inputs([0, 4, 12])

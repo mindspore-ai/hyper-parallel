@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
+from hyper_parallel.compile.pass_config import has_reduction_replicas
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
@@ -69,9 +70,14 @@ def maybe_shard_meta_parameters(
     if not is_meta_device or load_base_model or validate_placement or external is not None:
         return
     strategy = getattr(distributed_setup, "strategy_config", None)
-    if mesh is None or strategy is None or not strategy.requires_grad_sync or strategy.replicate_params:
+    if mesh is None or strategy is None or strategy.replicate_params:
         return
     if max(strategy.dp_shard_size, strategy.edp_shard_size, mesh.dp_replicate_size) <= 1:
+        return
+    # Keep the original initialization order and RNG offsets when the trainer
+    # falls back to per-microbatch shard reduction for a replicated topology.
+    if (not strategy.requires_grad_sync and strategy.dp_shard_size > 1
+            and has_reduction_replicas(strategy, mesh.dp_size, mesh)):
         return
     shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_layouts)
 

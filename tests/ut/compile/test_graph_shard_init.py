@@ -62,7 +62,6 @@ class TestGraphShardInit(unittest.TestCase):
             {"external": object()},
             {"mesh": None},
             {"distributed_setup": None},
-            {"distributed_setup": DistributedSetup(strategy_config=no_grad_sync)},
             {"distributed_setup": DistributedSetup(strategy_config=selective_replication)},
             {"distributed_setup": DistributedSetup(strategy_config=FSDP2Config())},
         )
@@ -81,6 +80,23 @@ class TestGraphShardInit(unittest.TestCase):
 
             manager.reset_mock()
             shard.reset_mock()
+            delayed = DistributedSetup(mesh_context=mesh, strategy_config=no_grad_sync)
+            maybe_shard_meta_parameters(model, **(build | {"distributed_setup": delayed}))
+            manager.assert_called_once_with(no_grad_sync, mesh)
+            shard.assert_called_once_with(model, manager.return_value, None)
+
+            manager.reset_mock()
+            shard.reset_mock()
+            # A legacy replica schedule must also preserve its unsharded initialization.
+            for context in (
+                MeshContext(dp_size=4, dp_shard_size=2, dp_replicate_size=2),
+                MeshContext(dp_size=2, dp_shard_size=2, tp_size=2, ep_size=2, edp_shard_size=1),
+            ):
+                fallback = DistributedSetup(mesh_context=context, strategy_config=no_grad_sync)
+                maybe_shard_meta_parameters(model, **(build | {"mesh": context, "distributed_setup": fallback}))
+                manager.assert_not_called()
+                shard.assert_not_called()
+
             replica_mesh = MeshContext(cp_size=2, dp_replicate_size=2)
             replica_setup = DistributedSetup(mesh_context=replica_mesh, strategy_config=FSDP2Config())
             maybe_shard_meta_parameters(model, **(build | {"mesh": replica_mesh, "distributed_setup": replica_setup}))

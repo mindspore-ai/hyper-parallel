@@ -382,6 +382,10 @@ class VLMTrainer:
             try:
                 self.train_step(data_iterator)
             except StopIteration:
+                # A batch fetch may fail between graph calls, before the next step can reset state.
+                compiler = getattr(self.base, "graph_compiler", None)
+                if compiler is not None:
+                    compiler.discard_step()
                 optimizers = self.base.optimizer
                 for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
                     optimizer.zero_grad()

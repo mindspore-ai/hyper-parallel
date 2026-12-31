@@ -36,9 +36,12 @@ class KLQueryPartition:
     fraction: torch.Tensor
     groups: tuple
     ranges: tuple | None
+    indices: torch.Tensor | None = None
 
     @classmethod
-    def build(cls, mask: torch.Tensor, group: Any, *, compact: bool) -> KLQueryPartition:
+    def build(
+        cls, mask: torch.Tensor, group: Any, *, compact: bool, indices: torch.Tensor | None = None,
+    ) -> KLQueryPartition:
         """Share the CP denominator and eager query runs across layers and checkpoint replay."""
         if mask.ndim != 2 or mask.shape[0] != 1 or mask.dtype != torch.bool:
             raise ValueError("Packed KL requires a bool token_valid_mask of shape [1, local_queries]")
@@ -52,9 +55,12 @@ class KLQueryPartition:
             padded = torch.nn.functional.pad(mask[0].cpu(), (1, 1), value=False)
             edges = (padded[1:] != padded[:-1]).nonzero().flatten().tolist()
             ranges = tuple(zip(edges[::2], edges[1::2]))
-        # The tensor-only path leaves physical rows in place and masks their selected IDs.
+        # The native loss divides by the number of rows it receives. Match
+        # the eager denominator before applying the across-rank fraction.
         numerator = local if compact else mask.numel()
-        return cls(mask, numerator / total.clamp_min(1), () if group is None else (group,), ranges)
+        if indices is not None and not compact:
+            numerator = torch.full_like(local, indices.numel())
+        return cls(mask, numerator / total.clamp_min(1), () if group is None else (group,), ranges, indices)
 
     def select(
             self, student: torch.Tensor, weights: torch.Tensor, teacher: torch.Tensor, ids: torch.Tensor,
@@ -64,7 +70,13 @@ class KLQueryPartition:
         if self.mask.shape != student.shape[:2]:
             raise ValueError("token_valid_mask must match the owner's Indexer queries")
         if self.ranges is None:
-            return student, weights, teacher, ids.masked_fill(~self.mask.unsqueeze(-1), -1), segments
+            ids = ids.masked_fill(~self.mask.unsqueeze(-1), -1)
+            if self.indices is None:
+                return student, weights, teacher, ids, segments
+            # Only the query axis moves. Keys and selected key IDs keep their original coordinates.
+            rows = self.indices
+            return (student.index_select(1, rows), weights.index_select(1, rows), teacher.index_select(2, rows),
+                    ids.index_select(1, rows), segments)
         if self.ranges == ((0, student.shape[1]),):
             return student, weights, teacher, ids, segments
 

@@ -573,6 +573,31 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for actual, grad in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
 
+    def test_deferred_reduction_rejects_precision_writeback(self) -> None:
+        """Reject compute-weight casts and a separate FP32 main-gradient writeback."""
+        for dtype, policy, main, message in (
+            (torch.float32, {"param_dtype": "bfloat16"}, False, "deferred gradient sync"),
+            (torch.bfloat16, {"output_dtype": "float32"}, True, "main_grad"),
+        ):
+            with self.subTest(policy=policy, main=main):
+                model = nn.Sequential(_make_model()).to(dtype)
+                config = FSDP2Config(
+                    dp_shard_size=2, requires_grad_sync=False, wrapper_class=["Linear"],
+                    mix_precision=FSDP2MixedPrecisionConfig(**policy),
+                )
+                trainer = SimpleNamespace(fsdp_config=config, optimizer=SimpleNamespace(fp32_main_params=main))
+                compiler = GraphCompiler(
+                    model, _mse_train_fn, PassConfig(fsdp_degree=2, defer_shard_reduction=True),
+                    trainer_config=trainer, device=torch.device("cpu"),
+                )
+                self.addCleanup(compiler.close)
+                compiler.set_microbatch(0, 2)
+                x, y = _fixed_batch()
+                with self.assertRaisesRegex(ValueError, message):
+                    compiler.forward_backward(x=x.to(dtype), y=y)
+                self.assertFalse(compiler.is_compiled)
+                self.assertIsNone(model[0].weight.grad)
+
     def test_self_built_hsdp_accepts_gradient_dtype_conversion(self) -> None:
         """HSDP still applies the requested gradient dtype after resolving its mesh."""
         config = FSDP2Config(
@@ -950,6 +975,154 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
             torch.allclose(comp.model.weight.grad, 2 * first),
             "an identical second step must double the accumulated gradient",
         )
+
+    def _compile_sharded(self, model, train_fn=_mse_train_fn, **inputs):
+        """Emulate the completed FSDP pass on a single CPU without a process group."""
+        compiler = GraphCompiler(model, train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        self.addCleanup(compiler.close)
+        compiler.compile(**inputs)
+        joint = compiler.joint_graph
+        joint.graph_module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        return compiler
+
+    def test_accumulation_with_prefetched_weight_before_user_inputs(self) -> None:
+        """Keep live gradients after user inputs on first accumulation, replay and both zero_grad modes."""
+        model = nn.Linear(4, 4, bias=False)
+        nn.init.eye_(model.weight)
+        x = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+        y = x.flip(1)
+
+        def train(module, x, y):
+            loss = _mse_train_fn(module, x=x, y=y)
+            return loss, {"objective": loss, "metric": loss.detach() + 3}
+
+        compiler = self._compile_sharded(model, train, x=x, y=y)
+        joint = compiler.joint_graph
+        graph = joint.graph_module.graph
+        weight, first, second = [node for node in graph.nodes if node.op == "placeholder"]
+        users = list(weight.users)
+        with graph.inserting_before(first):
+            gather = graph.call_function(torch.clone, (weight,))
+            gather.meta["comm_type"] = "fsdp_all_gather"
+            wait = graph.call_function(torch.ops.aten.alias.default, (gather,))
+        for user in users:
+            user.replace_input_with(weight, wait)
+        joint.graph_module.recompile()
+        self.assertEqual(list(graph.nodes)[:5], [weight, gather, wait, first, second])
+
+        def check_batch(offset):
+            batch = {"x": x + offset, "y": y - offset}
+            reference, expected_metrics = train(model, **batch)
+            grad = torch.autograd.grad(reference, model.weight)[0]
+            expected = grad if model.weight.grad is None else model.weight.grad + grad
+            loss, metrics = compiler.forward_backward(**batch)
+            torch.testing.assert_close((loss, metrics), (reference, expected_metrics), rtol=0, atol=0)
+            torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+
+        with patch.object(compiler, "_accumulate_grads", wraps=compiler._accumulate_grads) as writeback:
+            check_batch(0)
+            storage = model.weight.grad
+            self.assertIsNone(joint.accumulation_graph)
+            check_batch(1)
+            variant = joint.accumulation_graph
+            nodes = list(variant.graph.nodes)
+            targets = [weight.target, first.target, second.target, "accumulated_grad_0"]
+            self.assertEqual([n.target for n in nodes[:4]], targets)
+            self.assertEqual(nodes[4].meta["comm_type"], "fsdp_all_gather")
+            check_batch(2)
+            check_batch(3)
+            self.assertIs(model.weight.grad, storage)
+            self.assertIs(joint.accumulation_graph, variant)
+            for reset in (False, True):
+                model.zero_grad(set_to_none=reset)
+                check_batch(0)
+                check_batch(1)
+                self.assertIs(joint.accumulation_graph, variant)
+                self.assertEqual(writeback.call_count, 2 if reset else 1)
+            self.assertIsNot(model.weight.grad, storage)
+
+    def test_shard_accumulation_preserves_bfloat16_rounding_order(self) -> None:
+        """Update a shared weight once in BF16 and leave the frozen bias untouched."""
+        model = nn.Linear(1, 1).bfloat16()
+        model.bias.requires_grad_(False)
+        model.alias = model.weight
+
+        def train(module, x):
+            return (module(x) + x @ module.alias.T).sum()
+
+        # Two uses give gradients 256, 1, -256. Accumulating in FP32 would give 1.
+        inputs = [torch.tensor([[value]], dtype=torch.bfloat16) for value in (128, 0.5, -128)]
+        compiler = self._compile_sharded(model, train, x=inputs[0])
+        for value, expected in zip(inputs, (256, 256, 0)):
+            compiler.forward_backward(x=value)
+            self.assertIsNone(model.bias.grad)
+            torch.testing.assert_close(model.alias.grad, torch.full_like(model.weight, expected), rtol=0, atol=0)
+        self.assertEqual(compiler.joint_graph.param_names, ["weight"])
+        graph = compiler.joint_graph.accumulation_graph.graph
+        self.assertEqual(sum(n.target == torch.ops.aten.add_.Tensor for n in graph.nodes), 1)
+
+    def test_shard_accumulation_rounds_reduced_gradient_before_add(self) -> None:
+        """Round a simulated FP32 reduce-scatter result before adding it into BF16 storage."""
+        model = nn.Sequential(nn.Linear(1, 1, bias=False)).bfloat16()
+        config = FSDP2Config(
+            dp_shard_size=2, wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32")
+        )
+        compiler = GraphCompiler(
+            model, lambda module, x: module(x).sum(), PassConfig(fsdp_enabled=True),
+            trainer_config=SimpleNamespace(fsdp_config=config, optimizer=SimpleNamespace(fp32_main_params=False)),
+            device=torch.device("cpu"),
+        )
+        self.addCleanup(compiler.close)
+        x = torch.ones(1, 1, dtype=torch.bfloat16)
+        compiler.compile(x=x)
+        joint = compiler.joint_graph
+        module = joint.graph_module
+        module.fsdp_sharded_param_names = frozenset(joint.param_names)
+        output = module.graph.find_nodes(op="output")[0]
+        loss, grad = output.args[0]
+        with module.graph.inserting_before(output):
+            reduced = module.graph.call_function(torch.ops.aten.add.Scalar, (grad, 0.003))
+        output.args = ((loss, reduced),)
+        module.recompile()
+        compiler.forward_backward(x=x)
+        model[0].weight.grad.neg_()
+        compiler.forward_backward(x=x)
+        self.assertIsNotNone(joint.accumulation_graph)
+        self.assertEqual(model[0].weight.grad.item(), 0.0)
+
+    def test_accumulation_preserves_unused_gradient_slots(self) -> None:
+        """Preserve an unused leading slot with and without a pre-existing gradient."""
+        model = nn.Sequential(_make_model())
+        model.extra = nn.Parameter(torch.ones(()))
+        x, y = _fixed_batch()
+        compiler = self._compile_sharded(model, x=x, y=y)
+        self.assertEqual(compiler.joint_graph.unused_params, {"extra"})
+        grads = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model[0].parameters()))
+        for step, extra in enumerate((None, None, torch.tensor(3.0)), 1):
+            model.extra.grad = extra
+            compiler.forward_backward(x=x, y=y)
+            self.assertIs(model.extra.grad, extra)
+            if extra is not None:
+                self.assertEqual(extra.item(), 3.0)
+            for param, grad in zip(model[0].parameters(), grads):
+                torch.testing.assert_close(param.grad, grad * step, rtol=0, atol=0)
+        self.assertIsNotNone(compiler.joint_graph.accumulation_graph)
+
+    def test_partial_reset_and_changed_trainable_state(self) -> None:
+        """Fall back after partial reset and refuse stale graphs before any gradient update."""
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = self._compile_sharded(model, x=x, y=y)
+        compiler.forward_backward(x=x, y=y)
+        expected = (model.weight.grad * 2, model.bias.grad)
+        model.bias.grad = None
+        compiler.forward_backward(x=x, y=y)
+        self.assertIsNone(compiler.joint_graph.accumulation_graph)
+        torch.testing.assert_close((model.weight.grad, model.bias.grad), expected)
+        model.bias.requires_grad_(False)
+        with self.assertRaisesRegex(ValueError, "Trainable parameter names changed"):
+            compiler.forward_backward(x=x, y=y)
+        torch.testing.assert_close((model.weight.grad, model.bias.grad), expected)
 
     def test_single_rank_respects_fsdp_intent_for_reduce_dtype(self):
         """Single-rank precision works with source metadata and no FSDP mesh."""

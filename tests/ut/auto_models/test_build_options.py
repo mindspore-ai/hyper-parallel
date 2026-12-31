@@ -154,6 +154,8 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("aclgraph_mode", "'off'"),
                 ("aclgraph_max_capture_regions", "0"),
                 ("aclgraph_min_capture_nodes", "0"),
+                ("aclgraph_max_tensor_mib", "0"),
+                ("fuse_wgrad_accumulation", "False"),
             ],
         )
 

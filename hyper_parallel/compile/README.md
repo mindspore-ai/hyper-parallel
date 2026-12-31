@@ -522,6 +522,123 @@ The compiled graph is a `GraphModule` that:
 - Scatters gradients via ReduceScatter
 - Outputs loss + grads
 
+### Gradient accumulation in the FSDP joint graph
+
+With `compile.enabled` and `compile.use_joint_graph` set to `true`, the Trainer
+selects the accumulation path automatically for eligible FSDP steps. It derives
+the microbatch count from the global batch size, microbatch size and data
+parallel degree. A single microbatch uses the original joint graph. There is
+no separate `compile.gradient_accumulation` block or enable flag.
+
+Eager and Graph use the same FSDP settings for reduction timing and precision.
+
+| `fsdp_config.requires_grad_sync` | When ReduceScatter runs | What persists between microbatches |
+|---|---|---|
+| `true` (default) | Every microbatch | Reduced gradient shards |
+| `false` on eligible meshes | Last microbatch | Full local gradients and, optionally, gathered parameters |
+
+#### Configure the schedule
+
+The [eight-NPU Muon example](examples/dsv41_graph/train_demo_graph_muon.yaml)
+uses TP 2, EP 2 and DP 4. A global batch of 8 with one sample per device
+gives two microbatches per step. Merge these settings into that example
+to use delayed reduction with FP32 accumulation.
+
+```yaml
+training:
+  global_batch_size: 8
+  micro_batch_size: 1
+fsdp_config:
+  dp_shard_size: 4
+  edp_shard_size: 4
+  requires_grad_sync: false
+  mix_precision:
+    reduce_dtype: float32
+compile:
+  enabled: true
+  use_joint_graph: true
+  dynamic: true
+  fsdp_allgather_prefetch: false
+  fsdp_overlap_grad_reduce: false
+  fuse_wgrad_accumulation: false
+  aclgraph_max_tensor_mib: 0
+```
+
+Set `requires_grad_sync: true` to reduce every microbatch. Omit
+`fsdp_config.mix_precision.reduce_dtype` to keep each gradient's native dtype.
+Both modes honor per-parameter overrides in `fsdp_config.mix_precision.custom_params`.
+For an Eager reference, set `compile.enabled` and `compile.use_joint_graph`
+to `false` and keep the same FSDP settings. Compare runs with the same
+reduction order and dtype. In BF16, even a deterministic run can round
+`R(g0) + R(g1)` and `R(g0 + g1)` differently, where `R` denotes the
+FSDP reduction chain.
+
+#### Per-microbatch reduction
+
+An eligible FX graph reuses the first reduced shard as `param.grad` when its
+final wait is exclusive and the shard owns storage with the exact parameter
+layout. Otherwise it copies the result. Clear gradients with `set_to_none=True`
+to allow reuse on the next step. Later microbatches add into the existing
+shard in FX. With a gradient-only dtype cast, each reduced shard is converted
+to the parameter's storage dtype before addition, matching Eager.
+
+Pipeline parallelism, Inductor, ACLGraph, replica synchronization, compute
+parameter casts and separate FP32 `main_grad` buffers retain their existing
+writeback paths for this schedule.
+
+#### Delayed reduction
+
+The first graph retains full local gradients. It can reuse privately owned
+storage, including full transpose views, and copies shared or unproven storage.
+If a custom backward writes through a view, accumulation waits for the last
+write to that storage. Other backward consumers still see the current
+microbatch's values. Intermediate graphs update the buffers. Only the last
+graph reduces the sum and publishes gradients, preserving scaling, padding,
+ReduceScatter and any source-layout reductions.
+
+- Each contribution is converted to the reduction dtype before addition.
+  With exactly two microbatches, the graph can keep the first FP16 or BF16
+  gradient in its original dtype until the FP32 addition. It then reduces
+  each promoted pair promptly to limit peak memory. Longer steps accumulate
+  in the reduction dtype from the first microbatch.
+- Full gradients need more memory than shards. By default the graph gathers
+  parameters again for each microbatch. To retain them too, set both
+  `fsdp_config.reshard_after_forward` and `fsdp_config.reshard_after_backward`
+  to `false`. Disabling only backward resharding is unsupported.
+- Delayed reduction requires a dense shard degree above one, explicit
+  unbucketed FSDP gathers and reductions, and no pipeline parallelism or
+  Inductor. It supports module input/output casts and gradient casts.
+  Use per-microbatch reduction for compute parameter casts or a separate
+  FP32 `main_grad`.
+- With dense or expert replicas, the Trainer warns and keeps per-microbatch
+  shard reduction, the existing replica synchronization schedule and the
+  original initialization order. It rejects WGrad fusion in this case.
+
+#### Graph options and custom training loops
+
+- `compile.fuse_wgrad_accumulation` defaults to `false` and requires delayed
+  reduction. It combines eligible single-use, same-dtype weight-gradient
+  products and additions into `addmm_`. Fusion skips reads that would cross
+  an FSDP release of either input. Leave it off for bitwise checks because
+  fusion can change rounding.
+- `compile.fsdp_overlap_grad_reduce` also schedules reductions in the last
+  graph, including the two-microbatch FP32 path.
+- `compile.aclgraph_max_tensor_mib` applies whenever ACLGraph capture is enabled.
+  Zero disables the size filter. A positive limit keeps producers and direct
+  consumers of larger, statically sized tensors in FX. Delayed graphs share
+  the `compile.aclgraph_max_capture_regions` budget in construction order.
+  With a budget of one, only the first eligible graph captures a region.
+  State transfers and writes to step buffers stay outside capture.
+- The Trainer preserves microbatch callbacks and handles step boundaries.
+  In delayed mode it reads loss scalars together at the end of the step.
+  A custom loop using delayed reduction must call
+  `compiler.set_microbatch(index, count)` before each `forward_backward`,
+  using the same zero-based order on all ranks.
+  Clip gradients and update the optimizer after the final call. If the loop
+  drops a partial step, call `compiler.discard_step()` before checkpointing.
+  TextTrainer and VLMTrainer release this state on data exhaustion and keep
+  the cached graphs.
+
 ## Usage
 
 ```python

@@ -729,6 +729,7 @@ class CompressedSparseAttention2Module(nn.Module):
                 and self.indexer.loss_coeff and shared.kl_partition is None):
             shared.kl_partition = KLQueryPartition.build(
                 mask, self.kl_group(), compact=document.query_segments is not None,
+                indices=kwargs.get("kl_query_indices"),
             )
         query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
                                         document.query_segments, main_offset, shared.kl_partition)

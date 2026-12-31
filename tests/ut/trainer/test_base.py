@@ -22,7 +22,7 @@ from contextlib import ExitStack, redirect_stderr
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import torch
 
@@ -94,6 +94,29 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
         wrap.assert_called_once_with(raw, trainer.model)
         self.assertTrue(trainer._optimizer_needs_layouts)
         self.assertIs(trainer.optimizer, wrap.return_value)
+
+    def test_step_loss_readout_preserves_python_sum_order(self) -> None:
+        """Retain small contributions between large cancelling float32 terms and handle varying metric keys."""
+        rows = [
+            (torch.tensor(2.0 ** 30), {"a": torch.tensor(1.25)}),
+            (torch.tensor([1.0]), {"b": torch.tensor(4.)}),
+            (torch.tensor(-(2.0 ** 30)), {"a": torch.tensor([-2.0])}),
+        ]
+        trainer = MagicMock(model=torch.nn.Linear(1, 1), graph_pipeline_enabled=False, hsdp_model_parts=[])
+        trainer.graph_compiler.pass_config.defer_shard_reduction = True
+        trainer.config.fsdp_config = SimpleNamespace(dp_shard_size=2, requires_grad_sync=False)
+        trainer.mesh.dp_replicate_size = 1
+        for method in ("prepare_micro_step", "configure_fsdp_gradient_sync", "_configure_fsdp_gradient_sync"):
+            setattr(trainer, method, partial(getattr(base_module.BaseTrainer, method), trainer))
+        trainer.forward_backward_step.side_effect = rows
+        trainer.prepare_optimizer_step.return_value = (1.0, 0.5)
+        batches = [{"labels": torch.tensor([[1, 2]])} for _ in rows]
+        with patch.object(base_module, "synchronize"), patch.object(base_module.memory_profiler, "step"), \
+                patch.object(base_module, "_read_step_losses", wraps=base_module._read_step_losses) as read:
+            base_module.BaseTrainer.train_step(trainer, iter([batches]))
+        self.assertEqual(trainer.graph_compiler.set_microbatch.call_args_list, [call(i, 3) for i in range(3)])
+        read.assert_called_once_with(rows)
+        trainer.prepare_optimizer_step.assert_called_once_with(1.0, {"a": -0.75, "b": 4.0})
 
     def test_checkpoint_member_tracks_save_restore_and_disabled_modes(self) -> None:
         """Feature: Direct checkpoint callback access.

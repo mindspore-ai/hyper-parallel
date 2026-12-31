@@ -513,6 +513,19 @@ class TestACLGraphPass(unittest.TestCase):
         keys = passes._scratch_input_keys(module, set(), set())
         self.assertNotIn(0, keys, f"Storage rebinding into external state must retain ownership, got {keys}")
 
+    def test_capture_bounds_static_tensor_sizes(self) -> None:
+        """Keep oversized tensors and their direct consumers outside capture without requiring FSDP."""
+        for limit in (0, 1, 4):
+            module = self._graph()
+            product, total, host, _, result = [n for n in module.graph.nodes if n.op == "call_function"]
+            product.meta["val"] = (torch.empty(1024, 1024, dtype=torch.float32, device="meta"),)
+            config = PassConfig(aclgraph_mode="static", aclgraph_max_tensor_mib=limit)
+            gm = passes.ACLGraphPass().run(module, config)
+            self.addCleanup(runtime.teardown_aclgraph, gm)
+            for node in (product, total, result):
+                self.assertEqual(node.meta.get("aclgraph_eager", False), limit == 1)
+            self.assertFalse(host.meta.get("aclgraph_eager"))
+
     def test_capture_budget_prefers_larger_regions(self):
         """A later larger region wins over an earlier smaller candidate."""
         source = self._graph()
@@ -857,20 +870,13 @@ class TestACLGraphIntegration(unittest.TestCase):
     def test_config_validation_and_projection(self):
         """Capture is opt-in, YAML modes are validated, and projection preserves it."""
         self.assertEqual(PassConfig().aclgraph_mode, "off")
-        self.assertEqual(PassConfig().aclgraph_max_capture_regions, 0)
-        self.assertEqual(PassConfig().aclgraph_min_capture_nodes, 0)
-        self.assertEqual(CompileConfig().aclgraph_min_capture_nodes, 0)
         self.assertNotIn("aclgraph", [entry.name for entry in PassPipeline.from_config(PassConfig()).passes])
-        for count in (-1, True):
-            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "aclgraph_max_capture_regions"):
-                PassConfig(aclgraph_max_capture_regions=count)
-            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "aclgraph_max_capture_regions"):
-                CompileConfig(aclgraph_max_capture_regions=count)
-        for minimum in (-1, True, False, 1.5, "2"):
-            with self.subTest(minimum=minimum), self.assertRaisesRegex(ValueError, "aclgraph_min_capture_nodes"):
-                PassConfig(aclgraph_min_capture_nodes=minimum)
-            with self.subTest(minimum=minimum), self.assertRaisesRegex(ValueError, "aclgraph_min_capture_nodes"):
-                CompileConfig(aclgraph_min_capture_nodes=minimum)
+        for cls in (CompileConfig, PassConfig):
+            for key in ("aclgraph_max_capture_regions", "aclgraph_min_capture_nodes", "aclgraph_max_tensor_mib"):
+                self.assertEqual(getattr(cls(), key), 0)
+                for value in (-1, True, False, 1.5, "2"):
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        cls(**{key: value})
         with self.assertRaises(ValueError):
             PassConfig(aclgraph_mode="unknown")
         for mode in ("static", "dynamic"):
@@ -890,7 +896,8 @@ class TestACLGraphIntegration(unittest.TestCase):
             CompileConfig(aclgraph_mode="static")
         config = SimpleNamespace(
             compile=CompileConfig(enabled=True, use_joint_graph=True, aclgraph_mode="dynamic",
-                                  aclgraph_max_capture_regions=512, aclgraph_min_capture_nodes=8),
+                                  aclgraph_max_capture_regions=512, aclgraph_min_capture_nodes=8,
+                                  aclgraph_max_tensor_mib=64),
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
         )
         compiler = GraphCompiler(torch.nn.Linear(2, 2), lambda model, value: model(value).sum(),
@@ -898,6 +905,7 @@ class TestACLGraphIntegration(unittest.TestCase):
         self.assertEqual(compiler.pass_config.aclgraph_mode, "dynamic")
         self.assertEqual(compiler.pass_config.aclgraph_max_capture_regions, 512)
         self.assertEqual(compiler.pass_config.aclgraph_min_capture_nodes, 8)
+        self.assertEqual(compiler.pass_config.aclgraph_max_tensor_mib, 64)
 
     def test_compiler_executes_replacement_graph(self):
         """The compiler must use the graph returned by a partitioning pass."""
