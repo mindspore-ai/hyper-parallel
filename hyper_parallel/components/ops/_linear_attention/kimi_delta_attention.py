@@ -280,6 +280,12 @@ def _inverse_unit_lower_triangular(strict_lower: torch.Tensor) -> torch.Tensor:
     return torch.stack(rows, dim=-2)
 
 
+def _causal_decay(gate: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Exponentiate only valid log differences to avoid inf times zero in backward."""
+    difference = gate.unsqueeze(-2) - gate.unsqueeze(-3)
+    return difference.masked_fill_(~mask.unsqueeze(-1), -torch.inf).exp()
+
+
 def _prepare_kda_wy(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -300,12 +306,11 @@ def _prepare_kda_wy(
         torch.eye(chunk_size, dtype=torch.bool, device=query.device)
     )
 
-    gate_pair = gate.unsqueeze(-2) - gate.unsqueeze(-3)
     key_pair = torch.einsum(
         "...ik,...jk,...ijk->...ij",
         key,
         key,
-        gate_pair.exp(),
+        _causal_decay(gate, strict_causal),
     )
     strict_lower = (
         key_pair * beta.unsqueeze(-1)
@@ -338,12 +343,11 @@ def _run_kda_chunks(
         w_i = w[:, :, chunk_idx]
         u_i = u[:, :, chunk_idx]
 
-        relative_gate = gate_i.unsqueeze(-2) - gate_i.unsqueeze(-3)
         qk = torch.einsum(
             "bhik,bhjk,bhijk->bhij",
             query_i,
             key_i,
-            relative_gate.exp(),
+            _causal_decay(gate_i, causal),
         ).masked_fill(~causal, 0)
         value_new = u_i - w_i @ state
         output_inter = (query_i * gate_i.exp()) @ state
@@ -564,9 +568,8 @@ def torch_kda_state_summary(
     strict_causal = torch.ones(
         chunk_size, chunk_size, dtype=torch.bool, device=key.device,
     ).tril(diagonal=-1)
-    gate_pair = gate.unsqueeze(-2) - gate.unsqueeze(-3)
     key_pair = torch.einsum(
-        "...ik,...jk,...ijk->...ij", key, key, gate_pair.exp(),
+        "...ik,...jk,...ijk->...ij", key, key, _causal_decay(gate, strict_causal),
     )
     strict_lower = (key_pair * beta.unsqueeze(-1)).masked_fill(
         ~strict_causal,

@@ -76,7 +76,8 @@ def kda_split_state_summary_kernel(
     """
     i_col = tl.program_id(0)
     i_bh = tl.program_id(1)
-    i_b = i_bh // H
+    # Widen before multiplying strides. A long shard can exceed 2**31 elements.
+    i_b = (i_bh // H).to(tl.int64)
     i_h = i_bh % H + HEAD_OFFSET
 
     stride_k = H_TOTAL * K
@@ -131,7 +132,7 @@ def kda_split_state_summary_kernel(
             value_new = value_new.to(key.dtype.element_ty)
 
         last_idx = min((chunk_idx + 1) * BT, T) - 1
-        gate_last_ptr = gate + last_idx * H_TOTAL * K
+        gate_last_ptr = gate + last_idx.to(tl.int64) * H_TOTAL * K
         gate_last1 = tl.load(gate_last_ptr + row1, mask=row1 < K, other=0.0)
         gate_last2 = tl.load(gate_last_ptr + row2, mask=row2 < K, other=0.0)
         state1 *= _exp2(gate_last1)[:, None]
@@ -182,7 +183,7 @@ def kda_state_transition_kernel(
     """
     column = tl.program_id(0)
     head = tl.program_id(1)
-    batch = head // H
+    batch = (head // H).to(tl.int64)
     local_head = head % H
     rows = tl.arange(0, K)
     columns = column * BV + tl.arange(0, BV)
@@ -247,7 +248,7 @@ def kda_state_grad_ext_kernel(
     """
     i_col = tl.program_id(0)
     i_bh = tl.program_id(1)
-    i_b = i_bh // H
+    i_b = (i_bh // H).to(tl.int64)
     i_h = i_bh % H + HEAD_OFFSET
 
     stride_k = H_TOTAL * K
@@ -287,7 +288,7 @@ def kda_state_grad_ext_kernel(
         value_grad += tl.load(grad_value_ptr, boundary_check=(0, 1), padding_option='zero')
 
         last_idx = min((chunk_idx + 1) * BT, T) - 1
-        gate_last_ptr = gate + last_idx * H_TOTAL * K
+        gate_last_ptr = gate + last_idx.to(tl.int64) * H_TOTAL * K
         gate_last1 = tl.load(gate_last_ptr + row1, mask=row1 < K, other=0.0)
         gate_last2 = tl.load(gate_last_ptr + row2, mask=row2 < K, other=0.0)
         state1 *= _exp2(gate_last1)[:, None]

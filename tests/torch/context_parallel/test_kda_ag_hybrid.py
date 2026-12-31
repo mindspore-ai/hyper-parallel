@@ -85,3 +85,17 @@ def test_kda_ascendc_state_npu() -> None:
         pytest.skip("Ascend C KDA requires the optional fla-npu package")
     torchrun_case(str(Path(__file__).with_name("_test_kda_ascendc.py")),
                   "test_kda_ascendc_state", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2",
+          card_mark="onecard", essential_mark="essential")
+def test_kda_long_summary_offsets() -> None:
+    """Feature: KDA summary pointer arithmetic beyond the signed 32-bit element range.
+
+    Description: Insert zero chunks between nonzero boundary chunks with a guarded storage prefix.
+    Expectation: S, M and the reverse feedback G exactly match the short sequence.
+    """
+    for package in ("torch_npu", "triton", "fla"):
+        if find_spec(package) is None:
+            pytest.skip(f"KDA long-offset test requires the optional package {package!r}")
+    torchrun_case(str(Path(__file__).with_name("_test_kda_ag_layer.py")), "test_kda_long_summary_offsets", num_proc=1)
