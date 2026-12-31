@@ -56,3 +56,33 @@ def test_cli_loads_hf_model_without_trainer() -> None:
     Expectation: Results match HF without Trainer, process-group initialization, or result files.
     """
     torchrun_case(_WORKER, "test_cli_loads_hf_model_without_trainer", num_proc=1)
+
+
+_PARALLEL_WORKER = str(Path(__file__).resolve().parent / "_test_parallel_predict.py")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_cp_tp_prediction() -> None:
+    """Feature: context and tensor parallel prediction.
+    Description: Generate with two context slices and two vocabulary shards.
+    Expectation: Last logits and tokens match the training model, only the leader samples.
+    """
+    torchrun_case(_PARALLEL_WORKER, "test_cp_tp_prediction", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_dp_tp_prediction() -> None:
+    """Feature: independent model replicas.
+    Description: Feed different prompts to two TP groups with replicated logits.
+    Expectation: Each pair agrees on tokens and rejects inconsistent inputs within its own group.
+    """
+    torchrun_case(_PARALLEL_WORKER, "test_dp_tp_prediction", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_v41_cp_ep_prediction() -> None:
+    """Feature: DeepSeek V4.1 context and expert parallel prediction.
+    Description: Restore a full-depth narrow model from DCP and run packed, odd-length requests.
+    Expectation: Scores and completions agree with the unsharded training model.
+    """
+    torchrun_case(_PARALLEL_WORKER, "test_v41_cp_ep_prediction", num_proc=2)

@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="HyperParallel Predict 复用训练前向的设计方案，含训练配置加载、输入格式示例和 DeepSeek V4.1 一致性验证。">
+<title>Predict 复用训练前向 · HyperParallel 设计方案</title>
+<style>
+:root {
+  --ink:#12223d; --muted:#4e6079; --line:#dce4ed; --blue:#205bd3;
+  --pale:#edf4ff; --teal:#08796e; --mono:"SFMono-Regular",Consolas,"Liberation Mono","Droid Sans Mono",monospace;
+}
+* {box-sizing:border-box}
+html {scroll-behavior:smooth; scroll-padding-top:84px}
+body {margin:0; background:white; color:var(--ink); font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",Arial,"Droid Sans",sans-serif}
+a {text-decoration:none; color:inherit}
+button {cursor:pointer; font:inherit; color:inherit; border:0; background:none; padding:0}
+:focus-visible {outline:3px solid #ee962e; outline-offset:4px}
+button,a {touch-action:manipulation}
+h1,h2,h3,p,figure,pre {margin:0}
+code,pre,.number,.tag {font-family:var(--mono)}
+code {font-size:.9em; color:#1b487e; background:#f0f4f9; padding:.1em .32em; border-radius:4px; overflow-wrap:anywhere}
+.wrap {width:min(1020px,calc(100% - 88px)); margin:auto}
+header {position:sticky; top:0; z-index:5; background:#fffffff7; border-bottom:1px solid var(--line)}
+.bar,.brand,nav,.action,.toolbar,.steps,.section-title,.example-head {display:flex; align-items:center}
+.bar {height:68px; justify-content:space-between; gap:24px}
+.brand {font:700 19px/1.2 Arial,sans-serif; letter-spacing:-.55px; gap:10px}
+nav {gap:24px; color:var(--muted); font-size:14px}
+nav a {line-height:67px; border-bottom:2px solid transparent}
+nav a:hover,nav a[aria-current] {color:var(--blue); border-color:var(--blue)}
+.action {gap:7px; font-size:14px; line-height:1.4; padding:8px 13px; border-radius:7px}
+.action svg {width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.7}
+.print {border:1px solid #ccd7e4; color:#354963}
+.print:hover {background:#f4f7fb}
+.hero {background:linear-gradient(106deg,#f5f8fd 5%,#eef6ff 78%,#eef8fa); border-bottom:1px solid var(--line)}
+.intro {display:grid; grid-template-columns:1fr 300px; align-items:center; gap:30px; padding:42px 0 44px}
+.tag {display:flex; align-items:center; gap:10px; color:var(--blue); font-size:13px; font-weight:600; letter-spacing:1.3px}
+.tag::before {content:""; height:2px; width:26px; background:var(--blue)}
+h1 {font-size:clamp(34px,3.6vw,48px); line-height:1.25; letter-spacing:-1.4px; margin:13px 0 15px}
+h1 span {color:var(--blue); font-family:Arial,sans-serif}
+.intro p {max-width:655px; color:#354b66; font-size:17px}
+.intro code {background:#e0ebfe; color:#174db0; white-space:nowrap}
+.art {display:block; width:100%; height:auto}
+section {padding:42px 0 44px; border-bottom:1px solid var(--line)}
+.section-title {gap:15px; margin-bottom:20px}
+.number {font:600 15px/1 var(--mono); color:var(--blue); letter-spacing:.04em; border-right:1px solid #bacbe2; padding-right:14px}
+h2 {font-size:25px; line-height:1.4; letter-spacing:-.4px}
+h3 {font-size:17px}
+.panel>h3 {margin:15px 0 3px}
+.panel>p {margin-bottom:13px; color:var(--muted)}
+.spec {margin:22px 0 0}
+.spec dt {font-weight:600; margin-bottom:7px}
+.spec dt code {display:block; width:fit-content; font-size:14px; margin-top:5px; background:var(--pale); padding:4px 9px}
+.spec dd {margin:0 0 7px; font-size:15px; color:var(--muted)}
+.spec dd+dt {margin-top:20px; padding-top:18px; border-top:1px solid var(--line)}
+#inputs>p:first-of-type {color:var(--muted); margin-bottom:14px}
+#inputs .source {margin-bottom:15px}
+#inputs td:first-child {width:21%}
+.source {border-radius:12px; background:#132239; color:#e8efff; overflow:hidden}
+.toolbar {background:#1c304c; padding:7px 16px 7px 23px; justify-content:space-between; font:500 13px/1.45 var(--mono); color:#c4d4eb}
+.toolbar>span {display:flex; align-items:center; gap:9px}
+.toolbar>span::before {content:""; width:7px; height:7px; background:#76d4c3; border-radius:50%}
+.copy {font-family:inherit; font-size:13px; padding:6px 9px}
+.copy:hover {background:#2e4668; color:white}
+pre {padding:20px 24px 22px; font-size:14px; line-height:1.8; overflow:auto; tab-size:4}
+pre code {color:inherit; background:none; font-size:inherit; padding:0; overflow-wrap:normal}
+.kw {color:#cab2ff}.fn {color:#89cdff}.str {color:#90e4c7}.val {color:#ffcb88}
+.note {font-size:15px; padding:15px 0 0; color:var(--muted)}
+.note strong {color:var(--ink)}
+.flow {border:1px solid var(--line); background:#f8fafd; border-radius:13px; padding:25px 30px; text-align:center; font-size:15px}
+.pair {display:grid; grid-template-columns:1fr 1fr; gap:22px}
+.node {background:white; border:1px solid #d4dfea; border-radius:9px; padding:13px 16px}
+.node b {display:block; margin-bottom:2px}
+.node span {display:block; color:var(--muted); font-size:14px}
+.node.predict {border-color:#b6ded7}
+.node.predict b {color:var(--teal)}
+.join {display:block; width:100%; height:32px; color:#8ca6c9}
+.fork {transform:rotate(180deg)}
+.shared {background:#eaf2ff; border:1px solid #bdd4ff; padding:0 18px; border-radius:10px; text-align:left}
+.stage {display:grid; grid-template-columns:28% 1fr; gap:16px; align-items:center; padding:14px 6px}
+.stage+.stage {border-top:1px solid #cdddf6}
+.stage b {color:#194ca7}
+.stage code {background:transparent; color:inherit; padding:0; font-size:.94em}
+.stage div {color:#344d6d; font-size:14px}
+figure figcaption {font-size:14px; color:var(--muted); margin-top:12px}
+.example-head {justify-content:space-between; gap:12px; flex-wrap:wrap; margin:26px 0 10px}
+.steps {gap:6px}
+.steps button {color:var(--muted); padding:4px 12px; font-size:14px; border-radius:6px; background:#f0f4f8}
+.steps button[aria-pressed=true] {color:white; background:var(--blue)}
+.walk {border-left:3px solid #3980ec; background:#f5f8fd; padding:14px 20px}
+.walk p {color:#465b76; font-size:14px}
+.walk>code {color:#11365f; padding:0; background:none; display:block; margin:3px 0 7px; white-space:pre-wrap; line-height:1.65}
+table {width:100%; border-collapse:collapse; font-size:15px}
+th,td {text-align:left; vertical-align:top; padding:14px 18px; border-bottom:1px solid var(--line)}
+th {background:#f2f6fc; font-size:14px; color:#41546e}
+td:first-child {width:30%; font-weight:600}
+td:last-child {color:var(--muted)}
+tr:last-child td {border:0}
+.result {display:grid; grid-template-columns:210px 1fr; align-items:center; gap:24px; background:#eef9f6; border-radius:12px; padding:24px}
+.metric {text-align:center; border-right:1px solid #b8ded5; color:#096459; font-size:14px}
+.metric b {display:block; font:600 44px/1.2 var(--mono); margin-bottom:5px}
+.result p {color:#294f4b; font-size:15px}
+footer {font-size:13px; color:var(--muted); display:flex; justify-content:space-between; padding:22px 0 32px}
+footer a {color:var(--blue)}
+.detail-link {display:inline-block; color:#174db0; font-weight:600; margin-top:12px; font-size:15px}
+.detail-link:hover {text-decoration:underline}
+[hidden] {display:none!important}
+@media screen and (max-width:920px){
+  .wrap {width:calc(100% - 56px)}
+  .intro {grid-template-columns:1fr 225px; gap:14px}
+  nav {gap:12px; font-size:13px}
+  .stage {grid-template-columns:32% 1fr}
+}
+@media screen and (max-width:760px){
+  html {scroll-padding-top:108px}
+  .wrap {width:calc(100% - 36px)}
+  .bar {height:auto; flex-wrap:wrap; gap:0; padding-top:11px}
+  .brand {font-size:17px}
+  nav {order:3; width:100%; justify-content:space-between; gap:5px; margin-top:4px; font-size:13px}
+  nav a {line-height:40px}
+  .print {font-size:13px; padding:6px 10px}
+  .intro {display:block; padding:29px 0 30px}
+  .intro p {font-size:15px}
+  .art {display:none}
+  h1 {font-size:clamp(25px,7.8vw,36px); margin:9px 0 12px; letter-spacing:-.6px}
+  h2 {font-size:21px}
+  section {padding:29px 0}
+  .section-title {gap:11px; margin-bottom:15px}
+  .note,.panel>p,.spec dd,#inputs>p {font-size:14px}
+  .spec dt code {font-size:13px}
+  #inputs td:first-child {width:27%}
+  .toolbar {padding:5px 9px 5px 15px}
+  pre {font-size:12.5px; line-height:1.7; padding:14px; white-space:pre-wrap; overflow-wrap:anywhere}
+  pre code {overflow-wrap:anywhere}
+  .flow {padding:13px}
+  .pair {gap:10px}
+  .node {padding:10px 7px; font-size:14px}
+  .node span {font-size:13px; line-height:1.6}
+  .shared {padding:0 12px}
+  .stage {display:block; padding:12px 0}
+  .stage div {font-size:13px; margin-top:3px}
+  .join {height:23px}
+  .walk {padding:10px 12px; font-size:14px}
+  th,td {padding:12px 8px; font-size:14px}
+  td:first-child {width:32%}
+  .result {display:block; padding:16px}
+  .metric {border-right:none; display:flex; align-items:center; gap:15px; margin-bottom:10px}
+  .metric b {font-size:32px; margin:0}
+  .result p {font-size:14px}
+}
+@media screen and (max-width:380px){
+  nav {font-size:12px}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@page {size:A4; margin:14mm 15mm}
+@media print{
+  body {font-size:10pt; color:#101e32; line-height:1.45}
+  .wrap {width:100%}
+  header {position:static}
+  .bar {height:auto; padding-bottom:4px}
+  .brand {font-size:16px}
+  .art,nav,.copy,.print,.steps,footer a,.toolbar,.tag,.detail-link {display:none!important}
+  .intro {display:block; padding:8px 0}
+  h1 {font-size:26px; margin:0 0 6px}
+  h2 {font-size:18px}
+  h3 {font-size:15px}
+  .intro p,.note,.panel>p,.result p,th,td,.node span,.stage div,.walk p,figure figcaption {font-size:9.5pt}
+  section {padding:11px 0; border:none}
+  .section-title {margin-bottom:9px}
+  .panel>p {margin-bottom:7px}
+  .source {background:white; border:1px solid #bccadd; border-radius:6px}
+  pre {white-space:pre-wrap; padding:11px 15px; font-size:9.5pt; line-height:1.55}
+  pre code,pre span {color:#1b3656}
+  .flow {padding:10px 14px; font-size:10pt}
+  .stage,.node,th,td {padding:6px 8px}
+  .note {padding-top:8px}
+  .stage {grid-template-columns:24% 1fr; gap:10px}
+  .stage div {font-size:9.5pt}
+  .walk>code {line-height:1.35; margin:3px 0 5px}
+  .join {height:15px}
+  .result {gap:15px}
+  .example-head {margin:12px 0 6px}
+  .result,.walk {padding:10px; border:1px solid #b9c9dc}
+  .result {grid-template-columns:165px 1fr}
+  .metric b {font-size:28px}
+  #inputs,#flow {break-before:page; padding-top:0}
+  .spec {margin-top:9px}
+  .spec dt {margin-bottom:3px}
+  .spec dt code {font-size:8.9pt; padding:2px 5px; margin-top:2px}
+  .spec dd {font-size:9.5pt; margin-bottom:3px}
+  .spec dd+dt {margin-top:8px; padding-top:7px}
+  #api {padding:6px 0}
+  #api pre {padding:6px 12px; font-size:9pt; line-height:1.28}
+  #api .note,#api .spec dd,#api .panel>p {font-size:9pt; line-height:1.37}
+  #api h3 {margin:5px 0 2px}
+  #inputs pre {padding:14px 18px; line-height:1.65}
+  #inputs th,#inputs td {padding:10px}
+  #inputs .note {padding-top:12px}
+  .panel,figure,.result,tr {break-inside:avoid}
+  footer {display:none}
+}
+</style>
+</head>
+<body id="top">
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#top" aria-label="HyperParallel，返回顶部">
+      <svg width="31" height="29" viewBox="0 0 32 30" aria-hidden="true">
+        <path fill="#205bd3" d="M0 27 10 3h6L6 27zm15 0L25 3h6L21 27z"/>
+        <path fill="#16aa9b" d="M8 18l3-7h13l-3 7z"/>
+      </svg>
+      HyperParallel
+    </a>
+    <nav aria-label="方案目录">
+      <a href="#api" aria-current="location">接口用法</a>
+      <a href="#inputs">请求格式</a>
+      <a href="#flow">执行流程</a>
+      <a href="#scope">复用边界</a>
+      <a href="#checks">验证结果</a>
+    </nav>
+    <button class="action print" type="button" onclick="window.print()" aria-label="打印或另存为 PDF">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8V3h12v5M6 17H3V8h18v9h-3M6 14h12v7H6zM16 11h2"/></svg>
+      打印 / PDF
+    </button>
+  </div>
+</header>
+<main>
+  <div class="hero">
+    <div class="wrap intro">
+      <div>
+        <div class="tag">文本生成 &nbsp; / &nbsp; 设计方案</div>
+        <h1><span>Predict</span> 复用训练前向</h1>
+        <p>独立推理按训练配置构建模型、加载权重并准备输入。Predict 每步用完整的 token 序列执行前向计算，默认使用 <code>use_cache=False</code>，模型无需实现增量推理。</p>
+        <a class="detail-link" href="./predict_implementation.zh.html">阅读代码详解与多卡并行推理 →</a>
+      </div>
+      <svg class="art" viewBox="0 0 300 166" aria-hidden="true">
+        <defs>
+          <pattern id="grid" x="0" y="0" width="13" height="13" patternUnits="userSpaceOnUse">
+            <circle cx="4" cy="4" r=".95" fill="#abc4df"/>
+          </pattern>
+          <linearGradient id="tensor" x1="0" x2="1" y1="0" y2="1">
+            <stop stop-color="#f3faff"/><stop offset="1" stop-color="#bdd7ff"/>
+          </linearGradient>
+          <g id="layer" stroke="#336cd7" stroke-linejoin="round">
+            <path d="M0 0 62 -32 124 0v7L62 39 0 7Z" fill="#78a7f5"/>
+            <path d="M0 0 62 32 124 0 62 -32Z" fill="url(#tensor)"/>
+            <path d="M62 32v7" fill="none"/>
+          </g>
+        </defs>
+        <rect width="300" height="166" fill="url(#grid)" opacity=".56"/>
+        <g fill="none" stroke-width="2">
+          <path d="M18 45h21q10 0 18 10l9 14q7 10 20 10h32" stroke="#205bd3"/>
+          <path d="M18 120h21q10 0 18-10l9-12q7-10 20-10h32" stroke="#0c9c8d"/>
+          <path d="M192 83h88" stroke="#205bd3"/>
+        </g>
+        <g fill="white" stroke-width="2"><circle cx="15" cy="45" r="5" stroke="#205bd3"/>
+          <circle cx="15" cy="120" r="5" stroke="#0c9c8d"/>
+          <circle cx="282" cy="83" r="5" stroke="#205bd3"/>
+        </g>
+        <use href="#layer" x="94" y="107"/><use href="#layer" x="94" y="80"/><use href="#layer" x="94" y="53"/>
+        <g stroke="#3774dd" stroke-width=".8" opacity=".65">
+          <path d="m109.5 45 62 32m-46.5-40 62 32m-46.5-40 62 32m0-16-62 32m46.5-40-62 32m46.5-40-62 32" fill="none"/>
+        </g>
+        <path d="m140.5 45 15.5-8 15.5 8-15.5 8Z" fill="#2464d9"/>
+        <path d="m156 53 15.5-8 15.5 8-15.5 8Z" fill="#0ca393"/>
+      </svg>
+    </div>
+  </div>
+  <div class="wrap">
+    <section id="api">
+      <div class="section-title"><span class="number">01</span><h2>接口与用法</h2></div>
+      <article id="config" class="panel">
+        <h3>从训练配置加载</h3>
+        <p>在独立进程中从仓库根目录运行，将 <code>/models/qwen3</code> 换成本地 Qwen3-0.6B 权重和分词器所在目录。构建一次即可反复调用 <code>predict()</code>。</p>
+        <div class="source">
+          <div class="toolbar"><span>Python</span></div>
+          <pre tabindex="0"><code><span class="kw">from</span> hyper_parallel.trainer.config.parser <span class="kw">import</span> load_training_config
+<span class="kw">from</span> hyper_parallel.trainer.predict <span class="kw">import</span> build_predictor
+
+config = <span class="fn">load_training_config</span>(
+    <span class="str">"hyper_parallel/models/qwen3/recipe/qwen3.yaml"</span>,
+    cli_overrides=[
+        <span class="str">"--model.pretrained_model_name_or_path=/models/qwen3"</span>,
+        <span class="str">"--model_init_dtype=bfloat16"</span>,
+    ],
+)
+predictor = <span class="fn">build_predictor</span>(
+    config, device=<span class="str">"npu:0"</span>, batch_size=<span class="val">3</span>,
+    chat_template_kwargs={<span class="str">"enable_thinking"</span>: <span class="val">False</span>},
+)</code></pre>
+        </div>
+        <dl class="spec">
+          <dt>第一步　解析训练配置<code>load_training_config(config_file, cli_overrides=()) → TrainerConfig</code></dt>
+          <dd><code>config_file</code> 是训练 YAML 的路径，接受字符串或 <code>Path</code>。函数解析并校验配置，返回 <code>TrainerConfig</code>，此时尚未加载权重。</dd>
+          <dd><code>cli_overrides</code> 是可选的字符串序列。每项用 <code>--字段路径=值</code> 覆盖一个配置项，值按 YAML 规则解析。示例只在本次调用中替换模型目录和初始化精度，原 YAML 文件保持不变。</dd>
+          <dt>第二步　构建预测器<code>build_predictor(config, *, device=None, tokenizer=None, parallel=False, **predictor_kwargs) → Predictor</code></dt>
+          <dd><code>config</code> 使用上一步的返回值。工厂默认按训练配置构建单设备完整模型和 <code>dataloader.get_batch</code>，将模型切到评估模式，无需创建 Trainer、训练数据集或优化器。</dd>
+          <dd><code>device</code> 指定模型和输入所在设备，默认使用当前训练后端的设备。<code>tokenizer</code> 可传已有实例，省略时按 <code>dataset.model_assets.tokenizer</code> 构建。</dd>
+          <dd><code>parallel=True</code> 按配方创建推理网格。先初始化进程组，每个副本内的所有进程传相同请求。<a href="./predict_implementation.zh.html#parallel">查看四卡启动示例</a></dd>
+          <dd><code>predictor_kwargs</code> 传给 <code>Predictor</code>。示例将每批请求数上限设为 3，并通过 Qwen3 的对话模板参数关闭思考模式。生成参数如 <code>max_new_tokens</code> 在调用 <code>predict()</code> 时传入。</dd>
+        </dl>
+        <div class="note"><strong>权重来源</strong>　示例加载基础权重。要恢复完整 DCP 检查点，可在 <code>cli_overrides</code> 中追加 <code>"--checkpoint.restore_from=/checkpoints/global_step_100"</code>，或同时指定 <code>"--checkpoint.checkpoint_dir=/checkpoints"</code> 和 <code>"--checkpoint.restore_from=LATEST"</code> 查找最新完整检查点。只恢复模型权重，找不到指定检查点时会报错。</div>
+      </article>
+    </section>
+
+    <section id="inputs">
+      <div class="section-title"><span class="number">02</span><h2>请求格式与返回值</h2></div>
+      <p>调用 <code>predictor.predict(inputs, **generation_kwargs)</code>。下例的 <code>text</code>、<code>prompt</code>、<code>chat</code> 均可单独传入，也可合成一个列表。</p>
+      <div class="source">
+          <div class="toolbar"><span>Python</span></div>
+          <pre tabindex="0"><code>text = <span class="str">"星期一、星期二、星期三、"</span>
+prompt = {<span class="str">"id"</span>: <span class="str">"sum"</span>, <span class="str">"prompt"</span>: <span class="str">"1 + 1 = 2\n2 + 2 = 4\n3 + 3 ="</span>}
+chat = {
+    <span class="str">"id"</span>: <span class="str">"fruit"</span>,
+    <span class="str">"messages"</span>: [
+        {<span class="str">"role"</span>: <span class="str">"user"</span>, <span class="str">"content"</span>: <span class="str">"我有 3 个苹果。"</span>},
+        {<span class="str">"role"</span>: <span class="str">"assistant"</span>, <span class="str">"content"</span>: <span class="str">"你有 3 个苹果。"</span>},
+        {<span class="str">"role"</span>: <span class="str">"user"</span>, <span class="str">"content"</span>: <span class="str">"又买了 2 个，现在一共有几个？"</span>},
+    ],
+}
+
+results = predictor.<span class="fn">predict</span>(
+    [text, prompt, chat], max_new_tokens=<span class="val">32</span>, do_sample=<span class="val">False</span>, use_cache=<span class="val">False</span>
+)
+<span class="kw">for</span> item <span class="kw">in</span> results:
+    <span class="fn">print</span>(item[<span class="str">"id"</span>], item[<span class="str">"generated_text"</span>])</code></pre>
+        </div>
+      <table>
+        <thead><tr><th scope="col">输入</th><th scope="col">处理方式</th></tr></thead>
+        <tbody>
+          <tr><td>纯文本</td><td>用 <code>predictor.predict(text, max_new_tokens=32)</code> 续写星期序列，等价于传入 <code>{"prompt": text}</code>。</td></tr>
+          <tr><td><code>prompt</code> 字典</td><td>用 <code>predictor.predict(prompt, max_new_tokens=32)</code> 续写算式，保留业务 <code>id</code>。纯文本和 <code>prompt</code> 都要求非空，直接分词，不套用对话模板。</td></tr>
+          <tr><td><code>messages</code> 字典</td><td>用 <code>predictor.predict(chat, max_new_tokens=32)</code> 继续多轮对话。<code>messages</code> 是非空的对话历史列表，每条消息用 <code>role</code> 和 <code>content</code> 表示角色和文本。分词器应用对话模板，生成下一条助手回复。如果分词器没有模板，构建预测器时需传入 <code>chat_template</code>。</td></tr>
+        </tbody>
+      </table>
+      <p class="note"><strong>请求标识</strong>　字典中 <code>prompt</code> 和 <code>messages</code> 必须二选一。<code>id</code> 可以是非空字符串或整数，同一次调用中必须唯一，省略时使用从 0 开始的输入序号。</p>
+      <p class="note"><strong>读取结果</strong>　即使只有一条请求，返回值也是列表。用 <code>results[0]["generated_text"]</code> 读取第一条生成文本。每条记录还包含请求标识 <code>id</code>、输入序号 <code>ordinal</code>、输入和生成 token 数 <code>prompt_tokens</code>、<code>generated_tokens</code>，以及停止原因 <code>finish_reason</code>。</p>
+      <p class="note"><strong>Qwen3-0.6B 实测</strong>　结果顺序与输入一致。<code>id=0</code> 的文本从“星期四、星期五……”续写，<code>id="sum"</code> 先返回 <code>6</code>，换行后继续生成 <code>4 + 4 = 8</code>。<code>id="fruit"</code> 的回复是“现在一共有 5 个苹果。”</p>
+    </section>
+
+    <section id="flow">
+      <div class="section-title"><span class="number">03</span><h2>执行流程</h2></div>
+      <figure>
+        <div class="flow">
+          <div class="pair">
+            <div class="node"><b>训练输入</b><span>数据加载器提供 token、文档边界和标签</span></div>
+            <div class="node predict"><b>预测输入</b><span>提示词 token 加上已生成的全部 token</span></div>
+          </div>
+          <svg class="join" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none">
+            <path id="merge" d="M24.5 0v16h51V0M50 16v16" stroke="currentColor" stroke-width="1.5" fill="none" vector-effect="non-scaling-stroke"/>
+          </svg>
+          <div class="shared">
+            <div class="stage">
+              <b>共享输入构造</b>
+              <div><code>TextParallelBatch</code> 按相同规则构造 <code>position_ids</code> 和 <code>attention_mask</code>。模型的运行时适配器补充专用字段。</div>
+            </div>
+            <div class="stage">
+              <b>共享模型前向</b>
+              <div>调用同一模型的 <code>forward</code>。预测时使用 <code>eval()</code> 并关闭梯度，跳过标签和损失计算。</div>
+            </div>
+          </div>
+          <svg class="join fork" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none"><use href="#merge"/></svg>
+          <div class="pair">
+            <div class="node"><b>训练更新</b><span>计算损失、反向传播并更新参数</span></div>
+            <div class="node predict"><b>预测循环</b><span>用末位 logits 生成下一个 token，循环至停止</span></div>
+          </div>
+        </div>
+        <figcaption>每步由 <code>get_batch.build_prediction_inputs(input_ids)</code> 构造完整输入。只合并等长请求，避免补齐改变上下文。在线文本按请求划分文档，离线索引文本沿用训练的 EOD 规则。</figcaption>
+      </figure>
+      <div class="example-head">
+        <h3>DeepSeek V4.1 的全量推理示例</h3>
+        <div class="steps" role="group" aria-label="选择生成步骤" hidden>
+          <button type="button" aria-pressed="true">第 1 步</button>
+          <button type="button" aria-pressed="false">第 2 步</button>
+          <button type="button" aria-pressed="false">第 3 步</button>
+        </div>
+      </div>
+      <div class="walk">
+        <p>假设单条请求以 3 个 token 开始，前两步依次生成 41 和 53。下方数字仅用于说明输入如何变化。</p>
+        <code id="tensors" aria-live="polite">input_ids    = [[11, 23, 37]]
+position_ids = [[0, 1, 2]]
+cu_seq_lens  = [0, 3]</code>
+        <p>V4.1 通过 <code>packed_seq_params</code> 传递紧凑的文档边界，<code>attention_mask=None</code>。共享输入路径只支持关闭 KV Cache，显式开启会报错。</p>
+      </div>
+    </section>
+
+    <section id="scope">
+      <div class="section-title"><span class="number">04</span><h2>哪些改动会被 Predict 复用？</h2></div>
+      <table>
+        <thead><tr><th scope="col">改动位置</th><th scope="col">预测时的行为</th></tr></thead>
+        <tbody>
+          <tr><td>Engram、RoPE</td><td>在配置和权重匹配时，Predict 自动复用评估模式下执行的共享前向计算。</td></tr>
+          <tr><td>新增模型输入</td><td>在共享运行时适配器中用预测时可用的数据构造字段，Predict 会将其传给模型。</td></tr>
+          <tr><td>预处理、对话模板</td><td>共享输入构造从 token 序列开始。比较精度前，需要确认分词结果和文档边界一致。</td></tr>
+          <tr><td>训练专属逻辑</td><td>预测时跳过训练专属分支、损失计算和参数更新。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="checks">
+      <div class="section-title"><span class="number">05</span><h2>验证结果与适用范围</h2></div>
+      <div class="result">
+        <div class="metric"><b>0</b>logits 最大绝对误差</div>
+        <p>在 Ascend 910B3 上使用 BF16，保留 40 层结构的 DeepSeek V4.1 缩小模型完成 36 次前向对比，Qwen3-0.6B 预训练权重完成 4 步对比。相同配置、权重与输入下，训练和预测的 logits 完全一致。调整 RoPE 或清零 Engram 权重后，两条路径的输出同步变化。</p>
+      </div>
+      <p class="note"><strong>验证范围</strong>　已验证单设备完整 DCP 权重恢复和 CPU FP32 小模型前向对齐。V4.1 使用原生稀疏注意力，部分测试保留 CANN 索引器。全融合注意力在所测 CANN 9.1.0 和 9.2.1 环境中均遇到算子参数限制。多卡对照覆盖了 Qwen3-0.6B 的 TP 和 CP×TP，以及 V4.1 缩小模型的 CP×EP。尚未验证 V4.1 全量权重。</p>
+    </section>
+    <footer><span>HyperParallel &nbsp; / &nbsp; Predict 设计方案</span><a href="#top">返回顶部 ↑</a></footer>
+  </div>
+</main>
+<template id="copy-template">
+  <button class="action copy" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg>
+    <span aria-live="polite">复制代码</span>
+  </button>
+</template>
+<script>
+(() => {
+  const all = selector => Array.from(document.querySelectorAll(selector))
+  all('.source').forEach(source => {
+    const button = document.getElementById('copy-template').content.firstElementChild.cloneNode(true)
+    const label = button.querySelector('span')
+    const code = source.querySelector('code')
+    source.querySelector('.toolbar').append(button)
+    let timer
+    button.onclick = async () => {
+      clearTimeout(timer)
+      let copied = false
+      try {
+        await navigator.clipboard.writeText(code.textContent)
+        copied = true
+      } catch {
+        const range = document.createRange()
+        range.selectNodeContents(code)
+        const selection = window.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+        try { copied = document.execCommand('copy') } catch { copied = false }
+        if (copied) selection.removeAllRanges()
+      }
+      label.textContent = copied ? '已复制' : '已选中，请手动复制'
+      timer = setTimeout(() => { label.textContent = '复制代码' }, 2100)
+    }
+  })
+
+  const steps = all('.steps button')
+  const tokens = [11,23,37,41,53]
+  const tensors = document.getElementById('tensors')
+  function showStep(index) {
+    const ids = tokens.slice(0,3 + index)
+    steps.forEach((btn,i) => btn.setAttribute('aria-pressed', String(i === index)))
+    tensors.textContent = [
+      'input_ids    = [[' + ids.join(', ') + ']]',
+      'position_ids = [[' + ids.map((_,i) => i).join(', ') + ']]',
+      'cu_seq_lens  = [0, ' + ids.length + ']'
+    ].join('\n')
+  }
+  document.querySelector('.steps').hidden = false
+  steps.forEach((btn,i) => { btn.onclick = () => showStep(i) })
+
+  const sections = all('main section')
+  const links = all('nav a')
+  function indicate() {
+    const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 3
+    let current = 0
+    sections.forEach((section,i) => {
+      if (section.getBoundingClientRect().top <= 142 || atBottom) current = i
+    })
+    if (atBottom && location.hash === '#scope' && document.getElementById('scope').getBoundingClientRect().top > 0) {
+      current = sections.indexOf(document.getElementById('scope'))
+    }
+    links.forEach((link,i) => {
+      if (current === i) link.setAttribute('aria-current', 'location')
+      else link.removeAttribute('aria-current')
+    })
+  }
+  window.addEventListener('scroll',indicate,{passive:true})
+  window.addEventListener('resize',indicate)
+  window.addEventListener('hashchange',indicate)
+  indicate()
+})()
+</script>
+</body>
+</html>

@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from threading import RLock
 from types import MappingProxyType
 from typing import Any, cast
@@ -85,6 +86,21 @@ class _OpSelector:
         snapshot = dict(selections)
         builtin_registry.validate_selections(snapshot)
         self._state = _BackendState(snapshot)
+
+    @contextmanager
+    def use_backends(self, selections: Mapping[str, str]) -> Iterator[None]:
+        """Temporarily select process-wide backends, preserving the caller's cache and usage.
+
+            Args:
+                selections: Operator families and the backends to use inside the context.
+        """
+        previous = self._state
+        if previous.selections != selections:
+            self.set_backends(selections)
+        try:
+            yield
+        finally:
+            self._state = previous
 
     def get_backends(self) -> dict[str, str]:
         """Return a copy of the explicitly configured family backend selections."""

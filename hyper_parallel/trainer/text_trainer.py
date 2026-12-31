@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.build import build_text_batch, build_text_tokenizer
 from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
@@ -101,16 +102,7 @@ class TextTrainer:
             and config.monitor.datasets.log_first_rendered_template
         )
         assets_config = config.dataset.model_assets
-        tokenizer_target = assets_config.tokenizer
-
-        if tokenizer_target is None:
-            self.base.tokenizer = None
-        elif getattr(tokenizer_target, "pretrained_model_name_or_path", None):
-            self.base.tokenizer = tokenizer_target.build()
-        else:
-            self.base.tokenizer = tokenizer_target.build(
-                pretrained_model_name_or_path=config.model.pretrained_model_name_or_path,
-            )
+        self.base.tokenizer = build_text_tokenizer(config)
 
         self.base.chat_template = None
 
@@ -187,16 +179,9 @@ class TextTrainer:
         """Build the DataLoader-to-LLM batch runtime."""
         config = self.base.config
 
-        if config.dataloader.get_batch is None:
-            raise ValueError("dataloader.get_batch must define a batching runtime target")
-
-        get_batch = config.dataloader.get_batch.build(
-            mesh_context=self.base.mesh,
-            dataloader_context=self.base.dataloader_context,
-            device=self.base.device,
-            tokenizer=self.base.tokenizer,
-            data_config=getattr(config.dataset, "data_config", {}),
-            pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
+        get_batch = build_text_batch(
+            config, mesh_context=self.base.mesh, dataloader_context=self.base.dataloader_context,
+            device=self.base.device, tokenizer=self.base.tokenizer,
         )
         monitor = getattr(self.base, "monitor", None)
         if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):

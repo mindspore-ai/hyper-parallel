@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 import inspect
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 import torch
@@ -26,6 +27,7 @@ from hyper_parallel.infer.kv_cache import (
     KVCache,
     detach_and_validate_past_key_values,
 )
+from hyper_parallel.infer.parallel import PredictionParallel
 from hyper_parallel.infer.sampler import sample_next_token
 from hyper_parallel.infer.utils import (
     GenerationConfig,
@@ -389,6 +391,22 @@ def _validate_generate_inputs(
         raise ValueError("attention_mask rows must contain at least one valid token")
 
 
+def _validate_full_prefix_options(
+    config: GenerationConfig,
+    prepare_inputs: Optional[Callable[[torch.Tensor], Mapping[str, Any]]],
+    prediction_parallel: PredictionParallel | None,
+    attention_mask: Optional[torch.Tensor],
+) -> None:
+    """Keep full-prefix input preparation separate from cached decode and left padding."""
+    if prediction_parallel is not None and (prepare_inputs is None or config.stopping_criteria):
+        raise ValueError("Parallel prediction requires full-prefix inputs and EOS or length stopping")
+    if prepare_inputs is not None:
+        if config.use_cache:
+            raise ValueError("prepare_inputs requires use_cache=False")
+        if attention_mask is not None and not attention_mask.all():
+            raise ValueError("prepare_inputs requires unpadded input_ids")
+
+
 def _finalize_zero_new_tokens(
     input_ids: torch.Tensor,
     attention_mask: Optional[torch.Tensor],
@@ -493,6 +511,25 @@ def _required_logits(outputs) -> torch.Tensor:
     if logits is None:
         raise ValueError("model output must contain logits")
     return logits
+
+
+def _full_prefix_logits(
+    model: Any, sequences: torch.Tensor, prepare_inputs: Callable[[torch.Tensor], Mapping[str, Any]],
+    config: GenerationConfig, parallel: PredictionParallel | None,
+) -> torch.Tensor:
+    """Run the training forward contract, preserving model-specific fields and module hooks."""
+    inputs = dict(prepare_inputs(sequences))
+    parameters = inspect.signature(model.forward).parameters
+    if "use_cache" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        inputs["use_cache"] = False
+    logits = _required_logits(model(**inputs))
+    if parallel is not None:
+        return parallel.last_logits(logits, sequences, config)
+    # Packed attention can concatenate the rows into a single physical stream.
+    if logits.ndim != 3 or logits.shape[:2] not in (sequences.shape, (1, sequences.numel())):
+        raise ValueError("Full-prefix model logits must have shape [B, S, V] or [1, B*S, V]")
+    # Release full vocabulary scores before allocating the next, longer forward.
+    return logits.reshape(*sequences.shape, -1)[:, -1:, :].clone()
 
 
 def _finalize_prefill_outputs(
@@ -604,6 +641,47 @@ def _decode(
     )
 
 
+def _run_generation_loop(
+    model: Any,
+    context: dict,
+    config: GenerationConfig,
+    prepare_inputs: Optional[Callable[[torch.Tensor], Mapping[str, Any]]],
+    parallel: PredictionParallel | None,
+) -> None:
+    """Append sampled tokens to the context until a stopping condition is met."""
+    for step in range(config.max_new_tokens):
+        if prepare_inputs is not None:
+            logits = _full_prefix_logits(model, context["sequences"], prepare_inputs, config, parallel)
+        elif step == 0:
+            outputs = _prefill(model, config, context)
+            logits, use_cached_decode = _finalize_prefill_outputs(config, context, outputs)
+        else:
+            outputs = _decode(model, context, next_tokens, use_cached_decode)
+            if use_cached_decode:
+                _update_cache(context["cache"], outputs)
+            logits = _required_logits(outputs)
+
+        next_logits = logits[:, -1, :]
+        if parallel is None:
+            next_logits = prepare_logits_for_sampling(next_logits, config)
+        next_logits = apply_logits_processors(
+            context["sequences"],
+            next_logits,
+            config,
+        )
+        # Padding is not part of a request's history, even when pad equals EOS.
+        history = context["sequences"]
+        if context["current_attention_mask"] is not None:
+            history = history.masked_fill(context["current_attention_mask"] == 0, -1)
+        if parallel is None:
+            next_tokens = sample_next_token(next_logits, history, config)
+        else:
+            next_tokens = parallel.sample(next_logits, history, config)
+        next_tokens = _append_next_token(context, next_tokens, config)
+        if _should_finish_generation(context, next_logits, config, step):
+            break
+
+
 @torch.no_grad()
 def generate(
     model: Any,
@@ -612,6 +690,8 @@ def generate(
     attention_mask: Optional[torch.Tensor] = None,
     *,
     return_dict: bool = False,
+    prepare_inputs: Optional[Callable[[torch.Tensor], Mapping[str, Any]]] = None,
+    prediction_parallel: PredictionParallel | None = None,
     **kwargs: Any,
 ) -> torch.Tensor | GenerationResult:
     """Generate tokens using the shared prefill/decode loop.
@@ -624,6 +704,9 @@ def generate(
             metadata is not applied automatically.
         attention_mask: Binary prompt mask, required for padded input.
         return_dict: Return lengths and finish reasons in addition to sequences.
+        prepare_inputs: Build all model inputs from each unpadded prefix. Requires
+            use_cache=False and owns position IDs and attention metadata.
+        prediction_parallel: Optional model replica for full-prefix Predictor batches.
         **kwargs: Unknown arguments are rejected.
 
     Returns:
@@ -633,6 +716,7 @@ def generate(
         raise TypeError(f"Unexpected generate kwargs: {sorted(kwargs)}")
     config = generation_config or GenerationConfig()
     _validate_generate_inputs(input_ids, attention_mask)
+    _validate_full_prefix_options(config, prepare_inputs, prediction_parallel, attention_mask)
     if config.max_new_tokens == 0:
         sequences = _finalize_zero_new_tokens(input_ids, attention_mask, config)
         if not return_dict:
@@ -647,34 +731,7 @@ def generate(
     model.eval()
     try:
         context = _prepare_generation_context(model, input_ids, attention_mask, config)
-        outputs = _prefill(model, config, context)
-        logits, use_cached_decode = _finalize_prefill_outputs(
-            config,
-            context,
-            outputs,
-        )
-
-        for step in range(config.max_new_tokens):
-            next_logits = prepare_logits_for_sampling(logits[:, -1, :], config)
-            next_logits = apply_logits_processors(
-                context["sequences"],
-                next_logits,
-                config,
-            )
-            # Padding is not part of a request's history, even when pad equals EOS.
-            history = context["sequences"]
-            if context["current_attention_mask"] is not None:
-                history = history.masked_fill(context["current_attention_mask"] == 0, -1)
-            next_tokens = sample_next_token(next_logits, history, config)
-            next_tokens = _append_next_token(context, next_tokens, config)
-            if _should_finish_generation(context, next_logits, config, step):
-                break
-
-            outputs = _decode(model, context, next_tokens, use_cached_decode)
-            if use_cached_decode:
-                _update_cache(context["cache"], outputs)
-            logits = _required_logits(outputs)
-
+        _run_generation_loop(model, context, config, prepare_inputs, prediction_parallel)
         sequences = _finalize_sequences(
             context["sequences"],
             initial_attention_mask=context["initial_attention_mask"],

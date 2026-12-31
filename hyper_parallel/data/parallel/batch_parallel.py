@@ -188,8 +188,13 @@ def _shard_seq_lens_for_cp(seq_lens, seq_lens_padded, *, cp_rank: int, chunk: in
 # ── DataLoader batch distribution (merged from components/datasets/parallel/batch_parallel.py, 05 §11.2) ──
 
 
-def _validate_packed_boundaries(input_ids: torch.Tensor, cu_seq_lens: torch.Tensor) -> list[int]:
-    """Validate document offsets before flattening destroys the original row shape."""
+def validate_packed_boundaries(input_ids: torch.Tensor, cu_seq_lens: torch.Tensor) -> list[int]:
+    """Validate document offsets before flattening destroys the original row shape.
+
+        Args:
+            input_ids: Unpadded token rows before flattening.
+            cu_seq_lens: Global cumulative offsets including every row end.
+    """
     if input_ids.ndim != 2:
         raise ValueError("Packed input_ids must have shape [batch, sequence]")
     batch_size, sequence_length = input_ids.shape
@@ -236,7 +241,7 @@ def flatten_packed_batch(
         Trainer accounting after the physical batch dimension becomes one.
     """
     input_ids = batch["input_ids"]
-    boundaries = _validate_packed_boundaries(input_ids, cu_seq_lens)
+    boundaries = validate_packed_boundaries(input_ids, cu_seq_lens)
     batch_size, sequence_length = input_ids.shape
 
     prepared = dict(batch)

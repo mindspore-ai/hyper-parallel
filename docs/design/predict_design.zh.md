@@ -2,6 +2,8 @@
 
 [English](./predict_design.md) | **简体中文**
 
+单设备训练模型的接入方式见 [Predict 复用训练前向](./predict_training_forward.zh.md)。
+
 本文说明 Predict 的使用方式、模块职责、实现边界和验证结果。Predict 接收文本或完整对话历史，
 调用 HyperParallel 已有的生成引擎，返回回答文本和对应请求的信息。
 

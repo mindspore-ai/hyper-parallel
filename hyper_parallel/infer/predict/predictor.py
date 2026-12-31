@@ -59,6 +59,9 @@ class Predictor:
         chat_template_kwargs: Template parameters, such as enable_thinking.
     """
 
+    _full_prefix = False
+    _alignment = 1
+
     def __init__(
             self, model: Any, tokenizer: Any, generation_config: GenerationConfig | None = None, *,
             device: torch.device | str | None = None, rng: torch.Generator | None = None, batch_size: int = 1,
@@ -81,12 +84,16 @@ class Predictor:
         self.chat_template = chat_template
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
 
+    def _generation_inputs(self, batch: list[EncodedRequest], config: EngineGenerationConfig) -> dict[str, Any]:
+        """Pad a conventional generation batch to the longest prompt."""
+        return pad_batch(batch, config.pad_token_id, self.device)
+
     def _records(
             self, batches: list[list[EncodedRequest]], configs: list[EngineGenerationConfig],
     ) -> Iterator[dict[str, Any]]:
         """Call the shared generator and decode only each row's completion span."""
         for batch, config in zip(batches, configs):
-            inputs = pad_batch(batch, config.pad_token_id, self.device)
+            inputs = self._generation_inputs(batch, config)
             result = generate(self.model, **inputs, generation_config=config, return_dict=True)
             sequences = result.sequences.cpu()
             prompts, generated = result.prompt_lengths.tolist(), result.generated_lengths.tolist()
@@ -114,15 +121,27 @@ class Predictor:
             ``generated_text``, ``prompt_tokens``, ``generated_tokens``, and
             ``finish_reason``. An empty input list returns an empty result list.
         """
+        batches, configs = self._plan(inputs, generation_kwargs)
+        return sorted(self._records(batches, configs), key=lambda record: record["ordinal"])
+
+    def _plan(
+            self, inputs: str | dict | list[str | dict], generation_kwargs: dict[str, Any],
+    ) -> tuple[list[list[EncodedRequest]], list[EngineGenerationConfig]]:
+        """Validate the whole request and resolve per-batch generation limits."""
         requests = normalize_requests(inputs)
         if not requests:
-            return []
+            return [], []
         config, max_length = _build_engine_config(
             self.generation_config, self.tokenizer, self.rng, generation_kwargs,
         )
+        if self._full_prefix and config.use_cache:
+            raise ValueError("Full-prefix prediction requires use_cache=False")
         encoded = encode_requests(requests, self.tokenizer, self.chat_template, self.chat_template_kwargs)
-        batches = list(plan_batches(encoded, batch_size=self.batch_size, max_batch_tokens=self.max_batch_tokens,
-                                    bucket_by_length=self.bucket_by_length))
+        batches = list(plan_batches(
+            encoded, batch_size=self.batch_size, max_batch_tokens=self.max_batch_tokens,
+            bucket_by_length=self.bucket_by_length, require_equal_length=self._full_prefix,
+            alignment=self._alignment,
+        ))
         configs = []
         for batch in batches:
             if max_length is None:
@@ -132,4 +151,4 @@ class Predictor:
             if prompt_width >= max_length:
                 raise ValueError("max_length must exceed every batch's padded prompt length")
             configs.append(replace(config, max_new_tokens=max_length - prompt_width))
-        return sorted(self._records(batches, configs), key=lambda record: record["ordinal"])
+        return batches, configs

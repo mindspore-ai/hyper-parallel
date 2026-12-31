@@ -28,7 +28,11 @@ from hyper_parallel.data.batching.runtime_input import (
     OnlineBoundaryResolver,
     RuntimeInputAdapter,
 )
-from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping, flatten_packed_batch
+from hyper_parallel.data.parallel.batch_parallel import (
+    broadcast_batch_mapping,
+    flatten_packed_batch,
+    validate_packed_boundaries,
+)
 from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
     OMNI_INTERNAL_FIELDS,
@@ -318,6 +322,10 @@ class TextParallelBatch:
         self.eod_mask_loss = eod_mask_loss or bool(self.data_config.get("eod_mask_loss", False))
         self._validate_attention_inputs(attention_mode, create_attention_mask)
         self.cp_sharder = CPBatchSharder(self.parallel_context)
+        self.prediction_sharder = CPBatchSharder(
+            self.parallel_context, token_fields=frozenset({"input_ids", "position_ids"}),
+        )
+        self.prediction_alignment = self.parallel_context.cp_world_size * self.parallel_context.tp_world_size
         self.tp_broadcaster = TPBatchBroadcaster(self.parallel_context, device)
 
         self.reset_position_ids = (
@@ -392,16 +400,7 @@ class TextParallelBatch:
                 labels_are_shifted=self.labels_are_shifted,
                 eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
             )
-        cp_input = canonical_batch
-        if (canonical_batch is not None and self.runtime_input_adapter is not None
-                and self.runtime_input_adapter.requires_flattened_packed_batch
-                and canonical_batch["input_ids"].shape[0] > 1):
-            if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
-                cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
-            cp_input = flatten_packed_batch(
-                self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
-                reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
-            )
+        cp_input = self._prepare_packed_rows(canonical_batch, cu_seq_lens)
         cp_local_batch = self.cp_sharder.shard(cp_input)
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
@@ -409,21 +408,85 @@ class TextParallelBatch:
         )
         self._log_batch_flow(canonical_batch, parallel_batch)
 
-        if "position_ids" not in parallel_batch:
-            parallel_batch["position_ids"] = self._build_local_position_ids(
-                parallel_batch["input_ids"], parallel_batch["cu_seq_lens"],
-            )
-
-        loss_mask = self._build_loss_mask(parallel_batch)
-        parallel_batch["loss_mask"] = loss_mask
+        self._ensure_position_ids(parallel_batch)
+        parallel_batch["loss_mask"] = self._build_loss_mask(parallel_batch)
         runtime_inputs = self._build_runtime_inputs(parallel_batch)
+        return self._split_model_and_loss_inputs(parallel_batch, runtime_inputs)
 
-        model_inputs, loss_inputs = self._split_model_and_loss_inputs(
-            parallel_batch,
-            runtime_inputs,
+    def build_prediction_inputs(
+            self, input_ids: torch.Tensor, *, cu_seq_lens: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Build the same forward fields as training for a complete text prefix.
+
+        Args:
+            input_ids: Unpadded token rows on the model device, shaped [batch, sequence].
+            cu_seq_lens: Optional document offsets over all rows, including each row end.
+                Online requests default to one document per row. Indexed batches keep
+                their training EOD policy.
+
+        Returns:
+            Model keyword arguments without targets or loss bookkeeping.
+        """
+        if input_ids.ndim != 2 or not input_ids.numel():
+            raise ValueError("Prediction input_ids must have nonempty shape [batch, sequence]")
+        batch = {"input_ids": input_ids}
+        if cu_seq_lens is not None:
+            validate_packed_boundaries(input_ids, cu_seq_lens)
+            batch["cu_seq_lens"] = cu_seq_lens.cpu()
+        elif self.source_type != "offline":
+            batch["cu_seq_lens"] = torch.arange(
+                0, input_ids.numel() + 1, input_ids.size(1), dtype=torch.int32, device="cpu",
+            )
+        boundaries = self._resolve_sequence_boundaries(batch)
+        # Resolve EODs before padding. Extend only the final document of each
+        # row, so padding cannot change the causal history of any real token.
+        width = input_ids.size(1)
+        padding = -width % self.prediction_alignment
+        if padding:
+            batch["input_ids"] = torch.nn.functional.pad(input_ids, (0, padding))
+            boundaries = boundaries + (boundaries // width) * padding
+            batch["cu_seq_lens"] = boundaries
+        packed = self._prepare_packed_rows(batch, boundaries)
+        # Each TP rank already owns the same checked prompt. Only token fields
+        # are local to CP, document boundaries remain global.
+        local = self.prediction_sharder.shard({**packed, "cu_seq_lens": boundaries})
+        self._ensure_position_ids(local)
+        return self._build_model_inputs(local, self._build_runtime_inputs(local))
+
+    def _prepare_packed_rows(
+            self, batch: Mapping[str, Any] | None, cu_seq_lens: torch.Tensor | None,
+    ) -> Mapping[str, Any] | None:
+        """Flatten rows only for adapters that consume a single token stream."""
+        adapter = self.runtime_input_adapter
+        if (batch is None or adapter is None or not adapter.requires_flattened_packed_batch
+                or batch["input_ids"].shape[0] <= 1):
+            return batch
+        # Prediction has no labels. Only training can require a row-local target shift.
+        labels_aligned = self.labels_are_shifted or "labels" not in batch or "shift_labels" in batch
+        if not labels_aligned:
+            batch = {**batch, "loss_mask": self._build_loss_mask(batch)}
+        return flatten_packed_batch(
+            adapter.prepare_packed_batch(batch), cu_seq_lens,
+            reset_position_ids=self.reset_position_ids, labels_are_shifted=labels_aligned,
         )
 
-        return model_inputs, loss_inputs
+    def _ensure_position_ids(self, batch: dict[str, Any]) -> None:
+        """Derive missing positions from the same document boundaries on both paths."""
+        if "position_ids" not in batch:
+            batch["position_ids"] = self._build_local_position_ids(batch["input_ids"], batch["cu_seq_lens"])
+
+    @staticmethod
+    def _build_model_inputs(batch: Mapping[str, Any], runtime_inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge attention and adapter fields with the local tokens and positions."""
+        model_inputs = {"input_ids": batch["input_ids"], "position_ids": batch["position_ids"]}
+        collisions = {"input_ids", "position_ids", "labels", "shift_labels", "loss_mask"}.intersection(runtime_inputs)
+        if collisions:
+            raise ValueError(
+                "runtime inputs cannot replace framework-owned model inputs: "
+                f"{sorted(collisions)}"
+            )
+        model_inputs.update(runtime_inputs)
+        return model_inputs
 
     def _build_runtime_inputs(
             self,
@@ -572,23 +635,10 @@ class TextParallelBatch:
             runtime_inputs: Mapping[str, Any] | None = None,
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         """Split forward fields from loss and token-accounting fields."""
-        model_inputs = {
-            "input_ids": parallel_batch["input_ids"],
-            "labels": parallel_batch["labels"],
-            "position_ids": parallel_batch["position_ids"],
-        }
+        model_inputs = self._build_model_inputs(parallel_batch, runtime_inputs or {})
+        model_inputs["labels"] = parallel_batch["labels"]
         if "shift_labels" in parallel_batch or self.labels_are_shifted:
             model_inputs["shift_labels"] = parallel_batch.get("shift_labels", parallel_batch["labels"])
-
-        runtime_inputs = runtime_inputs or {}
-        collisions = set(model_inputs).intersection(runtime_inputs)
-        if collisions:
-            raise ValueError(
-                "runtime inputs cannot replace framework-owned model inputs: "
-                f"{sorted(collisions)}"
-            )
-
-        model_inputs.update(runtime_inputs)
 
         loss_inputs = {
             "labels": parallel_batch["labels"],

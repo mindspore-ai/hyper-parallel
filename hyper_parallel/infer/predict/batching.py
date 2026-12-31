@@ -71,6 +71,7 @@ def encode_requests(
 def plan_batches(
         requests: list[EncodedRequest], *, batch_size: int,
         max_batch_tokens: int | None = None, bucket_by_length: bool = False,
+        require_equal_length: bool = False, alignment: int = 1,
 ) -> Iterator[list[EncodedRequest]]:
     """Yield batches bounded by both request count and padded prompt token count.
 
@@ -79,20 +80,25 @@ def plan_batches(
         batch_size: Maximum number of requests in one batch.
         max_batch_tokens: Optional maximum number of padded prompt tokens per batch.
         bucket_by_length: Whether to sort requests by ascending prompt length.
+        require_equal_length: Split on width changes to keep logical prefixes unpadded.
+        alignment: Physical row alignment required by the batch runtime.
 
     Yields:
         A batch satisfying both limits, optionally ordered by ascending prompt length.
     """
+    if alignment < 1:
+        raise ValueError("alignment must be positive")
     ordered = sorted(requests, key=lambda value: len(value.token_ids)) if bucket_by_length else requests
     batch = []
     width = 0
     for request in ordered:
         length = len(request.token_ids)
-        if max_batch_tokens is not None and length > max_batch_tokens:
+        aligned = length + (-length % alignment)
+        if max_batch_tokens is not None and aligned > max_batch_tokens:
             raise ValueError(f"request {request.request.input_id!r} exceeds max_batch_tokens")
-        new_width = max(width, length)
+        new_width = max(width + (-width % alignment), aligned)
         over_budget = max_batch_tokens is not None and new_width * (len(batch) + 1) > max_batch_tokens
-        if batch and (len(batch) == batch_size or over_budget):
+        if batch and (len(batch) == batch_size or over_budget or (require_equal_length and width != length)):
             yield batch
             batch, width = [], 0
         batch.append(request)
