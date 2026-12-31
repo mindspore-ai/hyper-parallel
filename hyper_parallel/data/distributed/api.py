@@ -147,6 +147,8 @@ class DistributedDatasetConfig:
         local_batch_size: Packed sequences constructed per DP rank and yield.
         balance_window_size: Maximum consecutive micro-batches planned together.
             Native windows end at the sampler's optimizer or epoch boundary.
+            In metadata mode each Constructor fetches its assigned samples
+            in one request per window. The default size of one reads one micro-batch.
             For an external source, one (the default) retains the original
             whole-step, per-rank objective. Larger values group consecutive bins
             within one source yield, with one bin per rank per micro-batch.
@@ -161,6 +163,11 @@ class DistributedDatasetConfig:
             ranks (default True). With False, the caller prepares windows or
             external steps on demand. Native H2D lookahead can use the remaining
             batches in the current window. Configure the same value on every rank.
+        shared_memory_slot_mib: MiB per reusable CPU tensor slot on each native
+            metadata Constructor. Zero disables buffering. Requires use_data_process.
+            Two slots are reserved when enabled.
+        shared_memory_min_tensor_bytes: Minimum payload size for a tensor to enter
+            a slot. Smaller tensors keep the normal multiprocessing transport.
         dp_dim_names: Named mesh dimensions that define DP coordinates.
         balance_group_size: Optional number of DP ranks in each independent
             local-balancing group. ``None`` preserves launcher/node grouping.
@@ -232,11 +239,17 @@ class DistributedDatasetConfig:
     pad_token_id: int | None = None
     device_prefetch_depth: int = 1
     use_data_process: bool = True
+    shared_memory_slot_mib: int = 0
+    shared_memory_min_tensor_bytes: int = 1 << 20
 
     def __post_init__(self) -> None:
         """Validate topology-independent configuration boundaries."""
         self._validate_integer_fields()
         self._validate_policy_and_flags()
+        if self.shared_memory_slot_mib and not self.metadata_mode:
+            raise ValueError("shared_memory_slot_mib requires metadata_mode=True.")
+        if self.shared_memory_slot_mib and not self.use_data_process:
+            raise ValueError("shared_memory_slot_mib requires use_data_process=True.")
         if self.pad_token_id is not None:
             _validate_pad_token_id(self.pad_token_id)
         if self.repack_sequences and self.metadata_mode:
@@ -252,7 +265,7 @@ class DistributedDatasetConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer, but got {value!r}.")
-        for name in ("seed", "device_prefetch_depth"):
+        for name in ("seed", "device_prefetch_depth", "shared_memory_slot_mib", "shared_memory_min_tensor_bytes"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer, but got {value!r}.")
@@ -773,16 +786,9 @@ def _build_distributed_dataloader_impl(
     if getattr(config, "balance_group_size", None) is not None:
         raise ValueError("balance_group_size is only supported for local balancing paths.")
     state = _BuildState(
-        dataset,
-        mesh,
-        config,
-        metadata_fn,
-        metadata,
-        dataloader_kwargs,
-        pack_fn,
-        collate_fn,
-        communication_device,
-        batch_sampler,
+        dataset, mesh, config,
+        metadata_fn, metadata, dataloader_kwargs,
+        pack_fn, collate_fn, communication_device, batch_sampler,
         split_fn=split_fn,
         model_config=model_config,
         cost_model=cost_model,
@@ -824,6 +830,8 @@ def _build_distributed_dataloader_impl(
             balance_window_size=config.balance_window_size,
             device_prefetch_depth=config.device_prefetch_depth,
             use_data_process=config.use_data_process,
+            shared_memory_slot_mib=config.shared_memory_slot_mib,
+            shared_memory_min_tensor_bytes=config.shared_memory_min_tensor_bytes,
             device=device,
             initial_epoch=batch_sampler.epoch,
             initial_consumed_samples=batch_sampler.consumed_samples,

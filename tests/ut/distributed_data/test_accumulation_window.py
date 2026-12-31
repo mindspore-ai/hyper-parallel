@@ -107,6 +107,22 @@ class _GatedDataset:
 class TestAccumulationWindow(unittest.TestCase):
     """Verify joint planning without changing optimizer sample membership."""
 
+    def test_metadata_reads_match_planned_windows(self) -> None:
+        """Feature: Window-wide direct reads.
+        Description: Fetch three-round windows under both planning modes, including partial windows.
+        Expectation: One read per window returns the original micro-batches in order.
+        """
+        expected = [list(range(start, start + 2)) for start in range(0, 44, 2)]
+        for window, broadcast in product((1, 3), (False, True)):
+            with self.subTest(window=window, broadcast=broadcast), _loader(
+                    metadata_mode=True, window=window, broadcast_plan=broadcast, use_data_process=False,
+            ) as loader:
+                reader = loader._source._direct_sample_loader
+                with patch.object(reader, "fetch_samples", wraps=reader.fetch_samples) as fetch:
+                    self.assertEqual([_ids(batch) for batch in loader], expected)
+                    sizes = [len(call.args[0]) for call in fetch.call_args_list]
+                    self.assertEqual(sizes, [2] * 22 if window == 1 else [6, 6, 6, 2] * 2 + [4])
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_window_stops_at_optimizer_and_epoch_boundaries(self) -> None:
         """Feature: Bounded accumulation windows.

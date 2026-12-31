@@ -129,6 +129,8 @@ class DistributedDataLoader(Iterator[Any]):
             balance_window_size: int = 1,
             device_prefetch_depth: int = 1,
             use_data_process: bool = True,
+            shared_memory_slot_mib: int = 0,
+            shared_memory_min_tensor_bytes: int = 1 << 20,
             device: Any = "cpu",
             groups: DataGroups | None = None,
     ) -> None:
@@ -167,6 +169,8 @@ class DistributedDataLoader(Iterator[Any]):
         self._worker = None
         self._device_prefetch_depth = device_prefetch_depth
         self._use_data_process = use_data_process
+        self._shared_memory_slot_mib = shared_memory_slot_mib if topology.is_constructor else 0
+        self._shared_memory_min_tensor_bytes = shared_memory_min_tensor_bytes
         self._device = torch.device(device)
         self._current: _PreparedWindow | None = None
         self._host_request: DataRequest | None = None
@@ -295,6 +299,10 @@ class DistributedDataLoader(Iterator[Any]):
                 getattr(torch, self._device.type).set_device(self._device)
             if self._use_data_process:
                 self._worker = create_data_worker(self._source, self._data_plane)
+                if self._shared_memory_slot_mib:
+                    self._worker.enable_shared_memory(
+                        self._shared_memory_slot_mib, self._shared_memory_min_tensor_bytes,
+                    )
             else:
                 self._source.bind_transport(self._data_plane)
                 self._worker = self._source
@@ -451,7 +459,11 @@ class DistributedDataLoader(Iterator[Any]):
         }
 
     def load_repeat_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
-        """Restore the wrapped source cursor, then replay only unpublished balanced rounds."""
+        """Restore the wrapped source cursor, then replay only unpublished balanced rounds.
+
+        Args:
+            checkpoint: Repeating loader state including the wrapped loader cursor and replay progress.
+        """
         state = checkpoint["dataloader"]
         sampler = get_sampler_checkpoint_state(state)
         if has_torchdata_state(state):

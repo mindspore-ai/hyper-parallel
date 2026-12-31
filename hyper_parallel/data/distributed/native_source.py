@@ -60,6 +60,7 @@ class NativeWindowSource:
         self._metadata_reader = metadata_reader
         self._direct_sample_loader = direct_sample_loader
         self._metadata_mode = metadata_mode
+        self._window_payloads: dict[SampleKey, Any] = {}
         self._planner = planner
         self._data_constructor = data_constructor
         self._broadcast_plan = broadcast_plan
@@ -103,7 +104,11 @@ class NativeWindowSource:
 
     def __next__(self) -> PreparedWindow:
         """Prepare one window; only parent delivery commits its checkpoint."""
-        return self._prepare_window()
+        try:
+            return self._prepare_window()
+        finally:
+            # Do not carry speculative reads across errors, epoch changes or checkpoints.
+            self._window_payloads.clear()
 
     def close(self) -> None:
         """Release source DataLoader workers in their owning process."""
@@ -340,6 +345,17 @@ class NativeWindowSource:
                     if saved.get(key) is not None and saved[key] != payload_state[key]:
                         raise ValueError(f"Dataset checkpoint {key} does not match the current loader.")
 
+    def _fetch_local_samples(self, plan: DistributedPackingPlan) -> dict[SampleKey, Any]:
+        """Dispatch local indices once per planned window, including clipped tails."""
+        rank = self._topology.data_rank
+        keys = plan.local_sample_keys(rank)
+        if not self._window_payloads:
+            if not self._window_plans:
+                return self._direct_sample_loader.fetch_samples(keys)
+            window_keys = [key for item in (plan, *self._window_plans) for key in item.local_sample_keys(rank)]
+            self._window_payloads = self._direct_sample_loader.fetch_samples(window_keys)
+        return {key: self._window_payloads.pop(key) for key in keys}
+
     def _produce_on_data_plane(self) -> Any:
         """Execute one plan through direct reads or payload exchange, then construct the batch."""
         plan = self._next_plan_control()
@@ -353,9 +369,7 @@ class NativeWindowSource:
         if self._metadata_mode:
             if not self._topology.is_constructor:
                 return None
-            received_payloads = self._direct_sample_loader.fetch_samples(
-                plan.local_sample_keys(self._topology.data_rank)
-            )
+            received_payloads = self._fetch_local_samples(plan)
         else:
             prepared_exchange = self._prepare_outgoing(plan, self._pending_local_keys)
             received_payloads = self._data_plane.exchange_prepared(prepared_exchange)

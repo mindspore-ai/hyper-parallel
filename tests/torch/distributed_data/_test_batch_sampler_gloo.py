@@ -571,6 +571,7 @@ def _check_repeat_checkpoint(context: object) -> None:
     records = [{"input_ids": torch.full((4,), i), "labels": torch.full((4,), i)} for i in range(68)]
 
     def build() -> RepeatingDataLoader:
+        """Create an independent loader for checkpoint replay."""
         loaders, _ = build_trainer_dataloader(
             SimpleNamespace(load_balance={"balance_window_size": 3, "use_data_process": False}),
             datasets=(records, None, None), collate_fn=TextPackingCollator(pad_to_length=4),
@@ -1030,3 +1031,44 @@ def _collate_runtime_records(records: list[dict]) -> dict:
     batch = default_collate(records)
     batch["cu_seq_lens"] = batch["cu_seq_lens"].reshape(-1)
     return batch
+
+
+def _buffered_loader(mesh: object, enabled: bool) -> object:
+    samples = [{"id": i, "data": torch.full((1 + i % 3, 16), i, dtype=torch.float32)} for i in range(32)]
+    sampler = build_dataset_batch_sampler(
+        total_samples=len(samples), micro_batch_size=1, global_batch_size=8, dp_world_size=2, dp_rank=dist.get_rank(),
+    )
+    config = DistributedDatasetConfig(
+        seq_len=8, local_batch_size=1, communication_backend="gloo", metadata_mode=True, balance_window_size=2,
+        shared_memory_slot_mib=int(enabled), shared_memory_min_tensor_bytes=1,
+    )
+    return build_distributed_dataloader(
+        samples, mesh, config, device="cpu", batch_sampler=sampler, metadata=[_metadata(item) for item in samples],
+        cost_model=lambda item: item.cost,
+    )
+
+
+def test_metadata_window_buffers_gloo() -> None:
+    """Exercise real producer IPC, retained views, replay and epoch reset on two ranks."""
+    dist.init_process_group("gloo", timeout=timedelta(seconds=90))
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+        with _buffered_loader(mesh, False) as baseline:
+            expected = [_plain(batch) for batch in baseline]
+        with _buffered_loader(mesh, True) as loader:
+            first = next(loader)
+            assert _plain(first) == expected[0]
+            held = first[0]["data"][:, :1]
+            del first
+            for index in range(1, 4):
+                assert _plain(next(loader)) == expected[index]
+            state = loader.state_dict()
+            assert [_plain(batch) for batch in loader] == expected[4:]
+            loader.set_epoch(1)
+            assert [_plain(batch) for batch in loader] == expected
+        assert held.tolist() == [row[:1] for row in expected[0][0]["data"]]
+        with _buffered_loader(mesh, True) as resumed:
+            resumed.load_state_dict(state)
+            assert [_plain(batch) for batch in resumed] == expected[4:]
+    finally:
+        dist.destroy_process_group()

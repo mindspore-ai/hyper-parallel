@@ -140,3 +140,15 @@ def test_text_epoch_tp2_gloo() -> None:
         file_name=str(Path(__file__).with_name("_test_text_epoch_gloo.py")),
         case_name="test_text_epoch_tp2_gloo", num_proc=2,
     )
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_metadata_window_buffers_gloo() -> None:
+    """Feature: Native metadata window reads and shared CPU slots.
+    Description: Compare ordinary and buffered IPC for window reads while retaining a view across epoch reset.
+    Expectation: Buffered data, retained views and checkpoint replay match the baseline.
+    """
+    torchrun_case(
+        file_name=str(Path(__file__).with_name("_test_batch_sampler_gloo.py")),
+        case_name="test_metadata_window_buffers_gloo", num_proc=2,
+    )
