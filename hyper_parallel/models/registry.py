@@ -352,3 +352,15 @@ def resolve_model_adapter(model: Any) -> Optional[ModelAdapterSpec]:
             if spec is not None:
                 return spec
     return None
+
+
+def is_registered_custom_model(model: Any) -> bool:
+    """Match the exact source implementation without importing optional modeling code.
+
+    Args:
+        model: Original model before wrapping. HF and custom implementations may
+            share an architecture identifier while owning different initializers.
+    """
+    spec = resolve_model_adapter(model)
+    cls = type(model)
+    return spec is not None and MODEL_ARCH_MAPPING.get(spec.architecture) == (cls.__module__, cls.__name__)

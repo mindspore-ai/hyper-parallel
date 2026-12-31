@@ -89,6 +89,27 @@ hyper_parallel/models/kimi_k3/
 | 视觉塔层数 / 隐藏维度 | 27 / 1024 | 3 / 128 |
 | 投影层输入 / 输出维度 | 4096 / 7168 | 512 / 896 |
 
+### 从头初始化与复现
+
+[K3 适配器](kimi_k3_spec.py)为 HP 原生模型启用[参数初始化计划](../initialization.py)。
+框架先收集最终参数名和规则，在流水线切分、分片和存储分配完成后，只初始化本阶段持有的参数。
+KDA 与 Gated MLA 的本地和 CP 实现共用规则，MTP 复用主干组件。
+
+| 参数 | 从头训练时采用的规则 |
+| --- | --- |
+| Embedding、所有 Linear，含视觉塔的 Linear、投影层和 MTP 融合层 | 零均值正态，标准差为 `text_config.initializer_range`，bias 和词表 padding 行置零 |
+| 视觉 patch 卷积、可学习空间位置 | 卷积权重用视觉配置的标准差，默认 0.02，bias 置零。空间位置用标准正态 |
+| KDA | `A_log = log(U(1, 16))`，`dt_bias = 0`，输出归一化权重为 1，短卷积沿用 fan-in 均匀分布 |
+| 路由专家 | 记文本标准差为 σ，主干总层数为 L。`gate_up_proj` 用 σ，`down_proj` 用 σ / √(2L) |
+| 路由器 | 权重沿用 fan-in 均匀分布，校正偏置为 0 |
+
+旧流程会先随机初始化部分组件，再由模型对同一投影重新抽样。省去重复抽样会改变后续随机数的位置。
+需要逐元素复现实验时，请使用同一份完整初始权重。只有随机种子相同，无法保证迁移前后的张量相同。
+从 HF 主干启动 MTP 或恢复联合训练，请遵循下文的检查点加载方式。
+如果自行调用 `load_pretrained_weights(..., strict=False)` 导入同布局的部分权重，
+请用 `missing_actions` 逐项指定缺失参数的处理方式。`preserve` 保留已有有效值，
+`initialize` 只对该参数执行初始化规则。分片 DTensor 缺项目前仅支持保留有效值。
+
 ### 单层多 token 预测（MTP）
 
 两份配置默认关闭 MTP。将 `model.config_overrides.text_config.num_nextn_predict_layers` 从 `0` 改为 `1` 即可开启。

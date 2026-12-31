@@ -23,7 +23,9 @@ from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
-from hyper_parallel.models.qwen3_5.components.initialization import hf_initialization_context, prepare_hf_moe_experts
+from hyper_parallel.models.qwen3_5.components.initialization import (
+    hf_initialization_context, native_text_initialization, prepare_hf_moe_experts,
+)
 from hyper_parallel.models.qwen3_5.qwen3_5_spec import register_hf_rotary_buffers
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
@@ -158,6 +160,7 @@ QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
     checkpoint_export=_export_text_checkpoint,
     architecture="Qwen3_5MoeForCausalLM",
     model_type="qwen3_5_moe_text",
+    initialization=native_text_initialization,
     materialization=prepare_hf_moe_experts,
     initialization_context=hf_initialization_context,
     loss=_load_loss,

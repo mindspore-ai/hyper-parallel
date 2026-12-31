@@ -92,6 +92,28 @@ CANN；使用容器时，按 Docker 指南获取镜像并启动容器。需要�
 - [用 uv 安装开发环境](../../../docs/installation.zh.md#5-用-uv-管理开发依赖)
 - [用 Docker 构建和启动容器](../../../docker/OVERVIEW.zh.md#快速开始)
 
+### 文本模型的初始化与 Transformers 版本
+
+HP 原生 Dense 和 MoE 文本模型通过[共享初始化规则](components/initialization.py)声明从头训练的参数分布。
+校验这些规则时使用 **Transformers 5.19.0**。两个模型均显式指定 GDN 的 `A_log = log(U(0.01, 16))`、
+`dt_bias = 1` 和输出归一化权重 1。GDN 短卷积与线性层都用 `initializer_range` 作为正态分布标准差。
+Offset RMSNorm 存的是偏移量，初值为 0，实际缩放为 1。全注意力的 Q/K 归一化在 Dense 中存直接缩放量，
+初值为 1，在 MoE 中存偏移量，初值为 0。两者的有效缩放都从 1 开始。
+
+| 入口 | 初始化行为与版本要求 |
+| --- | --- |
+| HP 原生文本模型经框架从 meta 物化 | 执行上述规则，跳过 HF 的递归初始化。构造模型、配置和前向仍依赖 Transformers。建议使用 5.19.0 复现 |
+| `force_hf=true` 或原生 HF 模型加组件替换 | 沿用所安装版本的 HF 策略。实测 5.11.0 的 GDN 取 `log(U(0, 16))`，5.19.0 取 `log(U(0.01, 16))` |
+| 图文模型、自定义模型类以及直接调用构造函数 | 保留既有初始化入口，未切换到文本模型的物化计划 |
+
+仓库的通用依赖范围见 [requirements.txt](../../../requirements.txt)。
+5.11.0 缺少 HP Dense 文本实现导入的 `create_recurrent_attention_mask`，不能用作该实现的复现环境。
+升级 Transformers 或比较两种实现时，记录实际模型类与版本。省去重复抽样会改变固定种子对应的具体权重，
+做逐元素对照时应加载同一份初始权重。
+使用框架的 `load_pretrained_weights(..., strict=False)` 导入不完整权重时，
+HP 原生文本模型要求用 `missing_actions` 为每个缺失键指定 `preserve` 或 `initialize`。
+前者要求目标已有有效值，后者目前只支持未分片的普通张量。
+
 ### 模型和数据
 
 三个配方默认使用下列本地输入目录；可以直接按路径准备，或修改 YAML 中的对应字段。

@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Callable, ContextManager, Optional, Seque
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
+    from hyper_parallel.models.initialization import InitializationPolicy
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,9 @@ class ModelAdapterSpec:
         initialization_context: optional context manager adapting native initialization
             to replaced components. Active only during fresh model initialization,
             after sharding and storage allocation. Checkpoint loads bypass it.
+        initialization: optional whole-model policy factory. Receives the source
+            model before replacement and declares rules for final logical names.
+            Return None for source implementations that retain their native callbacks.
         context_parallel: provider returning the family's CP wrappers.
         expert_parallel: provider returning the family's EP compute
             factories.
@@ -129,3 +133,4 @@ class ModelAdapterSpec:
     stock_model_patches: Optional[Callable[[], None]] = None
     initialization_context: Optional[Callable[[Any], ContextManager[None]]] = None
     activation_checkpoint_excluded_containers: Optional[Callable[[Any], tuple[Any, ...]]] = None
+    initialization: Optional[Callable[[Any], InitializationPolicy | None]] = None

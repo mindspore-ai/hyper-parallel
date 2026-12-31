@@ -14,7 +14,6 @@
 # ============================================================================
 """Test: init_empty_weights -> fully_shard -> materialize -> init, verify consistency."""
 
-import os
 
 # pylint: disable=C0413
 import torch
@@ -28,6 +27,8 @@ from hyper_parallel.core.dtensor.placement_types import Replicate
 from hyper_parallel.core.dtensor.init_weights import init_empty_weights
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
+from hyper_parallel.components.modules import initialization as init_rules
+from hyper_parallel.models.initialization import InitializationPolicy, initialize_planned_state, prepare_initialization
 from tests.torch.utils import init_dist
 
 
@@ -104,6 +105,34 @@ def _assert_shards_differ(model, rank, world_size):
                         val,
                         gathered_list[other_rank]
                     ), f"buffer '{name}' rank {rank} != rank {other_rank}, expected identical"
+
+
+def test_planned_shard_and_replica():
+    """Check planned draws on FSDP shards and replicas without materializing full weights."""
+    rank, _ = init_dist()
+    size = dist.get_world_size()
+    model = _create_sharded_model(rank, size, include_buffers=True)
+    shard = model.extra_weight
+    replica = torch.empty(32, device=shard.device)
+    model.replica = nn.Parameter(DTensor.from_local(replica, shard.device_mesh, [Replicate()]))
+    prepare_initialization(model, InitializationPolicy(weight_std=0.02, overrides={
+        "extra_weight": init_rules.uniform(a=1, b=16, take_log=True),
+        "scale": init_rules.ones(),
+        "replica": init_rules.normal(mean=0.5, std=0.02),
+        "linear2.bias": init_rules.custom(nn.init.ones_, supports_dtensor=True),
+    }))
+    torch.manual_seed(42)
+    initialize_planned_state(model)
+    assert model.extra_weight is shard and shard.to_local().numel() == 32 * 32 // size
+    assert model.scale.eq(1).all() and model.linear1.bias.to_local().eq(0).all()
+    assert model.linear2.bias.to_local().eq(1).all()
+    assert model.replica.to_local().mean().sub(0.5).abs() < 0.05
+    for name in ("linear1.weight", "extra_weight", "replica"):
+        local = model.get_parameter(name).to_local()
+        assert torch.isfinite(local).all(), name
+        gathered = [torch.empty_like(local) for _ in range(size)]
+        dist.all_gather(gathered, local)
+        assert torch.equal(gathered[0], gathered[1]) == (name == "replica"), name
 
 
 def test_init_weights_consistency():

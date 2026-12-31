@@ -79,6 +79,12 @@ HP 侧的做法是「模型族拼装 + 可逆权重转换」，不重新定义�
 
 ## 3. 环境配置
 
+HP 原生 MoE 文本模型的 meta 初始化与 Dense 共用[文本初始化规则和版本说明](../qwen3_5/README.md#文本模型的初始化与-transformers-版本)。
+建议使用 Transformers 5.19.0 复现。路由器权重、专家的 `gate_up_proj` 和 `down_proj` 都使用
+`config.initializer_range` 作为正态分布标准差，不对专家输出投影再做层数缩放。
+全注意力的 Q/K 使用 Offset RMSNorm，存储值为 0，有效缩放为 1。
+原生 HF 替换和图文入口保留既有初始化流程。
+
 A2 环境示例见下表。A5 报告使用 PyTorch 2.14.0、torch_npu 2.14.0 和 Transformers 5.19.0。
 
 | 组件 | 已验证版本 |

@@ -28,6 +28,7 @@ from torch.nn import functional as F
 from transformers.activations import SiLUActivation
 
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.ops import grouped_matmul, moe_token_permute, moe_token_unpermute, swiglu
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -283,11 +284,19 @@ class GroupedExpertsModule(nn.Module):
         precision = "float32" if self.config.swiglu_limit is not None else self.config.activation_dtype
         return swiglu_activation(gate, up, activation_dtype=precision, limit=self.config.swiglu_limit or 0.0).to(dtype)
 
+    def initialization_rules(self) -> dict[str, init_rules.Normal]:
+        """Use Megatron depth scaling for FC2 unless the model overrides it."""
+        std = self.config.init_method_std
+        output_std = std / math.sqrt(2.0 * self.config.num_layers)
+        return {
+            "gate_up_proj": init_rules.normal(std=std),
+            "down_proj": init_rules.normal(std=output_std),
+        }
+
     def reset_parameters(self) -> None:
-        """Initialize both projections normally, using Megatron's depth scaling for FC2."""
-        nn.init.normal_(self.gate_up_proj, mean=0.0, std=self.config.init_method_std)
-        output_std = self.config.init_method_std / math.sqrt(2.0 * self.config.num_layers)
-        nn.init.normal_(self.down_proj, mean=0.0, std=output_std)
+        """Apply the same projection defaults to directly constructed experts."""
+        for name, rule in self.initialization_rules().items():
+            nn.init.normal_(getattr(self, name), mean=rule.mean, std=rule.std)
 
     def make_transforms(self) -> list[WeightConverter]:
         """Normalize HF expert projections to ``[E,2I,H]`` and ``[E,H,I]``.

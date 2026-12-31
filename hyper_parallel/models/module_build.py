@@ -32,6 +32,7 @@ from hyper_parallel.components.modules.module_family import (
 )
 from hyper_parallel.components.quantization.config import _uses_low_precision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.initialization import prepare_initialization
 from hyper_parallel.models.build_context import collect_module_contexts, context_with_config
 from hyper_parallel.models.registry import _normalize_family_key, get_model_adapter
 from hyper_parallel.models.replacement import (
@@ -313,9 +314,12 @@ def prepare_model_components(
         return model, model._hp_family_weight_mapping  # pylint: disable=protected-access
     contexts = collect_module_contexts(model, context)
     preparation_context = MappingProxyType({**contexts[""], "module_contexts": contexts})
+    spec = preparation_context.get("model_spec")
+    # Capture the source semantics before factory selection changes the original types.
+    provider = getattr(spec, "initialization", None)
+    policy = provider(model) if provider is not None else None
     model = _finalize_family_modules(model, preparation_context)
     attach_build_context(model, context)
-    spec = preparation_context.get("model_spec")
     defaults = (() if spec is None or spec.replacements is None
                 else _provider_rules(spec.replacements, model, preparation_context))
     overrides = context.get("module_replacement_requests")
@@ -328,6 +332,8 @@ def prepare_model_components(
             model, plan, weights_mapping=weights, context=preparation_context,
             capture_checkpoint_metadata=capture_checkpoint_metadata,
         )
+    if policy is not None:
+        prepare_initialization(model, policy)
     model._hp_components_prepared = True  # pylint: disable=protected-access
     model._hp_family_weight_mapping = weights  # pylint: disable=protected-access
     return model, weights

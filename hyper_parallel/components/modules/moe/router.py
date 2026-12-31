@@ -27,6 +27,7 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.checkpoint.weight_conversion import ConversionOps, WeightConverter, WeightRenaming
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, router_aux_loss, router_batch_rows
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
 )
@@ -961,6 +962,11 @@ class ScoreCorrectedTopKRouterModule(nn.Module):
             raise ValueError("Corrected routing requires sigmoid/softmax and a boolean normalization policy")
         if not isinstance(self.routed_scaling_factor, (int, float)) or not isfinite(self.routed_scaling_factor):
             raise ValueError("routed_scaling_factor must be finite")
+
+    def initialization_rules(self) -> dict[str, init_rules.InitializationRule]:
+        """Use the global fan-in for the router and start with neutral selection."""
+        bound = 1 / sqrt(self.hidden_size)
+        return {"weight": init_rules.uniform(a=-bound, b=bound), "e_score_correction_bias": init_rules.zeros()}
 
     def reset_parameters(self) -> None:
         """Restore the source constructor matrix law and a defined neutral selection bias."""

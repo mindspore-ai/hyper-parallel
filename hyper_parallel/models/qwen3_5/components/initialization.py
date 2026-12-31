@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3.5 head-vector initialization and compatibility with stock HF model owners."""
+"""Qwen3.5 native text rules and compatibility with stock HF model owners."""
+
+from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -25,11 +27,41 @@ from transformers import initialization as init
 from hyper_parallel import DTensor, distribute_tensor
 from hyper_parallel.components.modules.attention.gated_delta_net import GatedDeltaNetModule
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import use_model_initialization
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
+from hyper_parallel.components.modules.moe.router import GateModule
+from hyper_parallel.models.initialization import InitializationPolicy, uses_initialization_plan
+from hyper_parallel.models.registry import is_registered_custom_model
 
 
 _HF_INIT_HOOK = "_init_weights"
+GDN_A_LOG_INIT = init_rules.uniform(a=0.01, b=16, take_log=True)
+
+
+def native_text_initialization(model: nn.Module) -> InitializationPolicy | None:
+    """Declare the HP dense and MoE text rules independently of the installed HF initializer.
+
+    Args:
+        model: Native causal LM before local or parallel member selection.
+    """
+    if not is_registered_custom_model(model):
+        return None
+    std = model.config.initializer_range
+    rules = {}
+    for name, module in model.named_modules():
+        if isinstance(module, GatedDeltaNetModule):
+            rules[f"{name}.A_log"] = GDN_A_LOG_INIT
+            rules[f"{name}.dt_bias"] = init_rules.ones()
+            rules[f"{name}.norm.weight"] = init_rules.ones()
+            rules[f"{name}.conv1d.weight"] = init_rules.normal(std=std)
+        elif isinstance(module, GateModule):
+            rules[f"{name}.weight"] = init_rules.normal(std=std)
+        elif isinstance(module, GroupedExpertsModule):
+            # Both projections use the unscaled text std, including FC2.
+            rules[f"{name}.gate_up_proj"] = init_rules.normal(std=std)
+            rules[f"{name}.down_proj"] = init_rules.normal(std=std)
+    return InitializationPolicy(weight_std=std, source_rules=rules)
 
 
 def prepare_hf_moe_experts(model: nn.Module) -> None:
@@ -38,6 +70,8 @@ def prepare_hf_moe_experts(model: nn.Module) -> None:
     Args:
         model: Text or multimodal model after module replacement.
     """
+    if uses_initialization_plan(model):
+        return
     from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe  # pylint: disable=import-outside-toplevel
 
     backbone = getattr(model, "model", model)

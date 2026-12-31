@@ -23,6 +23,7 @@ from typing import Any
 import torch
 
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
+from hyper_parallel.components.modules import initialization as init_rules
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.components.ops import rms_norm as _rms_norm, rms_norm_fp32_affine
@@ -70,6 +71,11 @@ class RMSNormModule(torch.nn.Module):
         """
         return _rms_norm(hidden_states, self.weight, self.eps)
 
+    @staticmethod
+    def initialization_rules() -> dict[str, init_rules.InitializationRule]:
+        """The stored parameter is the direct scale."""
+        return {"weight": init_rules.ones()}
+
     def reset_parameters(self) -> None:
         """Restore the direct scale after meta materialization."""
         torch.nn.init.ones_(self.weight)
@@ -94,6 +100,11 @@ class OffsetRMSNormModule(torch.nn.Module):
         self.hidden_size = dim
         RMSNormModule.validate_settings(self.hidden_size, self.eps)
         self.weight = torch.nn.Parameter(torch.zeros(self.hidden_size))
+
+    @staticmethod
+    def initialization_rules() -> dict[str, init_rules.InitializationRule]:
+        """Store zero so the effective scale starts at one."""
+        return {"weight": init_rules.zeros()}
 
     def reset_parameters(self) -> None:
         """Restore zero offsets after meta materialization."""

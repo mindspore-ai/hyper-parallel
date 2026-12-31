@@ -18,8 +18,8 @@ Reading the weights is
 :class:`~hyper_parallel.components.checkpoint.huggingface_checkpointer.HuggingFaceCheckpointer`'s
 job. What is here runs after it, on the :class:`LoadReport` it produced: tensors the checkpoint
 covered are marked initialized and checked for having survived distributed wrapping unchanged, tied
-aliases are resolved, and everything the checkpoint did not cover is handed to the model's own
-``initialize_weights()``.
+aliases are resolved, and remaining targets follow either an explicit per-key
+initialization plan or the legacy Transformers callback.
 
 :func:`load_pretrained_weights` chains the two for a caller that owns an already-finalized model,
 and :class:`CheckpointManager` exports such a model back to Transformers format.
@@ -27,10 +27,11 @@ and :class:`CheckpointManager` exports such a model back to Transformers format.
 
 import logging
 import re
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import nn
@@ -49,6 +50,8 @@ from hyper_parallel.components.checkpoint.load_groups import (
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo
 from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.models.initialization import initialize_planned_state, uses_initialization_plan
 from hyper_parallel.models.registry import resolve_model_adapter
 
 # PEP 604 unions (``str | Path``, ``int | None``) are valid on this interpreter, but the checker
@@ -380,13 +383,18 @@ def _adjust_loading_keys(
     )
 
 
+def _mark_modules_initialized(model: nn.Module) -> None:
+    """Match HF's per-module guard so a later initialize_weights() preserves completed state."""
+    for module in model.modules():
+        module._is_hf_initialized = True  # pylint: disable=W0212
+
+
 def _prepare_initialization_targets(
     model: nn.Module,
     targets: list[_FinalizeTarget],
 ) -> None:
     """Reopen only modules that own missing or non-persistent state."""
-    for module in model.modules():
-        module._is_hf_initialized = True  # pylint: disable=W0212
+    _mark_modules_initialized(model)
     owner_modules = {}
     for target in targets:
         target.tensor._is_hf_initialized = False  # pylint: disable=W0212
@@ -450,11 +458,48 @@ def _validate_missing_initialization_targets(initialization_targets, missing_key
         )
 
 
+def _planned_missing_keys(model, targets, loaded, missing):
+    """Cover every persistent tensor, including keys normally ignored by HF."""
+    known = {id(targets[name].tensor) for name in loaded}
+    external = get_model_external_state(model)
+    if external is not None:
+        known.update(id(p) for p in external.parameters.values())
+    required = {k for k, t in targets.items() if not t.is_non_persistent and id(t.tensor) not in known}
+    if not required <= missing:
+        raise ValueError(f"Incomplete checkpoint coverage for {sorted(required - missing)[:10]}")
+    return required
+
+
+def _initialize_missing_state(model, targets, missing_actions):
+    """Never invoke an unrestricted model callback on a planned partial import."""
+    if uses_initialization_plan(model):
+        actions = dict(missing_actions or {})
+        expected = {target.fqn for target in targets}
+        if expected != actions.keys() or not set(actions.values()) <= {"initialize", "preserve"}:
+            raise ValueError(
+                f"Expected explicit 'initialize' or 'preserve' actions for exactly the missing keys: "
+                f"{sorted(expected)[:10]}"
+            )
+        _validate_missing_initialization_targets(
+            targets, {name for name, action in actions.items() if action == "initialize"}
+        )
+        initialize_planned_state(model, missing=actions)
+        _mark_modules_initialized(model)
+    else:
+        _validate_missing_initialization_targets(targets, {target.fqn for target in targets})
+        _prepare_initialization_targets(model, targets)
+        if targets:
+            _initialize_model_state_after_loading(model)
+    for target in targets:
+        target.tensor._is_hf_initialized = True  # pylint: disable=W0212
+
+
 def _finalize_model_loading(
     model: nn.Module,
     load_report: LoadReport,
     *,
     strict: bool,
+    missing_actions: Mapping[str, Literal["initialize", "preserve"]] | None = None,
 ) -> LoadReport:
     """Finalize deferred pretrained loading without replacing distributed parameters."""
     targets = _build_finalize_targets(model)
@@ -465,11 +510,16 @@ def _finalize_model_loading(
 
     tied_aliases = _resolve_tied_aliases(model, targets, loaded_keys)
     missing_keys.difference_update(tied_aliases)
-    missing_keys, unexpected_keys, ignored_missing, ignored_unexpected = _adjust_loading_keys(
+    adjusted, unexpected_keys, ignored_missing, ignored_unexpected = _adjust_loading_keys(
         model,
         missing_keys,
         unexpected_keys,
     )
+    if uses_initialization_plan(model):
+        missing_keys = _planned_missing_keys(model, targets, loaded_keys, missing_keys)
+        ignored_missing = 0
+    else:
+        missing_keys = adjusted
     if strict and missing_keys:
         preview = ", ".join(sorted(missing_keys)[:10])
         raise RuntimeError(
@@ -482,13 +532,8 @@ def _finalize_model_loading(
         for target in targets.values()
         if not target.is_non_persistent and target.fqn in missing_keys
     ]
-    _validate_missing_initialization_targets(initialization_targets, missing_keys)
     _validate_materialized(initialization_targets)
-    _prepare_initialization_targets(model, initialization_targets)
-    if initialization_targets:
-        _initialize_model_state_after_loading(model)
-        for target in initialization_targets:
-            target.tensor._is_hf_initialized = True  # pylint: disable=W0212
+    _initialize_missing_state(model, initialization_targets, missing_actions)
     _validate_loaded_target_snapshots(targets, loaded_snapshots)
     _validate_initialization_targets(initialization_targets)
     _validate_materialized(list(targets.values()))
@@ -499,11 +544,13 @@ def _finalize_model_loading(
         missing_keys=tuple(sorted(missing_keys)),
         unexpected_keys=tuple(sorted(unexpected_keys)),
     )
+    preserved = sum(action == "preserve" for action in (missing_actions or {}).values())
     logger.info(
-        "Finalized pretrained model state: loaded=%d initialized=%d ignored_missing=%d "
+        "Finalized pretrained model state: loaded=%d initialized=%d preserved=%d ignored_missing=%d "
         "ignored_unexpected=%d unresolved_missing=%d unexpected=%d",
         len(finalized_report.loaded_keys),
-        len(initialization_targets),
+        len(initialization_targets) - preserved,
+        preserved,
         ignored_missing,
         ignored_unexpected,
         len(finalized_report.missing_keys),
@@ -517,6 +564,7 @@ def load_pretrained_weights(
     pretrained_path: str | Path,
     *,
     strict: bool = True,
+    missing_actions: Mapping[str, Literal["initialize", "preserve"]] | None = None,
 ) -> LoadReport:
     """Load Hugging Face pretrained weights into an already-finalized model.
 
@@ -533,13 +581,22 @@ def load_pretrained_weights(
         pretrained_path: Local Hugging Face checkpoint directory or file.
         strict: Raise when an owned model tensor is left unloaded; a partial load
             is a silently half-random model, so this defaults to ``True``.
+        missing_actions: For non-strict imports into a planned model, specify every
+            missing target by its final name. Use ``preserve`` only for a known valid
+            initial value, or ``initialize`` to run the selected rule for that target.
 
     Returns:
         The load report, after finalization.
 
     Raises:
         RuntimeError: If ``strict`` is set and owned tensors are missing.
+        ValueError: If partial initialization is unsafe. Checkpoint copies are in
+            place and may already have populated the matching keys on failure.
     """
+    if missing_actions is not None and (strict or not uses_initialization_plan(model)):
+        raise ValueError("missing_actions requires a planned model and strict=False")
     state = {"model": model}
-    HuggingFaceCheckpointer().load(str(pretrained_path), state, strict_model=False)
-    return _finalize_model_loading(model, state["load_report"], strict=strict)
+    external = get_model_external_state(model) if uses_initialization_plan(model) else None
+    options = {"external_target_fqns": frozenset(external.parameters)} if external is not None else {}
+    HuggingFaceCheckpointer().load(str(pretrained_path), state, strict_model=False, **options)
+    return _finalize_model_loading(model, state["load_report"], strict=strict, missing_actions=missing_actions)

@@ -92,6 +92,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsModule,
 )
 from hyper_parallel.models import HyperAutoModelForCausalLM
+from hyper_parallel.models.qwen3_5.components.initialization import GDN_A_LOG_INIT
 
 
 @dataclass(frozen=True)
@@ -453,7 +454,7 @@ class Qwen3_5MoePreTrainedModel(PreTrainedModel):  # pylint: disable=invalid-nam
         elif isinstance(module, GatedDeltaNetModule):
             nn.init.ones_(module.dt_bias)
             # Lower bound kept away from 0 so log(A) never becomes -inf.
-            module.A_log.copy_(torch.empty_like(module.A_log).uniform_(0.01, 16).log_())
+            module.A_log.copy_(torch.empty_like(module.A_log).uniform_(GDN_A_LOG_INIT.low, GDN_A_LOG_INIT.high).log_())
         elif isinstance(module, OffsetRMSNormModule):
             # A zero offset keeps the one-centered RMSNorm identity.
             nn.init.zeros_(module.weight)

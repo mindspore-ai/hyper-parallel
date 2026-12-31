@@ -33,4 +33,5 @@ def test_init_weights_group1():
         TorchCase(_TEST_INIT_WEIGHTS, "test_init_weights_consistency", 12350, 2),
         TorchCase(_TEST_INIT_WEIGHTS, "test_init_weights_with_randn_like", 12351, 2),
         TorchCase(_TEST_INIT_WEIGHTS, "test_replicate_init_weights_consistency", 12352, 2),
+        TorchCase(_TEST_INIT_WEIGHTS, "test_planned_shard_and_replica", 12353, 2),
     ])
