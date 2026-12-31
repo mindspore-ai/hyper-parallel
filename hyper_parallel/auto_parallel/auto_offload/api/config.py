@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from hyper_parallel.auto_parallel.auto_offload.planning.base import ResidencyPlanner
 
@@ -56,3 +57,26 @@ class AutoOffloadConfig(OffloadConfig):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"auto_offload.{name} must be a positive integer")
+
+    def validate_joint(self, config: Any, checkpoint: Any, pp_size: int = 1, cp_size: int = 1) -> None:
+        """Check native replay restrictions for Trainer and direct PassConfig users."""
+        self.__post_init__()
+        if not self.enable:
+            return
+        if self.planner is not None:
+            raise ValueError("Joint auto_offload manages its own schedule. Set auto_offload.planner=None")
+        if pp_size != 1 or cp_size != 1 or getattr(config, "pp_enabled", False):
+            raise ValueError("Joint auto_offload requires pp_size=1 and cp_size=1")
+        for name in ("fsdp_allgather_prefetch", "fsdp_overlap_grad_reduce", "dvm"):
+            if getattr(config, name, False):
+                raise ValueError(f"Joint auto_offload requires native FX without overlap. Set {name}=false")
+        for name in ("aclgraph_mode", "inductor_mode"):
+            if getattr(config, name, "off") != "off":
+                raise ValueError(f"Joint auto_offload requires native FX. Set {name}=off")
+        if getattr(config, "backend", None) is not None:
+            raise ValueError("Joint auto_offload requires native FX. Unset compile.backend")
+        for section, field, path in (("full", "ac_swap_regions", "full.exclude_region.swap"),
+                                     ("selective", "ac_selective_swap_regions", "selective.swap")):
+            regions = getattr(getattr(checkpoint, section, None), "swap_regions", ())
+            if regions or getattr(config, field, None):
+                raise ValueError(f"Disable auto_offload or remove activation_checkpoint.{path} ({field})")

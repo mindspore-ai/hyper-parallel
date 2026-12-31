@@ -21,6 +21,7 @@ import weakref
 
 import torch
 
+from hyper_parallel.auto_parallel.auto_offload.compilation.joint import _CURRENT
 from hyper_parallel.auto_parallel.auto_offload.runtime.retirement import PendingDeviceCopies
 
 
@@ -46,7 +47,8 @@ class _TransferState:
         key = storage._cdata  # pylint: disable=protected-access
         with self.lock:
             self.events[key] = event
-        weakref.finalize(storage, self.forget, key)
+        if self is _STATE or _CURRENT.get() is None:
+            weakref.finalize(storage, self.forget, key)
 
     def forget(self, key: int) -> None:
         """Release state when the saved storage is no longer reachable."""
@@ -73,6 +75,24 @@ _STATE = _TransferState()
 _PENDING = PendingDeviceCopies()
 
 
+def _owner(value: torch.Tensor):
+    """A callback may run independent AOT transfers while a joint replay is bound."""
+    replay = _CURRENT.get()
+    if replay is not None:
+        storage = value.untyped_storage()
+        if storage in replay.active or storage in replay.pending:
+            return replay
+    return None
+
+
+def _registry(replay) -> _TransferState:
+    if replay is None:
+        return _STATE
+    if replay.registry is None:
+        replay.registry = _TransferState()
+    return replay.registry
+
+
 @torch.library.custom_op("auto_offload::graph_memory_guard", mutates_args=("token",))
 def graph_memory_guard(token: torch.Tensor, resident_bytes: int, budget_bytes: int) -> None:
     """Admit graph work only when pending copies fit its static memory reserve."""
@@ -89,28 +109,40 @@ GRAPH_MEMORY_GUARD = torch.ops.auto_offload.graph_memory_guard.default
 
 
 @torch.library.custom_op("auto_offload::graph_offload", mutates_args=())
-def graph_offload(value: torch.Tensor) -> torch.Tensor:
+def graph_offload(value: torch.Tensor, slot: int = -1) -> torch.Tensor:
     """Copy a saved activation in its original dtype."""
+    replay = _CURRENT.get() if slot >= 0 else None
+    if slot >= 0 and replay is None:
+        raise RuntimeError("Joint graph_offload requires a bound replay")
     if value.device.type == "cpu":
-        return value.clone()
+        if replay is None:
+            return value.clone()
+        host = replay.acquire(value, slot, None)
+        host.copy_(value)
+        replay.copied("d2h", value)
+        return host
     producer = torch.accelerator.current_stream(value.device)
     stream = _STATE.stream(value.device)
-    host = torch.empty_like(value, device="cpu", pin_memory=True)
+    host = (replay.acquire(value, slot, stream) if replay is not None
+            else torch.empty_like(value, device="cpu", pin_memory=True))
     event = torch.Event(device=value.device)
     stream.wait_stream(producer)
     value.record_stream(stream)
     with stream:
         host.copy_(value, non_blocking=True)
         event.record(stream)
-    _STATE.remember(host, event)
+    if replay is not None:
+        replay.copied("d2h", value)
+    state = _registry(replay)
+    state.remember(host, event)
     key = host.untyped_storage()._cdata  # pylint: disable=protected-access
-    with _STATE.lock:
-        _STATE.sources[key] = value
+    with state.lock:
+        state.sources[key] = value
     return host
 
 
 @graph_offload.register_fake
-def _fake_offload(value: torch.Tensor) -> torch.Tensor:
+def _fake_offload(value: torch.Tensor, slot: int = -1) -> torch.Tensor:
     return torch.empty_like(value, device="cpu")
 
 
@@ -136,19 +168,35 @@ GRAPH_RELOAD = torch.ops.auto_offload.graph_reload.default
 @torch.library.custom_op("auto_offload::graph_prefetch", mutates_args=())
 def graph_prefetch(host: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Start restoring before the first consumer, retaining its completion event."""
+    replay = _owner(host)
     if device.type == "cpu":
-        return host.clone()
+        restored = host.clone()
+        if replay is not None:
+            replay.copied("h2d", restored)
+        return restored
+    state = _registry(replay)
     stream = _STATE.stream(device)
-    stream.wait_event(_STATE.completion(host))
-    with stream:
-        # Allocate in the copy stream's pool so H2D need not wait for
-        # unrelated compute, matching eager activation restoration.
+    producer = state.completion(host)
+    # Joint replay queues both copies on the same per-device FIFO. Keep
+    # explicit ordering for independent AOT callers and cross-stream restores.
+    if replay is None or stream is not replay.stream:
+        stream.wait_event(producer)
+    if replay is not None:
+        # Just-in-time restore can reuse the compute allocator's retired blocks.
         restored = torch.empty_like(host, device=device)
+        stream.wait_stream(torch.accelerator.current_stream(device))
+        restored.record_stream(stream)
+    with stream:
+        if replay is None:
+            restored = torch.empty_like(host, device=device)
         restored.copy_(host, non_blocking=True)
         event = torch.Event(device=device)
         event.record(stream)
-    restored.record_stream(stream)
-    _STATE.remember(restored, event)
+    if replay is None:
+        restored.record_stream(stream)
+    else:
+        replay.copied("h2d", restored)
+    state.remember(restored, event)
     return restored
 
 
@@ -160,10 +208,14 @@ def _fake_prefetch(host: torch.Tensor, device: torch.device) -> torch.Tensor:
 @torch.library.custom_op("auto_offload::graph_wait", mutates_args=("value",))
 def graph_wait(value: torch.Tensor) -> None:
     """Order the first consumer after prefetch without a Python host wait."""
+    replay = _owner(value)
     if value.device.type != "cpu":
         consumer = torch.accelerator.current_stream(value.device)
-        consumer.wait_event(_STATE.completion(value))
+        consumer.wait_event(_registry(replay).completion(value))
         value.record_stream(consumer)
+    if replay is not None:
+        replay.pending.pop(value.untyped_storage())
+        _registry(replay).forget(value.untyped_storage()._cdata)
 
 
 @graph_wait.register_fake
@@ -178,15 +230,16 @@ GRAPH_WAIT = torch.ops.auto_offload.graph_wait.default
 @torch.library.custom_op("auto_offload::graph_retire", mutates_args=("host",))
 def graph_retire(host: torch.Tensor, blocking: bool, resident_bytes: int = -1, budget_bytes: int = 0) -> None:
     """Retire a D2H source at a shared-planner checkpoint or hard deadline."""
+    state = _registry(_owner(host))
     key = host.untyped_storage()._cdata  # pylint: disable=protected-access
-    with _STATE.lock:
-        event = _STATE.events.get(key)
-        source = _STATE.sources.get(key)
+    with state.lock:
+        event = state.events.get(key)
+        source = state.sources.get(key)
     if event is None or source is None:
         return
     if blocking and resident_bytes >= 0:
-        with _STATE.lock:
-            source = _STATE.sources.pop(key, None)
+        with state.lock:
+            source = state.sources.pop(key, None)
         if source is not None:
             _PENDING.reserve(source.device, resident_bytes, budget_bytes, source, event)
         return
@@ -196,8 +249,8 @@ def graph_retire(host: torch.Tensor, blocking: bool, resident_bytes: int = -1, b
         event.wait(torch.accelerator.current_stream(source.device))
     elif not event.query():
         return
-    with _STATE.lock:
-        retired = _STATE.sources.pop(key, None)
+    with state.lock:
+        retired = state.sources.pop(key, None)
     del source, retired
 
 
@@ -216,9 +269,13 @@ def graph_release_host(host: torch.Tensor, restored: torch.Tensor) -> None:
     The restored argument orders this operation after prefetch. Tensor ownership
     and the pinned allocator defer physical reuse until outstanding DMA finishes.
     """
-    del restored
+    replay = _owner(host)
+    state = _registry(replay)
+    if replay is not None:
+        event = state.completion(restored) if restored.device.type != "cpu" else None
+        replay.release(host, restored, event)
     key = host.untyped_storage()._cdata  # pylint: disable=protected-access
-    _STATE.forget(key)
+    state.forget(key)
 
 
 @graph_release_host.register_fake

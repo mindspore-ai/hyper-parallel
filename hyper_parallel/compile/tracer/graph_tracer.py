@@ -78,6 +78,8 @@ from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
+from hyper_parallel.auto_parallel.auto_offload.compilation.joint import JointPlan
+
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
@@ -236,6 +238,7 @@ class JointGraph:
     example_inputs: tuple
     input_guards: InputGuards | None = None
     unused_params: set[str] = field(default_factory=set)
+    auto_offload_plan: JointPlan | None = None
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:

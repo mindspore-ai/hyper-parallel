@@ -139,6 +139,13 @@ class DiTTrainer:
 
     def __init__(self, config: TrainerConfig) -> None:
         """Build the shared Trainer stages and DiT input pipeline."""
+        offload = getattr(config, "auto_offload", None)
+        compile_config = getattr(config, "compile", None)
+        if offload and offload.enable and compile_config and compile_config.selects_graph_compiler():
+            raise ValueError(
+                "DiTTrainer does not build a joint graph for auto_offload.enable=true with "
+                "compile.use_joint_graph=true. Set auto_offload.enable=false or compile.enabled=false."
+            )
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.config = config
 

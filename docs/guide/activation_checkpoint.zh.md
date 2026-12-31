@@ -260,3 +260,53 @@ SwapManager().set_forward_prefetch_layer(model.layers[i], model.layers[i + 1])
    - 计算密集层（如 softmax）：用 checkpoint，重计算开销可接受
    - 内存密集层（如大型 MLP）：用 swap，DMA 传输开销更低
 4. **协同配置**：混合使用 checkpoint 和 swap 可最大化内存节省并最小化计算/传输开销
+
+## GraphCompiler 自动激活卸载
+
+将下列顶层字段合入 TextTrainer 配方。移除 `activation_checkpoint` 即可关闭重计算。
+将 `auto_offload.enable` 设为默认值 `false`，可保留相同编译设置进行对照。
+
+```yaml
+compile:
+  enabled: true
+  use_joint_graph: true
+  dynamic: true
+  fsdp_allgather_prefetch: false
+  fsdp_overlap_grad_reduce: false
+activation_checkpoint:
+  mode: full
+auto_offload:
+  enable: true
+  max_resident_activation_mb: 64
+  max_offload_activation_mb: 512
+```
+
+两个预算均为每个 rank 的正整数，单位为 MiB。示例降低了设备驻留目标以触发搬运。
+默认设备目标为 1024 MiB，只针对受管激活。当前算子的输入、外部存储、原地写入和无可靠上界的动态张量
+可能使显存占用超过目标。主机硬上限默认为 65536 MiB，计入按分配粒度向上取整的锁页缓冲、缓存和在途拷贝。
+改图前按需预留，无法预留的区间保留在设备上。部署时需考虑同机所有 rank 和其他锁页内存使用者。
+
+关闭编译时 Trainer 使用 Eager 会话。原生 FX 在重计算之后、FSDP 之前规划卸载。
+请使用 PP1、CP1 和默认规划器，不设置自定义后端，不开启 DVM 或 ACLGraph，
+显式关闭两个默认开启的 FSDP 重叠开关。所有重计算模式都需移除 `full.exclude_region.swap`
+和 `selective.swap`。开启编译但不使用联合图时，Trainer 不支持自动卸载。
+DiTTrainer 不构建联合图，会在初始化训练环境前拒绝联合图与自动卸载同时开启的配置。
+使用 DiTTrainer 时请设置 `compile.enabled: false` 或 `auto_offload.enable: false`。
+
+每次 `forward_backward` 后可读取 `compiler.auto_offload_stats`，查看最终区间数 `selected`、
+运行时单向有效字节数 `planned_bytes`、实际提交次数 `d2h` 和 `h2d`、字节数 `d2h_bytes` 和
+`h2d_bytes`、锁页池峰值字节数 `host_peak` 及活动记录数 `in_flight`。
+空计划的传输次数为零，`host_peak` 仍计入同一设备上其他存活图持有的缓冲。编译日志会列出跳过原因。
+
+各 rank 须按相同顺序编译并回放，集合通信发起次数须一致。任一 rank 有卸载计划时，
+编译器会在首次通信前、搬运后的下一次通信前和回放结束时通过分布式 Store 交换状态。
+这会增加主机协调开销，张量规约保持不变。搬运失败时，全组在下一次通信前停止。
+分布式执行失败后请重建 Trainer。停用图时调用 `compiler.close()`，等待在途搬运完成并释放预留空间。
+
+同一进程的缓存图共享主机槽位。回放、预留和关闭操作串行执行。在回放钩子中递归调用这些操作
+会触发 `RuntimeError`。请在钩子返回后关闭其他图。使用模拟进程组的一级试运行保留本地搬运，
+由于没有真实对端，跳过 Store 协调。
+
+分布式回放失败后，图在搬运完成后释放预留空间，并保留计数供排查。训练异常退出时，
+Trainer 在本地关闭卸载图，不等待其他 rank 进入屏障。单进程直接调用编译器时，可在可恢复的
+拷贝错误后重试。流同步失败时，受影响的缓冲仍计入预算，直到同步成功。

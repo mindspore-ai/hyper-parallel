@@ -27,7 +27,8 @@ Execution Order:
    would make recompute read sharded placeholders. The same pass also emits
    the configured ``activation_checkpoint.*.swap`` host-offload chain, so swap
    regions are decided together with recompute/save and no separate offload
-   pass is needed.
+   pass is needed for manual swap. JointGraphAutoOffloadPass independently
+   plans automatic offload on the remaining forward-to-backward lifetimes.
 3. Execution layer:
    - FSDPPass (FSDP)
    - FsdpBucketingPass (opt-in AG/RS fusion; supports FSDP with PP disabled).
@@ -65,6 +66,7 @@ from .base import GraphPass
 from .aclgraph_pass import ACLGraphPass
 from .bucketing.bucketing_pass import FsdpBucketingPass
 from .inductor_pass import InductorPass
+from .joint_auto_offload import JointGraphAutoOffloadPass
 from .overlap.schedule import AutoOverlapPass, FsdpOverlapPass
 from .parallel.fsdp_pass import FSDPPass, SourceGradientReductionPass
 from .parallel.pp_pass import PpPass
@@ -100,6 +102,9 @@ class PassPipeline:
         # parameter all-gathers / backward re-gathers around them.
         if self.config.ac_mode != "off":
             self.passes.append(ActivationCheckpointPass())
+
+        if self.config.auto_offload is not None and self.config.auto_offload.enable:
+            self.passes.append(JointGraphAutoOffloadPass())
 
         # 3. Execution layer: Parallel dimension partitioning
         if getattr(self.config, "fsdp_enabled", False):

@@ -445,6 +445,7 @@ class TextTrainer:
             except BaseException:  # pylint: disable=broad-exception-caught
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
+                self.base.abort_joint_offload()
                 self.base.abort_profilers()
                 if getattr(self.base, "monitor", None) is not None:
                     self.base.monitor.close()

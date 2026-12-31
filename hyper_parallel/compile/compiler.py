@@ -47,6 +47,7 @@ from torch.distributed.distributed_c10d import (
 )
 from torch.utils._pytree import tree_flatten
 
+from hyper_parallel.auto_parallel.auto_offload.compilation.joint import check_pool_entry
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
@@ -65,6 +66,7 @@ from .pass_config import (
     normalize_dp_mode,
 )
 from .passes.pipeline import PassPipeline
+from .passes.joint_auto_offload import guard_collectives
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.parallel.pp_pass import PpPass
@@ -165,6 +167,11 @@ class GraphCompiler:
             trainer_config=trainer_config,
             mesh_context=mesh_context,
         )
+        if self.pass_config.auto_offload is not None and self.pass_config.auto_offload.enable:
+            self.pass_config.auto_offload.validate_joint(
+                self.pass_config, self.pass_config.ac_config,
+                getattr(mesh_context, "pp_size", 1), getattr(mesh_context, "cp_size", 1),
+            )
         self._mesh_context = mesh_context
         self.source_shard_info = source_shard_info
         self._fsdp_mesh = None
@@ -495,6 +502,9 @@ class GraphCompiler:
     @_preserve_python_rng()
     def _compile(self, inputs: dict, *, full_pp_batch: bool) -> None:
         """Prepare the trace sample after any custom pytree registration."""
+        offload = self.pass_config.auto_offload
+        if offload is not None and offload.enable:
+            check_pool_entry()
         if self._compile_started:
             raise RuntimeError(
                 "GraphCompiler.compile() may only be called once: the "
@@ -542,6 +552,9 @@ class GraphCompiler:
         # Backend compilation and capture passes use fake inputs to refresh
         # metadata on regions transformed by earlier passes.
         pass_kwargs["example_inputs"] = joint_graph.example_inputs
+        if offload is not None and offload.enable:
+            pass_kwargs["offload_device"] = torch.device(self.device)
+            pass_kwargs["input_guards"] = joint_graph.input_guards
         if ac_scope is not None:
             pass_kwargs["ac_scope"] = ac_scope
 
@@ -551,6 +564,9 @@ class GraphCompiler:
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
 
+        if offload is not None and offload.enable:
+            joint_graph.auto_offload_plan = joint_graph.graph_module.meta.pop("joint_auto_offload")
+            guard_collectives(joint_graph.graph_module, joint_graph.auto_offload_plan)
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
@@ -677,6 +693,14 @@ class GraphCompiler:
         if new_step and self._replica_gradients is not None:
             self._replica_gradients.reset()
 
+    @property
+    def auto_offload_stats(self) -> dict[str, int]:
+        """Return an independent snapshot of the latest joint replay counters."""
+        if self._joint_graph is None:
+            return {}
+        plan = getattr(self._joint_graph, "auto_offload_plan", None)
+        return dict(plan.stats) if plan is not None else {}
+
     def forward_backward(self, **inputs: Any) -> Any:
         """
         Execute one compiled forward+backward step.
@@ -723,7 +747,12 @@ class GraphCompiler:
                     "forward_backward_micro_batches()."
                 )
 
-        loss, grads, loss_dict = self._run_graph(**inputs)
+        plan = getattr(self._joint_graph, "auto_offload_plan", None)
+        if plan is not None:
+            with plan.replay():
+                loss, grads, loss_dict = self._run_graph(**inputs)
+        else:
+            loss, grads, loss_dict = self._run_graph(**inputs)
 
         self._accumulate_grads(grads)
 
@@ -1140,6 +1169,9 @@ class GraphCompiler:
 
     def close(self) -> None:
         """Release captured graphs before distributed process-group teardown."""
+        plan = getattr(self._joint_graph, "auto_offload_plan", None)
+        if plan is not None:
+            plan.close()
         if self._replica_gradients is not None:
             self._replica_gradients.reset()
         if self._joint_graph is not None:
