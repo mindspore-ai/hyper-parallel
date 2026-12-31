@@ -139,6 +139,82 @@ with closing(build_distributed_dataloader(
   to the device outputs may introduce synchronization; use that host view if
   needed. A dataloader cannot remove device-wide waits from an existing trainer.
 
+## Independent vision and decoder balancing
+
+For a pure-DP external step, choose the two stages independently. A map-style
+sampler or iterable source can supply the same raw bins. The source still owns
+its cursor and resume behavior.
+
+| `balance_llm` | `vision_balance` | Decoder placement | Image placement |
+| --- | --- | --- | --- |
+| True (default) | None (default) | Existing sample planner | With the sample |
+| False | None | Source bins | With the sample |
+| False | VisionBalanceConfig() | Source bins | Per-image LPT |
+| True | VisionBalanceConfig() | Existing sample planner | Per-image LPT |
+
+The loader validates source bins against the packing budgets when
+`balance_llm=False`. This mode needs no decoder cost model. With both stages
+disabled the loader skips metadata gathering and payload exchange.
+
+When vision routing is enabled, provide CPU mappings with `pixel_values` of
+shape `[patches, width]` and integer `image_grid_thw` of shape `[images, 3]`.
+Text-only samples may omit both fields. Provide contiguous image blocks in
+placeholder order. The grid dimensions are pre-merge patch counts. Height and
+width must each be divisible by `spatial_merge_size`. Separate video fields
+are outside this routing contract.
+
+1. The metadata callback sees the original sample. Include merged image
+   positions in the decoder sequence length and cost. The loader gathers image
+   grids with sample metadata and finalizes the decoder bins first.
+2. For each corresponding microbatch across ranks, the loader assigns whole
+   images by largest processing time first (LPT). The default work estimate
+   `T * (H * W) ** 2` models spatial attention per frame. Supply a deterministic
+   `cost_fn(t, h, w)` returning a finite positive weight for other encoders.
+   The candidate must reduce peak work relative to keeping images with their
+   final decoder owners by more than the vision gain threshold.
+3. Readers send decoder records and patches directly to their respective ranks
+   in the same payload exchange. The decoder callback retains the original
+   grid but receives no `pixel_values`. Packing and collation must preserve
+   sample, image and microbatch order.
+4. Each `VisionStep` contains the usual collated `batch` and one `VisionBatch`
+   per decoder microbatch. Run the encoder with its own grid. Call
+   `route.restore` on merged rows before inserting them into the decoder.
+   A moved image requires a differentiable all-to-all, with the inverse
+   exchange in backward. With no moved images this call returns its input.
+
+For example, adapt the external-step example above with `collate_fn=list`.
+Here `encode_or_empty` and `decoder_loss` are application callbacks.
+
+```python
+from dataclasses import replace
+from hyper_parallel.data.distributed import VisionBalanceConfig
+
+config = replace(
+    config,
+    balance_llm=True,
+    vision_balance=VisionBalanceConfig(spatial_merge_size=2, min_balance_gain=0.05),
+)
+
+# Build the loader with this config and a decoder-only pack_fn.
+for step in loader:
+    for batch, vision in zip(step.batch, step.vision, strict=True):
+        features = encode_or_empty(vision.pixel_values, vision.image_grid_thw)
+        rows = vision.route.restore(features, group=training_group)
+        loss = decoder_loss(batch, rows)
+        if rows.size(0) == 0:
+            loss = loss + rows.sum()
+        loss.backward()
+```
+
+Use a training process group matching `loader.group_ranks` in order. The
+default WORLD works only when the group spans the entire world. All ranks
+must call restore in the same order, once per merged feature tensor. Each
+image contributes `T * H * W / spatial_merge_size ** 2` rows. An encoder rank
+with no work receives two None inputs and must produce an empty `[0, hidden]`
+tensor with matching device, dtype and autograd connectivity. For a sharded
+encoder this may require a dummy forward followed by an empty slice. Keep
+empty restored rows connected to the loss so backward runs on all ranks.
+
 ## Runtime contract
 
 - Each source yield contains `local_batch_size` non-empty raw-sample bins.

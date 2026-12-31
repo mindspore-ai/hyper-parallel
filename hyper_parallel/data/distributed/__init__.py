@@ -42,6 +42,7 @@ from hyper_parallel.data.distributed.schema import (
     SampleMetadata,
     WorkloadCost,
 )
+from hyper_parallel.data.distributed.vision_balance import VisionBalanceConfig, VisionBatch, VisionRoute, VisionStep
 
 __all__ = [
     "BackboneFlopsConfig",
@@ -60,6 +61,10 @@ __all__ = [
     "PackingConstraints",
     "SampleKey",
     "SampleMetadata",
+    "VisionBalanceConfig",
+    "VisionBatch",
+    "VisionRoute",
+    "VisionStep",
     "WorkloadCost",
     "TensorFieldSpec",
     "build_distributed_dataloader",

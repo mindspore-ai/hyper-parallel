@@ -12,15 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Four-process CPU/Gloo coverage for external producer-defined steps."""
+"""Distributed CPU/Gloo coverage for external producer-defined steps."""
 
+from contextlib import closing
 from datetime import timedelta
+from itertools import product
+from unittest.mock import patch
 
+import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
 from hyper_parallel.data.distributed import (
-    DistributedDatasetConfig, SampleMetadata, WorkloadCost, build_distributed_dataloader,
+    DistributedDatasetConfig, SampleMetadata, VisionBalanceConfig, VisionStep, WorkloadCost,
+    build_distributed_dataloader,
     build_local_balancing_dataloader,
 )
 
@@ -101,5 +106,82 @@ def test_dynamic_packing_dp4_gloo() -> None:
             )
             inline = _run_local_steps(source_api, broadcast_plan=True, use_data_process=False)
             assert inline == baseline, f"In-process batches/stats differ: actual={inline}, expected={baseline}"
+    finally:
+        dist.destroy_process_group()
+
+
+def _sample(index: int) -> dict:
+    """Keep four real images on one reader and none on its peer."""
+    tags = ((1, 2, 3), (4,), (), ())[index]
+    sample = {"id": index, "tokens": torch.tensor([index]), "tags": tags}
+    if tags:
+        grids = torch.tensor([[1, 2, 4 if tag % 2 else 2] for tag in tags])
+        pixels = torch.tensor(tags, dtype=torch.float32).repeat_interleave(grids.prod(1))
+        sample["pixel_values"] = pixels.view(-1, 1)
+        sample["image_grid_thw"] = grids
+    return sample
+
+
+def _metadata(sample: dict) -> SampleMetadata:
+    """The two expensive decoder samples begin on rank zero."""
+    return SampleMetadata(1, cost=WorkloadCost(llm=9 if sample["id"] < 2 else 1))
+
+
+def _check_features(step: VisionStep, rank: int) -> None:
+    """Verify item order and autograd against per-image reference values."""
+    vision, = step.vision
+    rows = vision.pixel_values.reshape(-1, 4).mean(1, keepdim=True).requires_grad_()
+    assert rows.shape == (3, 1), f"expected three merged rows per encoder, got {rows.shape}"
+    expected = [tag for sample in step.batch[0] for tag in sample["tags"] for _ in range(1 + tag % 2)]
+    restored = vision.route.restore(rows, dist.group.WORLD)
+    torch.testing.assert_close(restored, torch.tensor(expected, dtype=rows.dtype).view(-1, 1))
+    # Even a decoder with no images participates in backward via its empty output.
+    restored.square().sum().backward()
+    torch.testing.assert_close(rows.grad, 2 * rows.detach())
+    assert vision.route.rank == rank, f"route rank {vision.route.rank} differs from {rank}"
+
+
+def _run_vision_step(mesh, llm: bool, vision: bool, background: bool) -> None:
+    """Test independent controls, direct routing and the original return type."""
+    rank = dist.get_rank()
+    samples = [_sample(rank * 2 + i) for i in range(2)]
+    config = DistributedDatasetConfig(
+        seq_len=2, local_batch_size=1, balance_group_size=2, communication_backend="gloo",
+        use_data_process=background, balance_llm=llm, vision_balance=VisionBalanceConfig() if vision else None,
+    )
+    with closing(build_distributed_dataloader(
+            None, mesh, config, external_step_source=[[samples]], metadata_fn=_metadata, device="cpu",
+            cost_model=(lambda metadata: metadata.cost) if llm else None,
+    )) as loader:
+        with patch.object(loader._transport, "prepare_exchange", wraps=loader._transport.prepare_exchange) as exchange:
+            step = next(loader)
+            if not background:
+                expected = int(llm or vision)
+                assert exchange.call_count == expected, f"expected {expected} exchanges, got {exchange.call_count}"
+        batch = step.batch if vision else step
+        ids = [sample["id"] for sample in batch[0]]
+        actual = _gather(ids)
+        assert sorted(actual[0] + actual[1]) == [0, 1, 2, 3], f"wrong membership {actual}"
+        expected_expensive = [1, 1] if llm else [2, 0]
+        counts = [sum(index < 2 for index in group) for group in actual]
+        assert counts == expected_expensive, f"expected {expected_expensive}, got {counts}"
+        if vision:
+            _check_features(step, rank)
+            for sample in batch[0]:
+                assert "pixel_values" not in sample, f"decoder received duplicate pixels for {sample['id']}"
+        else:
+            for sample in batch[0]:
+                if sample["tags"]:
+                    torch.testing.assert_close(sample["pixel_values"], _sample(sample["id"])["pixel_values"])
+
+
+def test_independent_vision_gloo() -> None:
+    """Return features to post-planning decoder owners in a pure DP training group."""
+    dist.init_process_group("gloo", timeout=timedelta(seconds=60))
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+        for llm, vision in product((False, True), repeat=2):
+            _run_vision_step(mesh, llm, vision, background=False)
+        _run_vision_step(mesh, True, True, background=True)
     finally:
         dist.destroy_process_group()

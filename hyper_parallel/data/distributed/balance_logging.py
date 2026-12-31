@@ -82,6 +82,11 @@ def format_balance_stats(stats: dict[str, Any], step: int) -> str:
             f"original={window['original_objective']:.12g}, candidate={window['candidate_objective']:.12g}, "
             f"relative_gain={window['relative_gain']:.12g}, accepted={window['accepted']}"
         )
+    for index, vision in enumerate(stats.get("vision", ())):
+        lines.append(
+            f"  vision mb{index}: peak_before={vision['peak_before']:.12g}, "
+            f"peak_after={vision['peak_after']:.12g}, moved_images={vision['moved_images']}"
+        )
     ranks = stats["group_ranks"]
     if "rounds" in stats:
         for round_stats in stats["rounds"]:

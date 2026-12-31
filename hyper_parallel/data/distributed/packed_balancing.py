@@ -264,8 +264,9 @@ def build_local_balancing_dataloader(
         raise ValueError("Configurable device_prefetch_depth requires a native batch_sampler.")
     if config.repack_sequences:
         raise ValueError("repack_sequences requires a native batch_sampler.")
-    cost_model = resolve_cost_model(cost_model, model_config)
-    balancing_algorithm = resolve_balancing_algorithm(balancing_algorithm)
+    if config.balance_llm:
+        cost_model = resolve_cost_model(cost_model, model_config)
+        balancing_algorithm = resolve_balancing_algorithm(balancing_algorithm)
     device = _resolve_device(device, communication_backend=config.communication_backend)
     device_prefetch = _create_device_prefetcher(device)
     if not all(callable(callback) for callback in (metadata_fn, pack_fn, collate_fn)):
@@ -284,18 +285,20 @@ def build_local_balancing_dataloader(
         communication_device=communication_device,
     )
     with groups.close_on_error():
-        planner = DynamicPackingPlanner(
-            data_parallel_size=len(groups.data_plane_ranks),
-            seq_len=config.seq_len,
-            # Window destinations are (micro-batch, rank), each holding one external bin.
-            local_batch_size=config.local_batch_size if config.balance_window_size == 1 else 1,
-            oversized_policy=config.oversized_policy,
-            packing_budgets=config.packing_budgets,
-            cost_model=cost_model,
-            balancing_algorithm=balancing_algorithm,
-            min_balance_gain=config.min_balance_gain,
-            validate=False,
-        )
+        planner = None
+        if config.balance_llm:
+            planner = DynamicPackingPlanner(
+                data_parallel_size=len(groups.data_plane_ranks),
+                seq_len=config.seq_len,
+                # Window destinations are (micro-batch, rank), each holding one external bin.
+                local_batch_size=config.local_batch_size if config.balance_window_size == 1 else 1,
+                oversized_policy=config.oversized_policy,
+                packing_budgets=config.packing_budgets,
+                cost_model=cost_model,
+                balancing_algorithm=balancing_algorithm,
+                min_balance_gain=config.min_balance_gain,
+                validate=False,
+            )
         return LocalBalancingDataLoader(
             local_dataloader,
             groups=groups,

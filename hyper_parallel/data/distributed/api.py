@@ -50,9 +50,10 @@ Dataset lengths must agree across all Data Constructor ranks; the caller
 must ensure this consistency because the builder only validates local inputs. Metadata
 entries must describe deterministic, rank-independent Dataset outputs.
 An external_step_source uses pure DP, node-local
-communication and buffered H2D. Every step evaluates a candidate; sample
-exchange occurs only when its objective improves by more than
-min_balance_gain. HCCL is the default backend; Gloo transports control
+communication and buffered H2D. By default the decoder planner accepts
+sample migration only when its objective improves by more than
+min_balance_gain. Optional vision routing has its own per-microbatch
+gain threshold. HCCL is the default backend; Gloo transports control
 and CPU payloads on the host. HCCL transports control and payload
 tensors on the rank-local NPU.
 Checkpoint/resume remains available only on the sampler path, at complete
@@ -101,6 +102,7 @@ from hyper_parallel.data.distributed.planner import DynamicPackingPlanner, Overs
 from hyper_parallel.data.distributed.schema import PackingConstraints, SampleMetadata
 from hyper_parallel.data.distributed.metadata import PlannedSampleLoader
 from hyper_parallel.data.distributed.dataset_reader import _validate_worker_options
+from hyper_parallel.data.distributed.vision_balance import VisionBalanceConfig
 from hyper_parallel.data.distributed.topology import DataTopology
 from hyper_parallel.data.distributed.transport import (
     DataPlaneTransport,
@@ -162,6 +164,9 @@ class DistributedDatasetConfig:
             external steps on demand. Native H2D lookahead can use the remaining
             batches in the current window. Configure the same value on every rank.
         dp_dim_names: Named mesh dimensions that define DP coordinates.
+        balance_llm: Enable sample planning for external steps. False keeps the source bins.
+        vision_balance: Opt into independent image routing and a VisionStep result for
+            external steps. None keeps the original payload and return type.
         balance_group_size: Optional number of DP ranks in each independent
             local-balancing group. ``None`` preserves launcher/node grouping.
             This applies only to external-step
@@ -232,11 +237,15 @@ class DistributedDatasetConfig:
     pad_token_id: int | None = None
     device_prefetch_depth: int = 1
     use_data_process: bool = True
+    balance_llm: bool = True
+    vision_balance: VisionBalanceConfig | None = None
 
     def __post_init__(self) -> None:
         """Validate topology-independent configuration boundaries."""
         self._validate_integer_fields()
         self._validate_policy_and_flags()
+        if self.vision_balance is not None and not isinstance(self.vision_balance, VisionBalanceConfig):
+            raise ValueError("vision_balance must be a VisionBalanceConfig or None.")
         if self.pad_token_id is not None:
             _validate_pad_token_id(self.pad_token_id)
         if self.repack_sequences and self.metadata_mode:
@@ -278,6 +287,7 @@ class DistributedDatasetConfig:
                 "log_balance",
                 "repack_sequences",
                 "use_data_process",
+                "balance_llm",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be boolean.")
@@ -436,6 +446,14 @@ def _normalize_communication_device(communication_device: Any) -> torch.device |
         raise ValueError(f"communication_device is invalid: {communication_device!r}.") from exc
 
 
+def _validate_native_config(config: DistributedDatasetConfig) -> None:
+    """Reject external-step options before creating native sampler groups."""
+    if not isinstance(config, DistributedDatasetConfig):
+        raise ValueError(f"config must be DistributedDatasetConfig, but got {type(config)}.")
+    if config.vision_balance is not None or not config.balance_llm:
+        raise ValueError("Independent LLM and vision switches require external_step_source.")
+
+
 class _BuildState:
     """Validated rank-local components needed to assemble a distributed DataLoader."""
 
@@ -475,8 +493,7 @@ class _BuildState:
             cost_model: Optional workload estimator.
             balancing_algorithm: Optional assignment and objective policy.
         """
-        if not isinstance(config, DistributedDatasetConfig):
-            raise ValueError(f"config must be DistributedDatasetConfig, but got {type(config)}.")
+        _validate_native_config(config)
         _validate_builder_callbacks(metadata_fn, metadata, pack_fn, collate_fn)
         split_fn, pack_fn, collate_fn = _resolve_repacking_callbacks(
             config, batch_sampler, split_fn, pack_fn, collate_fn,

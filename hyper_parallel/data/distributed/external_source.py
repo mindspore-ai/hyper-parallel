@@ -22,8 +22,11 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Any
 
-from hyper_parallel.data.distributed.schema import DistributedPackingPlan, SampleKey, SampleMetadata, WorkloadCost
-from hyper_parallel.data.distributed.transport import DataPlaneTransport, PayloadExchangeWork
+from hyper_parallel.data.distributed.schema import (
+    DistributedPackingPlan, PackingConstraints, SampleKey, SampleMetadata, WorkloadCost,
+)
+from hyper_parallel.data.distributed.transport import DataPlaneTransport
+from hyper_parallel.data.distributed.vision_balance import VisionPlan, VisionStep, plan_vision, split_images
 
 
 @dataclass(frozen=True)
@@ -33,16 +36,6 @@ class LocalBatch:
     data: Any
     stats: dict[str, Any] | None = None
     host_batch: Any = None
-
-
-@dataclass(frozen=True)
-class _PendingBatch:
-    """A planned step whose payload exchange may still be in flight."""
-
-    plan: DistributedPackingPlan
-    stats: dict[str, Any]
-    retained_payloads: dict[SampleKey, Any]
-    payload_work: PayloadExchangeWork | None
 
 
 class ExternalStepProducer:
@@ -57,6 +50,7 @@ class ExternalStepProducer:
         self._pack_fn = pack_fn
         self._collate_fn = collate_fn
         self._planner = planner
+        self._constraints = PackingConstraints(config.seq_len, config.oversized_policy, config.packing_budgets)
         self._global_rank = global_rank
         self.group_ranks = ranks
         self._data_rank = ranks.index(global_rank)
@@ -111,48 +105,67 @@ class ExternalStepProducer:
             step: int,
     ) -> LocalBatch:
         metadata, local_payloads = self._read_step(raw_bins, step)
-        gathered = self._transport.all_gather_object(metadata)
-        plan, stats = self._plan_step(gathered, step)
-        return self._finish_batch(self._begin_batch(local_payloads, plan, stats))
+        vision = self.config.vision_balance
+        if not self.config.balance_llm and vision is None:
+            batch = self._collate_fn([self._pack_fn(items, self.config.seq_len) for items in raw_bins])
+            return LocalBatch(batch, {"step": step, "moved_samples": 0, "group_ranks": self.group_ranks}, batch)
 
-    def _begin_batch(
-            self, local_payloads: dict[SampleKey, Any], plan: DistributedPackingPlan, stats: dict[str, Any],
-    ) -> _PendingBatch:
-        """Start payload exchange for moved samples while retaining local destinations."""
-        if stats["moved_samples"]:
-            outgoing: dict[int, list[tuple[SampleKey, Any]]] = {}
-            retained_payloads = {}
-            for data_rank, local_batch in enumerate(plan.local_batches):
-                target_rank = self.group_ranks[data_rank]
-                owned = [
-                    (key, local_payloads[key])
-                    for packing_bin in local_batch
-                    for key in packing_bin.sample_keys
-                    if key.reader_rank == self._global_rank
-                ]
-                if target_rank == self._global_rank:
-                    retained_payloads.update(owned)
-                else:
-                    outgoing[target_rank] = owned
-            prepared = self._transport.prepare_exchange(outgoing)
-            work = self._transport.begin_exchange_prepared(prepared)
+        if vision is None:
+            gathered = self._transport.all_gather_object(metadata)
         else:
-            # Every rank sees the same plan and skips an unchanged exchange.
-            retained_payloads = local_payloads
-            work = None
-        return _PendingBatch(plan, stats, retained_payloads, work)
+            grids = split_images(local_payloads, vision)
+            gathered, grid_maps = zip(*self._transport.all_gather_object((metadata, grids)), strict=True)
 
-    def _finish_batch(self, pending: _PendingBatch) -> LocalBatch:
-        """Complete payload exchange, pack and collate the local batch, return CPU tensors."""
-        received = pending.retained_payloads
-        if pending.payload_work is not None:
-            received.update(pending.payload_work.wait())
-        target = pending.plan.local_batch_for(self._data_rank)
+        owners, stats = self._decoder_placement(gathered, step)
+        rounds = ()
+        if vision is not None:
+            all_grids = {key: grid for mapping in grid_maps for key, grid in mapping.items()}
+            rounds = tuple(plan_vision(keys, all_grids, vision) for keys in zip(*owners, strict=True))
+            stats["vision"] = tuple({
+                "peak_before": plan.before, "peak_after": plan.after, "moved_images": plan.moved,
+            } for plan in rounds)
+        received = self._route_payloads(local_payloads, owners, rounds)
         host_batch = self._collate_fn([
-            self._pack_fn([received[key] for key in packing_bin.sample_keys], self.config.seq_len)
-            for packing_bin in target
+            self._pack_fn([received[key] for key in keys], self.config.seq_len)
+            for keys in owners[self._data_rank]
         ])
-        return LocalBatch(host_batch, pending.stats, host_batch)
+        if rounds:
+            images = tuple(plan.local_batch(received, self._data_rank, self.group_ranks) for plan in rounds)
+            host_batch = VisionStep(host_batch, images)
+        return LocalBatch(host_batch, stats, host_batch)
+
+    def _decoder_placement(self, gathered: Sequence[Any], step: int) -> tuple[tuple, dict[str, Any]]:
+        """Return the final per-rank bins after applying the decoder gain gate."""
+        if self.config.balance_llm:
+            plan, stats = self._plan_step(gathered, step)
+            owners = tuple(tuple(bin_plan.sample_keys for bin_plan in batch) for batch in plan.local_batches)
+        else:
+            owners = tuple(bins for bins, _ in gathered)
+            stats = {"step": step, "moved_samples": 0, "group_ranks": self.group_ranks}
+        return owners, stats
+
+    def _route_payloads(
+            self, payloads: dict[SampleKey, Any], owners: Sequence[Sequence[Sequence[SampleKey]]],
+            rounds: Sequence[VisionPlan],
+    ) -> dict[SampleKey, Any]:
+        """Route decoder records and patches directly from readers in one payload exchange."""
+        outgoing = {}
+        retained = {}
+        exchange = False
+        for index, bins in enumerate(owners):
+            target = self.group_ranks[index]
+            images = (item.metadata["key"] for plan in rounds for item in plan.buckets[index])
+            for key in chain(chain.from_iterable(bins), images):
+                if key.reader_rank != target:
+                    exchange = True
+                if key.reader_rank == self._global_rank:
+                    if target == self._global_rank:
+                        retained[key] = payloads[key]
+                    else:
+                        outgoing.setdefault(target, []).append((key, payloads[key]))
+        if exchange:
+            retained.update(self._transport.exchange_prepared(self._transport.prepare_exchange(outgoing)))
+        return retained
 
     def _read_step(self, raw_bins: Sequence[Sequence[Any]], step: int) -> tuple[tuple[Any, ...], dict[SampleKey, Any]]:
         """Bind raw source bins to keyed metadata and cached payloads for one step."""
@@ -171,6 +184,8 @@ class ExternalStepProducer:
                 entries.append(replace(item_metadata, key=key))
                 payloads[key] = sample
                 keys.append(key)
+            if not self.config.balance_llm:
+                self._constraints.validate_bin(entries[-len(keys):])
             key_bins.append(tuple(keys))
         return (tuple(key_bins), tuple(entries)), payloads
 
