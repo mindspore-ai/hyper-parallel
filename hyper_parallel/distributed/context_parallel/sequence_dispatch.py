@@ -185,11 +185,17 @@ def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: 
     if not route.needs_exchange:
         return grad[first:last].clone(memory_format=torch.contiguous_format)
     send = torch.cat((grad[:first], grad[last:]), dim=0)
-    received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
-    handle = dist.all_to_all_single(
-        received, send, output_split_sizes=list(route.input_splits),
-        input_split_sizes=list(route.output_splits), group=group, async_op=True,
-    )
+    if _is_tracing_or_compiling():
+        received = torch.ops._c10d_functional.all_to_all_single(
+            send, list(route.input_splits), list(route.output_splits), group.group_name,
+        )
+        handle = None
+    else:
+        received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
+        handle = dist.all_to_all_single(
+            received, send, output_split_sizes=list(route.input_splits),
+            input_split_sizes=list(route.output_splits), group=group, async_op=True,
+        )
     accumulation_dtype = (torch.float32 if route.accumulate_fp32 and grad.dtype in (torch.float16, torch.bfloat16)
                           else grad.dtype)
     # Explicit clone protects same-dtype gradients on NPU; widening already allocates.
@@ -197,7 +203,14 @@ def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: 
     local = (local_grad.clone(memory_format=torch.contiguous_format)
              if accumulation_dtype == local_grad.dtype
              else local_grad.to(dtype=accumulation_dtype, memory_format=torch.contiguous_format))
-    handle.wait()
+    if handle is None:
+        received = torch.ops._c10d_functional.wait_tensor(received)
+        if not any(route.input_splits):
+            # A send-only reverse still participates. Keep the empty result
+            # in the graph so dead-code elimination cannot drop the wait.
+            return torch.cat((local, received), dim=0).to(grad.dtype)
+    else:
+        handle.wait()
     cursor = 0
     for offset, count in route.owner_ranges():
         if count:

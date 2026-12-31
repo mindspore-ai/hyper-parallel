@@ -1082,6 +1082,15 @@ def entries_to_module_replacements(
                 exact_type=entry.replace.exact_type,
                 declaration_id=f"plan_override:{entry_index}:replace",
                 replacement_target=serialized_target["_target_"],
+                precision_family=(
+                    entry.replace.implementation.requested_target
+                    if isinstance(entry.replace.implementation, ReplacementTarget)
+                    and (serialized_target.get("linear_format") or (
+                        policy is not None and entry.replace.implementation.low_precision_dtype_scheme is not None
+                        and set(serialized_target) <= {"_target_", "low_precision_dtype_scheme", "fused"}
+                    ))
+                    else None
+                ),
                 static_arguments={
                     key: value
                     for key, value in serialized_target.items()

@@ -34,7 +34,7 @@ __all__ = ["GraphCompiler"]
 import logging
 import math
 import random
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -64,6 +64,7 @@ from .pass_config import (
     build_pass_config_from_trainer_config,
     normalize_dp_mode,
 )
+from .mxfp8 import GraphMXFP8Weights
 from .passes.pipeline import PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
@@ -120,9 +121,11 @@ class GraphCompiler:
         mesh_context: Optional[Any] = None,
         dynamic: Optional[bool] = None,
         source_shard_info: Optional[dict] = None,
+        quantized_weights: bool = False,
     ) -> None:
         """
         Args:
+            quantized_weights: Lower quantized Linear and expert weights to persistent per-shard payloads.
             model: Model to compile
             train_fn: Training function signature: (model, input, label) -> loss
             pass_config: Parallel configuration. When omitted, the compiler
@@ -167,6 +170,10 @@ class GraphCompiler:
         )
         self._mesh_context = mesh_context
         self.source_shard_info = source_shard_info
+        self._mx_weights = GraphMXFP8Weights(model) if quantized_weights else None
+        if self._mx_weights and (self.pass_config.pp_enabled or self.pass_config.inductor_mode != "off"
+                                 or self.pass_config.aclgraph_mode != "off"):
+            raise ValueError("Graph weight quantization requires PP=1, Inductor off and ACLGraph off")
         self._fsdp_mesh = None
         self._expert_fsdp_mesh = None
         self._expert_shard_degree: Optional[int] = None
@@ -532,9 +539,10 @@ class GraphCompiler:
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
-        joint_graph = trace_model_graph(
-            self.model, self.train_fn, inputs, **self._trace_kwargs()
-        )
+        with self._mx_weights.trace() if self._mx_weights else nullcontext():
+            joint_graph = trace_model_graph(
+                self.model, self.train_fn, inputs, **self._trace_kwargs()
+            )
 
         pipeline = PassPipeline.from_config(self.pass_config)
 
@@ -550,6 +558,8 @@ class GraphCompiler:
         self._replica_sync_prepared = pass_kwargs.get("defer_replica_all_reduce", False)
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        if self._mx_weights:
+            self._mx_weights.lower(joint_graph.graph_module, self.model, joint_graph.state_fqns)
 
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
@@ -2178,6 +2188,8 @@ class GraphCompiler:
 
         # The joint graph's parameters/buffers are static inputs: feed the
         # live (FSDP-sharded) model state in FQN order each step.
+        if self._mx_weights:
+            self._mx_weights.refresh()
         return run_traced_graph(
             self._joint_graph,
             self.model,

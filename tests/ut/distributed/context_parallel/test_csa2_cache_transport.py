@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel.distributed.context_parallel import csa2_cache_transport as transport
+from hyper_parallel.distributed.context_parallel import sequence_dispatch
 
 
 class TestPackedCacheTransportForward(unittest.TestCase):
@@ -138,6 +139,58 @@ class TestPackedCacheTransportForward(unittest.TestCase):
         torch.testing.assert_close(grad, expected, rtol=0, atol=0)
         collective.assert_called_once()
         backward_work.wait.assert_called_once()
+
+
+class TestGraphPackedCacheTransport(unittest.TestCase):
+    """Graph capture must see both the collective and its matching wait."""
+
+    def test_gather_wait_and_gradient(self) -> None:
+        """The forward gathers bytes and the reverse sums logical floating gradients."""
+        packed = torch.ones(1, 2, 9, dtype=torch.uint8)
+        cache = transport.CSA2CacheTensor(packed, (1, 2, 16), torch.float32, "main_kv", "e4m3", True)
+        group = SimpleNamespace(group_name="cp")
+        ops = Mock()
+        ops.all_gather_into_tensor.return_value = torch.zeros(4, 1, 9, dtype=torch.uint8)
+        ops.reduce_scatter_tensor.return_value = torch.zeros(2, 1, 16)
+        ops.wait_tensor.side_effect = [torch.full((4, 1, 9), 7, dtype=torch.uint8), torch.full((2, 1, 16), 2.)]
+        with patch.object(transport, "_is_tracing_or_compiling", return_value=True), \
+                patch.object(torch.ops, "_c10d_functional", ops):
+            pending = transport.launch_packed_bank_gather(cache, None, group, 2)
+            ops.wait_tensor.assert_not_called()
+            result = pending.wait()
+            grad = torch.autograd.grad(result, cache, torch.ones(result.shape))[0]
+        self.assertEqual(ops.all_gather_into_tensor.call_args.args[1:], (2, "cp"))
+        self.assertEqual(ops.all_gather_into_tensor.call_args.args[0].dtype, torch.uint8)
+        self.assertEqual(ops.reduce_scatter_tensor.call_args.args[1:], ("sum", 2, "cp"))
+        self.assertEqual(ops.reduce_scatter_tensor.call_args.args[0].dtype, torch.float32)
+        self.assertEqual(ops.wait_tensor.call_count, 2)
+        torch.testing.assert_close(result.packed, torch.full((1, 4, 9), 7, dtype=torch.uint8))
+        torch.testing.assert_close(grad, torch.full((1, 2, 16), 2.))
+
+    def test_send_only_dispatch_reverses_splits(self) -> None:
+        """An empty forward receive still needs its wait and a reverse exchange."""
+        packed = torch.ones(1, 2, 9, dtype=torch.uint8)
+        cache = transport.CSA2CacheTensor(packed, (1, 2, 16), torch.float32, "main_kv", "e4m3", True)
+        route = SimpleNamespace(accumulate_fp32=False, needs_exchange=True, local_output_start=0, local_length=2,
+                                input_splits=(0, 1), output_splits=(0, 0), owner_ranges=lambda: ((0, 0), (1, 1)))
+        group = SimpleNamespace(group_name="cp")
+        ops = Mock()
+        ops.wait_tensor.side_effect = [torch.empty(0, 1, 9, dtype=torch.uint8), torch.full((1, 1, 16), 3.)]
+        with patch.object(transport, "_is_tracing_or_compiling", return_value=True), \
+                patch.object(sequence_dispatch, "_is_tracing_or_compiling", return_value=True), \
+                patch.object(torch.ops, "_c10d_functional", ops):
+            pending = transport.launch_packed_sequence_dispatch(cache, 1, route, group)
+            ops.wait_tensor.assert_not_called()
+            result = pending.wait()
+            grad = torch.autograd.grad(result, cache, torch.ones(result.shape))[0]
+        forward, backward = ops.all_to_all_single.call_args_list
+        self.assertEqual(forward.args[1:], ([0, 0], [0, 1], "cp"))
+        self.assertEqual(backward.args[1:], ([0, 1], [0, 0], "cp"))
+        self.assertEqual(ops.wait_tensor.call_count, 2)
+        torch.testing.assert_close(result.packed, packed)
+        expected = torch.ones(1, 2, 16)
+        expected[:, 1].add_(3)
+        torch.testing.assert_close(grad, expected)
 
 
 class TestPackedSequenceDispatchBackward(unittest.TestCase):
