@@ -16,7 +16,8 @@
 
 import copy
 import unittest
-from unittest.mock import patch
+import warnings
+from unittest.mock import Mock, call, patch
 
 import torch
 from torch import Tensor, nn
@@ -33,6 +34,7 @@ from hyper_parallel.distributed.activation_checkpoint import (
     _find_transformer_block_modules,
     find_transformer_layer_container_infos,
 )
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     FullCheckpointConfig,
@@ -193,6 +195,40 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         )
         self.assertEqual([container.path for container in containers], ["tower.decoder"])
 
+    def test_adapter_excludes_only_declared_container_instances(self) -> None:
+        """Feature: Model-owned container exclusions.
+
+        Description: Exclude a container between two identical block collections before numbering.
+        Expectation: Only the declared container is skipped, with no change to the model or its siblings.
+        """
+        owner = _Owner(keys=("first",))
+        owner.auxiliary = nn.ModuleList([_Block()])
+        owner.tail = nn.ModuleList([_Block()])
+        provider = Mock(return_value=(owner.auxiliary,))
+        owner._hp_model_adapter_spec = ModelAdapterSpec(
+            architecture="TestModel", model_type="test", activation_checkpoint_excluded_containers=provider,
+        )
+        blocks, ids = _find_transformer_block_modules(owner)
+        provider.assert_called_once_with(owner)
+        self.assertEqual([block.fqn for block in blocks], ["decoder.first", "tail.0"])
+        self.assertEqual(ids, {id(owner.decoder["first"]), id(owner.tail[0])})
+        self.assertEqual(len(owner.auxiliary), 1)
+
+    def test_invalid_excluded_containers_are_rejected_before_installation(self) -> None:
+        """Feature: Validate the model adapter's layer discovery contract.
+
+        Description: Supply container names in place of module instances.
+        Expectation: Discovery reports the provider error before installing any wrappers.
+        """
+        owner = _Owner(keys=("first",))
+        owner._hp_model_adapter_spec = ModelAdapterSpec(
+            architecture="TestModel", model_type="test",
+            activation_checkpoint_excluded_containers=lambda _: ("decoder",),
+        )
+        with self.assertRaisesRegex(TypeError, "activation_checkpoint_excluded_containers"):
+            _apply_activation_checkpointing(owner, ActivationCheckpointConfig(mode="full"))
+        self.assertIsInstance(owner.decoder["first"], _Block)
+
     def test_discovery_skips_heterogeneous_sequential_stem_and_head(self) -> None:
         """Ordinary sequential branches should not enter global layer numbering."""
         model = _StemHeadOwner()
@@ -302,7 +338,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
                 )
 
     def test_hybrid_installs_exact_wrappers_and_independent_pools(self) -> None:
-        """Hybrid mode should preserve wrapper types, parameters, and one chain order."""
+        """Hybrid mode should preserve wrappers, pool settings, and chain order."""
         model = _Model()
         config = ActivationCheckpointConfig(
             mode="hybrid",
@@ -353,7 +389,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         self.assertEqual(set_prefetch.call_count, 2)
         self.assertEqual(
             [item.args[1:] for item in set_prefetch.call_args_list],
-            [(layer0, layer1), (layer1, layer3.module_b)],
+            [(layer0, layer1), (layer1, layer3)],
         )
 
     def test_null_pool_is_forwarded_as_none(self) -> None:
@@ -373,7 +409,213 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         self.assertIsNone(first.module_b.cpu_pool)
         self.assertIsNone(second.module_b.cpu_pool)
         self.assertTrue(first.module_b.group_swap)
-        self.assertEqual(SwapManager().active_group_count(), 2)
+        self.assertEqual(SwapManager().active_group_count(), 3)
+
+    def test_swap_group_chain_for_each_swap_source(self) -> None:
+        """Feature: Swap-group chain prefetch for all three swap sources.
+
+        Description: Run sparse, contiguous, terminal-only and long-chain selections.
+        Expectation: Active swap layers link in order, with no group for terminal-only swaps.
+        """
+        scenarios = (
+            (5, [3], [(3, 4)]),
+            (5, [3, 4], [(3, 4)]),
+            (5, [4], []),
+            (5, [1, 3], [(1, 3), (3, 4)]),
+            (5, [0, 1, 2, 3, 4], [(0, 1), (1, 2), (2, 3), (3, 4)]),
+            (9, [2, 3, 5, 8], [(2, 3), (3, 5), (5, 8)]),
+            (10, [2, 3, 5, 8], [(2, 3), (3, 5), (5, 8), (8, 9)]),
+        )
+        for layer_count, layers, pairs in scenarios:
+            configs = {
+                "inputs": ActivationCheckpointConfig(
+                    mode="full", full=FullCheckpointConfig(recompute_layer=layers, swap_inputs=True)
+                ),
+                "exclude": ActivationCheckpointConfig(
+                    mode="full",
+                    full=FullCheckpointConfig(
+                        recompute_layer=layers,
+                        exclude_region=FullExcludeRegionConfig(swap={"module_a": layers}),
+                    ),
+                ),
+                "selective": ActivationCheckpointConfig(
+                    mode="selective", selective=SelectiveCheckpointConfig(swap={"module_b": layers})
+                ),
+            }
+            for source, config in configs.items():
+                with self.subTest(layer_count=layer_count, layers=layers, source=source):
+                    model = _Owner(keys=tuple(str(index) for index in range(layer_count)))
+                    _apply_activation_checkpointing(model, config)
+                    if not pairs:
+                        blocks = list(model.decoder.values())
+                        self.assertEqual(SwapManager().active_group_count(), 0)
+                        if source == "inputs":
+                            self.assertIsInstance(blocks[layers[0]], CheckpointWrapper)
+                            self.assertEqual(
+                                blocks[layers[0]].checkpoint_kwargs,
+                                {"swap_inputs": False},
+                            )
+                        elif source == "exclude":
+                            self.assertIsInstance(
+                                blocks[layers[0]].module_a,
+                                CheckpointExcludeWrapper,
+                            )
+                            self.assertFalse(blocks[layers[0]].module_a.swap)
+                        else:
+                            self.assertNotIsInstance(blocks[layers[0]].module_b, SwapWrapper)
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always")
+                            self._check_transfers(model, layers, pairs)
+                        self.assertFalse(
+                            any("outside an active swap group" in str(item.message) for item in caught)
+                        )
+                    else:
+                        self._check_transfers(model, layers, pairs)
+                    del model
+                    self.assertEqual(SwapManager().active_group_count(), 0)
+
+    def _check_transfers(
+        self,
+        model: _Owner,
+        sources: list[int],
+        pairs: list[tuple[int, int]],
+    ) -> None:
+        """Trace the real layer hooks, replacing only accelerator transfer calls on CPU."""
+        blocks = list(model.decoder.values())
+        sources_with_outgoing = {source for source, _ in pairs}
+        incoming = {anchor: source for source, anchor in pairs}
+        wired = {index for pair in pairs for index in pair}
+        manager = SwapManager()
+        self.assertEqual(manager.active_group_count(), len(wired))
+        names = {index: blocks[index]._swap_group_name for index in wired}
+        trace = Mock()
+        trace.forward.return_value = None
+        trace.backward.return_value = None
+        for index, block in enumerate(blocks):
+            block.register_forward_pre_hook(lambda *_, i=index: trace.forward(i))
+            block.register_full_backward_pre_hook(lambda *_, i=index: trace.backward(i), prepend=True)
+        with patch.multiple(
+            manager,
+            launch_offload=trace.offload,
+            wait_offload=trace.wait_offload,
+            launch_load=trace.load,
+            wait_load=trace.wait_load,
+        ), patch.object(manager, "add_storage", wraps=manager.add_storage) as add_storage:
+            loss = model(torch.randn(4, 2, requires_grad=True)).square().sum()
+            self.assertEqual(
+                {entry.args[0] for entry in add_storage.call_args_list},
+                {names[index] for index in sources_with_outgoing},
+            )
+            loss.backward()
+
+        expected = []
+        for index in range(len(blocks)):
+            expected.append(call.forward(index))
+            if index in sources_with_outgoing:
+                expected.append(call.offload(names[index]))
+            if index in incoming:
+                expected.append(call.wait_offload(names[incoming[index]]))
+        for index in reversed(range(len(blocks))):
+            expected.append(call.backward(index))
+            if index in incoming:
+                expected.append(call.load(names[incoming[index]]))
+            if index in sources_with_outgoing:
+                expected.append(call.wait_load(names[index]))
+        self.assertEqual(trace.mock_calls, expected)
+
+    def test_swap_chains_follow_each_stack_independently(self) -> None:
+        """Feature: Independent input swaps for multimodal stacks.
+
+        Description: Run vision before the decoder, opposite to registration order.
+        Expectation: Each stack waits only for its own transfers and the single output block stays resident.
+        """
+        model = _VlmOwner()
+        config = ActivationCheckpointConfig(
+            mode="full",
+            full=FullCheckpointConfig(
+                recompute_layer=["0-4"],
+                swap_inputs=True,
+                exclude_region=FullExcludeRegionConfig(swap={"module_b": [4]}),
+            ),
+        )
+        _apply_activation_checkpointing(model, config)
+        output = model.output_layers[0]
+        self.assertFalse(output.checkpoint_kwargs["swap_inputs"])
+        self.assertIsInstance(output.module_b, CheckpointExcludeWrapper)
+        self.assertFalse(output.module_b.swap)
+        self.assertFalse(hasattr(output, "_swap_group_name"))
+        manager = SwapManager()
+        self.assertEqual(manager.active_group_count(), 4)
+        trace = Mock()
+        with patch.multiple(
+            manager,
+            launch_offload=trace.offload,
+            wait_offload=trace.wait_offload,
+            launch_load=trace.load,
+            wait_load=trace.wait_load,
+        ):
+            hidden = torch.randn(4, 2, requires_grad=True)
+            for layer in (*model.vision.blocks, *model.layers, output):
+                hidden = layer(hidden)
+            hidden.sum().backward()
+
+        vision = model.vision.blocks[0]._swap_group_name
+        decoder = model.layers[0]._swap_group_name
+        self.assertEqual(trace.mock_calls, [
+            call.offload(vision), call.wait_offload(vision),
+            call.offload(decoder), call.wait_offload(decoder),
+            call.load(decoder), call.wait_load(decoder),
+            call.load(vision), call.wait_load(vision),
+        ])
+
+    def test_hybrid_shares_one_group_per_layer(self) -> None:
+        """Feature: Hybrid swap grouping and resource ownership.
+
+        Description: Combine full inputs, full exclusions and multiple selective swap targets.
+        Expectation: Each layer has one set of hooks and each target retains its own pool options.
+        """
+        model = _Owner(keys=("0", "1", "2", "3", "4"))
+        config = ActivationCheckpointConfig(
+            mode="hybrid",
+            full=FullCheckpointConfig(
+                recompute_layer=[1, 4],
+                swap_inputs=True,
+                exclude_region=FullExcludeRegionConfig(swap={"module_a": [1, 4], "cpu_pool": 2}),
+            ),
+            selective=SelectiveCheckpointConfig(
+                swap={"module_a": [2], "module_b": [2], "group_swap": False, "cpu_pool": 1},
+            ),
+        )
+        manager = SwapManager()
+        with patch.object(manager, "set_forward_prefetch_layer", wraps=manager.set_forward_prefetch_layer) as pair:
+            _apply_activation_checkpointing(model, config)
+        _, full, selective, between, terminal = model.decoder.values()
+        self.assertEqual(pair.call_args_list, [call(full, selective), call(selective, terminal)])
+        self.assertEqual(full.checkpoint_kwargs, {"swap_inputs": True})
+        self.assertEqual(terminal.checkpoint_kwargs, {"swap_inputs": True})
+        for layer in (full, selective, terminal):
+            self.assertEqual(len(layer._forward_pre_hooks), 1)
+            self.assertEqual(len(layer._forward_hooks), 1)
+            self.assertEqual(len(layer._backward_pre_hooks), 1)
+            self.assertEqual(len(layer._backward_hooks), 1)
+        self.assertFalse(hasattr(between, "_swap_group_name"))
+        self.assertEqual(len(between._forward_pre_hooks), 0)
+        self.assertFalse(hasattr(selective.module_a, "_swap_group_name"))
+        self.assertFalse(hasattr(selective.module_b, "_swap_group_name"))
+        with patch.object(manager, "add_storage", wraps=manager.add_storage) as add_storage:
+            with patch.object(manager, "launch_offload"), patch.object(manager, "wait_offload"):
+                model(torch.randn(4, 2, requires_grad=True))
+            options = [
+                (name, tensor.group_swap, tensor.cpu_pool)
+                for (name, storage), _ in add_storage.call_args_list
+                for tensor in storage.iter_swap_tensors()
+            ]
+        self.assertEqual(options, [
+            (full._swap_group_name, False, None),
+            (full._swap_group_name, True, full.module_a.cpu_pool),
+            (selective._swap_group_name, False, selective.module_a.cpu_pool),
+            (selective._swap_group_name, False, selective.module_b.cpu_pool),
+        ])
 
     def test_selective_mode_ignores_inactive_full_config(self) -> None:
         """Selective mode should not turn an inactive full config into whole-layer wrappers."""
@@ -381,7 +623,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         original_layers = tuple(model.tower.decoder.values())
         config = ActivationCheckpointConfig(
             mode="selective",
-            full=FullCheckpointConfig(recompute_layer=[1]),
+            full=FullCheckpointConfig(recompute_layer=[1], swap_inputs=True),
             selective=SelectiveCheckpointConfig(recompute={"module_a": [0]}),
         )
 
@@ -389,6 +631,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
 
         self.assertEqual(tuple(model.tower.decoder.values()), original_layers)
         self.assertIsInstance(model.tower.decoder["2"].module_a, CheckpointWrapper)
+        self.assertEqual(SwapManager().active_group_count(), 0)
         self.assertTrue(
             all(not isinstance(layer, CheckpointWrapper) for layer in model.tower.decoder.values())
         )
@@ -589,13 +832,13 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         )
         wrapper_calls = 0
 
-        def fail_second_wrapper(module: nn.Module) -> nn.Module:
+        def fail_second_wrapper(module: nn.Module, *, swap_inputs: bool) -> nn.Module:
             """Wrap the first layer and inject a failure for the second."""
             nonlocal wrapper_calls
             wrapper_calls += 1
             if wrapper_calls == 2:
                 raise RuntimeError("injected wrapper failure")
-            return real_checkpoint_wrapper(module)
+            return real_checkpoint_wrapper(module, swap_inputs=swap_inputs)
 
         with patch(
             f"{_ACTIVATION_CHECKPOINT_MODULE}.checkpoint_wrapper",

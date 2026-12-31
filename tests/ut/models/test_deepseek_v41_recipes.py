@@ -33,6 +33,7 @@ from hyper_parallel.components.modules.module_family import FamilyShardingContex
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed._builder.family_layout import collect_owned_layouts, validate_owned_layouts
+from hyper_parallel.distributed.activation_checkpoint import find_transformer_layer_container_infos
 from hyper_parallel.distributed.encoder_parallel.runtime import validate_attention_replacement
 from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
 from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
@@ -61,6 +62,28 @@ GRAPH_RECIPES = (
 
 class TestDeepseekV41Recipes(unittest.TestCase):
     """Exercise real recipe targets and final ownership without distributed initialization."""
+
+    def test_rotary_exclusion_belongs_to_the_v41_backbone(self) -> None:
+        """Feature: V4.1 checkpoint container selection.
+
+        Description: Discover identical frequency tables with and without the V4.1 adapter.
+        Expectation: Only the V4.1 backbone's own rotary container is excluded.
+        """
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(model_type="deepseek_v41")
+        model.model = torch.nn.Module()
+        model.model.gradient_checkpointing = False
+        model.model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+        model.model.rotary_emb = torch.nn.ModuleDict({"main": torch.nn.Module()})
+        model.model.auxiliary = torch.nn.ModuleDict({"main": torch.nn.Module()})
+        for container in (model.model.rotary_emb, model.model.auxiliary):
+            container["main"].register_buffer("inv_freq", torch.ones(4), persistent=False)
+        containers = find_transformer_layer_container_infos(model)
+        self.assertEqual([info.path for info in containers], ["model.layers", "model.auxiliary"])
+
+        model.config.model_type = "unregistered_test_model"
+        containers = find_transformer_layer_container_infos(model)
+        self.assertEqual([info.path for info in containers], ["model.layers", "model.rotary_emb", "model.auxiliary"])
 
     def test_training_recipes_select_direct_families(self) -> None:
         """Feature: Direct attention, expert and mHC construction.
@@ -102,6 +125,14 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                     model = construct_family_model(build.call_args.kwargs["model_factory"], config, context=context)
                     model, _ = prepare_model_components(model, context)
                 self.assertFalse(getattr(model, "_hp_replaced_module_fqns", ()))
+                containers = find_transformer_layer_container_infos(model)
+                expected = [("model.layers", config.num_hidden_layers)]
+                if config.v41_vision_enabled:
+                    expected.append(("model.vision.blocks", config.v41_vision_num_hidden_layers))
+                self.assertEqual([(stack.path, len(stack.blocks)) for stack in containers], expected)
+                backbone = find_transformer_layer_container_infos(model.model)
+                self.assertEqual([(stack.path, len(stack.blocks)) for stack in backbone],
+                                 [(path.removeprefix("model."), depth) for path, depth in expected])
                 for layer in model.model.layers:
                     for member in (layer.self_attn, layer.attn_hc, layer.ffn_hc, layer.mlp.gate,
                                    layer.mlp.experts, layer.mlp.shared_experts):

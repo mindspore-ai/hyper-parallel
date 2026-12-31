@@ -76,21 +76,33 @@ models/kimi_k26/
 - **数据变换**（`adapter/data/transform_fn.py`）：走原生 processor 的
   `image_grid_thw` 协议，支持 eager（pad 到 `max_seq_len`）与 token-budget packing 两种形态。
 
-## 实机验证时的已知边界（2SN 实测，2026-09-24）
+## 实机验证范围与限制
 
-- **`activation_checkpoint.swap_inputs=true` 与 chunk loss 前向替换不兼容**：实测在首个
-  backward 的激活重计算阶段抛 `RuntimeError: SwapGroup 'swap_group_0' wait_offload() called
-  before launch_offload()`（`core/activation_memory/swap.py` 的 forward hook 与家族改写后的
-  前向时序冲突）。配方交付默认是 `swap_inputs: false`，不受影响；需要在 2SN 等小 edp 档位
-  省显存时，请改用序列长度 / GBS 等其它旋钮。
-- **2SN（edp=2）有硬性显存墙，必须有 optimizer 状态 swap**：`ep=128` 时 2SN 每卡
-  参数+梯度+优化器态约为 4SN（edp=4）的 2 倍；同族此前在该形状上实测过——**无 swap 需 56.59 GB**
-  （贴近 61.3 GB 上限，步时会在 24.9–41.0 s 之间抖动并偶发 OOM），**optimizer 状态 swap 后为
-  41.49 GB / 21.06–22.84 s**，因此在该档位上是硬要求而非可交易余量。本 PR 不含该接线（核心原语
-  `core/optimizer/swap_optimizer.py` 已在基线内，缺的是 trainer 侧 YAML 配置），故实测在
-  2SN / ep128 / seq8192 / GBS4096 上于 backward 阶段 ~55.4 GiB OOM；`fsdp_config.enable_offload`
-  与 `activation_checkpoint.swap_inputs`（后者与 chunk loss 前向不兼容）都无法替代它。
-  **主线配方按 4SN 定尺寸**，4SN 上无 swap 即为该族实测最优档位。
+### 重算输入换出与 Chunk Loss
+
+在单机 8 卡（Ascend 910B3）测试中，Kimi-K2.6 使用 `KimiChunkedCausalLMLoss`，
+分别在 `activation_checkpoint.full.swap_inputs` 开启和关闭时完成了 10 个训练步。测试使用随机初始化的裁剪模型
+（21 层解码器、8 个路由专家、EP=8、FSDP 分片数为 8、序列长度 4096、全局批大小为 8）。
+两组均使用 `mode: full` 重算第 0–20 层，并通过 `full.exclude_region.save` 保留各层的 `self_attn` 输出。
+
+2026-09-24 的双超节点（2SN）测试曾在首次反向重算时出现
+`RuntimeError: SwapGroup 'swap_group_0' wait_offload() called before launch_offload()`。本次 8 卡测试未复现该错误。
+
+### 输入换出的限制
+
+- 预取链末层的输入留在设备上。若只重算解码器最后一层，开启 `swap_inputs` 也不会换出该层输入。
+- Trainer 的 `full` 重算模式不支持 `torch.compile`。直接调用底层 `checkpoint` 时，
+  `swap_inputs=True` 需要 `use_reentrant=False`。
+
+### 其他限制
+
+- **此前的 2SN 测试需要单独换出优化器状态。** 在 `ep=128` 时，2SN（`edp=2`）每卡的参数、梯度和优化器状态占用约为
+  4SN（`edp=4`）的两倍。未启用换出时显存占用为 **56.59 GB**，每步耗时
+  24.9–41.0 s，偶发显存不足。换出优化器状态后，显存占用降至 **41.49 GB**，每步耗时 21.06–22.84 s。
+  在 2SN、EP=128、序列长度 8192、全局批大小为 4096 的测试中，未换出优化器状态时曾在反向传播阶段
+  （约 55.4 GiB）发生显存不足。Trainer 通过 `optimizer.swap.enabled` 控制优化器状态换出，
+  `activation_checkpoint.full.swap_inputs` 控制重算输入换出，`fsdp_config.enable_offload` 控制参数和梯度卸载。
+  主线配方针对 4SN 设计，此前在该规模下关闭换出时性能最佳。
 - **多模态 batch 只带 raw `labels`**：框架 `ChunkedCausalLMLoss` 要求预移位的 `shift_labels`，
   因此 `loss_fn` 必须用家族子类 `adapter/loss.py::KimiChunkedCausalLMLoss`（本配方已如此配置）。
 

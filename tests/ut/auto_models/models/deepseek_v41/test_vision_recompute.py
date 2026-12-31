@@ -25,6 +25,7 @@ from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 
 from hyper_parallel.components.ops.impl import attention as attention_ops
+from hyper_parallel.core.activation_memory import SwapManager
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
 from hyper_parallel.distributed.encoder_parallel.attention import (
@@ -38,6 +39,7 @@ from hyper_parallel.models._transformers.model_builder import (
     validate_model_init_dtype,
 )
 from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionBridge, _vision_attention
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import configure_deepseek_v41_activation_checkpointing
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     _build_mhc,
     deepseek_v41_gate,
@@ -159,6 +161,69 @@ class TestVisionRecompute(unittest.TestCase):
         for parameter, target in zip(tower.parameters(), expected.parameters()):
             self.assertIsNotNone(parameter.grad)
             torch.testing.assert_close(parameter.grad, target.grad)
+
+    def test_input_swap_keeps_shared_vision_rotary_tables_resident(self) -> None:
+        """Feature: Vision checkpoint input swapping.
+
+        Description: Inspect saved inputs on the native and encoder-parallel paths.
+        Expectation: Only the first block's hidden states are offloaded. Both blocks reuse the RoPE tables.
+        """
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                model = _vision_model()
+                config = ActivationCheckpointConfig(
+                    mode="full", full=FullCheckpointConfig(recompute_layer=["0-1"], swap_inputs=True)
+                )
+                _apply_activation_features(model, config, compile_for_execution=False)
+                manager = SwapManager()
+                patches = torch.randn(4, 3, 2, 2, requires_grad=True)
+                with patch.multiple(
+                    manager, launch_offload=Mock(), wait_offload=Mock(), launch_load=Mock(), wait_load=Mock(),
+                ), patch.object(manager, "add_storage", wraps=manager.add_storage) as registrations:
+                    if parallel:
+                        segment = SimpleNamespace(local_padded_length=4, is_dummy=True)
+                        bridge = DeepseekV41VisionBridge(model)
+                        with patch.object(bridge, "pack_payload", return_value=patches):
+                            hidden = bridge.encode_local({"pixel_values": patches}, [segment])
+                    else:
+                        hidden = model.model.vision(patches, 2, 2)
+                    registrations.assert_called_once()
+                    storage = registrations.call_args.args[1]
+                    self.assertEqual([tuple(t.val.shape) for t in storage.iter_swap_tensors()], [(4, 8)])
+                    hidden.square().sum().backward()
+                    self.assertIsNotNone(patches.grad)
+
+    def test_rope_pre_hook_only_installed_once_for_input_swap(self) -> None:
+        """Feature: Vision checkpoint input routing.
+
+        Description: Configure each wrapper twice and inspect the arguments entering checkpoint.
+        Expectation: Only input swap moves the two shared tables to keywords, with one hook per wrapper.
+        """
+        hidden = torch.randn(4, 8)
+        cosine = torch.ones(4, 1, 2)
+        sine = torch.zeros_like(cosine)
+        for swap_inputs in (False, True):
+            with self.subTest(swap_inputs=swap_inputs):
+                model = _vision_model()
+                blocks = model.model.vision.blocks
+                block = CheckpointWrapper(blocks[0], swap_inputs=swap_inputs)
+                blocks[0] = block
+                with patch.object(block, "register_forward_pre_hook", wraps=block.register_forward_pre_hook) as hook:
+                    configure_deepseek_v41_activation_checkpointing(model)
+                    configure_deepseek_v41_activation_checkpointing(model)
+                self.assertEqual(hook.call_count, int(swap_inputs))
+                with patch.object(block, "forward", return_value=hidden) as forward:
+                    block(hidden, cosine, sine)
+                    if swap_inputs:
+                        forward.assert_called_once_with(hidden, cosine=cosine, sine=sine)
+                        forward.reset_mock()
+                        block(hidden, cosine, sine=sine)
+                        forward.assert_called_once_with(hidden, cosine=cosine, sine=sine)
+                        forward.reset_mock()
+                        block(hidden, cosine=cosine, sine=sine)
+                        forward.assert_called_once_with(hidden, cosine=cosine, sine=sine)
+                    else:
+                        forward.assert_called_once_with(hidden, cosine, sine)
 
     def test_runtime_rejects_nested_checkpoint_on_an_already_wrapped_block(self) -> None:
         """Feature: Activation-checkpoint target validation.

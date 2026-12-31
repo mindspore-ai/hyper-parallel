@@ -16,7 +16,7 @@
 
 import logging
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence
 
 from torch import nn
@@ -30,6 +30,7 @@ from hyper_parallel.core.activation_memory import (
     swap_wrapper,
 )
 from hyper_parallel.core.activation_memory.swap import _teardown_wired_swap_layers
+from hyper_parallel.models.registry import resolve_model_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,8 @@ class _ActivationPlan:
     """Fully resolved activation-wrapper installation plan."""
 
     mode: str
+    blocks: tuple[_TransformerBlockInfo, ...]
+    full_swap_inputs: bool
     full_layers: tuple[tuple[int, _TransformerBlockInfo], ...]
     full_save_targets: tuple[_ResolvedTarget, ...]
     full_swap_targets: tuple[_ResolvedTarget, ...]
@@ -135,6 +138,17 @@ def _get_checkpoint_wrapped_module(module: nn.Module) -> Optional[nn.Module]:
     return None
 
 
+def _excluded_container_ids(model: nn.Module) -> set[int]:
+    """Resolve the model adapter's optional exclusions once per discovery pass."""
+    provider = getattr(resolve_model_adapter(model), "activation_checkpoint_excluded_containers", None)
+    if provider is None:
+        return set()
+    containers = provider(model)
+    if not isinstance(containers, tuple) or not all(isinstance(item, nn.Module) for item in containers):
+        raise TypeError("ModelAdapterSpec.activation_checkpoint_excluded_containers must return a tuple of modules")
+    return {id(container) for container in containers}
+
+
 def _find_transformer_block_modules(
     model: nn.Module,
 ) -> tuple[list[_TransformerBlockInfo], set[int]]:
@@ -144,6 +158,7 @@ def _find_transformer_block_modules(
     contracts. No model family, class name, or conventional ``model.layers``
     path is used.
     """
+    excluded_ids = _excluded_container_ids(model)
     block_infos = []
     discovered_block_ids = set()
     visited_module_ids = set()
@@ -156,6 +171,8 @@ def _find_transformer_block_modules(
         is_checkpoint_owner = hasattr(owner, "gradient_checkpointing")
 
         for container_name, container in owner.named_children():
+            if id(container) in excluded_ids:
+                continue
             container_fqn = f"{owner_fqn}.{container_name}" if owner_fqn else container_name
             children = list(container.named_children())
             if not is_checkpoint_owner or not _is_repeated_block_container(container, children):
@@ -613,6 +630,8 @@ def resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
 
     plan = _ActivationPlan(
         mode=mode,
+        blocks=tuple(blocks),
+        full_swap_inputs=getattr(full_config, "swap_inputs", False),
         full_layers=_resolve_full_layers(
             blocks,
             full_config,
@@ -769,32 +788,62 @@ def _create_cpu_pool(cpu_pool_mb: Optional[int], *, has_targets: bool) -> Option
     return PinnedMemoryPool(max_host_bytes=cpu_pool_mb * _MIB)
 
 
-def _dedupe_modules(modules: list[nn.Module]) -> list[nn.Module]:
-    """De-duplicate modules while preserving forward order."""
-    return list(dict.fromkeys(modules))
+def _swap_prefetch_pairs(plan: _ActivationPlan) -> list[tuple[int, int]]:
+    """Build a separate prefetch chain for each stack, keeping global indices stable."""
+    swap_layers = {target.layer_index for target in plan.full_swap_targets + plan.selective_swap_targets}
+    if plan.full_swap_inputs:
+        swap_layers.update(index for index, _ in plan.full_layers)
+
+    # Registration order across stacks need not match execution order. A stack may even be skipped.
+    stacks: dict[int, list[int]] = {}
+    for index in sorted(swap_layers):
+        stacks.setdefault(id(plan.blocks[index].parent), []).append(index)
+    pairs = []
+    for indices in stacks.values():
+        last = indices[-1]
+        if last + 1 < len(plan.blocks) and plan.blocks[last + 1].parent is plan.blocks[last].parent:
+            indices.append(last + 1)
+        pairs.extend(zip(indices, indices[1:]))
+    return pairs
 
 
-def _wire_prefetch_chain(
-    model: nn.Module,
-    nodes: list[tuple[int, int, nn.Module, str]],
-) -> list[nn.Module]:
-    """Wire all active swap nodes through one ordered SwapManager flow."""
-    nodes.sort(key=lambda item: (item[0], item[1]))
-    swap_manager = SwapManager()
-    wired_modules = []
+def _disable_terminal_only_swap(plan: _ActivationPlan, wired: set[int]) -> _ActivationPlan:
+    """Keep a lone terminal layer in each stack on device, preserving its recompute exclusions."""
+    # save_only holds full.exclude_region.swap targets whose layers are outside the prefetch chain.
+    save_only = tuple(target for target in plan.full_swap_targets if target.layer_index not in wired)
+    return replace(
+        plan,
+        full_save_targets=plan.full_save_targets + save_only,
+        full_swap_targets=tuple(target for target in plan.full_swap_targets if target.layer_index in wired),
+        selective_swap_targets=tuple(target for target in plan.selective_swap_targets if target.layer_index in wired),
+    )
+
+
+def _wire_layer_prefetch(model: nn.Module, plan: _ActivationPlan, pairs: Sequence[tuple[int, int]]) -> None:
+    """Wire the planned pairs after replacement so hooks run before wrappers save inputs."""
+    if not pairs:
+        return
+    anchors = [_current_block(block) for block in plan.blocks]
+
+    manager = SwapManager()
+    wired: dict[int, nn.Module] = {}
     try:
-        for current, next_node in zip(nodes, nodes[1:]):
-            current_module, next_module = current[2], next_node[2]
-            wired_modules.extend((current_module, next_module))
-            swap_manager.set_forward_prefetch_layer(current_module, next_module)
-            logger.info("Activation swap prefetch %s -> %s", current[3], next_node[3])
+        for first_index, second_index in pairs:
+            first = anchors[first_index]
+            second = anchors[second_index]
+            wired[first_index] = first
+            wired[second_index] = second
+            manager.set_forward_prefetch_layer(first, second)
+            logger.info(
+                "Activation swap prefetch %s -> %s",
+                plan.blocks[first_index].fqn,
+                plan.blocks[second_index].fqn,
+            )
+
+        weakref.finalize(model, _teardown_wired_swap_layers, tuple(wired.values()))
     except BaseException:
-        _teardown_wired_swap_layers(_dedupe_modules(wired_modules))
+        _teardown_wired_swap_layers(wired.values())
         raise
-    wired_modules = _dedupe_modules(wired_modules)
-    if wired_modules:
-        weakref.finalize(model, _teardown_wired_swap_layers, tuple(wired_modules))
-    return wired_modules
 
 
 def _pool_description(cpu_pool_mb: Optional[int], pool: Optional[PinnedMemoryPool]) -> str:
@@ -854,21 +903,19 @@ def _install_full_swap_wrappers(
 
 def _install_full_layer_wrappers(
     full_layers: Sequence[tuple[int, _TransformerBlockInfo]],
+    input_swap_layers: set[int],
     replacements: list[_ReplacementRecord],
-) -> dict[int, nn.Module]:
-    """Wrap full-mode transformer blocks, returning wrappers keyed by layer index."""
-    full_wrappers: dict[int, nn.Module] = {}
+) -> None:
+    """Wrap the selected full layers and optionally swap their checkpoint inputs."""
     for layer_index, block_info in full_layers:
         current_layer = _current_block(block_info)
-        wrapped = checkpoint_wrapper(current_layer)
+        wrapped = checkpoint_wrapper(current_layer, swap_inputs=layer_index in input_swap_layers)
         _replace_layer(block_info, wrapped, replacements)
-        full_wrappers[layer_index] = wrapped
         logger.info(
             "Activation wrapper=CheckpointWrapper(full) layer=%d layer_fqn=%s",
             layer_index,
             block_info.fqn,
         )
-    return full_wrappers
 
 
 def _install_selective_recompute_wrappers(
@@ -910,9 +957,8 @@ def _install_selective_swap_wrappers(
     group_swap: bool,
     cpu_pool: Optional[PinnedMemoryPool],
     replacements: list[_ReplacementRecord],
-) -> list[tuple[_ResolvedTarget, nn.Module]]:
-    """Wrap selective-mode swap targets, returning the installed wrapper pairs."""
-    swap_wrappers: list[tuple[_ResolvedTarget, nn.Module]] = []
+) -> None:
+    """Wrap selective targets that share their enclosing layer's active swap group."""
     for target in _sorted_targets(targets):
         wrapped = swap_wrapper(
             target.module,
@@ -920,7 +966,6 @@ def _install_selective_swap_wrappers(
             cpu_pool=cpu_pool,
         )
         _replace_target(target, wrapped, replacements)
-        swap_wrappers.append((target, wrapped))
         logger.info(
             "Activation wrapper=SwapWrapper layer=%d layer_fqn=%s module=%s "
             "module_fqn=%s pool=selective",
@@ -929,30 +974,15 @@ def _install_selective_swap_wrappers(
             target.module_path,
             target.module_fqn,
         )
-    return swap_wrappers
-
-
-def _collect_prefetch_nodes(
-    plan: _ActivationPlan,
-    full_wrappers: dict[int, nn.Module],
-    selective_swap_wrappers: Sequence[tuple[_ResolvedTarget, nn.Module]],
-) -> list[tuple[int, int, nn.Module, str]]:
-    """Collect every swap node in layer order for one prefetch chain."""
-    full_swap_layers = {target.layer_index for target in plan.full_swap_targets}
-    prefetch_nodes = [
-        (layer_index, -1, full_wrappers[layer_index], block_info.fqn)
-        for layer_index, block_info in plan.full_layers
-        if layer_index in full_swap_layers
-    ]
-    prefetch_nodes.extend(
-        (target.layer_index, target.module_order, wrapper, target.module_fqn)
-        for target, wrapper in selective_swap_wrappers
-    )
-    return prefetch_nodes
 
 
 def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module:
-    """Create pools, install wrappers, and register one prefetch chain."""
+    """Create pools, install wrappers, and wire the active swap-layer chain."""
+    pairs = _swap_prefetch_pairs(plan)
+    # wired contains both layer indices from every prefetch pair.
+    wired = {index for pair in pairs for index in pair}
+    plan = _disable_terminal_only_swap(plan, wired)
+    input_swap_layers = {index for index, _ in plan.full_layers if plan.full_swap_inputs and index in wired}
     full_pool = _create_cpu_pool(
         plan.full_cpu_pool_mb,
         has_targets=bool(plan.full_swap_targets),
@@ -963,7 +993,6 @@ def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module
     )
     overlap_marks = _snapshot_overlap_marks(model)
     replacements: list[_ReplacementRecord] = []
-    wired_modules: list[nn.Module] = []
 
     try:
         _install_full_save_wrappers(plan.full_save_targets, replacements)
@@ -973,31 +1002,29 @@ def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module
             full_pool,
             replacements,
         )
-        full_wrappers = _install_full_layer_wrappers(plan.full_layers, replacements)
+        _install_full_layer_wrappers(plan.full_layers, input_swap_layers, replacements)
         _install_selective_recompute_wrappers(plan.selective_recompute_targets, replacements)
         _install_selective_model_wrappers(plan.selective_recompute_model_targets, replacements)
-        selective_swap_wrappers = _install_selective_swap_wrappers(
+        _install_selective_swap_wrappers(
             plan.selective_swap_targets,
             plan.selective_group_swap,
             selective_pool,
             replacements,
         )
-        prefetch_nodes = _collect_prefetch_nodes(plan, full_wrappers, selective_swap_wrappers)
-        wired_modules = _wire_prefetch_chain(model, prefetch_nodes)
+        _wire_layer_prefetch(model, plan, pairs)
     except BaseException:
-        if wired_modules:
-            _teardown_wired_swap_layers(wired_modules)
         for record in reversed(replacements):
             setattr(record.parent, record.child_name, record.original)
         _restore_overlap_marks(overlap_marks)
         raise
 
     logger.info(
-        "Activation checkpoint mode=%s: full_layers=%s, full_save_regions=%d, "
+        "Activation checkpoint mode=%s: full_layers=%s, full_swap_inputs=%s, full_save_regions=%d, "
         "full_swap_regions=%d, full_pool=%s; selective_recompute_regions=%d, "
         "selective_recompute_modules=%d, selective_swap_regions=%d, selective_pool=%s",
         plan.mode,
         [layer_index for layer_index, _ in plan.full_layers],
+        bool(input_swap_layers),
         len(plan.full_save_targets),
         len(plan.full_swap_targets),
         _pool_description(plan.full_cpu_pool_mb, full_pool),

@@ -410,13 +410,16 @@ When the reference repository conflicts with production module names or can only
 
 The Trainer no longer infers recomputation regions from the model adapter. After module replacement and parallel adaptation are complete, the framework assigns indices according to the stable layer order. The recipe must use layer-relative module paths to explicitly declare whole-layer recomputation, excluded saves, excluded swaps, or selective wrappers. Module paths must resolve exactly to an `nn.Module`; globs, regular expressions, and automatic fallbacks are not supported.
 
-For example, the first two layers use whole-layer recomputation, with `module_a` saved and `module_b` swapped; the next two layers use selective recomputation and swapping, respectively:
+If a model stores auxiliary modules in block containers, its adapter can return a tuple of those containers through `activation_checkpoint_excluded_containers`. Before numbering layers, the framework skips these containers by object identity and preserves the order of the remaining blocks. Models without this callback use the default discovery rules. Check the resulting indices in the training log under `Activation checkpoint layer index=… fqn=…`.
+
+In this example, layers 0 and 1 use whole-layer recomputation and swap their checkpoint inputs. The Trainer also saves `module_a` in layer 0, swaps `module_b` in layers 0 and 1, and applies selective recomputation and swap to layers 2 and 3, respectively.
 
 ```yaml
 activation_checkpoint:
   mode: hybrid
   full:
     recompute_layer: [0-1]
+    swap_inputs: true
     exclude_region:
       save:
         module_a: [0]
@@ -434,6 +437,12 @@ activation_checkpoint:
 ```
 
 Layer sets support nonnegative integers and inclusive ranges; for example, `[0,2-3]` denotes layers `0`, `2`, and `3`. `cpu_pool` is measured in MiB. Full-exclusion swap and selective swap each create an independent pinned-memory pool. `mode: hybrid` requires the full layers to be completely disjoint from all selective target layers.
+
+`activation_checkpoint.full.swap_inputs` defaults to `false`. It applies only to `full.recompute_layer` in eager, non-reentrant checkpointing. The input swap uses the same layer group as excluded regions, while `cpu_pool` and `group_swap` apply only to their respective regions.
+
+In eager mode, the Trainer builds a separate prefetch chain for each block container. A vision tower can run before the decoder even when its global layer indices come after the decoder's. Within each container, the Trainer combines the layers selected by `full.swap_inputs`, `full.exclude_region.swap`, and `selective.swap` in increasing index order, counting each layer once. If the last selected layer has a successor in the same container, the Trainer appends that successor. The final layer of each chain keeps its activations on the device. Each earlier layer offloads eligible activations after its forward pass. The next layer in the chain triggers their prefetch when its backward pass begins.
+
+In a five-layer stack, selecting either `[1, 3]` or `[1, 3, 4]` produces `1 → 3 → 4`. Layer 2 has no swap group. During backward, layer 4 triggers prefetch for layer 3, then layer 3 triggers prefetch for layer 1. If only the last layer of a stack is selected, the Trainer creates no swap group for that stack.
 
 Model-integration recomputation cases replace only `full.recompute_layer` and preserve the launch recipe's `full.exclude_region`. Model families whose router/indexer cannot replay must declare that exclusion in the recipe used by the validation manifest.
 
