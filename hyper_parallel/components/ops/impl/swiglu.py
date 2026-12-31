@@ -18,6 +18,7 @@ from typing import Protocol
 
 import torch
 from torch.nn import functional as F
+from torch.overrides import handle_torch_function, has_torch_function
 
 from ..factory import _select_for_call
 from ..registry import OpRegistry
@@ -149,16 +150,28 @@ def _load_npu() -> SwiGLUFn:
     require_symbol(extension, "npu_swiglu")
     kernel = extension.npu_swiglu
 
-    def run(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        """Preserve native's rounded SiLU intermediate before multiplying by Up."""
-        if x.shape[dim] % 2:
-            raise ValueError("SwiGLU requires an evenly packed Gate/Up dimension")
-        if x.dtype not in (torch.float16, torch.bfloat16):
-            return kernel(x, dim=dim)
+    def _npu_swiglu_rounded(x: torch.Tensor, dim: int) -> torch.Tensor:
+        """Round the SiLU result before multiplying by Up on the same shard."""
         gate, up = x.chunk(2, dim=dim)
         # A single fused product rounds only once; native rounds SiLU as well.
         activated = kernel(torch.cat((gate, torch.ones_like(gate)), dim=dim), dim=dim)
         return activated * up
+
+    def run(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        """Preserve the rounded SiLU intermediate before multiplying by up.
+
+        Args:
+            x: Packed gate and up projections.
+            dim: Axis containing both projections.
+        """
+        if x.shape[dim] % 2:
+            raise ValueError("SwiGLU requires an evenly packed Gate/Up dimension")
+        if x.dtype not in (torch.float16, torch.bfloat16):
+            return kernel(x, dim=dim)
+        # Validate the packed layout before splitting it into local intermediates.
+        if has_torch_function((x,)):
+            return handle_torch_function(_npu_swiglu_rounded, (x,), x, dim)
+        return _npu_swiglu_rounded(x, dim)
 
     return run
 
