@@ -308,6 +308,9 @@ class NativeStateExchange:
             if count:
                 self._merge(ops, incoming, maps, count, rank, forward)
             return incoming.unsqueeze(0), None, None
+        if getattr(self.executor, "protocol", None) == "head_scan":
+            maps = packed.reshape(self.batch_size, self.heads, 128, 256)
+            return self.executor.scan_heads(maps, forward), None, None
         if self.width == self.size:
             maps = self.executor.gather_packed(packed.reshape(self.batch_size, self.heads, 128, 256))
             incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
