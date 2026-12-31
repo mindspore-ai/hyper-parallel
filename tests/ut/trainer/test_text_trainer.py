@@ -25,6 +25,9 @@ import torch
 
 from hyper_parallel.data.batching import FixedBatchDataLoader, TokenBatchLoader, build_online_text_collate_fn
 from hyper_parallel.data.distributed import DistributedDataLoader
+from hyper_parallel.models.deepseek_v41.data.text_transform import DeepseekV41TextTransform
+from hyper_parallel.trainer.config.resolver import resolve_component
+from hyper_parallel.trainer.config.target import Target
 from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.config.data import ModelAssetsConfig
 from hyper_parallel.trainer.config.monitor import DatasetMonitorConfig, MonitorConfig
@@ -193,6 +196,7 @@ class TestTextTrainer(unittest.TestCase):
         trainer = TextTrainer.__new__(TextTrainer)
         base = trainer.base = BaseTrainer.__new__(BaseTrainer)
         base.mesh = SimpleNamespace(dp_size=2, tp_size=1, cp_size=1)
+        base.data_transform = None
         base.config = SimpleNamespace(
             dataset=SimpleNamespace(data_config={"max_seq_len": 32768}),
             training=SimpleNamespace(epochs=1, max_steps=10, micro_batch_size=2, global_batch_size=64),
@@ -208,12 +212,50 @@ class TestTextTrainer(unittest.TestCase):
 
         samples = [{"input_ids": torch.arange(n), "labels": torch.arange(1, n + 1)} for n in (32768, 4089)]
         batch = base.collate_fn(samples)
+        self.assertNotIn("token_valid_mask", batch)
         self.assertEqual(tuple(batch["input_ids"].shape), (2, 32768))
         self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 32768, 36857, 65536])
         for i, sample in enumerate(samples):
             for field in ("input_ids", "labels"):
                 torch.testing.assert_close(batch[field][i, :sample[field].numel()], sample[field])
         self.assertTrue(torch.all(batch["labels"][1, 4089:] == -100))
+
+    def test_required_mask_warns_on_explicit_opt_out(self) -> None:
+        """The V4.1 collator must preserve both document and row padding even with load balancing."""
+        trainer = TextTrainer.__new__(TextTrainer)
+
+        def resolve_collator(**options):
+            """Include the defaults filled by the YAML resolver."""
+            return resolve_component(
+                {"_target_": "hyper_parallel.data.batching.build_online_text_collate_fn", **options},
+                annotation=Target, path="dataloader.collate_fn",
+            )
+
+        config = SimpleNamespace(
+            dataset=SimpleNamespace(data_config={"max_seq_len": 4}),
+            training=SimpleNamespace(global_batch_size=2, micro_batch_size=2),
+            dataloader=SimpleNamespace(
+                load_balance={},
+                collate_fn=resolve_collator(emit_token_valid_mask=False),
+            ),
+        )
+        trainer.base = SimpleNamespace(
+            mesh=SimpleNamespace(dp_size=1, tp_size=2, cp_size=1), config=config,
+            data_transform=DeepseekV41TextTransform(SimpleNamespace(eos_token_id=9), 4, sample_alignment_size=2),
+        )
+        with self.assertLogs("hyper_parallel.trainer.text_trainer", level="WARNING") as logs:
+            trainer._build_collate_fn()
+        self.assertIn("emit_token_valid_mask=false", logs.output[0])
+        rows = [{"input_ids": torch.arange(n), "labels": torch.arange(n)} for n in (4, 2)]
+        rows[0]["token_valid_mask"] = torch.tensor([True, True, True, False])
+        expected = [[True, True, True, False], [True, True, False, False]]
+        explicit_false = trainer.base.collate_fn(rows)
+        self.assertEqual(explicit_false["token_valid_mask"].tolist(), expected)
+        for options in ({}, {"emit_token_valid_mask": True}):
+            config.dataloader.collate_fn = resolve_collator(**options)
+            with self.assertNoLogs("hyper_parallel.trainer.text_trainer", level="WARNING"):
+                trainer._build_collate_fn()
+            torch.testing.assert_close(trainer.base.collate_fn(rows), explicit_false)
 
     def test_fixed_and_dynamic_loaders_preserve_full_and_short_rows(self) -> None:
         """Exercise both unbalanced loader paths with the two lengths from issue 43792."""

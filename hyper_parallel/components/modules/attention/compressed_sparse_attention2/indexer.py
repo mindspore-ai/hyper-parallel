@@ -206,8 +206,7 @@ def compressed_causal_topk_and_candidates(
         )
     compressed_length = key.shape[1]
     _validate_minimum_key_indices(query, minimum_key_indices)
-    top_k = min(sparse_count, compressed_length)
-    if top_k <= 0:
+    if sparse_count <= 0 or compressed_length == 0:
         empty_topk = torch.empty(
             batch_size,
             sequence_length,
@@ -217,6 +216,14 @@ def compressed_causal_topk_and_candidates(
         )
         return empty_topk, empty_topk
 
+    # The Python loop and TopK widths both depend on the live pack. Keep
+    # score reductions visible to the tracer when a caller supplies one.
+    if isinstance(sequence_length, torch.SymInt) and reduce_sum is None:
+        return _chunked_candidates(
+            query, key, merge_weight, causal_upper, minimum_key_indices, compress_ratio, query_offset,
+            sparse_count, topk_blocks, block_size, query_chunk_size,
+        )
+    top_k = min(sparse_count, compressed_length)
     key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
     selected_chunks = []
@@ -292,6 +299,11 @@ def compressed_candidate_topk(
     _validate_minimum_key_indices(query, minimum_key_indices)
 
     compressed_length = key.shape[1]
+    if isinstance(sequence_length, torch.SymInt) and reduce_sum is None and sparse_count > 0:
+        return _chunked_reindex(
+            query, key, merge_weight, candidate_blocks, causal_upper, minimum_key_indices,
+            compress_ratio, query_offset, sparse_count, block_size, query_chunk_size,
+        )
     candidate_width = candidate_blocks.shape[-1] * block_size
     top_k = min(sparse_count, candidate_width)
     if top_k <= 0:
@@ -336,6 +348,52 @@ def compressed_candidate_topk(
         selected.masked_fill_(selected == compressed_length, -1)
         selected_chunks.append(selected.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
+
+
+@torch.library.custom_op("hyper_parallel::chunked_candidates", mutates_args=())
+def _chunked_candidates(
+    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+    upper: torch.Tensor | None, lower: torch.Tensor | None, ratio: int, offset: int,
+    sparse_count: int, topk_blocks: int, block_size: int, chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select tokens and candidate blocks in one bounded score pass at runtime."""
+    return compressed_causal_topk_and_candidates(
+        query, key, weights, compress_ratio=ratio, query_offset=offset, sparse_count=sparse_count,
+        topk_blocks=topk_blocks, block_size=block_size, query_chunk_size=chunk_size,
+        causal_upper=upper, minimum_key_indices=lower,
+    )
+
+
+@_chunked_candidates.register_fake
+def _candidates_fake(
+    query, key, weights, upper, lower, ratio, offset, sparse_count, topk_blocks, block_size, chunk_size,
+):
+    del weights, upper, lower, ratio, offset, chunk_size
+    width = torch.sym_min(sparse_count, key.shape[1])
+    blocks = torch.sym_min(topk_blocks, (key.shape[1] + block_size - 1) // block_size)
+    return (query.new_empty((*query.shape[:2], width), dtype=torch.int32),
+            query.new_empty((*query.shape[:2], blocks), dtype=torch.int32))
+
+
+@torch.library.custom_op("hyper_parallel::chunked_reindex", mutates_args=())
+def _chunked_reindex(
+    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, blocks: torch.Tensor,
+    upper: torch.Tensor | None, lower: torch.Tensor | None, ratio: int, offset: int,
+    sparse_count: int, block_size: int, chunk_size: int,
+) -> torch.Tensor:
+    """Rescore the current source layer's candidate blocks in bounded chunks."""
+    return compressed_candidate_topk(
+        query, key, weights, blocks, compress_ratio=ratio, query_offset=offset, sparse_count=sparse_count,
+        block_size=block_size, query_chunk_size=chunk_size, causal_upper=upper, minimum_key_indices=lower,
+    )
+
+
+@_chunked_reindex.register_fake
+def _reindex_fake(query, key, weights, blocks, upper, lower, ratio, offset, sparse_count, block_size, chunk_size):
+    del key, weights, upper, lower, ratio, offset, chunk_size
+    # The last candidate can be partial. Its padded slots still occupy the output.
+    width = torch.sym_min(sparse_count, blocks.shape[-1] * block_size)
+    return query.new_empty((*query.shape[:2], width), dtype=torch.int32)
 
 
 class _IndexerParameters(nn.Module):

@@ -249,6 +249,25 @@ def _validate_indexer_inputs(
         raise ValueError("minimum_key_indices must have shape [batch, query]")
 
 
+@torch.library.custom_op("hyper_parallel::chunked_indexer", mutates_args=())
+def _chunked_indexer(
+    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, upper: torch.Tensor,
+    lower: torch.Tensor | None, sparse_count: int, chunk_size: int,
+) -> torch.Tensor:
+    """Evaluate the native loop with this invocation's row count and document bounds."""
+    return native_dsa_indexer(
+        query, key, weights, layout=DsaQueryLayout(causal_upper=upper, minimum_key_indices=lower),
+        sparse_count=sparse_count, query_chunk_size=chunk_size,
+    )
+
+
+@_chunked_indexer.register_fake
+def _chunked_indexer_fake(query, key, weights, upper, lower, sparse_count, chunk_size):
+    del weights, upper, lower, chunk_size
+    width = torch.sym_min(sparse_count, key.shape[1])
+    return query.new_empty((*query.shape[:2], width), dtype=torch.int32)
+
+
 @torch.no_grad()
 def native_dsa_indexer(
     x: torch.Tensor, key: torch.Tensor, merge_weight: torch.Tensor, *,
@@ -272,6 +291,12 @@ def native_dsa_indexer(
         raise ValueError("Compact native TopK requires global key positions")
 
     visible_keys, minimum_key_indices = layout.compressed_bounds(query)
+    # Unrolling a symbolic number of chunks would guard on the first pack's
+    # chunk count. Keep the bounds themselves as inputs to the native loop.
+    if isinstance(sequence_length, torch.SymInt) and reduce_sum is None and global_positions is None:
+        return _chunked_indexer(
+            query, key, merge_weight, visible_keys, minimum_key_indices, sparse_count, query_chunk_size,
+        )
     key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
     matmul = batched_matmul if needs_symbolic_matmul_workaround(compressed_length) else torch.matmul

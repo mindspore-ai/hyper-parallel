@@ -667,7 +667,7 @@ worker 执行选项使用内部默认值：`num_workers=0`、`pin_memory=false`�
 | `dataset.data_config.split_by_data_parallel` | `true`（Iterable） | 源负责 DP 分片 |
 | `dataset.data_config.blend_strategy` | `local_weighted`（Iterable） | 多源组合策略，可选 `global_interleave` |
 | `dataset.data_config.stopping_strategy` | `first_exhausted`（Iterable） | 任一源耗尽结束本次源遍历 |
-| `dataset.data_transform.sample_alignment_size` | `1`（DeepSeek-V4.1） | 单样本进入 packing 前的对齐粒度 |
+| `dataset.data_transform.sample_alignment_size` | 各有效压缩率的最小公倍数，无压缩时取 `1`（DeepSeek-V4.1 纯文本） | 单样本进入 packing 前的对齐粒度 |
 
 ### Trainer 注入项（不要在 YAML 中设置）
 
@@ -741,9 +741,32 @@ padding 段也有独立边界。Online collator 的输入 padding 为 0，label 
 | `pad_to_length: true` | 两行都是 4096，分别补 296、596 token | `[2,4096]` | `[2,2048]` |
 | `pad_to_length: false` | 两行都是 3800，分别补 0、300 token | `[2,3800]` | `[2,1900]` |
 
-另如最长行是 3797，动态 padding 在 A=8 时补到 3800。样本自身也可能先由模型 transform 对齐；
-DeepSeek-V4.1 的 `sample_alignment_size` 控制这一层，默认 1，与最终 batch padding 分开。
-当前 DeepSeek-V4.1 compact VLM runtime 仍要求 B=1；通用 loader 的形状契约不取消模型自身的 batch 限制。
+另如最长行是 3797，动态 padding 在 A=8 时补到 3800。当前 DeepSeek-V4.1 compact VLM runtime 仍要求 B=1。
+
+#### DeepSeek V4.1 纯文本对齐与续训
+
+Eager 和图模式都使用同一套规则。省略 `dataset.data_transform.sample_alignment_size` 时，
+`build_deepseek_v41_text_transform` 取 `v41_compress_ratios` 中所有大于 1 的压缩率的最小公倍数，
+没有启用压缩时取 1。显式设置 `sample_alignment_size: 1` 可保留自然长度。改变对齐粒度可能改变打包顺序和训练轨迹。
+
+变换先将切窗步长向下取整到对齐粒度的整数倍，再逐个样本补齐后打包。例如 S=111、对齐粒度为 2 时，
+步长为 110，每行预算仍为 111。在线文本的图模式压缩要求文档边界和行边界都对齐。
+使用 `pad_to_length: true` 时，即使展平后的总长度是 2 的倍数，也要让**每行**的 S 满足对齐要求，例如改为 112。
+若原文有 111 个监督位置，步长 110 会让最后一个窗口只含 EOS 目标。保留 `drop_ragged_tail: false` 可避免丢失它。
+对齐缩短步长且开启 `drop_ragged_tail: true` 时，变换会警告尾窗可能被丢弃。
+
+搭配该变换和 `TextPackingCollator` 时，`TextTrainer` 会开启 `token_valid_mask`，
+并在覆盖显式配置 `dataloader.collate_fn.emit_token_valid_mask: false` 时记录警告。
+该掩码独立于交叉熵忽略标签，让 Indexer KL 和路由统计排除文档末尾及行尾的补位。
+即使输入和标签相同，参数更新也可能变化。与旧版对照时，请在旧版也显式开启掩码。
+启用负载均衡后，默认广播布局会自动包含该字段。自定义 `model_batch_spec` 时，
+请将 `token_valid_mask` 声明为 `TensorFieldSpec((None, None), torch.bool)`。
+
+按索引保存的新版 Mapping 加载器检查点会记录切窗策略和各待消费样本的原文区间，恢复时在返回首批数据前核对两者。
+请保持原数据集、分词器、文本字段、`max_seq_len` 和 `drop_ragged_tail` 不变。
+如果旧检查点缺少策略且仍有待消费索引，必须显式指定原对齐粒度，旧版默认自然长度对应 `1`。
+若原粒度未知或不能整除原 `max_seq_len`，请使用旧版本续训，或从没有待消费窗口的边界重新开始。
+仅凭 token 总数相同无法确认恢复的是同一段原文。
 
 ### Online Mapping Text
 

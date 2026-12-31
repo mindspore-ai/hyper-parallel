@@ -220,12 +220,14 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
         return declared
 
     if isinstance(collate_fn, TextPackingCollator):
-
-        return {
+        spec = {
             "input_ids": TensorFieldSpec((None, None), torch.int64),
             "labels": TensorFieldSpec((None, None), torch.int64),
             "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
         }
+        if collate_fn.emit_token_valid_mask:
+            spec["token_valid_mask"] = TensorFieldSpec((None, None), torch.bool)
+        return spec
 
     # Instruction and multimodal providers may emit additional model-owned fields.
     # Their layouts must be configured explicitly rather than guessed from a sample.
@@ -790,6 +792,8 @@ class _DynamicBatchLoader(ABC):
 
         # Resuming training from a checkpoint
         self._buffer_checkpoint = self._build_buffer_checkpoint(dataset, save_by_idx)
+        transform = getattr(dataset, "transform", None)
+        self._replay_transform = transform if hasattr(transform, "index_replay_policy") else None
 
         self._elastic_streams = None
         self._batches_yielded = 0
@@ -968,6 +972,13 @@ class _DynamicBatchLoader(ABC):
         batch = self.batch_collate_fn(packed_rows)
         return self._batch_pipeline.encode_batch(batch)
 
+    def _buffer_spans(self, indices: Sequence[Any], entries: Sequence[Any]) -> list[tuple[int, int]]:
+        """Record source intervals in the same order as the indexed candidates."""
+        return [
+            self._replay_transform.index_replay_span(window_index, sample)
+            for (_, window_index), (sample, _) in zip(indices, entries, strict=True)
+        ]
+
     def state_dict(self) -> dict[str, Any]:
         """Capture the future source cursor and unconsumed dynamic buffer."""
         sampler = self.source_dataloader.batch_sampler
@@ -987,6 +998,9 @@ class _DynamicBatchLoader(ABC):
             "buffer": self._buffer_checkpoint.get_buffer_state(self.candidate_buffer),
             "buffer_token_count": self.candidate_buffer.buffer_token_count,
         }
+        if state["save_by_idx"] and self._replay_transform is not None:
+            state["index_replay_policy"] = self._replay_transform.index_replay_policy
+            state["buffer_source_spans"] = self._buffer_spans(state["buffer"], self.candidate_buffer.buffer)
 
         if getattr(sampler, "micro_batch_size", self.batch_size) != self.batch_size:
             state["source_micro_batch_size"] = sampler.micro_batch_size
@@ -1053,6 +1067,31 @@ class _DynamicBatchLoader(ABC):
         stream.load_state_dict(state)
         return stream
 
+    def _restore_candidates(
+            self, state: Mapping[str, Any],
+    ) -> tuple[list[tuple[Mapping[str, Any], int]], list[Any], int]:
+        """Validate window identity and total cost before changing the live cursor."""
+        by_index = bool(state.get("save_by_idx", False))
+        saved = state["buffer"]
+        policy = state.get("index_replay_policy")
+        if by_index and self._replay_transform is not None:
+            self._replay_transform.validate_index_replay(policy, bool(saved))
+        elif policy is not None:
+            raise ValueError("Indexed checkpoint requires the original dataset transform for replay")
+
+        entries, indices = self._buffer_checkpoint.restore_buffer(saved, by_index, self.candidate_buffer)
+        if policy is not None and self._buffer_spans(saved, entries) != state.get("buffer_source_spans"):
+            raise ValueError("Buffered source intervals changed. Restore the original dataset and tokenizer.")
+        token_count = sum(cost for _, cost in entries)
+        if token_count != state["buffer_token_count"]:
+            if by_index and self._replay_transform is not None and policy is None:
+                raise ValueError(
+                    "Legacy indexed checkpoint buffer_token_count changed. Restore the original alignment, "
+                    "window and tail settings or resume with the original version."
+                )
+            raise ValueError("buffer_token_count does not match the restored dynamic buffer")
+        return entries, indices, token_count
+
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore the future source cursor and unconsumed dynamic buffer.
 
@@ -1076,18 +1115,18 @@ class _DynamicBatchLoader(ABC):
                 batch_size=self.batch_size, global_batch_size=sampler.global_batch_size,
             )
         if elastic_state is not None:
+            # Logical readers open lazily. Check every assigned lane before any
+            # of them can deliver a batch from a partially compatible checkpoint.
+            for stream in elastic_state["streams"]:
+                saved = online_state(stream["state"])
+                if saved.get("save_by_idx") and (self._replay_transform is not None or "index_replay_policy" in saved):
+                    self._restore_candidates(saved)
             self._elastic_streams = ElasticOnlineStreams(
                 elastic_state, dp_size=self.dp_world_size, batch_size=self.batch_size,
                 drop_last=self.drop_last, factory=self._restore_stream, encode=self.encode_selected_batch,
             )
             return
-        self._elastic_streams = None
-        checkpoint_state = copy.deepcopy(dict(state_dict))
-        self.source_repeat_num = checkpoint_state.get("source_epoch", 0)
-        self._source_batches_since_restart = checkpoint_state.get("batches_in_pass", 0)
-        checkpoint_state = checkpoint_state.get("dataloader", checkpoint_state)
-        self._batches_yielded = checkpoint_state.get("batches_yielded", 0)
-        self._draining = checkpoint_state.get("draining", False)
+        checkpoint_state = copy.deepcopy(dict(source))
         saved_dp_world_size = checkpoint_state.get("dp_world_size", self.dp_world_size)
 
         if saved_dp_world_size != self.dp_world_size:
@@ -1096,20 +1135,13 @@ class _DynamicBatchLoader(ABC):
                 f"saved_dp_world_size={saved_dp_world_size}, current_dp_world_size={self.dp_world_size}"
             )
 
-        previous_save_by_idx = bool(checkpoint_state.get("save_by_idx", False))
-        saved_buffer = checkpoint_state["buffer"]
-        restored_buffer, restored_indices = self._buffer_checkpoint.restore_buffer(
-            saved_buffer,
-            previous_save_by_idx,
-            self.candidate_buffer,
-        )
-
-        restored_token_count = sum(sample_length for _, sample_length in restored_buffer)
-
-        if restored_token_count != checkpoint_state["buffer_token_count"]:
-            raise ValueError("buffer_token_count does not match the restored dynamic buffer")
-
+        restored_buffer, restored_indices, restored_token_count = self._restore_candidates(checkpoint_state)
         self.source_dataloader.load_state_dict(checkpoint_state["source_dataloader"])
+        self._elastic_streams = None
+        self.source_repeat_num = state_dict.get("source_epoch", 0)
+        self._source_batches_since_restart = state_dict.get("batches_in_pass", 0)
+        self._batches_yielded = checkpoint_state.get("batches_yielded", 0)
+        self._draining = checkpoint_state.get("draining", False)
         self.candidate_buffer.buffer = restored_buffer
         self.candidate_buffer.buffer_output_indices = restored_indices
         self.candidate_buffer.buffer_token_count = restored_token_count

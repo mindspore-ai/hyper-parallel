@@ -221,11 +221,13 @@ runtime adapter. Set `dataset.data_config.max_seq_len` to change the per-row
 token budget. With `dataloader.collate_fn.pad_to_length: true`, the collator
 pads every packed row to that length.
 
-Set `dataset.data_transform.sample_alignment_size` to the least common multiple
-of active compression ratios (2 here). Packed document boundaries flow through
-`cu_seq_lens` / `packed_seq_params` to isolate documents and build compressed-key
-metadata. Keep `attention_mode: compressed` and `DeepseekV41Runtime`; packing is
-not controlled by a single boolean flag.
+The recipes set `dataset.data_transform.sample_alignment_size: 2`. Omitting it
+infers the least common multiple of active compression ratios (2 here).
+Explicit `1` keeps natural lengths. Every document boundary and fixed row length
+must still align to the active ratios. Keep `attention_mode: compressed` and
+`DeepseekV41Runtime` so `cu_seq_lens` / `packed_seq_params` isolate documents
+and supply compressed-key metadata. Before resuming an older run, check the
+[padding mask and checkpoint migration guidance](../../../data/README.md#deepseek-v41-plaintext-alignment-and-resume).
 
 ## Multimodal joint graph training
 

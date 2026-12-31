@@ -157,6 +157,7 @@ class TextTrainer:
         self.base.data_transform = dataset_config.data_transform.build(
             tokenizer=self.base.tokenizer,
             chat_template=self.base.chat_template,
+            model_config=self.base.model_config,
             max_seq_len=dataset_config.data_config["max_seq_len"],
         )
 
@@ -180,8 +181,17 @@ class TextTrainer:
             max_seq_len=max_seq_len,
         )
 
-        if dataloader_config.load_balance is not None and isinstance(self.base.collate_fn, TextPackingCollator):
-            self.base.collate_fn.independent_rows = True
+        if isinstance(self.base.collate_fn, TextPackingCollator):
+            if getattr(self.base.data_transform, "requires_token_valid_mask", False):
+                # Even a row of naturally aligned documents can have a padding tail.
+                if getattr(dataloader_config.collate_fn, "emit_token_valid_mask", None) is False:
+                    logger.warning(
+                        "The selected text transform requires a physical padding mask for KL and routing. "
+                        "Overriding dataloader.collate_fn.emit_token_valid_mask=false with true."
+                    )
+                self.base.collate_fn.emit_token_valid_mask = True
+            if dataloader_config.load_balance is not None:
+                self.base.collate_fn.independent_rows = True
 
     def _build_get_batch(self) -> None:
         """Build the DataLoader-to-LLM batch runtime."""

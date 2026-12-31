@@ -463,7 +463,7 @@ def build_online_text_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
-        emit_token_valid_mask: bool = False,
+        emit_token_valid_mask: bool | None = None,
 ) -> TextPackingCollator:
     """Build Online text collation shared by fixed N and dynamic K batching.
 
@@ -477,6 +477,7 @@ def build_online_text_collate_fn(
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
         emit_token_valid_mask: Mark input tokens before padding, independently of CE labels.
+            None leaves the choice to the Trainer and defaults to off for direct calls.
 
     Returns:
         A collator producing one forward-backward batch.
@@ -487,7 +488,7 @@ def build_online_text_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = TextPackingCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
-                                    emit_token_valid_mask=emit_token_valid_mask,
+                                    emit_token_valid_mask=bool(emit_token_valid_mask),
                                     pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn

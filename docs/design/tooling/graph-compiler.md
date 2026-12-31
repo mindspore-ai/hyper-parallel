@@ -96,23 +96,28 @@ Even with fixed input shapes, expert routing can produce data-dependent receive 
 The tracer uses `ShapeEnv` and deferred runtime checks for these internal symbols.
 This revision rejects dynamic inputs with PP. [Dynamic input design #1156]
 
-For DeepSeek V4.1, the [text transform] pads documents **before packing** when
-`sample_alignment_size` exceeds its default of 1. Set it to the least common multiple
-(LCM) of the model's active compression ratios. Include every nonzero ratio in the
-runtime adapter's `compress_ratios`.
+For DeepSeek V4.1 online plaintext, the [text transform] aligns documents **before packing**.
+Omitting `dataset.data_transform.sample_alignment_size` selects the least common multiple
+(LCM) of active model compression ratios, or 1 with no compression. Explicit `1` preserves
+natural lengths. Include every nonzero ratio in the runtime adapter's `compress_ratios`.
 
 The [runtime adapter][Packed input adapter] checks **each document boundary** before
-capture. For ratios 2 and 4, every boundary must be divisible by 4. Two packed rows can
-both contain eight tokens and give different results.
+capture. With fixed padding, `dataset.data_config.max_seq_len` must also align **each row**.
+For ratios 2 and 4, every boundary must be divisible by 4. Two packed rows can both
+contain eight tokens and give different results.
 
 | Document lengths | Cumulative boundaries | Adapter result |
 | --- | --- | --- |
 | 6 and 2 | `[0, 6, 8]` | Reject. The second document starts at offset 6. |
 | 4 and 4 | `[0, 4, 8]` | Accept. All offsets are multiples of 4. |
 
-For aligned batches the adapter passes compressed-key metadata into the graph as tensors.
-The runtime must provide the required operators and gradients. Padding can still affect
-the Indexer KL loss, router auxiliary loss and load statistics. [PAD tracking #1524]
+The adapter passes compressed-key metadata into the graph as tensors. Dynamic Indexed
+text can also use unaligned document blocks for supported native CSA2 ratios with CP=1.
+
+With the V4.1 plaintext transform and text packing collator, `TextTrainer` enables
+`token_valid_mask` in both eager and graph training. Indexer KL and router statistics
+exclude padding. See [alignment and checkpoint migration](../../../hyper_parallel/data/README.md#deepseek-v41-plaintext-alignment-and-resume)
+for the effect on older runs. [PAD tracking #1524]
 
 ## Parallel layouts and gradient reduction
 
@@ -431,7 +436,7 @@ revision that defines the behavior.
 [Updated Muon demo]: https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml#L22-L143
 [Backward gather]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/parallel/fsdp_pass.py#L1457-L1477
 [Resume checks]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/trainer/base.py#L698-L709
-[text transform]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/models/deepseek_v41/adapter/data/text_transform.py#L46-L123
+[text transform]: ../../../hyper_parallel/models/deepseek_v41/data/text_transform.py
 [attention intervals]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_param_gather.py#L152-L194
 [Parameter prefetch]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_param_gather.py#L288-L324
 [Gradient scheduling]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/overlap/overlap_grad_comm.py#L206-L220
@@ -461,7 +466,7 @@ revision that defines the behavior.
 [Dynamic input selection]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/dynamic_shapes.py#L68-L114
 [Input guards]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/tracer/dynamic_shapes.py#L117-L163
 [Dynamic input design #1156]: https://github.com/mindspore-ai/hyper-parallel/issues/1156
-[Packed input adapter]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/models/deepseek_v41/adapter/data/runtime.py#L52-L102
+[Packed input adapter]: ../../../hyper_parallel/models/deepseek_v41/data/processor.py
 [PAD tracking #1524]: https://github.com/mindspore-ai/hyper-parallel/issues/1524
 [Parameter mesh binding]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L643
 [FSDP plan]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/parallel/fsdp_pass.py#L85
