@@ -21,8 +21,8 @@ import torch
 import torch.distributed as dist
 
 import hyper_parallel as hp
-from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_recursive_doubling import (
-    KDAStateRecursiveDoubling,
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import (
+    build_kda_state_cp,
 )
 
 
@@ -35,22 +35,8 @@ def _assert_boundary(actual, expected):
         raise AssertionError("RD absolute boundary error exceeds 2e-6")
 
 
-def _check(mesh, device):
-    """Check B2 maps, nested autocast, reverse live calls and compact caches."""
-    rank, size = mesh.get_local_rank(), mesh.size()
-    generator = torch.Generator().manual_seed(724 + sum(mesh.rank_list))
-    shape = (size, 2, 48, 128, 128)
-    matrices = torch.randn(shape, generator=generator) * .003 + .9 * torch.eye(128)
-    states = torch.randn(shape, generator=generator) * .01
-    gradients = torch.randn(shape, generator=generator) * .01
-    invocation_maps = [matrices, matrices * .95]
-    if size > 1:
-        # A true document reset removes the dependence across this interval.
-        invocation_maps[1][size // 2].zero_()
-    protocol = KDAStateRecursiveDoubling(mesh.get_group(), rank, tuple(mesh.rank_list))
-    inputs = [((states[rank] * (1 + step)).to(device), invocation_maps[step][rank].to(device))
-              for step in range(2)]
-    outputs = [protocol.forward(*values) for values in inputs]
+def _check_autocast_forward(protocol, inputs, outputs):
+    """Check autocast restores the caller context and preserves entries and caches."""
     with torch.autocast(device_type="npu", dtype=torch.bfloat16):
         autocast_outputs = [protocol.forward(*values) for values in inputs]
         if not torch.is_autocast_enabled("npu"):
@@ -60,6 +46,29 @@ def _check(mesh, device):
             raise AssertionError("Autocast changed the invocation cache layout")
         for value, expected in zip((state, *cache), (reference, *reference_cache)):
             torch.testing.assert_close(value, expected, rtol=0, atol=0)
+    return autocast_outputs
+
+
+def _check(mesh, device, group_size=1, *, method="recursive_doubling", exchange="alltoall", heads=48):
+    """Check B2 maps, nested autocast, reverse live calls and compact caches."""
+    rank, size = mesh.get_local_rank(), mesh.size()
+    generator = torch.Generator().manual_seed(724 + sum(mesh.rank_list))
+    shape = (size, 2, heads, 128, 128)
+    matrices = torch.randn(shape, generator=generator) * .003 + .9 * torch.eye(128)
+    states = torch.randn(shape, generator=generator) * .01
+    gradients = torch.randn(shape, generator=generator) * .01
+    invocation_maps = [matrices, matrices * .95]
+    if size > 1:
+        # A true document reset removes the dependence across this interval.
+        invocation_maps[1][size // 2].zero_()
+    protocol = build_kda_state_cp(mesh, method, 1, summary_group_size=group_size, summary_exchange=exchange)
+    if group_size == 1 and method == "recursive_doubling":
+        # Match flat RD initialization at module binding before the first batched P2P.
+        protocol.initialize_group()
+    inputs = [((states[rank] * (1 + step)).to(device), invocation_maps[step][rank].to(device))
+              for step in range(2)]
+    outputs = [protocol.forward(*values) for values in inputs]
+    autocast_outputs = _check_autocast_forward(protocol, inputs, outputs)
     for step in (1, 0):
         output, cache = outputs[step]
         snapshots = [tensor.clone() for tensor in cache]
@@ -96,6 +105,11 @@ def _run():
     size = dist.get_world_size()
     root = hp.init_device_mesh("npu", (size,), mesh_dim_names=("cp",))
     _check(root, "npu")
+    if size == 8:
+        _check(root, "npu", 2)  # Multiple outer distances.
+        _check(root, "npu", 4, heads=3)  # Empty owner still participates in both local collectives.
+        _check(root, "npu", 2, method="allgather", exchange="allgather", heads=3)
+        _check(root, "npu", 8)
     if size % 2 == 0:
         root = hp.init_device_mesh("npu", (size // 2, 2), mesh_dim_names=("cp", "dp"))
         _check(root["cp"], "npu")

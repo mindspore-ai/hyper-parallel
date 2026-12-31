@@ -832,3 +832,21 @@ def scan_kda_affine_maps(maps: torch.Tensor, incoming: torch.Tensor,
         rank_stride=maps.stride(0), head_stride=maps.stride(2), row_stride=maps.stride(3),
         forward=forward, save_prefix=save_prefix, block_v=64, num_warps=2, num_stages=2)
     return output, prefix
+
+
+def scan_all_entries(maps: torch.Tensor, reverse: bool) -> torch.Tensor:
+    """Scan one complete state domain, sharing each state with its successor."""
+    # Keep optional Triton imports out of the ordinary CPU and native module paths.
+    # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.functional._triton.kimi_delta_attention.cp_merge import scan_all_entries_kernel
+    # pylint: enable=import-outside-toplevel
+
+    width, batch, heads, key, columns = maps.shape
+    if width < 2 or (key, columns) != (128, 256) or maps.dtype != torch.float32 or not maps.is_contiguous():
+        raise ValueError("Expected contiguous FP32 [g>=2,B,h,128,256] maps")
+    entries = maps.new_empty((width, batch, heads, key, key))
+    if heads:
+        scan_all_entries_kernel[(2, batch * heads)](
+            maps, entries, batch * heads, width, reverse, 64, num_warps=2, num_stages=2,
+        )
+    return entries

@@ -16,7 +16,6 @@
 from dataclasses import FrozenInstanceError
 import importlib.util
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -27,7 +26,9 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedSequenceInfo,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_recursive_doubling as rd
-
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_grouped_scan import (
+    GroupedStateScan, _outer_steps,
+)
 
 
 def _make_protocol(rank, size, ranks=None):
@@ -73,6 +74,49 @@ class TestCachedDoubling(unittest.TestCase):
             patcher = patch.object(rd, name, side_effect=reference)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_hierarchical_reset_routes(self):
+        """A group may receive for one document and send a constant for a new one."""
+        # Five groups of four ranks. Document 1 ends inside group 1.
+        # Document 2 ends exactly at the start of group 4.
+        for reverse in (False, True):
+            routes = []
+            for group in range(5):
+                rank = 19 - group * 4 if reverse else group * 4
+                plan = rd.build_reset_plan((0, 55, 160, 200), 10, 20, rank, reverse=reverse)
+                routes.append(_outer_steps(plan, 4))
+            self.assertEqual(routes[0 if reverse else 4], [])
+            if not reverse:
+                self.assertEqual([step.source for step in routes[3]], [2, 1])
+                self.assertEqual([step.receive_state for step in routes[3]], [False, True])
+            for source, route in enumerate(routes):
+                for index, step in enumerate(route):
+                    if step.destination is not None:
+                        peer = routes[step.destination][index]
+                        self.assertEqual(peer.source, source)
+                        self.assertEqual(peer.receive_state, step.send_state)
+
+    def test_gather_scans_only_the_current_document(self):
+        """Skip unrelated groups before a reset, in both chronological directions."""
+        scan = object.__new__(GroupedStateScan)
+        scan.group_size, scan.lane, scan.triton_scan = 2, tuple(range(4)), False
+        maps = torch.zeros(2, 1, 1, 128, 256)
+        gathered = torch.zeros(4, 1, 1, 128, 256)
+        # Poison a different document to catch reads before the first relevant group.
+        gathered[0].fill_(float("nan"))
+        gathered[1, ..., :128] = 2
+        gathered[2, ..., :128] = 3
+        gathered[2, ..., 128:] = 4 * torch.eye(128)
+        for reverse in (False, True):
+            offsets = (0, 6, 8) if reverse else (0, 2, 8)
+            buf = gathered.flip(0) if reverse else gathered
+            for rank, expected in ((4, 2), (6, 11)):
+                plan = rd.build_reset_plan(offsets, 1, 8, 7 - rank if reverse else rank, reverse=reverse)
+                handle = Mock()
+                with patch.object(scan, "_gather", return_value=(buf, handle)):
+                    entries = scan._resolve_gather(maps, plan, reverse)
+                handle.wait.assert_called_once_with()
+                torch.testing.assert_close(entries[0], torch.full_like(entries[0], expected))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

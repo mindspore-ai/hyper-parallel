@@ -53,7 +53,7 @@ CP1 选择普通成员，CP>1 选择 CP 成员；不再叠加旧 CP method wrapp
 
 上例在 CP8 下形成 U2、状态 CP4、组内 AG2 和两个组 owner 的 P2P 链。
 CP 总大小由训练的并行配置决定。`state_cp_method` 只选择状态 CP 方式，完整方案还需结合
-`ulysses_degree` 和 `allgather_group_size` 判断；例如 `state_cp_method: p2p` 配合 `ulysses_degree: 2`
+`ulysses_degree` 以及对应的组宽与摘要分发方式 判断；例如 `state_cp_method: p2p` 配合 `ulysses_degree: 2`
 表示 Ulysses + P2P。模块族的 `chunk_size` 默认 64，融合后端要求 64；native 可显式指定其他正整数。
 
 | 参数 | 默认值 | 含义与约束 |
@@ -62,6 +62,8 @@ CP 总大小由训练的并行配置决定。`state_cp_method` 只选择状态 C
 | `state_cp_method` | `p2p` | 状态 CP 方式，可选 `p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`。 |
 | `p2p_head_chunks` | `1` | Ascend C 状态 P2P 按 head 对 H/dH 分包；不切分 Prepare、S/M/G/N，支持不等宽包，包数不超过 TP/U 后本地 heads。 |
 | `ulysses_degree` | `1` | U；正整数，必须整除 CP 大小，且 query/key head 数和 value head 数都必须能被 U 整除。 |
+| `summary_group_size` | `1` | 按 head 分工处理摘要的连续状态 rank 数，支持组间 RD 或 AllGather。 |
+| `summary_exchange` | `alltoall` | 组宽大于 1 时按 head 直接分发，或选 `allgather` 先复制全组摘要。 |
 | `allgather_group_size` | `1` | g；每个组内 AllGather 包含的状态 rank 数，必须整除 R。仅用于 `grouped_allgather_p2p`；纯 `allgather` 自动收集整个 R 组，此项保持1。 |
 
 CP8 的常用组合：
@@ -79,7 +81,8 @@ CP8 的常用组合：
 | 纯 Ulysses | `p2p` | 8 | 1 |
 
 `U=1` 时不做 Ulysses；`U=P` 时状态 CP 大小为 1，只运行本地 KDA。
-分组协议在 `g=1` 时退化为 P2P，在 `g=R` 时退化为 AG。
+还可使用[分组摘要](kda_recursive_doubling.md)对 RD 或 AG 进行分层。
+`grouped_allgather_p2p` 在 `g=1` 时退化为 P2P，在 `g=R` 时退化为 AG。
 旧 wrapper 已删除；配置统一迁移为完整模块族替换。
 `ops.causal_conv1d` 独立选择卷积；`input_layout: TH` 声明 flat TND 的 token 轴。纯 Ulysses 可使用
 `ulysses_degree: null`，采用交换后卷积；整数 `U=P` 保留交换前 halo/卷积调度，详见模块族说明。
@@ -131,11 +134,14 @@ Triton 状态路径将 FP32 入口状态保留到输出点积，再将结果转�
 
 ## Recursive Doubling 与 TND
 
-`state_cp_method: recursive_doubling` 使用有序递归倍增传播状态摘要，并按前向缓存的转移计算反向状态梯度。
-可与 `ulysses_degree` 组合，`allgather_group_size` 固定为 1；它不使用组内 AllGather。
-该选项复用相同的 Triton 本地算子，支持 dense 以及本文关联的
-[TND 连续分片](linear_attention_tnd_cp.md)。真实 reset 使用零有效转移，不传播跨文档状态。
-TND 入口据此裁剪没有消费者的收发、摘要生产和缓存；无需额外配置，也不改变已有进程组。
+在 Ulysses 之后，状态域大小为 `R = CP / ulysses_degree`。设置 `summary_group_size: g` 可以给
+`recursive_doubling` 或 `allgather` 增加一层[组内摘要分工](kda_recursive_doubling.md)。
+g 必须整除 R，允许不等宽 head 分片。组内默认按 head 做 AllToAll，选择 `summary_exchange: allgather`
+会先复制完整组内摘要。两者都用 AllToAll 送回各 rank 的入口状态。`allgather_group_size` 保持 1。
+
+当 g=1 时沿用原协议。下面的逐轮缓存和相邻交接描述的是平坦 Triton RD。
+它支持定长输入和 [TND 连续分片](linear_attention_tnd_cp.md)。分层 Triton 使用本地转移，
+Ascend C KDA 在反向计算独立的 G/N。各路径都在文档边界切断状态依赖。
 
 规划只读取 CPU 上的真实文档边界。每个 rank 定位尾部文档覆盖的 rank 区间，再保留该区间内有消费者的
 倍增轮次及相邻入口交接；反向沿同一计划逆向执行。没有消费者时不生成摘要，也不分配整块零状态占位。
@@ -156,9 +162,9 @@ for layer in local_layers:
 只在每层重复传入原始 `cu_seq_lens` 仍然正确，但会重新构建快照，不能获得同批元数据复用的收益。
 CPU 计划共享不共享通信缓冲区或反向状态缓存；这些仍按调用独立持有。
 
-通信与缓存按调用隔离，支持反序 backward 和非重入 checkpoint。Triton RD 转移缓存随轮次增长；
-AG 的“只留一份本地 M”不能用于估算 RD。当前不支持图捕获、空或不等长 rank；TP/SP 使用上述模块族布局。
-底层通信统一使用公开的 `torch.distributed.batch_isend_irecv`，由后端选择内部实现，
+通信与缓存按调用隔离，支持反序 backward 和非重入 checkpoint。平坦 Triton RD 转移缓存随轮次增长。
+分层 Triton RD 在有贯穿依赖时只保存本地 M。当前不支持图捕获、空或不等长 rank；TP/SP 使用上述模块族布局。
+平坦 RD 的底层通信使用公开的 `torch.distributed.batch_isend_irecv`，由后端选择内部实现，
 框架不按版本或设备型号切换私有 coalescing API。协议资格与整层训练资格应分别判断，
 不以对数轮数承诺任意 CP 规模的性能。
 

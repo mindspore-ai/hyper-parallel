@@ -151,20 +151,20 @@ class NativeStateExchange:
         self.width = getattr(executor, "width", self.size) if executor is not None else 1
         self.block, self.local = divmod(self.rank, self.width)
         self.owner = self.block * self.width + self.width - 1
-        self.is_rd = getattr(executor, "protocol", None) == "recursive_doubling"
+        self.uses_affine_scan = callable(getattr(executor, "scan_affine", None))
         self.head_ranges = self._packet_ranges(p2p_head_chunks)
         self.sparse = None
         if getattr(executor, "protocol", None) == "alltoallv" and info is not None:
             self.sparse = executor.bind_sequence(info, state_shape=(batch_size, heads, 128, 128))
         self.plans = (tuple(executor.directional_plan(info, local_length, reverse=reverse) for reverse in (False, True))
-                      if self.is_rd else ())
+                      if self.uses_affine_scan else ())
 
     def _packet_ranges(self, p2p_head_chunks: int) -> tuple:
         """Validate ordinary-P2P packet scheduling without changing sample ownership."""
         if (isinstance(p2p_head_chunks, bool) or not isinstance(p2p_head_chunks, int)
                 or not 1 <= p2p_head_chunks <= self.heads):
             raise ValueError("p2p_head_chunks must be a positive integer no larger than local heads.")
-        if p2p_head_chunks > 1 and (self.width != 1 or self.is_rd):
+        if p2p_head_chunks > 1 and (self.width != 1 or self.uses_affine_scan):
             raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
         return tuple((index * self.heads // p2p_head_chunks, (index + 1) * self.heads // p2p_head_chunks)
                      for index in range(p2p_head_chunks))
@@ -195,7 +195,7 @@ class NativeStateExchange:
         """
         if forward and self._replay_entry is not None:
             return False
-        if self.is_rd:
+        if self.uses_affine_scan:
             plan = self.plans[not forward]
             return plan.shift_peers(plan.local_rank)[0] is not None
         if self.sparse is not None:
@@ -215,7 +215,7 @@ class NativeStateExchange:
         self._state_device = reference.device
         if forward and self._bind_checkpoint_entry(reference):
             return None, None
-        if self.is_rd or self.width == self.size:
+        if self.uses_affine_scan or self.width == self.size:
             return None, None
         incoming = reference.new_zeros((self.batch_size, self.heads, 128, 128), dtype=torch.float32)
         peer = self.peer(forward, receiving=True)
@@ -292,7 +292,7 @@ class NativeStateExchange:
 
     def _exchange_uncached(self, ops, packed, reception, forward, count):
         """Execute the existing state protocol, including every ordinary backward."""
-        if self.is_rd:
+        if self.uses_affine_scan:
             state_shape = (self.batch_size, self.heads, 128, 128)
             maps = None if packed is None else packed.reshape(self.batch_size, self.heads, 128, 256)
             result = self.executor.scan_affine(maps, self.plans[not forward], state_shape, reverse=not forward)

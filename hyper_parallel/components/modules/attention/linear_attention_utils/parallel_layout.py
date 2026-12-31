@@ -50,9 +50,46 @@ def split_linear_attention_mesh(mesh: DeviceMesh, degree: int, names: tuple[str,
     return mesh._unflatten(0, (mesh.size() // degree, degree), names)  # pylint: disable=protected-access
 
 
+def validate_allgather_group(width: int, method: str, state_size: int | None) -> None:
+    """Check the group width for the existing leader-based AllGather and P2P protocol.
+
+    Args:
+        width: Number of state ranks that gather before each leader exchange.
+        method: State protocol selected by the layer.
+        state_size: State degree after Ulysses, or None before a CP mesh is bound.
+    """
+    if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+        raise ValueError("allgather_group_size must be a positive integer")
+    if width != 1 and method != "grouped_allgather_p2p":
+        raise ValueError("allgather_group_size is only valid for grouped_allgather_p2p")
+    if state_size is not None and state_size % width:
+        raise ValueError("allgather_group_size must divide state CP size")
+
+
+def validate_summary_groups(width: int, method: str, state_size: int, exchange: str) -> None:
+    """Validate head ownership after Ulysses and before creating any groups.
+
+    Args:
+        width: Number of consecutive state ranks in a summary group.
+        method: Protocol between groups.
+        state_size: Number of state ranks after Ulysses.
+        exchange: Distribution method within a summary group.
+    """
+    if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+        raise ValueError("summary_group_size must be a positive integer")
+    if exchange not in ("alltoall", "allgather"):
+        raise ValueError("summary_exchange must be alltoall or allgather")
+    if width == 1:
+        if exchange != "alltoall":
+            raise ValueError("summary_exchange=allgather requires summary_group_size > 1")
+        return
+    if method not in ("recursive_doubling", "allgather") or state_size < width or state_size % width:
+        raise ValueError("summary_group_size requires recursive_doubling or allgather and must divide state CP")
+
+
 def validate_state_packets(options: Any, cp_size: int, degree: int, backend: str,
                            local_heads: int | None = None) -> None:
-    """Check explicit state packet ownership before creating communication groups.
+    """Check summary groups and P2P packets before creating communication groups.
 
     Args:
         options: Module-family arguments containing the packet count and protocol.
@@ -61,10 +98,15 @@ def validate_state_packets(options: Any, cp_size: int, degree: int, backend: str
         backend: Selected local attention backend.
         local_heads: Value heads after TP and Ulysses, when dimensions are known.
     """
+    method = options.get("state_cp_method", "p2p")
+    state_size = cp_size // degree
+    validate_allgather_group(options.get("allgather_group_size", 1), method, state_size if cp_size > 1 else None)
+    validate_summary_groups(options.get("summary_group_size", 1), method, state_size,
+                            options.get("summary_exchange", "alltoall"))
     packets = options.get("p2p_head_chunks", 1)
     if isinstance(packets, bool) or not isinstance(packets, int) or packets < 1:
         raise ValueError("p2p_head_chunks must be a positive integer")
-    if packets > 1 and (backend != "ascendc" or options.get("state_cp_method", "p2p") != "p2p" or cp_size <= degree):
+    if packets > 1 and (backend != "ascendc" or method != "p2p" or cp_size <= degree):
         raise ValueError("p2p_head_chunks requires Ascend C state P2P")
     if local_heads is not None and packets > local_heads:
         raise ValueError("p2p_head_chunks must not exceed the local value-head count")

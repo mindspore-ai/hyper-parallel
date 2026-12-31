@@ -45,7 +45,8 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.cp_convo
     causal_convolutions_with_halo,
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.parallel_layout import (
-    validate_linear_attention_layout, split_linear_attention_mesh as split_kda_mesh,
+    validate_allgather_group, validate_linear_attention_layout, validate_summary_groups,
+    split_linear_attention_mesh as split_kda_mesh,
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo, resolve_packed_sequence, plan_packed_summary_exchange, local_chunk_metadata,
@@ -55,6 +56,7 @@ from hyper_parallel.distributed.context_parallel.collectives import exchange_seq
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
+from .cp_grouped_scan import GroupedStateScan
 
 
 class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
@@ -65,6 +67,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                  chunk_size: int = 64, input_layout: str = "BSH",
                  ulysses_degree: int | None = 1, state_cp_method: str = "p2p",
                  allgather_group_size: int = 1, p2p_head_chunks: int = 1,
+                 summary_group_size: int = 1, summary_exchange: str = "alltoall",
                  reuse_cp_state_on_recompute: bool = False) -> None:
         """Record scheduling choices; do not construct groups or retain an active invocation."""
         del module_fqn, context
@@ -77,6 +80,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.ulysses_degree = ulysses_degree
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
+        self.summary_group_size = summary_group_size
+        self.summary_exchange = summary_exchange
         self.p2p_head_chunks = p2p_head_chunks
         if reuse_cp_state_on_recompute and state_backend not in ("triton", "ascendc"):
             raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
@@ -131,9 +136,13 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             self.ulysses_mesh = hybrid["kda_ulysses"]
             self.ulysses_rank = self.ulysses_mesh.get_local_rank()
             self.state_mesh = hybrid["kda_state"]
-        self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
+        self.state_cp = build_kda_state_cp(
+            self.state_mesh, self.state_cp_method, self.allgather_group_size,
+            summary_group_size=self.summary_group_size, state_backend=self.state_backend,
+            summary_exchange=self.summary_exchange,
+        )
         # Bind is collective; a reset-pruned first forward need not be.
-        if self.state_cp_method == "recursive_doubling" and self.state_cp is not None:
+        if self.state_cp_method == "recursive_doubling" and self.summary_group_size == 1:
             self.state_cp.initialize_group()
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
@@ -260,35 +269,48 @@ def _validate_mesh_order(mesh: DeviceMesh) -> None:
         raise ValueError("KDA mesh sequence order must match its communication group order.")
 
 
-def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: int) -> object | None:
+def build_kda_state_cp(
+    mesh: DeviceMesh, protocol: str, allgather_group_size: int,
+    *, summary_group_size: int = 1, summary_exchange: str = "alltoall", state_backend: str = "triton",
+) -> object | None:
     """Construct a state-CP executor holding only communication metadata.
 
     Args:
         mesh: One-dimensional mesh ordered along the state sequence.
         protocol: p2p, allgather, alltoallv, grouped_allgather_p2p, or recursive_doubling.
         allgather_group_size: Consecutive ranks per local gather, only for the grouped protocol.
+        summary_exchange: Intra-group distribution before scanning the owned heads.
+        summary_group_size: Head exchange width for either outer protocol.
+        state_backend: Select the local state scan without changing the outer transport.
 
     Returns:
         State executor with an invocation-owned cache, or None for the P2P/local path.
     """
     if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
         raise ValueError(f"Unknown KDA state_cp_method: {protocol!r}.")
-    if not isinstance(allgather_group_size, int) or isinstance(allgather_group_size, bool) or allgather_group_size < 1:
-        raise ValueError("KDA allgather_group_size must be a positive integer.")
-    if protocol != "grouped_allgather_p2p" and allgather_group_size != 1:
-        raise ValueError("KDA allgather_group_size is only valid for grouped_allgather_p2p.")
+    size = mesh.size()
+    validate_allgather_group(allgather_group_size, protocol, size)
+    validate_summary_groups(summary_group_size, protocol, size, summary_exchange)
     if protocol == "p2p":
         return None
     ranks = tuple(mesh.rank_list)
-    rank, size = mesh.get_local_rank(), mesh.size()
+    rank = mesh.get_local_rank()
+    if summary_group_size > 1:
+        groups = split_kda_mesh(mesh, summary_group_size, ("summary_outer", "summary_local"))
+        local, outer = groups["summary_local"], groups["summary_outer"]
+        _validate_mesh_order(local)
+        _validate_mesh_order(outer)
+        return GroupedStateScan(
+            mesh.get_group(), rank, ranks, local.get_group(), outer.get_group(),
+            protocol=protocol, summary_exchange=summary_exchange,
+            triton_scan=state_backend == "triton",
+        )
     if protocol == "recursive_doubling":
         return KDAStateRecursiveDoubling(mesh.get_group(), rank, ranks) if size > 1 else None
     if protocol in ("allgather", "alltoallv"):
         _validate_mesh_order(mesh)
         executor = KDAStateAllToAllV if protocol == "alltoallv" else KDAStateAllGather
         return executor(mesh.get_group(), rank, size)
-    if size % allgather_group_size:
-        raise ValueError("KDA allgather_group_size must divide the state CP size.")
     if allgather_group_size == 1:
         return None
     if allgather_group_size == size:

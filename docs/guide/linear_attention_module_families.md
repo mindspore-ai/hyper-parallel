@@ -61,7 +61,9 @@ KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：�
 | `input_layout` | `BSH` 或 `TH`；用于声明外部 token 分片轴，分别为 1 和 0。flat packed 输入配置 `TH`。 |
 | `chunk_size` | 默认 64。融合后端要求 64；native 可显式使用其他正整数。不是通信包长。 |
 | `ulysses_degree` | 正整数或 `null`；CP>1 时整数必须整除总 CP；`TP × Ulysses` 必须整除 query/value head 数。 |
-| `state_cp_method` | KDA：`p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`；GDN Triton：同上述五种；GDN Ascend C：`p2p`、`allgather`。 |
+| `state_cp_method` | KDA：`p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`；GDN Triton：同上述五种；GDN Ascend C：`p2p`、`allgather`、`alltoallv`。 |
+| `summary_group_size` | 默认 1。[按 head 分工处理摘要](kda_recursive_doubling.md)的连续状态 rank 数，须整除 Ulysses 后的状态域大小。选择已支持的 RD 或 AllGather 作为组间协议。 |
+| `summary_exchange` | 默认 `alltoall`。组宽大于 1 时按 head 直接分发，或选 `allgather` 先复制全组摘要。 |
 | `p2p_head_chunks` | Ascend C 状态 P2P 的包数，默认 1；不切分 Prepare 和摘要生产。 |
 | `reuse_cp_state_on_recompute` | 默认 `false`。在 HyperParallel 外层 checkpoint 中保留本次真实入口 H，重放时跳过已支持状态协议的前向摘要与状态通信；正常反向不变。 |
 | `allgather_group_size` | 分组 AG 专用（KDA 或 Triton GDN），必须整除状态域大小；其他协议保持 1。 |
@@ -69,13 +71,13 @@ KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：�
 | 算法与后端 | 当前 CP 能力 |
 |---|---|
 | KDA eager | 本地、纯 Ulysses（含状态域退化为 1 的情形） |
-| KDA Triton / Ascend C | P2P、AG、分组 AG＋P2P、RD，以及现有 Ulysses 混合 |
+| KDA Triton / Ascend C | P2P、AG、分组 AG＋P2P、RD、稀疏 TND AllToAllV 及其 Ulysses 混合 |
 | GDN eager | 本地、纯 Ulysses |
 | GDN Triton | 本地、纯 Ulysses、P2P、AG、分组 AG＋P2P、RD、稀疏 TND AllToAllV，及其 Ulysses 混合 |
-| GDN Ascend C | 本地、纯 Ulysses、P2P、AG，以及 Ulysses＋P2P/AG |
+| GDN Ascend C | 本地、纯 Ulysses、P2P、AG、稀疏 TND AllToAllV 及其 Ulysses 混合 |
 
 模块族支持按 head 的 TP，并复用框架的 SP 边界。GDN 的 CP 能力仍限于上表，
-GDN 的 RD、分组 AG 和稀疏 AllToAllV 当前限 Triton；稀疏方案在 dense 输入退化为 AG。训练成员不支持推理状态缓存。
+GDN 的 RD 和 `grouped_allgather_p2p` 当前限 Triton。稀疏 AllToAllV 在 dense 输入退化为 AG。训练成员不支持推理状态缓存。
 KDA 的 TP/SP 配置建议使用相同的 Q/K/V 头数。查询头数和 value 头数都必须能被 TP 度与 Ulysses 度的乘积整除。
 GDN 按配置读取 key/value heads，
 不固定为两倍；Ascend C 和 FLA Triton 保留紧凑 GVA，只有 eager 在 core 前展开 Q/K。底层算子的其他形状限制仍然适用。

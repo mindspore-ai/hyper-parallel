@@ -38,11 +38,6 @@ def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: st
     protocol = options.get("state_cp_method", "p2p")
     if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
         raise ValueError("Unknown KDA state_cp_method")
-    group = options.get("allgather_group_size", 1)
-    if (not isinstance(group, int) or isinstance(group, bool)) or group < 1 or (cp > 1 and (cp // degree) % group):
-        raise ValueError("allgather_group_size must divide state CP size")
-    if group != 1 and protocol != "grouped_allgather_p2p":
-        raise ValueError("allgather_group_size is only valid for grouped_allgather_p2p")
     if cp > degree and backend is None:
         raise NotImplementedError("Eager KDA supports local/pure Ulysses only; state CP requires Triton or Ascend C")
 
@@ -101,11 +96,12 @@ def _build_local(
     state_backend: str | None = None, chunk_size: int = 64,
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
+    summary_group_size: int = 1, summary_exchange: str = "alltoall",
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
-    del p2p_head_chunks, reuse_cp_state_on_recompute, state_backend
+    del summary_group_size, summary_exchange, p2p_head_chunks, reuse_cp_state_on_recompute, state_backend
     return KimiDeltaAttentionModule(config=config, module=module, chunk_size=chunk_size, input_layout=input_layout)
 
 
@@ -116,6 +112,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
     context: Any = None, mesh: Any = None, state_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
+    summary_group_size: int = 1, summary_exchange: str = "alltoall",
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
     hidden_size: int | None = None, num_heads: int = 32, num_v_heads: int | None = None,
     head_k_dim: int = 128, head_v_dim: int = 128, conv_kernel_size: int = 4,
@@ -136,6 +133,8 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
         state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
+        summary_exchange: Intra-group summary distribution, alltoall or allgather.
+        summary_group_size: Consecutive ranks sharing summary heads before AllGather or RD.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
         reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
             across outer checkpoint replay; default False.
@@ -161,6 +160,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
                         context=context, mesh=mesh, state_backend=state_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
+                        summary_group_size=summary_group_size, summary_exchange=summary_exchange,
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
 
 
