@@ -17,9 +17,11 @@ Distributed implementation for Reduce operator.
 """
 
 from copy import deepcopy
+from operator import index
 from typing import Sequence, Union, Tuple, List
 
 from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.core.dtensor.placement_types import Replicate
 from .parallel_ops import DistributedOp
 
 
@@ -298,6 +300,56 @@ class MeanExtDistributedOp(ReduceExtDistributedOpBase):
 
     def __init__(self, op_name="MeanExt"):
         super().__init__(op_name, partial_type=["avg"])
+
+
+# pylint: disable-next=redefined-builtin
+def _normalize_amax_args(input, dim=None, keepdim=False):
+    """Bind Tensor.amax and torch.amax arguments without accepting dtype."""
+    return input, dim, keepdim
+
+
+class AmaxDistributedOp(ReduceExtDistributedOpBase):
+    """Reduce complete slices so backward divides gradients among all tied maxima."""
+
+    def __init__(self, op_name: str = "amax") -> None:
+        super().__init__(op_name, partial_type=["max"])
+        self._allow_partial_inputs = False
+
+    def preprocess(self, args: tuple, kwargs: dict) -> tuple:
+        """Gather only mesh dimensions that split a reduction axis.
+
+        Args:
+            args: Positional arguments to amax.
+            kwargs: Keyword arguments to amax.
+
+        Returns:
+            Local arguments, keyword arguments and layout inference inputs.
+        """
+        tensor, dim, keepdim = _normalize_amax_args(*args, **kwargs)
+        self._check_partial_inputs([tensor.layout])
+        rank = len(tensor.shape)
+        dims = () if dim is None else (dim if isinstance(dim, (tuple, list)) else (dim,))
+        if any(isinstance(axis, bool) for axis in dims):
+            raise TypeError(f"amax dimensions must be integers, got a boolean in {dims}")
+        axes = tuple(index(axis) for axis in dims) or tuple(range(rank))
+        axis_count = max(rank, 1)
+        if any(not -axis_count <= axis < axis_count for axis in axes):
+            raise IndexError(f"amax dimension out of range for rank {rank}: {axes}")
+        axes = tuple(axis % axis_count for axis in axes)
+        if len(set(axes)) != len(axes):
+            raise ValueError("amax requires distinct reduction axes")
+        # Equivalent reductions share a cache key. Scalar axes 0 and -1 both reduce the whole scalar.
+        axes = tuple(sorted(axes)) if rank else ()
+
+        # Reducing per-shard maxima would weight shards equally even with unequal tie counts.
+        placements = tuple(
+            Replicate() if any(place.is_shard(axis) for axis in axes) else place
+            for place in tensor.placements
+        )
+        if placements != tuple(tensor.placements):
+            tensor = tensor.redistribute(tensor.device_mesh, placements)
+        local_dim = axes[0] if len(axes) == 1 else axes
+        return (tensor.to_local(), local_dim, keepdim), {}, [tensor.layout, local_dim, keepdim]
 
 
 class ReduceMaxDistributedOp(ReduceExtDistributedOpBase):
