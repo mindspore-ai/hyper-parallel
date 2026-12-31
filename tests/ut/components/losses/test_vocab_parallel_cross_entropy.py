@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 import torch
 from torch.nn import functional
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
 from hyper_parallel.components.losses import _vocab_parallel_cross_entropy as loss_module
@@ -58,6 +59,87 @@ class TestVocabParallelCrossEntropy(unittest.TestCase):
         actual.backward(scale.reshape(actual.shape))
         reference.backward(scale.reshape(reference.shape))
         torch.testing.assert_close(local_logits.grad, reference_logits.grad, equal_nan=True)
+
+    def test_eager_ce_reuses_local_vocab_buffers(self) -> None:
+        """Feature: Eager vocab-parallel cross entropy.
+        Description: Count full-shard allocations during the custom forward and backward.
+        Expectation: Each direction needs one buffer, and the input logits stay intact.
+        """
+        logits = torch.randn(8, 17, generator=torch.Generator().manual_seed(37), requires_grad=True)
+        original = logits.detach().clone()
+        target = torch.tensor([0, 1, -100, 4, 8, 12, 15, 16])
+        allocations = []
+
+        class RecordShardAllocations(TorchDispatchMode):
+            """Ignore views and writes into an existing buffer."""
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                result = func(*args, **kwargs)
+                if isinstance(result, torch.Tensor) and result.shape == logits.shape:
+                    inputs = (*args, *kwargs.values())
+                    if all(result.data_ptr() != x.data_ptr() for x in inputs if isinstance(x, torch.Tensor)):
+                        allocations.append(str(func))
+                return result
+
+        with patch.object(loss_module, "_differentiable_all_reduce", side_effect=_identity_reduce):
+            with RecordShardAllocations():
+                loss = loss_module.DistributedCrossEntropyFunction.apply(
+                    logits, target, None, -100, "mean", 17, _mesh(), 0,
+                )
+            self.assertEqual(len(allocations), 1, f"Expected 1 forward buffer, got {allocations}")
+            allocations.clear()
+            scale = torch.full_like(loss, 0.25)
+            with RecordShardAllocations():
+                grad, = torch.autograd.grad(loss, logits, grad_outputs=scale)
+            self.assertEqual(len(allocations), 1, f"Expected 1 backward buffer, got {allocations}")
+
+        torch.testing.assert_close(logits, original, rtol=0, atol=0)
+        reference = original.requires_grad_()
+        expected = functional.cross_entropy(reference, target)
+        torch.testing.assert_close(loss.reshape(()), expected)
+        torch.testing.assert_close(grad, torch.autograd.grad(expected * 0.25, reference)[0])
+
+    def test_workspace_reuse_respects_device_autocast(self) -> None:
+        """Feature: Eager vocab-parallel CE under automatic mixed precision.
+        Description: Observe forward workspace operations for FP16, BF16 and FP32 on CPU.
+        Expectation: Only low-precision inputs with active autocast use the functional path.
+        """
+        operations = []
+
+        class RecordForwardOps(TorchDispatchMode):
+            """Record ATen operations without changing the backend autocast policy."""
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                operations.append(func)
+                return func(*args, **(kwargs or {}))
+
+        target = torch.zeros(4, dtype=torch.long)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for enabled in (False, True):
+                with self.subTest(dtype=dtype, autocast=enabled):
+                    logits = torch.zeros(4, 8, dtype=dtype, requires_grad=True)
+                    operations.clear()
+                    with patch.object(loss_module, "_differentiable_all_reduce", side_effect=_identity_reduce), \
+                            torch.autocast("cpu", dtype=torch.bfloat16, enabled=enabled), RecordForwardOps():
+                        loss = loss_module.vocab_parallel_cross_entropy_local(
+                            logits, target, vocab_size=8, mesh=_mesh(), reduction="mean",
+                        )
+                    reuse = dtype == torch.float32 or not enabled
+                    self.assertEqual(
+                        torch.ops.aten.exp_.default in operations, reuse,
+                        f"Unexpected workspace reuse for dtype={dtype}, autocast={enabled}: {operations}",
+                    )
+                    self.assertEqual(
+                        torch.ops.aten.exp.default in operations, not reuse,
+                        f"Unexpected functional exponential for dtype={dtype}, autocast={enabled}: {operations}",
+                    )
+                    loss.backward()
+                    reference_logits = logits.detach().float().requires_grad_()
+                    reference = functional.cross_entropy(reference_logits, target)
+                    reference.backward()
+                    torch.testing.assert_close(loss.float().reshape(()), reference, rtol=5e-3, atol=0)
+                    torch.testing.assert_close(logits.grad, reference_logits.grad.to(dtype), rtol=5e-3, atol=0)
 
     def test_joint_graph_replays_different_target_ownership(self) -> None:
         """Feature: Vocab-parallel CE in the joint training graph.

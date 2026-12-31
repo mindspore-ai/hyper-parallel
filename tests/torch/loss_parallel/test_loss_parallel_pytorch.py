@@ -17,6 +17,7 @@
 This file launches distributed tests using torchrun.
 """
 import os
+from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 from tests.common.parallel_case import parallel_run, TorchCase
 
@@ -39,3 +40,10 @@ def test_loss_parallel_pytorch_accuracy():
         TorchCase(DIST_FILE, "test_loss_parallel_context_correctness", 30002, 2),
         TorchCase(DIST_FILE, "test_gradient_correctness_with_loss_parallel", 30003, 2),
     ])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_vocab_parallel_autocast_long_sequence() -> None:
+    """Verify TP=2 low-precision autocast CE with 65,536 unmasked labels."""
+    worker = os.path.join(os.path.dirname(__file__), "_test_vocab_parallel_autocast.py")
+    torchrun_case(worker, "test_vocab_parallel_autocast_long_sequence", num_proc=2)

@@ -45,6 +45,8 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed.nn.functional as dist_func
 from torch import Tensor
 
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
+
 if TYPE_CHECKING:
     from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 
@@ -151,11 +153,18 @@ def _compute_vocab_start(vocab_size: int, tp_size: int, rank: int) -> int:
     return rank * chunk_size
 
 
+def _can_reuse_buffer() -> bool:
+    """Keep functional ops for higher-order gradients and graph capture."""
+    return not torch.is_grad_enabled() and not _is_tracing_or_compiling() and not torch.jit.is_tracing()
+
+
 def distributed_log_softmax(
     logits_local: Tensor,
     dim: int,
     mesh: DeviceMesh,
     mesh_dim: int = 0,
+    *,
+    _reuse_workspace: bool = False,
 ) -> Tensor:
     """K1: Stable log-softmax on class-sharded dimension.
 
@@ -164,6 +173,7 @@ def distributed_log_softmax(
         dim: Class dimension.
         mesh: DeviceMesh.
         mesh_dim: Mesh dimension (default 0).
+        _reuse_workspace: Allow the custom CE forward to reuse its private buffer.
 
     Returns:
         Local log-softmax with unchanged layout.
@@ -175,6 +185,19 @@ def distributed_log_softmax(
 
     group = mesh.get_group(mesh_dim)
     max_global = _differentiable_all_reduce(max_local, op="max", group=group)
+
+    # In-place/out= ops bypass autocast promotion; keep functional math for
+    # low-precision AMP inputs so the log probabilities retain their promoted dtype.
+    if _reuse_workspace and _can_reuse_buffer() and not (
+        logits_local.dtype in (torch.float16, torch.bfloat16)
+        and torch.is_autocast_enabled(logits_local.device.type)
+    ):
+        # Once the row sums are known, recompute the shift into the dead exponential buffer.
+        log_softmax_buffer = logits_local - max_global
+        sum_local = log_softmax_buffer.exp_().sum(dim=dim, keepdim=True)
+        sum_global = _differentiable_all_reduce(sum_local, op="sum", group=group)
+        torch.sub(logits_local, max_global, out=log_softmax_buffer)
+        return log_softmax_buffer.sub_(sum_global.log())
 
     shifted_logits = logits_local - max_global
     sum_local = shifted_logits.exp().sum(dim=dim, keepdim=True)
@@ -289,15 +312,18 @@ def _compute_cross_entropy_gradient(
     )
     if sample_weights is not None:
         grad_scale_expanded = grad_scale_expanded * sample_weights.unsqueeze(-1)
-    grad_input = softmax_local * grad_scale_expanded
 
     # There is exactly one destination per row. Non-owner ranks keep the
     # softmax contribution, while ignored rows have zero gradient everywhere.
     local_targets = torch.where(state.target_mask, target_flat - state.vocab_start, 0).unsqueeze(1)
     correction = torch.where(state.target_mask.unsqueeze(1), grad_scale_expanded, 0)
-    # Gather saves its input for higher-order gradients. Read probabilities
-    # so the in-place updates below only touch the new gradient buffer.
+    # Read target probabilities before scaling the buffer, or these entries would be scaled twice.
     updated = softmax_local.gather(1, local_targets) * grad_scale_expanded - correction
+    if _can_reuse_buffer() and softmax_local.dtype == grad_scale_expanded.dtype:
+        # exp() created a private tensor. Saved log probabilities must survive repeated backward.
+        grad_input = softmax_local.mul_(grad_scale_expanded)
+    else:
+        grad_input = softmax_local * grad_scale_expanded
     rows = torch.arange(grad_input.shape[0], device=grad_input.device)
     grad_input[rows, local_targets.squeeze(1)] = updated.squeeze(1)
     grad_input.masked_fill_(~ignore_mask.unsqueeze(1), 0)
@@ -327,7 +353,7 @@ class DistributedCrossEntropyFunction(torch.autograd.Function):
         ctx.reduction = reduction
         ctx.ignore_index = ignore_index
         log_probs_local = distributed_log_softmax(
-            input_local, dim=-1, mesh=mesh, mesh_dim=mesh_dim
+            input_local, dim=-1, mesh=mesh, mesh_dim=mesh_dim, _reuse_workspace=True
         )
         # Use int64 indices for gather and the gradient update on all backends.
         target = target.long()
