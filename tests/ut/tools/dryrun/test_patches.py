@@ -17,9 +17,14 @@
 
 import importlib
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import torch.distributed as dist
 from torch._subclasses.fake_tensor import FakeTensorMode
+
+from hyper_parallel.core.dtensor import _utils
+from hyper_parallel.core.dtensor import device_mesh as dm_mod
 
 from hyper_parallel.tools.dryrun.patches import registry as patch_registry
 from hyper_parallel.tools.dryrun.patches.trainer.distributed import install_distributed_patches
@@ -121,6 +126,31 @@ class TestDryRunPatchRegistry(unittest.TestCase):
                 pass
         with auto_model._model_init_context(False):
             pass
+
+    def test_device_mesh_unflatten_preserves_host_rank_map_under_fake_tensor_mode(self):
+        """DeviceMesh._unflatten under FakeTensorMode keeps real host rank metadata (#1894)."""
+        with (
+            patch.object(dist, "is_initialized", return_value=True),
+            patch.object(dist, "get_rank", return_value=0),
+            patch.object(dist, "get_world_size", return_value=8),
+            patch.object(_utils, "init_process_group", return_value=None),
+            patch.object(
+                _utils,
+                "split_group",
+                side_effect=lambda split_ranks, **kw: tuple(map(tuple, split_ranks)),
+            ),
+        ):
+            root = dm_mod.DeviceMesh(
+                "cpu", np.arange(8).reshape(2, 2, 2), mesh_dim_names=("dp", "cp", "tp")
+            )
+            cp_mesh = root["cp"]
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                unflattened = cp_mesh._unflatten("cp", (1, 2, 1), ("ring", "kv", "ulysses"))
+                self.assertEqual(unflattened.mesh_dim_names, ("ring", "kv", "ulysses"))
+                self.assertEqual(unflattened.mesh_shape, (1, 2, 1))
+                for axis_name, expected_size in (("ring", 1), ("kv", 2), ("ulysses", 1)):
+                    sub = unflattened[axis_name]
+                    self.assertEqual(sub.size(), expected_size)
 
 
 if __name__ == "__main__":
