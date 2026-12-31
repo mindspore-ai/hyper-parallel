@@ -31,6 +31,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import ParamModuleInfo
 from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo, HSDPMeshInfo, SourceShardMetaInfo
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed._builder.source_shard import SourceShardInfoByFQN
+from hyper_parallel.models.external_state import validate_host_joint_fsdp
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
@@ -65,11 +66,15 @@ def maybe_shard_meta_parameters(
     external: Any,
 ) -> None:
     """Plan local storage when GraphCompiler owns sharded meta initialization."""
-    # HF loaders and external owners materialize their weights separately.
-    # Placement validation needs the planner's original DTensor parameters.
-    if not is_meta_device or load_base_model or validate_placement or external is not None:
-        return
     strategy = getattr(distributed_setup, "strategy_config", None)
+    if callable(getattr(external, "validate_joint_graph", None)):
+        validate_host_joint_fsdp(strategy)
+    elif external is not None:
+        return
+    # HF loaders materialize weights separately. External tables stay owner-local.
+    # Placement validation needs the planner's original DTensor parameters.
+    if not is_meta_device or load_base_model or validate_placement:
+        return
     if mesh is None or strategy is None or strategy.replicate_params:
         return
     if max(strategy.dp_shard_size, strategy.edp_shard_size, mesh.dp_replicate_size) <= 1:
@@ -79,7 +84,11 @@ def maybe_shard_meta_parameters(
     if (not strategy.requires_grad_sync and strategy.dp_shard_size > 1
             and has_reduction_replicas(strategy, mesh.dp_size, mesh)):
         return
-    shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_layouts)
+    if external is None:
+        shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_layouts)
+    else:
+        shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_layouts,
+                              ignored_params=set(external.parameters.values()))
 
 
 def _eager_init_layout(parameter, mesh_info, source_layout) -> Layout:
@@ -95,13 +104,14 @@ def _eager_init_layout(parameter, mesh_info, source_layout) -> Layout:
 
 def shard_meta_parameters(
     model: nn.Module, manager: FSDP2Manager, source_layouts: SourceShardInfoByFQN | None,
+    *, ignored_params: set[nn.Parameter] | None = None,
 ) -> None:
     """Shrink managed meta parameters using the eager unit ownership map."""
-    bindings = manager.parameter_mesh_bindings(model, source_layouts)
+    bindings = manager.parameter_mesh_bindings(model, source_layouts, ignored_params)
     shards = {}
     mesh_infos = {}
     for name, parameter in model.named_parameters():
-        if not parameter.requires_grad or not parameter.ndim:
+        if not parameter.requires_grad or not parameter.ndim or (ignored_params and parameter in ignored_params):
             continue
         # A tensor subclass could dispatch the storage resize through its own layout.
         if not parameter.is_meta or parameter.__class__ is not nn.Parameter:

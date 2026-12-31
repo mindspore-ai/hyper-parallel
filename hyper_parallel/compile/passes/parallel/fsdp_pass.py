@@ -70,6 +70,8 @@ from torch.fx.node import _side_effectful_functions
 from torch.ops import _c10d_functional, prims
 from torch.utils._pytree import tree_leaves
 
+from hyper_parallel.models.external_state import get_model_external_state
+
 from ...pass_config import GradientReduction, PassConfig, normalize_dp_mode
 from ..base import GraphPass
 from ..graph_metadata import written_nodes
@@ -858,8 +860,10 @@ class FSDPPass(GraphPass):
         sharded_count = 0
         init_shards = getattr(model, "_graph_init_shards", {})
 
+        external = get_model_external_state(model)
+        ignored = set(external.parameters.values()) if external is not None else set()
         for name, param in model.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or param in ignored:
                 continue
 
             spec = self._param_spec(name)

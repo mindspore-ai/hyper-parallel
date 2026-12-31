@@ -78,10 +78,15 @@ class NormShardPlan:
     presence_bytes: int = 0
 
 
-def _norm_coverage(param: torch.nn.Parameter) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+def _norm_coverage(
+    param: torch.nn.Parameter,
+    graph_layout: Optional["Layout"] = None,
+) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
     """Describe the exact global rectangle represented by a local parameter."""
     global_shape = tuple(param.shape)
-    layout = getattr(param, "layout", None) if _is_dtensor(param) else None
+    layout = getattr(param, "layout", None) if _is_dtensor(param) else graph_layout
+    if graph_layout is not None:
+        global_shape = tuple(graph_layout.tensor_shape)
     if layout is None:
         area = tuple((0, size) for size in global_shape)
     else:
@@ -122,17 +127,18 @@ def _norm_representative(fqn: str, shape: tuple[int, ...],
 
 
 def build_norm_shard_plan(model: torch.nn.Module, excluded_params: Iterable[torch.nn.Parameter],
-                          mesh_context: Any) -> NormShardPlan:
+                          mesh_context: Any, *, parameter_layouts: Optional[Mapping] = None) -> NormShardPlan:
     """Choose one rank per identical global shard and verify full coverage.
 
     Args:
         model: Model with final FSDP parameter layouts.
         excluded_params: Parameters managed by an external optimizer.
         mesh_context: Stage-local mesh and topology metadata.
+        parameter_layouts: Final compiler layouts for plain dense shards.
     """
     excluded_ids = {id(param) for param in excluded_params}
     local = {
-        fqn: _norm_coverage(param)
+        fqn: _norm_coverage(param, parameter_layouts[param] if parameter_layouts is not None else None)
         for fqn, param in model.named_parameters()
         if param.requires_grad and id(param) not in excluded_ids
     }
@@ -250,10 +256,14 @@ def _norm_scalar_device(parameter_device: Optional[torch.device], mesh_context: 
     return parameter_device if parameter_device is not None else torch.device("cpu")
 
 
-def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
-                                excluded_params: Iterable[torch.nn.Parameter],
-                                norm_shard_plan: NormShardPlan,
-                                mesh_context: Any) -> tuple[torch.Tensor, list[torch.Tensor]]:
+def dense_grad_norm_sq_and_refs(
+    model: torch.nn.Module,
+    excluded_params: Iterable[torch.nn.Parameter],
+    norm_shard_plan: NormShardPlan,
+    mesh_context: Any,
+    *,
+    valid_rows: Optional[Mapping[torch.nn.Parameter, int]] = None,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Sum each dense global shard once and return mutable effective gradients.
 
     Args:
@@ -261,6 +271,7 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
         excluded_params: Parameters managed by an external optimizer.
         norm_shard_plan: Validated coverage and one representative per shard.
         mesh_context: Stage-local mesh and topology metadata.
+        valid_rows: Logical row count of each physically sharded graph parameter.
     """
     excluded_ids = {id(param) for param in excluded_params}
     parameters = [
@@ -272,13 +283,21 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
     infos, reduced = _effective_dense_grads(parameters, norm_shard_plan, device)
     refs = []
     local_sq = torch.zeros((), device=device, dtype=torch.float32)
-    for index, (fqn, _) in enumerate(parameters):
+    for index, (fqn, param) in enumerate(parameters):
         grad = infos[index][1]
         if grad is None:
             continue
+        # Scale the optimizer's live gradient. Only the reduction needs a
+        # logical view: even zero padding can change the FP32 summation order.
         refs.append(grad)
         if norm_shard_plan.representatives[fqn]:
             view = reduced.get(index, grad)
+            if valid_rows is not None and param in valid_rows:
+                rows = valid_rows[param]
+                if rows == 0:
+                    continue
+                if rows != view.shape[0]:
+                    view = view.narrow(0, 0, rows)
             local_sq.add_(view.float().square().sum().to(device))
     for name in getattr(getattr(mesh_context, "device_mesh", None), "mesh_dim_names", ()) or ():
         axis = mesh_context.device_mesh[name]

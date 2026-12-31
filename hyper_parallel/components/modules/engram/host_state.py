@@ -31,6 +31,7 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.utils.clip_grad import (
     build_norm_shard_plan,
     dense_grad_norm_sq_and_refs,
@@ -45,6 +46,7 @@ from hyper_parallel.models.external_state import (
     ExternalMaterializationResult,
     GradientPreparation,
 )
+from hyper_parallel.components.modules.engram import host_graph
 from hyper_parallel.components.modules.engram.host_source import allocate_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import (
@@ -91,6 +93,58 @@ class HostEngramState:
         self.parameters = {f"{fqn}.weight": table.weight for fqn, table in self.tables.items()}
         self.optimizer = None
         self.sparse_optimizer = None
+        self._graph_layouts = None
+        self._graph_valid_rows = None
+        self._joint_bound = False
+        self._optimizer_dense_ids = None
+        self.norm_shard_plan = None
+
+    joint_backward_op = host_graph.BACKWARD_OP
+
+    def validate_joint_graph(self, passes: Any, fp32_main_params: bool) -> None:
+        """Require the supported FX schedule and a BF16 VP1 table binding."""
+        self._validate_joint_binding()
+        if self.parameters and (passes.pp_enabled or passes.inductor_mode != "off"
+                                or passes.aclgraph_mode != "off" or fp32_main_params):
+            raise ValueError("Host joint graph requires BF16 VP=1 PP=1 without terminal compilation or main params")
+
+    def _validate_joint_binding(self) -> None:
+        """Check live owners against the fake lookup contract on every trace and replay."""
+        for name, table in self.tables.items():
+            partition = table.partition
+            if (partition is None or partition.vp_size != 1 or partition.vp_rank != 0
+                    or partition.logical_rows != table.logical_rows or partition.physical_rows != table.physical_rows):
+                raise ValueError(f"Host joint graph requires a valid VP=1 partition for {name}")
+            if table.lookup_compute_dtype != torch.bfloat16:
+                raise ValueError(f"Host joint graph requires BF16 lookup for {name}, got {table.lookup_compute_dtype}")
+        self.check_identities()
+        if self.optimizer is not None:
+            self._validate_dense_optimizer(self.optimizer)
+
+    def joint_graph_context(self) -> Any:
+        """Bind live Host state for one make_fx capture or replay."""
+        self._validate_joint_binding()
+        return host_graph.bind_tables(self.tables)
+
+    @staticmethod
+    def _validate_dense_optimizer(optimizer: Any) -> None:
+        """Host coordination lacks the matrix views required for global normalization."""
+        if any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers):
+            raise ValueError("Host joint graph does not support Muon without optimizer matrix layouts")
+        if any(isinstance(leaf, Sinkhorn) for leaf in optimizer.chained_optimizers):
+            raise ValueError("Host joint graph does not support Sinkhorn without optimizer matrix layouts")
+
+    def bind_joint_layouts(self, layouts: Mapping | None, *, valid_rows: Mapping | None = None) -> None:
+        """Refresh shard ownership and logical row bounds together on parameter replacement."""
+        self.check_identities()
+        if self._optimizer_dense_ids is not None:
+            excluded = set(self.parameters.values())
+            current = {id(p) for p in self.model.parameters() if p.requires_grad and p not in excluded}
+            if current != self._optimizer_dense_ids:
+                raise RuntimeError("Dense parameters changed after Host optimizer binding; rebuild the trainer")
+        self._joint_bound = True
+        self._graph_layouts = layouts
+        self._graph_valid_rows = valid_rows
         self.norm_shard_plan = None
 
     def check_identities(self) -> None:
@@ -196,9 +250,11 @@ class HostEngramState:
         dense_raw = optimizer_config.target.build(
             model=self.model, excluded_param_ids=host_ids,
         ).get_optimizer()
+        if self._joint_bound:
+            self._validate_dense_optimizer(dense_raw)
         dense_ids = {id(param) for group in dense_raw.param_groups for param in group["params"]}
         all_ids = {id(param) for param in self.model.parameters() if param.requires_grad}
-        if dense_ids & host_ids or dense_ids | host_ids != all_ids:
+        if dense_ids & host_ids or dense_ids != all_ids - host_ids:
             raise ValueError("Dense and Host optimizers do not partition trainable parameters")
         dense = wrap_dense(dense_raw)
         hparams = getattr(getattr(self.model, "config", None), "engram_sparse_adam_config", None)
@@ -206,6 +262,7 @@ class HostEngramState:
             hparams = {"lr": 1.0e-3}
         sparse = torch.optim.SparseAdam(list(self.parameters.values()), **hparams) if self.parameters else None
         self.optimizer = HostSparseOptimizerCoordinator(dense, sparse, self.tables)
+        self._optimizer_dense_ids = dense_ids
         self.sparse_optimizer = sparse
         return self.optimizer
 
@@ -267,10 +324,11 @@ class HostEngramState:
         mesh = self.mesh_context
         if self.norm_shard_plan is None:
             self.norm_shard_plan = build_norm_shard_plan(
-                self.model, self.parameters.values(), mesh,
+                self.model, self.parameters.values(), mesh, parameter_layouts=self._graph_layouts,
             )
         dense_sq, dense_refs = dense_grad_norm_sq_and_refs(
             self.model, self.parameters.values(), self.norm_shard_plan, mesh,
+            valid_rows=self._graph_valid_rows,
         )
         sparse_sq = torch.zeros_like(dense_sq)
         if self.is_sparse_norm_representative():

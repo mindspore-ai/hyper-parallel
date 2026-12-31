@@ -81,6 +81,7 @@ from hyper_parallel.models.external_state import (
     ExternalBuildContext,
     ExternalLoadContext,
     get_model_external_state,
+    validate_host_joint_fsdp,
 )
 from hyper_parallel.models.replacement import apply_method_replacements
 
@@ -553,6 +554,20 @@ def _apply_activation_features(
     return model
 
 
+def _uses_host_engram(model: nn.Module) -> bool:
+    """Identify explicit Host builds before the adapter binds its tables."""
+    return getattr(getattr(model, "config", None), "engram_storage_backend", None) == "host"
+
+
+def _needs_deferred_host_init(model: nn.Module, external: Any, load_base_model: bool) -> bool:
+    """Check whether a directly constructed model still needs its Host table initialized."""
+    if not _uses_host_engram(model) or external is None or not any(p.is_meta for p in external.parameters.values()):
+        return False
+    if load_base_model or not all(p.is_meta for p in external.parameters.values()):
+        raise ValueError("Deferred Host weights require fresh initialization or a full meta checkpoint build")
+    return True
+
+
 def _materialize_and_load_model(
     model: nn.Module,
     *,
@@ -572,10 +587,9 @@ def _materialize_and_load_model(
         if external is not None:
             external.materialize_for_recovery()
         return model
-    if not is_meta_device:
-        return model
     external = get_model_external_state(model)
-    external_result = None
+    if not is_meta_device and not _needs_deferred_host_init(model, external, load_base_model):
+        return model
     if external is not None:
         external_result = external.materialize(ExternalLoadContext(
             load_base_model=load_base_model,
@@ -584,6 +598,8 @@ def _materialize_and_load_model(
         ))
         if external_result.target_fqns != frozenset(external.parameters):
             raise RuntimeError("External materialization did not cover exactly its parameters")
+    if not is_meta_device:
+        return model
     if load_base_model:
         _attach_source_checkpoint_layouts(model)
         state = {"model": model}
@@ -647,7 +663,7 @@ def _attach_source_checkpoint_layouts(model: nn.Module) -> None:
 def _validate_external_state_build(external: Any, compile_for_execution: bool,
                                    distributed_setup: Any,
                                    fsdp2_manager: Optional[FSDP2Manager],
-                                   model_init_dtype: Optional[torch.dtype]) -> None:
+                                   model_init_dtype: Optional[torch.dtype], *, graph_mode: bool = False) -> None:
     """Reject unsupported optimizer, compile, and FSDP precision settings."""
     if external is None:
         return
@@ -661,8 +677,16 @@ def _validate_external_state_build(external: Any, compile_for_execution: bool,
     if expected_reduce_dtype is None:
         raise ValueError("External Host state requires float32 with fp32 main parameters "
                          "or bfloat16 without fp32 main parameters")
-    precision = getattr(getattr(fsdp2_manager, "config", None), "mix_precision", None)
-    if (precision is None or precision.param_dtype != "bfloat16"
+    strategy = getattr(fsdp2_manager, "config", None)
+    if graph_mode and fsdp2_manager is None:
+        strategy = getattr(distributed_setup, "strategy_config", None)
+        if model_init_dtype != torch.bfloat16 or fp32_main_params:
+            raise ValueError("Host joint graph requires bfloat16 initialization without fp32 main parameters")
+    if graph_mode:
+        validate_host_joint_fsdp(strategy)
+    precision = getattr(strategy, "mix_precision", None)
+    if (precision is None or (graph_mode and getattr(precision, "custom_params", None))
+            or precision.param_dtype != "bfloat16"
             or precision.reduce_dtype != expected_reduce_dtype
             or precision.cast_forward_inputs or precision.output_dtype is not None):
         raise ValueError(f"External Host state requires BF16 forward and {expected_reduce_dtype} reduction policy")
@@ -672,7 +696,8 @@ def _create_external_state(model: nn.Module, mesh: Optional[MeshContext],
                            source_shard_info: Any, device: Optional[torch.device],
                            is_meta_device: bool, model_init_dtype: Optional[str],
                            validate_placement: bool, compile_for_execution: bool,
-                           distributed_setup: Any, fsdp2_manager: Optional[FSDP2Manager]) -> Any:
+                           distributed_setup: Any, fsdp2_manager: Optional[FSDP2Manager], *,
+                           graph_mode: bool = False) -> Any:
     """Create and validate the model-owned external state after sharding."""
     adapter_spec = resolve_model_adapter(model)
     provider = getattr(adapter_spec, "external_state", None)
@@ -682,12 +707,13 @@ def _create_external_state(model: nn.Module, mesh: Optional[MeshContext],
     external = provider(model, ExternalBuildContext(  # pylint: disable=not-callable
         mesh_context=mesh,
         source_shard_info=source_shard_info,
-        init_device=device if is_meta_device else None,
+        init_device=device if is_meta_device or (graph_mode and _uses_host_engram(model)) else None,
         model_init_dtype=resolved_dtype,
         validate_placement=validate_placement,
     ))
     model._hp_external_state = external  # pylint: disable=protected-access
-    _validate_external_state_build(external, compile_for_execution, distributed_setup, fsdp2_manager, resolved_dtype)
+    _validate_external_state_build(external, compile_for_execution, distributed_setup, fsdp2_manager,
+                                   resolved_dtype, graph_mode=graph_mode)
     return external
 
 
@@ -877,6 +903,10 @@ def apply_model_infrastructure(
         compile_config, validate_placement, fsdp2_manager
     )
     graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
+    # Check explicit Host builds before the planner can mutate parameters.
+    # The provider-based check also covers models discovered during assembly.
+    if graph_mode_requested and _uses_host_engram(model):
+        validate_host_joint_fsdp(getattr(distributed_setup, "strategy_config", None))
     _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
@@ -902,14 +932,11 @@ def apply_model_infrastructure(
 
     # The joint graph applies activation recomputation after tracing.
     if not graph_mode_requested:
-        model = _apply_activation_features(
-            model,
-            activation_checkpoint,
-            compile_for_execution,
-        )
+        model = _apply_activation_features(model, activation_checkpoint, compile_for_execution)
     external = _create_external_state(
         model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
         validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
+        graph_mode=graph_mode_requested,
     )
     # Trainer binds the loss after wrapping. Functional projections must already
     # belong to the root when the eager or graph plan is resolved.

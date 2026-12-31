@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
+from hyper_parallel.models.external_state import get_model_external_state
 from hyper_parallel.core.fully_shard.utils import (
     MixedPrecisionPolicy,
     apply_to_tensors,
@@ -50,8 +51,10 @@ class GraphMixedPrecision:
         self.policy = policy
         self.modules = modules
         self.parameter_dtypes = {}
+        external = get_model_external_state(model)
+        ignored = set(external.parameters.values()) if external is not None else set()
         for name, parameter in model.named_parameters(remove_duplicate=False):
-            if not parameter.is_floating_point():
+            if parameter in ignored or not parameter.is_floating_point():
                 continue
             compute, reduce = resolve_param_dtypes(policy, id(parameter), parameter.dtype)
             # Autograd returns the gradient in the compute weight's dtype.

@@ -85,6 +85,8 @@ class ModuleFamily:
     option_mapper: Callable | None = None
     # Model settings which must be resolved before a member allocates its parameters.
     construction_options: tuple[str, ...] = ()
+    # A direct member may explicitly accept an identical declarative selection.
+    allow_identical_override: bool = False
 
     @property
     def replacement_signature(self) -> inspect.Signature:

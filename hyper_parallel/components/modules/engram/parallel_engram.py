@@ -128,6 +128,7 @@ class HostRowsFn(torch.autograd.Function):
             grad_rows: Gradient values for requested rows.
         """
         (local_ids,) = ctx.saved_tensors
+        ctx.table.record_backward(grad_rows)
         ctx.table.append_rows(local_ids, grad_rows.float().contiguous())
         return None, None, None
 
@@ -150,13 +151,22 @@ def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
     table.lookup_unique_ids += unique_ids.numel()
 
     def lookup_owner_rows(local_ids: torch.Tensor) -> torch.Tensor:
-        owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table)
+        owner_ids = local_ids.to("cpu")
+        table.record_transfer("forward_ids", local_ids, owner_ids)
+        owner_values = HostRowsFn.apply(table.weight, owner_ids, table)
         transfer_values = owner_values.to(table.lookup_compute_dtype)
         value_bytes = transfer_values.numel() * transfer_values.element_size()
+        table.lookup_calls += 1
         table.host_to_device_bytes += value_bytes
         if partition.vp_size > 1:
             table.forward_a2a_bytes += unique_ids.numel() * unique_ids.element_size() + value_bytes
-        return transfer_values.to(global_ids.device)
+        device_values = transfer_values.to(global_ids.device)
+        table.record_transfer("weights", transfer_values, device_values)
+        if transfer_values.requires_grad and global_ids.device.type != "cpu":
+            # Autograd copies the BF16 gradient to CPU before the cast back
+            # to FP32. The saved IDs are already on CPU in eager mode.
+            transfer_values.register_hook(table.record_gradient_copy)
+        return device_values
 
     unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
     return unique_values.index_select(0, inverse).reshape(*global_ids.shape, table.width)

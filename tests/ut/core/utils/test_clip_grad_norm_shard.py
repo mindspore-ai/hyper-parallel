@@ -357,6 +357,24 @@ class TestPlannedPresence(unittest.TestCase):
 class TestDenseGradNormSqAndRefs(unittest.TestCase):
     """Exact dense norm summation and gradient reference collection."""
 
+    def test_graph_row_bounds_exclude_padding_and_preserve_live_gradients(self):
+        """A full, partial or empty local prefix controls only the norm reduction."""
+        model = nn.Module()
+        model.matrix = nn.Parameter(torch.zeros(4, 8))
+        plan = NormShardPlan({"matrix": True}, {"matrix": (0,)})
+        for count in (4, 3, 0):
+            with self.subTest(rows=count):
+                grad = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+                grad[count:].fill_(32)
+                model.matrix.grad = grad.clone()
+                local_sq, refs = dense_grad_norm_sq_and_refs(
+                    model, [], plan, None, valid_rows={model.matrix: count},
+                )
+                self.assertEqual(local_sq.item(), grad[:count].square().sum().item())
+                self.assertIs(refs[0], model.matrix.grad)
+                scale_grad_refs_(refs, torch.tensor(0.25))
+                self.assertTrue(torch.equal(model.matrix.grad[:count], grad[:count] * 0.25))
+
     def test_only_representatives_contribute_to_the_norm(self):
         """Non-representative copies and excluded params are skipped."""
         model = nn.Module()
