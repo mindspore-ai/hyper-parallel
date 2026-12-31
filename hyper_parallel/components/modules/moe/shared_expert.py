@@ -33,13 +33,14 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.models.replacement import module_replacement
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.mlp.swiglu_mlp import (
     _validate_mlp_config, local_swiglu, _activation_settings,
 )
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 
 
-class LinearWithMatmul(nn.Linear):
+class LinearWithMatmul(Linear):
     """Aligned with ColumnParallelLinear (single device, no parallelism).
 
     name: ColumnParallelLinear
@@ -59,15 +60,18 @@ class LinearWithMatmul(nn.Linear):
 
     def __init__(
         self,
-        in_features: int,
-        out_features: int,
+        in_features: int | None = None,
+        out_features: int | None = None,
         bias: bool = True,
         skip_bias_add: bool = True,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        **kwargs: Any,
     ) -> None:
         """Initialize the linear parameters and bias-return behavior."""
-        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+        super().__init__(
+            in_features=in_features, out_features=out_features, bias=bias, device=device, dtype=dtype, **kwargs,
+        )
         self.skip_bias_add = skip_bias_add
 
     def forward(  # pylint: disable=redefined-builtin
@@ -78,7 +82,10 @@ class LinearWithMatmul(nn.Linear):
         Args:
             input: Activations ending in in_features.
         """
-        output = torch.matmul(input, self.weight.t().contiguous())
+        if self.strategy is None:
+            output = torch.matmul(input, self.weight.t().contiguous())
+        else:
+            output = self.project(input, self.weight)
         if self.skip_bias_add:
             return output, self.bias
         if self.bias is not None:
@@ -137,20 +144,22 @@ class SharedExpertModule(nn.Module):
         """Construct fused linear layers from separate source projections."""
         self._gate_size = gate_proj.out_features
         self._up_size = up_proj.out_features
-        self.linear_fc1 = LinearWithMatmul(
+        self.linear_fc1 = LinearWithMatmul.from_shape(
             gate_proj.in_features,
             self._gate_size + self._up_size,
             bias=gate_proj.bias is not None,
+            name="linear_fc1",
             device=gate_proj.weight.device,
             dtype=gate_proj.weight.dtype,
         )
         self.linear_fc1.weight.requires_grad_(gate_proj.weight.requires_grad)
         if gate_proj.bias is not None:
             self.linear_fc1.bias.requires_grad_(gate_proj.bias.requires_grad)
-        self.linear_fc2 = LinearWithMatmul(
+        self.linear_fc2 = LinearWithMatmul.from_shape(
             down_proj.in_features,
             down_proj.out_features,
             bias=down_proj.bias is not None,
+            name="linear_fc2",
             device=down_proj.weight.device,
             dtype=down_proj.weight.dtype,
         )
@@ -252,12 +261,22 @@ class SharedExpertModule(nn.Module):
         if self._preserve_source_layout:
             if config.return_bias_tuple:
                 raise ValueError("separate SharedExpert returns a tensor, not a bias tuple")
-            self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-            self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-            self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
+            self.gate_proj = Linear.from_shape(
+                config.hidden_size, config.intermediate_size, bias=config.bias, name="gate_proj",
+            )
+            self.up_proj = Linear.from_shape(
+                config.hidden_size, config.intermediate_size, bias=config.bias, name="up_proj",
+            )
+            self.down_proj = Linear.from_shape(
+                config.intermediate_size, config.hidden_size, bias=config.bias, name="down_proj",
+            )
             return
-        self.linear_fc1 = LinearWithMatmul(config.hidden_size, 2 * config.intermediate_size, bias=config.bias)
-        self.linear_fc2 = LinearWithMatmul(config.intermediate_size, config.hidden_size, bias=config.bias)
+        self.linear_fc1 = LinearWithMatmul.from_shape(
+            config.hidden_size, 2 * config.intermediate_size, bias=config.bias, name="linear_fc1",
+        )
+        self.linear_fc2 = LinearWithMatmul.from_shape(
+            config.intermediate_size, config.hidden_size, bias=config.bias, name="linear_fc2",
+        )
 
     def _set_clamped_activation(self, config: Any) -> None:
         if self.swiglu_limit > 0 or self.activation_dtype == "float32":

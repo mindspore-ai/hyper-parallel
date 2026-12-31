@@ -22,6 +22,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear, LowPrecisionLinear
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention import (
     MultiLatentAttentionModule,
 )
@@ -44,16 +45,15 @@ class GatedMultiLatentAttentionModule(MultiLatentAttentionModule):
         if module is None:
             super().__init__(config=config)
             self.use_nope = True
-            self.g_proj = nn.Linear(
+            self.g_proj = Linear.from_shape(
                 config.hidden_size, self.num_heads * self.v_head_dim,
-                bias=getattr(config, "attention_bias", False), dtype=getattr(config, "dtype", None),
-            )
+                bias=getattr(config, "attention_bias", False), dtype=getattr(config, "dtype", None), name="g_proj")
             return
         if not getattr(module, "use_nope", False):
             raise ValueError("GatedMultiLatentAttention requires a NoPE source module")
         if not isinstance(module, GatedMultiLatentAttentionModule) and not getattr(module, "use_output_gate", False):
             raise ValueError("GatedMultiLatentAttention requires an enabled output gate")
-        if type(module.g_proj) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
+        if type(module.g_proj) not in (nn.Linear, LowPrecisionLinear):  # pylint: disable=unidiomatic-typecheck
             raise ValueError("Gated MLA requires a plain Linear output gate")
         super().__init__(module=module, config=config)
         self.use_nope = True

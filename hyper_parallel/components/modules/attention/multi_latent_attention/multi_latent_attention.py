@@ -24,6 +24,7 @@ from typing import Any
 # This package provides PyTorch-specific high-performance modules.
 import torch
 from torch import nn
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
@@ -105,6 +106,9 @@ class MultiLatentAttentionModule(nn.Module):
     Construction only creates the target structure; ``make_transforms``
     declares the checkpoint conversion.
     """
+
+    _kv_projection_cls = Linear
+    _output_projection_cls = Linear
 
     def __init__(
         self,
@@ -225,13 +229,12 @@ class MultiLatentAttentionModule(nn.Module):
                 raise ValueError(
                     "Q and KV latent projections cannot be represented by one fused projection"
                 )
-            self.linear_qkv = nn.Linear(
+            self.linear_qkv = Linear.from_shape(
                 q_a.in_features,
                 q_a.out_features + kv_a.out_features,
                 bias=q_a.bias is not None,
                 device=q_a.weight.device,
-                dtype=q_a.weight.dtype,
-            )
+                dtype=q_a.weight.dtype, name="linear_qkv")
             self.linear_qkv.weight.requires_grad_(q_a.weight.requires_grad)
             if q_a.bias is not None:
                 self.linear_qkv.bias.requires_grad_(q_a.bias.requires_grad)
@@ -273,8 +276,12 @@ class MultiLatentAttentionModule(nn.Module):
             raise ValueError("MLA hidden_size must be a positive integer")
         dtype = getattr(config, "dtype", None)
         bias = getattr(config, "attention_bias", False)
-        self.linear_qkv = nn.Linear(
-            hidden_size, self._q_latent_output_size + self._kv_latent_output_size, bias=bias, dtype=dtype,
+        self.linear_qkv = Linear.from_shape(
+            hidden_size,
+            self._q_latent_output_size + self._kv_latent_output_size,
+            bias=bias,
+            dtype=dtype,
+            name='linear_qkv',
         )
         eps = getattr(config, "rms_norm_eps", 1e-6)
         self.q_a_layernorm = RMSNorm(
@@ -283,11 +290,27 @@ class MultiLatentAttentionModule(nn.Module):
         self.kv_a_layernorm = RMSNorm(
             hidden_size=self.kv_lora_rank, eps=eps,
         ).to(dtype=dtype)
-        self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False, dtype=dtype)
-        self.kv_b_proj = nn.Linear(
-            self.kv_lora_rank, self.num_heads * (self.qk_nope_head_dim + self.v_head_dim), bias=False, dtype=dtype,
+        self.q_b_proj = Linear.from_shape(
+            self.q_lora_rank,
+            self.num_heads * self.qk_head_dim,
+            bias=False,
+            dtype=dtype,
+            name='q_b_proj',
         )
-        self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, hidden_size, bias=bias, dtype=dtype)
+        self.kv_b_proj = self._kv_projection_cls.from_shape(
+            self.kv_lora_rank,
+            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+            dtype=dtype,
+            name='kv_b_proj',
+        )
+        self.o_proj = self._output_projection_cls.from_shape(
+            self.num_heads * self.v_head_dim,
+            hidden_size,
+            bias=bias,
+            dtype=dtype,
+            name='o_proj',
+        )
 
     @staticmethod
     def _config_scaling(config: Any, default: float) -> float:

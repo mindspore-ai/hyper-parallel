@@ -33,6 +33,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, build_family, register_module_family,
 )
@@ -91,17 +92,39 @@ def _projection_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModu
     return ParallelModuleSpec("mtp.projection.local", validate=validate_mtp_projection_layout)
 
 
+def _build_mtp_projection(*, hidden_size: int | None = None, module: nn.Module | None = None) -> nn.Linear:
+    """Keep MTP layout ownership while delegating direct precision selection to Linear."""
+    if (hidden_size is None) == (module is None):
+        raise ValueError("MTPProjection requires exactly one of hidden_size or module")
+    if module is not None:
+        return Linear(module=module)
+    if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
+        raise ValueError("hidden_size must be a positive integer")
+    # The family boundary already names eh_proj, so no child suffix is needed.
+    return Linear.from_shape(2 * hidden_size, hidden_size, bias=False)
+
+
 @module_replacement
 def MTPProjection(  # pylint: disable=invalid-name
-    *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None,
+    *, hidden_size: int | None = None, module: nn.Module | None = None,
+    module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> nn.Module:
-    """Build an MTP projection family using the shared Linear replacement."""
-    return build_family(MTPProjection, module=module, module_fqn=module_fqn, context=context, mesh=mesh)
+    """Build a bias-free MTP fusion projection or adopt an existing Linear.
+
+    Args:
+        hidden_size: Decoder width for a new projection. Mutually exclusive with module.
+        module: Existing projection whose parameters and training mode are retained.
+        module_fqn: Full path including the projection name.
+        context: Family construction context carrying topology and precision rules.
+        mesh: Optional mesh for immediate layout application.
+    """
+    return build_family(MTPProjection, hidden_size=hidden_size, module=module, module_fqn=module_fqn,
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
     name="mtp_projection", baseline=MTPProjection,
-    variants={"local": "hyper_parallel.components.modules.linear.linear.Linear"}, default_variant="local",
+    variants={"local": "hyper_parallel.components.modules.common.mtp._build_mtp_projection"}, default_variant="local",
     sharding=mtp_projection_sharding, parallel_spec=_projection_parallel_spec,
 ))
 
@@ -132,6 +155,8 @@ class MTPLayer(nn.Module):
         rms_norm_eps: Epsilon for the default DeepSeek-style RMSNorms.
         norm_factory: Optional factory accepting hidden_size. It must return a
             fresh module for each of enorm, hnorm and post_norm.
+        module_fqn: Registered path of this prediction layer, excluding eh_proj.
+        context: Family construction context for the fusion projection.
 
     Note:
         All three norms have independent parameters. The returned post-normalized
@@ -141,7 +166,8 @@ class MTPLayer(nn.Module):
     """
 
     def __init__(self, hidden_size: int, decoder: nn.Module, *, rms_norm_eps: float = 1e-6,
-                 norm_factory: Callable[[int], nn.Module] | None = None) -> None:
+                 norm_factory: Callable[[int], nn.Module] | None = None,
+                 module_fqn: str = "", context: Mapping[str, Any] | None = None) -> None:
         """Build independent fusion and output norms around the supplied decoder."""
         super().__init__()
         if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
@@ -151,7 +177,8 @@ class MTPLayer(nn.Module):
         factory = norm_factory or partial(_MTPRMSNorm, eps=rms_norm_eps)
         self.enorm = factory(hidden_size)
         self.hnorm = factory(hidden_size)
-        self.eh_proj = MTPProjection(module=nn.Linear(2 * hidden_size, hidden_size, bias=False))
+        projection_fqn = f"{module_fqn}.eh_proj" if module_fqn else "eh_proj"
+        self.eh_proj = MTPProjection(hidden_size=hidden_size, module_fqn=projection_fqn, context=context)
         self.mtp_block = decoder
         self.post_norm = factory(hidden_size)
 

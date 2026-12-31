@@ -22,10 +22,14 @@ from typing import Any
 
 # Gate math and its autograd scheduling use native Torch.
 import torch
-from torch import nn
 from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.components.quantization.functional._saved_quantized import (
+    restore_weight_references, save_weight_references,
+)
+from hyper_parallel.components.quantization.functional.base_linear_func import LinearStrategy
 from hyper_parallel.distributed.context_parallel.collectives import (
     AsyncCPCollective, async_ulysses_seq_to_head_launch,
 )
@@ -34,17 +38,8 @@ from hyper_parallel.distributed.context_parallel.ulysses_overlap import (
 )
 
 
-class CPGatedMLAOutputLinear(nn.Linear):
+class CPGatedMLAOutputLinear(Linear):
     """Managed output projection with the gated MLA derivative contract."""
-
-    def __init__(self, source: nn.Linear) -> None:
-        """Preserve the source parameter tree and train/freeze state."""
-        nn.Module.__init__(self)
-        if type(source) is not nn.Linear and not isinstance(source, CPGatedMLAOutputLinear):  # pylint: disable=unidiomatic-typecheck
-            raise ValueError("Gated MLA scheduled output requires a plain Linear")
-        self.in_features, self.out_features = source.in_features, source.out_features
-        self.weight, self.bias = source.weight, source.bias
-        self.train(source.training)
 
     def forward(self, attention_output: torch.Tensor, *, mla_output_state: Any = None,
                 mla_output_gate: torch.Tensor | None = None) -> torch.Tensor:
@@ -58,10 +53,12 @@ class CPGatedMLAOutputLinear(nn.Linear):
         if mla_output_state is None:
             if mla_output_gate is not None:
                 raise ValueError("Scheduled gated output requires a state")
-            return F.linear(attention_output, self.weight, self.bias)
+            return super().forward(attention_output)
         if mla_output_gate is None:
             raise ValueError("Scheduled gated output requires its sigmoid gate")
-        return _GatedOutputProjection.apply(attention_output, self.weight, self.bias, mla_output_gate, mla_output_state)
+        return _GatedOutputProjection.apply(
+            attention_output, self.weight, self.bias, mla_output_gate, mla_output_state, self.strategy,
+        )
 
 
 class GatedMLAInputState:
@@ -196,7 +193,7 @@ class _GatedOutputProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, attention_output: torch.Tensor, weight: torch.Tensor,
                 bias: torch.Tensor | None, gate: torch.Tensor,
-                state: GatedMLAOutputProjectionState) -> torch.Tensor:
+                state: GatedMLAOutputProjectionState, strategy: LinearStrategy | None = None) -> torch.Tensor:
         """Restore the FA output, multiply its required gate and apply Wo.
 
         Args:
@@ -205,6 +202,7 @@ class _GatedOutputProjection(torch.autograd.Function):
             weight: Managed output-projection weight.
             bias: Optional output-projection bias.
             gate: Native post-sigmoid gate in token-local layout.
+            strategy: Optional native dense arithmetic.
             state: Output layout, O transfer and deferred gate consumer.
 
         Returns:
@@ -217,11 +215,27 @@ class _GatedOutputProjection(torch.autograd.Function):
         # sigmoid stay outside it so their module hooks and autograd still run.
         local_output = output_a2a_handle.wait().flatten(2)
         projected = local_output * gate
-        ctx.save_for_backward(local_output, projected, weight, gate)
+        ctx.strategy = strategy
+        if strategy is None:
+            ctx.save_for_backward(local_output, projected, weight, gate)
         ctx.state, ctx.has_bias = state, bias is not None
         ctx.device_type = local_output.device.type
         ctx.autocast_enabled = torch.is_autocast_enabled(ctx.device_type)
         ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type) if ctx.autocast_enabled else None
+        if strategy is not None:
+            # Gate operands and the column activation must share one saved-tensor hook boundary.
+            ctx.input_shape, ctx.input_dtype = projected.shape, projected.dtype
+            ctx.weight_dtype = weight.dtype
+            operand = strategy.quantize_weight(weight, rowwise=True, colwise=False)
+            activation = strategy.quantize_input(
+                projected.flatten(0, -2), rowwise=True, colwise=ctx.needs_input_grad[1],
+            )
+            output = strategy.matmul(activation, operand, layout="NT", output_dtype=projected.dtype)
+            save_weight_references(ctx, weight)
+            ctx.activation_meta = type(activation), activation.shape, activation.dtype, activation.quantizer
+            ctx.save_for_backward(local_output, gate, activation.col_data, activation.col_scale)
+            output = output.reshape(*projected.shape[:-1], output.shape[-1])
+            return output if bias is None else output + bias
         return F.linear(projected, weight, bias)  # pylint: disable=not-callable
 
     @staticmethod
@@ -243,24 +257,46 @@ class _GatedOutputProjection(torch.autograd.Function):
 
 def _gated_output_projection_backward(ctx, gradient):
     """Keep the dO launch before wgrad and the wait before returning dF."""
-    local_output, projected, weight, gate = ctx.saved_tensors
     state = ctx.state
     needs_attention_grad, needs_weight_grad, needs_bias_grad, needs_gate_grad = ctx.needs_input_grad[:4]
     needs_gate = needs_gate_grad or state.input_gate is not None
-    grad_projected = gradient.matmul(weight).to(projected.dtype) if needs_attention_grad or needs_gate else None
+    needs_projected_grad = needs_attention_grad or needs_gate
+    strategy = ctx.strategy
+    grad_quant = None
+    grad_projected = None
+    if strategy is None:
+        local_output, projected, weight, gate = ctx.saved_tensors
+        if needs_projected_grad:
+            grad_projected = gradient.matmul(weight).to(projected.dtype)
+    else:
+        local_output, gate, data, scale = ctx.saved_tensors
+        if needs_projected_grad or needs_weight_grad:
+            grad_quant = strategy.quantize_grad_output(
+                gradient.flatten(0, -2), rowwise=needs_projected_grad, colwise=needs_weight_grad,
+            )
+        if needs_projected_grad:
+            weight, = restore_weight_references(ctx)
+            operand = strategy.quantize_weight(weight, rowwise=False, colwise=True)
+            grad_projected = strategy.dgrad(ctx, grad_quant, operand)
     grad_output_a2a = None
     if needs_attention_grad:
-        grad_local_output = (grad_projected * gate).reshape(*local_output.shape[:2], -1, state.head_dim)
+        grad_local_output = (grad_projected * gate).reshape(*gradient.shape[:2], -1, state.head_dim)
         grad_output_a2a = async_ulysses_seq_to_head_launch(grad_local_output, 1, 2, state.mesh)
     grad_gate = grad_projected * local_output if needs_gate else None
     if state.input_gate is not None:
         state.input_gate.gradient = grad_gate
         grad_gate = None
-    flat_input = projected.reshape(-1, projected.shape[-1])
     flat_gradient = gradient.reshape(-1, gradient.shape[-1])
     grad_weight = None
-    if needs_weight_grad:
+    if needs_weight_grad and strategy is not None:
+        cls, shape, dtype, quantizer = ctx.activation_meta
+        activation = cls(shape, dtype, quantizer=quantizer, col_data=data, col_scale=scale)
+        grad_weight = strategy.wgrad(ctx, grad_quant, activation)
+    elif needs_weight_grad:
+        flat_input = projected.reshape(-1, projected.shape[-1])
         grad_weight = flat_input.transpose(0, 1).matmul(flat_gradient).transpose(0, 1)
+    if grad_quant is not None:
+        grad_quant.update_usage(rowwise=False, colwise=False)
     grad_bias = flat_gradient.sum(0) if ctx.has_bias and needs_bias_grad else None
     grad_attention_output = grad_output_a2a.wait() if grad_output_a2a is not None else None
-    return grad_attention_output, grad_weight, grad_bias, grad_gate, None
+    return grad_attention_output, grad_weight, grad_bias, grad_gate, None, None

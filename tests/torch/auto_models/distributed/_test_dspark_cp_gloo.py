@@ -61,7 +61,7 @@ def _drafter(cp, tp=1):
         max_position_embeddings=32, mrope_section=(),
     ))
     context = {"cp_size": cp, "tp_size": tp, "sequence_parallel": tp > 1}
-    return DeepseekV41DSpark(config, lambda: _Projection(16, 16), rotary, context=context)
+    return DeepseekV41DSpark(config, lambda *, module_fqn: _Projection(16, 16), rotary, context=context)
 
 
 def _run(model, head, batch, boundaries, rank, cp, tp=1):

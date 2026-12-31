@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 import torch
 
-from hyper_parallel.components.quantization.config import MX_SCALE_SLOTS, MX_SCALE_TILE
+from hyper_parallel.components.quantization.config import MX_BLOCK_SIZE_32, MX_SCALE_SLOTS, MX_SCALE_TILE
 from hyper_parallel.components.quantization.tensor.base import (
     QuantizedTensorStorage,
 )
@@ -110,7 +110,42 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
 
 
 class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
-    """Expose MXFP8 storage with one shared data tensor for 2D weights."""
+    """Expose MXFP8 storage as a logical Tensor with the original dtype."""
+
+    def _grouped_scale(self, scale: torch.Tensor, shape: tuple[int, int, int], rowwise: bool) -> torch.Tensor:
+        """Preserve row scales and repack column scales at each group boundary."""
+        groups, rows, columns = shape
+        if rows % MX_BLOCK_SIZE_32 or columns % MX_BLOCK_SIZE_32:
+            raise ValueError("MXFP8 grouped matrix dimensions must be multiples of 32")
+        if rowwise:
+            return scale.reshape(groups, rows, -1, MX_SCALE_SLOTS)
+        return self.grouped_column_scales(groups, 0, rows)
+
+    def grouped_column_scales(self, groups: int, start: int, width: int) -> torch.Tensor:
+        """Select the same block-aligned row interval in each group of a flat MXFP8 weight.
+
+        Args:
+            groups: Number of complete groups, one for a dense projection.
+            start: First selected row within each group.
+            width: Number of selected rows per group.
+        """
+        if self.ndim != 2 or groups <= 0 or self.shape[0] % groups or self.col_scale is None:
+            raise ValueError("Expected complete flat groups with column scales")
+        rows, columns = self.shape[0] // groups, self.shape[1]
+        if start < 0 or width <= 0 or start + width > rows:
+            raise ValueError("Column scale selection must stay within each group")
+        if rows % MX_BLOCK_SIZE_32 or start % MX_BLOCK_SIZE_32 or width % MX_BLOCK_SIZE_32:
+            raise ValueError("MXFP8 projection row boundaries must be aligned to 32")
+        if rows % MX_SCALE_TILE == start % MX_SCALE_TILE == width % MX_SCALE_TILE == 0:
+            paired = self.col_scale.reshape(groups, rows // MX_SCALE_TILE, columns, MX_SCALE_SLOTS)
+            return paired.narrow(1, start // MX_SCALE_TILE, width // MX_SCALE_TILE)
+        # A pair may straddle groups. Split it before selecting blocks and padding each group.
+        count = rows // MX_BLOCK_SIZE_32
+        blocks = self.col_scale.transpose(-1, -2).reshape(-1, columns)[:groups * count]
+        blocks = blocks.reshape(groups, count, columns).narrow(1, start // MX_BLOCK_SIZE_32, width // MX_BLOCK_SIZE_32)
+        if width % MX_SCALE_TILE:
+            blocks = torch.cat((blocks, blocks.new_zeros((groups, 1, columns))), dim=1)
+        return blocks.reshape(groups, -1, MX_SCALE_SLOTS, columns).transpose(-1, -2)
 
     @staticmethod
     def physical_shapes(shape: Sequence[int]) -> tuple[tuple[int, ...], ...]:

@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.ops import kda
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo,
@@ -141,9 +142,9 @@ class KimiDeltaAttentionModule(nn.Module):
         self.allow_neg_eigval = False
         self.use_short_conv = True
 
-        self.q_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
-        self.k_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
-        self.v_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.q_proj = Linear.from_shape(self.hidden_size, self.key_dim, bias=False, name="q_proj")
+        self.k_proj = Linear.from_shape(self.hidden_size, self.key_dim, bias=False, name="k_proj")
+        self.v_proj = Linear.from_shape(self.hidden_size, self.value_dim, bias=False, name="v_proj")
         self.q_conv1d = _make_short_convolution(self.key_dim, self.conv_kernel_size)
         self.k_conv1d = _make_short_convolution(self.key_dim, self.conv_kernel_size)
         self.v_conv1d = _make_short_convolution(self.value_dim, self.conv_kernel_size)
@@ -156,16 +157,21 @@ class KimiDeltaAttentionModule(nn.Module):
         with torch.no_grad():
             self.A_log.copy_(torch.empty_like(self.A_log).uniform_(1, 16).log())
 
-        self.f_a_proj = nn.Linear(self.hidden_size, self.head_k_dim, bias=False)
-        self.f_b_proj = nn.Linear(self.head_k_dim, self.num_v_heads * self.head_k_dim, bias=False)
-        self.b_proj = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.f_a_proj = Linear.from_shape(self.hidden_size, self.head_k_dim, bias=False, name="f_a_proj")
+        self.f_b_proj = Linear.from_shape(
+            self.head_k_dim,
+            self.num_v_heads * self.head_k_dim,
+            bias=False,
+            name='f_b_proj',
+        )
+        self.b_proj = Linear.from_shape(self.hidden_size, self.num_v_heads, bias=False, name="b_proj")
         if self.use_full_rank_gate:
-            self.g_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+            self.g_proj = Linear.from_shape(self.hidden_size, self.value_dim, bias=False, name="g_proj")
         else:
-            self.g_a_proj = nn.Linear(self.hidden_size, self.head_v_dim, bias=False)
-            self.g_b_proj = nn.Linear(self.head_v_dim, self.value_dim, bias=False)
+            self.g_a_proj = Linear.from_shape(self.hidden_size, self.head_v_dim, bias=False, name="g_a_proj")
+            self.g_b_proj = Linear.from_shape(self.head_v_dim, self.value_dim, bias=False, name="g_b_proj")
         self.o_norm = KimiRMSNormGated(self.head_v_dim, eps=rms_norm_eps)
-        self.o_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+        self.o_proj = Linear.from_shape(self.value_dim, self.hidden_size, bias=False, name="o_proj")
 
     def _adopt_source(self, module: nn.Module) -> None:
         """Adopt source parameters and dimensions without changing checkpoint keys."""

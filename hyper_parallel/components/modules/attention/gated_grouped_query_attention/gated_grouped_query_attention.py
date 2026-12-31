@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.checkpoint import InterleaveGateQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from ..grouped_query_attention.grouped_query_attention import GroupedQueryAttentionModule, _projections_can_fuse
@@ -43,8 +44,13 @@ class GatedGroupedQueryAttentionModule(GroupedQueryAttentionModule):
 
     def _initialize_config_projections(self, config: Any, bias: bool, dtype: torch.dtype | None) -> None:
         """Allocate native [grouped Q, K, V, grouped gate] rows directly."""
-        self.linear_qkv = nn.Linear(
-            config.hidden_size, self.num_key_value_heads * self.gated_qkv_group_width, bias=bias, dtype=dtype)
+        self.linear_qkv = Linear.from_shape(
+            config.hidden_size,
+            self.num_key_value_heads * self.gated_qkv_group_width,
+            bias=bias,
+            dtype=dtype,
+            name='linear_qkv',
+        )
 
     def _validate_source_projections(self, module: nn.Module) -> None:
         """Validate separate gated-query, key, value, and output projections."""
@@ -70,13 +76,12 @@ class GatedGroupedQueryAttentionModule(GroupedQueryAttentionModule):
 
     def _initialize_projection(self, module: nn.Module) -> None:
         """Create the fused gated-QKV projection and attach source output layers."""
-        self.linear_qkv = nn.Linear(
+        self.linear_qkv = Linear.from_shape(
             module.q_proj.in_features,
             self.num_key_value_heads * self.gated_qkv_group_width,
             bias=module.q_proj.bias is not None,
             device=module.q_proj.weight.device,
-            dtype=module.q_proj.weight.dtype,
-        )
+            dtype=module.q_proj.weight.dtype, name="linear_qkv")
         self.linear_qkv.weight.requires_grad_(module.q_proj.weight.requires_grad)
         if self.linear_qkv.bias is not None:
             self.linear_qkv.bias.requires_grad_(module.q_proj.bias.requires_grad)

@@ -45,7 +45,8 @@ from hyper_parallel.components.quantization.functional._saved_quantized import (
 class GroupedLinear(ABC):
     """Own the common grouped-linear flow and expose format-specific hooks.
 
-    The weight contract is fixed to the HuggingFace live layout ``[E, O, K]``
+    Native projections may store full groups as a flat ``[E * O, K]`` parameter.
+    Computation uses the HuggingFace live layout ``[E, O, K]``
     (contracting ``K`` at ``-1``): strategies select persistent ``[E, O, K]``
     weights, ``forward`` runs ``layout="NT"``, ``dgrad`` runs ``layout="NN"``,
     and ``wgrad`` runs ``grad_output^T @ inputs`` (``layout="TN"``) to emit
@@ -53,6 +54,27 @@ class GroupedLinear(ABC):
     """
 
     FORMAT_NAME: str
+
+    def project_groups(self, inputs: torch.Tensor, weight: torch.Tensor, rows: int) -> torch.Tensor:
+        """Project equal-sized token groups with a flat output weight.
+
+        Args:
+            inputs: Activations ending in local group and input dimensions.
+            weight: Flat persistent weight containing complete local groups.
+            rows: Output features per group.
+        """
+        if rows <= 0 or weight.ndim != MATRIX_NDIM or weight.shape[0] % rows:
+            raise ValueError("Expected a flat weight containing complete local groups")
+        groups, width = weight.shape[0] // rows, weight.shape[1]
+        if not groups or inputs.shape[-2:] != (groups, width):
+            raise ValueError("Expected complete local groups and a matching input width")
+        grouped = inputs.reshape(-1, groups, width).transpose(0, 1)
+        tokens = grouped.shape[1]
+        counts = torch.full((groups,), tokens, dtype=torch.int64, device=inputs.device)
+        output = _GroupedLinearFunction.apply(
+            grouped.reshape(groups * tokens, width), weight, counts, self, GROUP_LIST_COUNTS,
+        )
+        return output.view(groups, tokens, rows).transpose(0, 1).reshape(*inputs.shape[:-1], rows)
 
     def _validate_inputs(
         self,
@@ -181,6 +203,14 @@ class GroupedLinear(ABC):
             group_list_type: Encoding used by group_list.
         """
 
+        owner = weight
+        if weight.ndim == MATRIX_NDIM:
+            if not isinstance(group_list, torch.Tensor) or group_list.ndim != 1 or not group_list.numel():
+                raise ValueError("Flat weights require a nonempty one-dimensional group list")
+            if not isinstance(weight, QuantizedTensor):
+                raise TypeError("Quantized weights must be prepared by prepare_quantized_parameters before forward")
+            weight = owner.grouped_view(group_list.numel(), rowwise=self.weight_forward_is_rowwise)
+
         # Shared validation gate for live [E, O, K] geometry and group
         # invariants. Errors use FORMAT_NAME as their prefix.
         self._validate_inputs(
@@ -199,7 +229,7 @@ class GroupedLinear(ABC):
         ctx.input_shape = inputs.shape
         ctx.input_dtype = inputs.dtype
         ctx.input_device = inputs.device
-        ctx.weight_shape = weight.shape
+        ctx.weight_shape = owner.shape
         ctx.weight_dtype = weight.dtype
         ctx.weight_device = weight.device
         # Backward must interpret the saved group list exactly as forward did.
@@ -208,7 +238,7 @@ class GroupedLinear(ABC):
         ctx.empty_input = inputs.shape[0] == 0
         if ctx.empty_input:
             if isinstance(weight, QuantizedTensor):
-                save_weight_references(ctx, weight)
+                save_weight_references(ctx, owner)
             # Return the output width O even when the input is empty.
             ctx.save_for_backward(effective_group_list)
             return inputs.new_empty((0, self.output_features(weight)))
@@ -265,7 +295,7 @@ class GroupedLinear(ABC):
                 weight_quant.update_usage(rowwise=True, colwise=False)
         operands = (
             input_quant if needs_grad_weight else None,
-            weight if isinstance(weight, QuantizedTensor) else weight_quant if needs_grad_input else None,
+            owner if isinstance(weight, QuantizedTensor) else weight_quant if needs_grad_input else None,
         )
         ctx.quantized_operands_saved = all(
             operand is None or isinstance(operand, QuantizedTensor)
@@ -317,6 +347,11 @@ class GroupedLinear(ABC):
             (group_list,) = ctx.saved_tensors
             input_quant = ctx.input_quant
             weight_quant = ctx.weight_quant
+        if len(ctx.weight_shape) == MATRIX_NDIM:
+            grad_output = grad_output.contiguous()
+            if needs_grad_input:
+                # Rebuild from the current FSDP owner after the backward gather.
+                weight_quant = weight_quant.grouped_view(group_list.numel(), rowwise=not self.weight_forward_is_rowwise)
         if needs_grad_input and isinstance(weight_quant, QuantizedTensor):
             weight_quant = self.quantize_weight(
                 weight_quant, rowwise=not self.weight_forward_is_rowwise, colwise=self.weight_forward_is_rowwise,
@@ -357,6 +392,8 @@ class GroupedLinear(ABC):
         grad_quant.update_usage(rowwise=False, colwise=False)
         ctx.input_quant = None
         ctx.weight_quant = None
+        if grad_weight is not None and len(ctx.weight_shape) == MATRIX_NDIM:
+            grad_weight = grad_weight.reshape(ctx.weight_shape)
         return grad_input, grad_weight
 
 

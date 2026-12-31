@@ -22,11 +22,16 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.nn import functional
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.ops import rms_norm_fp32_affine, vision_attention
+from hyper_parallel.components.quantization.functional._saved_quantized import save_weight_references
+from hyper_parallel.components.quantization.functional.base_linear_func import LinearStrategy
+from hyper_parallel.components.quantization.tensor import QuantizedTensor
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.context_parallel.ulysses_overlap import (
     UlyssesQKVA2AState,
@@ -164,7 +169,7 @@ class DeepseekV41VisionRMSNorm(RMSNormModule):
 class DeepseekV41VisionAttention(nn.Module):
     """Bidirectional full-image attention with DeepSeek 2D RoPE."""
 
-    qkv_projection = nn.Linear
+    _qkv_cls = Linear
 
     def __init__(self, hidden_size: int, num_attention_heads: int) -> None:
         """Create fused QKV and output projections.
@@ -180,8 +185,8 @@ class DeepseekV41VisionAttention(nn.Module):
         self.head_dim = hidden_size // num_attention_heads
         # Keep the released checkpoint names (wqkv / wo) stable for future
         # full-checkpoint loading.
-        self.wqkv = self.qkv_projection(hidden_size, 3 * hidden_size)
-        self.wo = nn.Linear(hidden_size, hidden_size)
+        self.wqkv = self._qkv_cls.from_shape(hidden_size, 3 * hidden_size, bias=True, name="wqkv")
+        self.wo = Linear.from_shape(hidden_size, hidden_size, bias=True, name="wo")
 
     def forward(
             self,
@@ -542,8 +547,64 @@ def _exchange_encoder_qkv(query: torch.Tensor, key: torch.Tensor, value: torch.T
     return ulysses_seq_to_head(packed, seq_dim=1, head_dim=2, cp_mesh=context.cp_mesh).unbind(0)
 
 
-class _EncoderQKVLinear(nn.Linear):
+class _EncoderQKVProjection(torch.autograd.Function):
+    """Project one Q/K/V block while retaining the fused FSDP weight owner."""
+
+    @staticmethod
+    def _block(weight: QuantizedTensor, index: int, *, rowwise: bool) -> QuantizedTensor:
+        """Use the grouped layout to split MX scale pairs at Q/K/V boundaries."""
+        grouped = weight.grouped_view(3, rowwise=rowwise)
+        direction = "row" if rowwise else "col"
+        data = grouped.row_data if rowwise else grouped.col_data
+        scale = grouped.row_scale if rowwise else grouped.col_scale
+        block_scale = scale[index] if scale.ndim > 1 else scale[index:index + 1]
+        return type(weight)(
+            grouped.shape[1:], weight.dtype, quantizer=weight.quantizer, requires_grad=weight.requires_grad,
+            **{f"{direction}_data": data[index], f"{direction}_scale": block_scale},
+        )
+
+    @staticmethod
+    def forward(ctx: Any, inputs: torch.Tensor, weight: torch.Tensor,
+                strategy: LinearStrategy, index: int) -> torch.Tensor:
+        """Select a forward block without retaining its gathered buffers."""
+        if not isinstance(weight, QuantizedTensor):
+            raise TypeError("QKV weights must be prepared by prepare_quantized_parameters before forward")
+        ctx.index, ctx.weight_shape = index, weight.shape
+        block = _EncoderQKVProjection._block(weight, index, rowwise=True)
+        output = strategy.forward(ctx, inputs, block)
+        save_weight_references(ctx, weight)
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
+        """Read refreshed column buffers and accumulate into the fused parameter layout."""
+        strategy = ctx.strategy
+        grad_quant, activation, weight = strategy.prepare_backward(ctx, gradient)
+        grad_input = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            block = _EncoderQKVProjection._block(weight, ctx.index, rowwise=False)
+            grad_input = strategy.dgrad(ctx, grad_quant, block)
+        if ctx.needs_input_grad[1]:
+            selected = strategy.wgrad(ctx, grad_quant, activation)
+            grad_weight = selected.new_zeros(ctx.weight_shape)
+            grad_weight.view(3, *selected.shape)[ctx.index].copy_(selected)
+        grad_quant.update_usage(rowwise=False, colwise=False)
+        return grad_input, grad_weight, None, None
+
+
+class _EncoderQKVLinear(Linear):
     """Keep split projections inside the original FSDP-managed module boundary."""
+
+    def _project_block(self, tensor: torch.Tensor, index: int) -> torch.Tensor:
+        """Read one block in checkpoint order (Q, K, V) inside the managed module."""
+        width = self.out_features // 3
+        rows = slice(index * width, (index + 1) * width)
+        bias = None if self.bias is None else self.bias[rows]
+        if self.strategy is None:
+            return self.project(tensor, self.weight[rows], bias)
+        output = _EncoderQKVProjection.apply(tensor, self.weight, self.strategy, index)
+        return output if bias is None else output + bias
 
     def forward(self, tensor: torch.Tensor, *, context: EncoderAttentionContext | None = None,
                 heads: int = 0, cosine: torch.Tensor | None = None,
@@ -561,15 +622,13 @@ class _EncoderQKVLinear(nn.Linear):
             return super().forward(tensor)
         count, width = tensor.shape[0], self.out_features // 3
         dim = width // heads
-        query_weight, key_weight, value_weight = self.weight.chunk(3, dim=0)
-        query_bias, key_bias, value_bias = self.bias.chunk(3, dim=0) if self.bias is not None else (None,) * 3
         state = UlyssesQKVA2AState(*(UlyssesInputA2AState(context.cp_mesh) for _ in range(3)))
-        value = functional.linear(tensor, value_weight, value_bias).view(1, count, heads, dim)
+        value = self._project_block(tensor, 2).view(1, count, heads, dim)
         key_input = launch_input_a2a(value, tensor, state.value, overlap_backward=True)
-        key = functional.linear(key_input, key_weight, key_bias).view(count, heads, dim)
+        key = self._project_block(key_input, 1).view(count, heads, dim)
         key = _apply_vision_rotary(key, cosine, sine).unsqueeze(0)
         query_input = launch_input_a2a(key, key_input, state.key, overlap_backward=True)
-        query = functional.linear(query_input, query_weight, query_bias).view(count, heads, dim)
+        query = self._project_block(query_input, 0).view(count, heads, dim)
         query = _apply_vision_rotary(query, cosine, sine).unsqueeze(0)
         return tuple(value.squeeze(0) for value in finish_qkv_inputs(query, state, overlap_backward=True))
 
@@ -577,7 +636,7 @@ class _EncoderQKVLinear(nn.Linear):
 class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
     """Structure-preserving attention with an active segmented Ulysses path."""
 
-    qkv_projection = _EncoderQKVLinear
+    _qkv_cls = _EncoderQKVLinear
 
     def __init__(self, hidden_size: int, num_attention_heads: int, *, module_fqn: str) -> None:
         """Keep the block path used by runtime coverage and replay checks."""
@@ -643,12 +702,13 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
         return self.wo(output.reshape(count, -1))
 
 
-def deepseek_v41_vision_attention(*, hidden_size: int, num_attention_heads: int,
-                                  module_fqn: str) -> DeepseekV41EncoderParallelAttention:
+def deepseek_v41_vision_attention(
+    *, hidden_size: int, num_attention_heads: int, module_fqn: str, context: Mapping[str, Any] | None = None,
+) -> DeepseekV41EncoderParallelAttention:
     """Build one ViT attention that also runs locally outside an encoder context."""
     return build_family(
         deepseek_v41_vision_attention, hidden_size=hidden_size, num_attention_heads=num_attention_heads,
-        module_fqn=module_fqn,
+        module_fqn=module_fqn, context=context,
     )
 
 

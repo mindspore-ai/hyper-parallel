@@ -22,7 +22,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.common.mtp import MTPLayer
+from hyper_parallel.components.modules.common.mtp import MTPLayer, MTPProjection, build_mtp
 from hyper_parallel.components.modules.linear import (
     Linear,
     LowPrecisionLinear,
@@ -31,11 +31,12 @@ from hyper_parallel.components.modules.linear import (
 )
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components.quantization import LowPrecisionLinear as QuantizationLinear
-from hyper_parallel.components.quantization.config import LowPrecisionDtypeScheme
+from hyper_parallel.components.quantization.config import LowPrecisionConfig, LowPrecisionDtypeScheme
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.modules import LowPrecisionLinear as QuantizationModuleLinear
 from hyper_parallel.components.quantization.modules.replacement import replace_linear
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
@@ -47,6 +48,7 @@ from hyper_parallel.trainer.config.parallelism import entries_to_module_replacem
 from hyper_parallel.trainer.config.resolver import replace_override_path, resolve_config
 from tests.common.linear_family import linear_config
 from tests.common.qat_family import install_family
+from tests.ut.components.quantization.test_mxfp8_memory import IdentityMXOps, PreparedWeight
 
 
 class TestLinearFamily(unittest.TestCase):
@@ -168,9 +170,110 @@ class TestLinearFamily(unittest.TestCase):
         self.assertEqual(mxfp8_probe.call_count, 16)
         self.assertEqual(hif8_probe.call_count, 16)
 
+    def test_mtp_direct_projection_gradients(self) -> None:
+        """
+        Feature: Direct low-precision fusion inside an MTP layer.
+        Description: Compare the MXFP8 strategy using CPU identity operations with the floating path.
+        Expectation: Strict checkpoint loading, output, both input gradients and weight gradients agree.
+        """
+        policy = LowPrecisionConfig(enabled=True, linear=[{"match": "eh_proj"}])
+        strategy = MXFP8LinearStrategy(MXFP8Quantizer(npu_ops=IdentityMXOps()))
+        with patch("hyper_parallel.components.modules.linear.linear_family.build_linear_strategy",
+                   return_value=strategy):
+            layer = MTPLayer(32, nn.Identity(), context={"low_precision": policy})
+        reference = MTPLayer(32, nn.Identity())
+        reference.load_state_dict(layer.state_dict(), strict=True)
+        inputs = tuple(torch.randn(2, 4, 32, requires_grad=True) for _ in range(2))
+        weight = PreparedWeight.apply(layer.eh_proj.weight, strategy.quantizer)
+        actual = torch.func.functional_call(layer, {"eh_proj.weight": weight}, inputs)
+        expected = reference(*inputs)
+        torch.testing.assert_close(actual, expected)
+        gradient = torch.randn_like(expected)
+        result = torch.autograd.grad(actual, (*inputs, layer.eh_proj.weight), gradient)
+        baseline = torch.autograd.grad(expected, (*inputs, reference.eh_proj.weight), gradient)
+        torch.testing.assert_close(result, baseline)
+
+    def test_direct_projection_rejects_explicit_replacement(self) -> None:
+        """
+        Feature: Direct family replacement conflict.
+        Description: Request a second implementation for a direct Linear or MTP fusion projection.
+        Expectation: Both boundaries reject explicit replacement before any weights are changed.
+        """
+        for layer in (Linear.from_shape(32, 32), MTPLayer(32, nn.Identity()).eh_proj):
+            model = nn.Sequential(layer)
+            context = {"module_replacement_requests": (ModuleReplacementRequest(("0",), Linear),)}
+            with self.assertRaisesRegex(ValueError, "directly constructed family"):
+                prepare_model_components(model, context)
+            self.assertIs(model[0], layer)
+
+    def test_mtp_source_and_direct_contracts(self) -> None:
+        """
+        Feature: MTP fusion projection construction.
+        Description: Compare direct initialization with the previous Linear source path.
+        Expectation: Allocation preserves the RNG sequence and source adoption retains its parameter.
+        """
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(123)
+            source = nn.Linear(64, 32, bias=False).eval()
+            state = torch.get_rng_state()
+            adopted = MTPProjection(module=source)
+            self.assertIs(adopted.weight, source.weight)
+            self.assertFalse(adopted.training)
+            self.assertEqual(get_family_build_info(adopted).origin, "replacement")
+            torch.manual_seed(123)
+            direct = MTPProjection(hidden_size=32)
+            self.assertEqual(get_family_build_info(direct).origin, "direct")
+            torch.testing.assert_close(direct.weight, source.weight, rtol=0, atol=0)
+            torch.testing.assert_close(torch.get_rng_state(), state)
+        for kwargs in ({}, {"module": source, "hidden_size": 32}, {"hidden_size": 0}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                MTPProjection(**kwargs)
+
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
-    def test_mtp_replacement_retains_layout_ownership(self, hif8_probe, mxfp8_probe) -> None:
+    def test_mtp_direct_precision_layout(self, hif8_probe, mxfp8_probe) -> None:
+        """
+        Feature: Per-depth MTP precision selection.
+        Description: Build three prediction layers on meta and select two different formats by full path.
+        Expectation: The projection remains an MTP boundary with replicated weights and sharded tokens.
+        """
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        policy = LowPrecisionConfig(enabled=True, linear=[
+            {"match": "mtp.layers.0.eh_proj", "weight_format": "mxfp8", "act_format": "mxfp8"},
+            {"match": "mtp.layers.2.eh_proj", "weight_format": "hif8", "act_format": "hif8"},
+        ])
+        context = {"low_precision": policy}
+        with torch.device("meta"):
+            model = nn.Module()
+            model.mtp = build_mtp(3, layer_factory=lambda depth: MTPLayer(
+                32, nn.Identity(), module_fqn=f"mtp.layers.{depth}", context=context,
+            ))
+        prepared, _ = prepare_model_components(model, context)
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("cp", "tp"),
+                                rank_list=(0, 1, 2, 3), init_backend=False)
+        plan = ShardingPlanner(derive=False).plan(prepared, mesh, tp_size=2, cp_size=2, sequence_parallel=True)
+        for depth, expected in enumerate((MXFP8LinearStrategy, None, HiFloat8LinearStrategy)):
+            path = f"mtp.layers.{depth}.eh_proj"
+            projection = prepared.get_submodule(path)
+            if expected is None:
+                self.assertIs(type(projection), nn.Linear)
+            else:
+                self.assertIsInstance(projection.strategy, expected)
+            self.assertEqual(get_family_build_info(projection).origin, "direct")
+            self.assertTrue(projection.weight.is_meta)
+            self.assertIsNone(projection.bias)
+            self.assertEqual(projection.weight.shape, (32, 64))
+            self.assertEqual(get_family_build_info(projection).resolved.family.name, "mtp_projection")
+            self.assertIn(path, plan.parallel_modules)
+            self.assertEqual(plan.modules[path].params, {"weight": {"cp": Replicate(), "tp": Replicate()}})
+            self.assertEqual(plan.modules[path].in_dst["input"], {"cp": Shard(1), "tp": Shard(1)})
+        hif8_probe.assert_called_once()
+        mxfp8_probe.assert_called_once()
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
+    def test_mtp_direct_retains_layout_ownership(self, hif8_probe, mxfp8_probe) -> None:
         """Prepare quantized MTP projections without losing parameters or CP/SP layout validation."""
         clear_device_mesh_cache()
         self.addCleanup(clear_device_mesh_cache)
@@ -178,13 +281,13 @@ class TestLinearFamily(unittest.TestCase):
                                 rank_list=(0, 1, 2, 3), init_backend=False)
         for format_name, strategy_type in (("mxfp8", MXFP8LinearStrategy), ("hif8", HiFloat8LinearStrategy)):
             with self.subTest(format_name=format_name):
-                model = MTPLayer(32, nn.Identity()).eval()
+                policy = LowPrecisionConfig(enabled=True, linear=[
+                    {"match": "eh_proj", "weight_format": format_name, "act_format": format_name},
+                ])
+                context = {"low_precision": policy}
+                model = MTPLayer(32, nn.Identity(), context=context).eval()
                 source, weight = model.eh_proj, model.eh_proj.weight
                 checkpoint = copy.deepcopy(model.state_dict())
-                context = {"module_replacement_requests": (ModuleReplacementRequest(
-                    ("eh_proj",), Linear,
-                    kwargs={"weight_format": format_name, "act_format": format_name},
-                ),)}
                 prepared, _ = prepare_model_components(model, context)
                 converted = prepared.eh_proj
                 self.assertIs(type(converted), LowPrecisionLinear)

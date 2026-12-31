@@ -53,6 +53,36 @@ class QuantizedTensor(torch.Tensor):
         view.update_usage(rowwise=rowwise, colwise=colwise)
         return view
 
+    def grouped_view(self, num_groups: int, *, rowwise: bool) -> "QuantizedTensor":
+        """Expose a flat persistent weight as complete groups for one GMM direction.
+
+        Args:
+            num_groups: Number of local groups in the flat output dimension.
+            rowwise: Select row buffers for True and column buffers for False.
+
+        Returns:
+            A temporary [groups, outputs per group, inputs] computation tensor.
+        """
+        if self.ndim != 2 or not isinstance(num_groups, int) or isinstance(num_groups, bool) or num_groups <= 0:
+            raise ValueError("grouped_view requires a flat matrix and a positive integer group count")
+        rows, remainder = divmod(self.shape[0], num_groups)
+        if remainder or not rows:
+            raise ValueError("Flat weight rows must be divisible into nonempty groups")
+        data, scale = (self.row_data, self.row_scale) if rowwise else (self.col_data, self.col_scale)
+        if data is None or scale is None:
+            raise ValueError("Missing grouped projection weight buffers for the requested direction")
+        shape = (num_groups, rows, self.shape[1])
+        scale = self._grouped_scale(scale, shape, rowwise)
+        direction = "row" if rowwise else "col"
+        return type(self)(
+            shape, self.dtype, quantizer=self.quantizer, requires_grad=self.requires_grad,
+            **{f"{direction}_data": data.reshape(shape).contiguous(), f"{direction}_scale": scale.contiguous()},
+        )
+
+    def _grouped_scale(self, scale: torch.Tensor, shape: tuple[int, int, int], rowwise: bool) -> torch.Tensor:
+        """Map the flat weight scale to the format's grouped layout."""
+        raise TypeError(f"Unsupported grouped weight type {type(self).__name__}")
+
     def current_weight(self) -> "QuantizedTensor":
         """Resolve this weight view against the FSDP-refreshed source object."""
         source = getattr(self, "_weight_source", self)

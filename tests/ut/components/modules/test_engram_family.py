@@ -15,6 +15,7 @@
 """Device Engram family and deterministic hash-state regression."""
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
@@ -22,9 +23,16 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from examples.torch.module_family.config import EngramConfig
 from hyper_parallel.components.modules.engram.engram_family import Engram
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
+from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Replicate
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
+from tests.ut.components.modules.test_grouped_output_projection import _inject_cpu_ops
+from tests.ut.components.quantization.test_mxfp8_memory import PreparedWeight
 
 
 def assets():
@@ -109,6 +117,43 @@ class TestEngramFamily(unittest.TestCase):
         for change in ({"hidden_size": 0}, {"eps": float("nan")}, {"padded_num_embeddings": 1}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 Engram(SimpleNamespace(**{**settings, **change}), 0)
+
+    def test_low_precision_fusion(self) -> None:
+        """Feature: Replicated low-precision WKV after local embedding lookup.
+        Description: Compare both strategies to ordinary fusion using a replicated DTensor weight.
+        Expectation: Keys, masked results and gradients through the table and projection are preserved.
+        """
+        self.addCleanup(clear_device_mesh_cache)
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("tp",), rank_list=(0,), init_backend=False)
+        cfg = EngramConfig(assets(), 0, 32, 2, 8, padded_num_embeddings=40)
+        reference = Engram(cfg, 0).bfloat16()
+        ids = torch.tensor([[1, 2, 3, 4]])
+        mask = torch.tensor([[True, True, False, True]])
+        hidden = torch.randn(1, 4, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+        expected = reference(hidden, ids, token_mask=mask)
+        grad = torch.randn_like(expected)
+        expected_grads = torch.autograd.grad(expected, (hidden, reference.embed.weight, reference.wkv.weight), grad)
+        factory = "hyper_parallel.components.quantization.functional.linear_strategy_factory."
+        for fmt in ("mxfp8", "hif8"):
+            with self.subTest(fmt=fmt), patch(factory + "validate_npu_runtime"), \
+                    patch(factory + "validate_hifloat8_runtime"):
+                policy = LowPrecisionConfig(enabled=True, linear=[{
+                    "match": "block.engram.wkv", "weight_format": fmt, "act_format": fmt,
+                }])
+                member = Engram(cfg, 0, module_fqn="block.engram", context={"low_precision": policy}).bfloat16()
+                member.load_state_dict(reference.state_dict(), strict=True)
+                self.assertEqual(get_family_build_info(member.wkv).resolved.variant, fmt)
+                self.assertEqual(member.wkv._hp_linear_rule, policy.linear[0])
+                _inject_cpu_ops(member.wkv, fmt)
+                name, quantizer, direction = member.wkv.quantized_parameter_specs()[0]
+                self.assertEqual((name, direction), ("weight", "row"))
+                prepared = PreparedWeight.apply(member.wkv.weight, quantizer)
+                weight = DTensor.from_local(prepared, mesh, (Replicate(),))
+                actual = torch.func.functional_call(member, {"wkv.weight": weight}, (hidden, ids), {"token_mask": mask})
+                torch.testing.assert_close(actual, expected)
+                grads = torch.autograd.grad(actual, (hidden, member.embed.weight, member.wkv.weight), grad)
+                for result, target in zip(grads, expected_grads):
+                    torch.testing.assert_close(result, target)
 
     def test_math_and_replacement(self):
         """Preserve the supported source contract and actual gradients."""

@@ -25,6 +25,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear, LowPrecisionLinear
 from hyper_parallel.components.modules.attention.multi_latent_attention.cp_mla_backward_overlap import (
     CPMLAKVLinear, CPMLAOutputLinear, MLAOutputProjectionState, _LatentInputA2AWait,
 )
@@ -372,6 +373,10 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
     position and attention mathematics belong to the inherited algorithm.
     """
 
+    _kv_projection_cls = CPMLAKVLinear
+    _scheduled_output_cls = CPMLAOutputLinear
+    _requires_tp_one = False
+
     def __init__(self, *, module: nn.Module | None = None, config: Any = None,
                  module_fqn: str = "", context: Any = None,
                  strategy: str = "expanded_ulysses", overlap: bool = False,
@@ -395,30 +400,38 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         for name, callback in (("rotary_fn", rotary_fn), ("attention_interface", attention_interface)):
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} must be callable")
+        cp_degree = (context or {}).get("cp_size", 1)
+        tp_degree = (context or {}).get("tp_size", 1)
+        degree = cp_degree if ulysses_degree is None else ulysses_degree
+        if overlap and tp_degree == 1 and degree > 1:
+            self._output_projection_cls = self._scheduled_output_cls
         super().__init__(module=module, config=config)
         self.rotary_fn = rotary_fn
         if attention_interface is not None:
             self.attention_interface = attention_interface
         if self.attention_dropout != 0 or self.sliding_window is not None:
             raise ValueError("MLA CP requires zero dropout and no implicit sliding window")
-        if type(self.q_b_proj) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
+        if type(self.q_b_proj) not in (nn.Linear, LowPrecisionLinear):  # pylint: disable=unidiomatic-typecheck
             raise ValueError("MLA CP requires a plain Linear query up-projection")
         dimensions = MLADimensions(self.config.num_attention_heads, self.q_lora_rank, self.kv_lora_rank,
                                    self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim)
-        cp_degree = (context or {}).get("cp_size", 1)
-        self.cp_plan = MLACPPlan(dimensions, cp_degree, strategy=strategy, tp_degree=(context or {}).get("tp_size", 1),
+        self.cp_plan = MLACPPlan(dimensions, cp_degree, strategy=strategy, tp_degree=tp_degree,
                                  overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange)
         self.cp_plan.validate_scale(self.scaling)
+        if self._requires_tp_one and self.cp_plan.tp_degree != 1:
+            raise ValueError("Gated MLA CP currently supports TP1 only")
         self.cp_context = self.ulysses_context = self.query_context = None
         self.cp_mesh = self.ulysses_mesh = self.all_gather_mesh = None
         self.query_rank = self.head_rank = 0
-        self.kv_b_proj = CPMLAKVLinear(self.kv_b_proj, self.qk_nope_head_dim + self.v_head_dim)
-        self.prepare_output_projection()
-
-    def prepare_output_projection(self) -> None:
-        """Keep the existing managed dO/wgrad scheduling boundary."""
-        if self.cp_plan.overlap and self.cp_plan.tp_degree == 1 and self.cp_plan.ulysses_degree > 1:
-            self.o_proj = CPMLAOutputLinear(self.o_proj)
+        if module is not None:
+            if type(self.kv_b_proj) not in (nn.Linear, LowPrecisionLinear, CPMLAKVLinear):
+                raise ValueError("MLA KV projection requires a plain Linear")
+            self.kv_b_proj = CPMLAKVLinear.from_linear(self.kv_b_proj, name="kv_b_proj")
+            if self._output_projection_cls is not Linear:
+                if type(self.o_proj) not in (nn.Linear, LowPrecisionLinear, self._output_projection_cls):
+                    raise ValueError("MLA scheduled output requires a plain Linear")
+                self.o_proj = self._output_projection_cls.from_linear(self.o_proj, name="o_proj")
+        self.kv_b_proj.head_dim = self.qk_nope_head_dim + self.v_head_dim
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Declare operand/output stages; framework TP still owns its outer ports."""

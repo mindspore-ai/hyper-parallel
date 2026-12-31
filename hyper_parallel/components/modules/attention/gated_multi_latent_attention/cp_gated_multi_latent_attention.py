@@ -46,10 +46,8 @@ class CPGatedMLAOutputState:
 class CPGatedMultiLatentAttentionModule(CPMultiLatentAttentionModule, GatedMultiLatentAttentionModule):
     """Use shared MLA forward with NoPE/gate math and gated CP stage overrides."""
 
-    def prepare_output_projection(self) -> None:
-        """Install the existing gated output derivative inside its managed Linear."""
-        if self.cp_plan.overlap and self.cp_plan.tp_degree == 1 and self.cp_plan.ulysses_degree > 1:
-            self.o_proj = CPGatedMLAOutputLinear(self.o_proj)
+    _scheduled_output_cls = CPGatedMLAOutputLinear
+    _requires_tp_one = True
 
     def _prepare_input_gate(self, hidden_states: torch.Tensor) -> GatedMLAInputState | None:
         """Reserve a gate in the expanded pure-Ulysses input window, when enabled."""

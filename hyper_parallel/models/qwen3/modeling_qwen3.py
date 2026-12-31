@@ -44,7 +44,7 @@ from transformers.utils import TransformersKwargs, auto_docstring, can_return_tu
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from hyper_parallel.components.modules import GroupedQueryAttention, MLP, RMSNorm, RotaryEmbedding
+from hyper_parallel.components.modules import CausalLMHead, GroupedQueryAttention, MLP, RMSNorm, RotaryEmbedding
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
@@ -137,10 +137,13 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         attention_config.sliding_window = (
             config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
         )
-        self.self_attn = GroupedQueryAttention(config=attention_config, fuse_qkv=False, context=context)
+        self.self_attn = GroupedQueryAttention(
+            config=attention_config, fuse_qkv=False, context=context,
+            module_fqn=f"model.layers.{layer_idx}.self_attn",
+        )
         self.mlp = MLP(
             config=_MLPConfig(config.hidden_size, config.intermediate_size, config.hidden_act),
-            context=context,
+            module_fqn=f"model.layers.{layer_idx}.mlp", context=context,
         )
         norm_options = {"hidden_size": config.hidden_size, "eps": config.rms_norm_eps, "context": context}
         self.input_layernorm = RMSNorm(**norm_options)
@@ -316,7 +319,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = Qwen3Model(config, context=context)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = CausalLMHead(model_config=config, module_fqn="lm_head", context=context)
 
         # Initialize weights and apply final processing
         self.post_init()

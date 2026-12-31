@@ -23,6 +23,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
 from hyper_parallel.components.ops.impl.dsa._utils import query_chunks
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
@@ -360,10 +361,20 @@ class _IndexerParameters(nn.Module):
         self.candidate_topk_blocks = int(getattr(config, "v41_candidate_topk_blocks", 0))
         self.candidate_block_size = int(getattr(config, "v41_candidate_block_size", 1))
         self.loss_coeff = float(getattr(config, "v41_indexer_loss_coeff", 0.0))
-        self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
+        self.q_b_proj = Linear.from_shape(
+            config.q_lora_rank,
+            self.num_heads * self.head_dim,
+            bias=False,
+            name='indexer.q_b_proj',
+        )
+        self.weights_proj = Linear.from_shape(
+            config.hidden_size,
+            self.num_heads,
+            bias=False,
+            name='indexer.weights_proj',
+        )
         if self.owns_key:
-            self.wk = nn.Linear(config.head_dim, self.head_dim, bias=False)
+            self.wk = Linear.from_shape(config.head_dim, self.head_dim, bias=False, name="indexer.wk")
             # The enclosing source attention owns family selection for this normalization.
             self.k_norm = RMSNormModule(hidden_size=self.head_dim, eps=config.rms_norm_eps)
 

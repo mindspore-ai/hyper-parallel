@@ -27,6 +27,8 @@ import torch.distributed._functional_collectives as funcol
 from torch import nn
 from torch.utils._pytree import register_dataclass
 
+from hyper_parallel.components.modules.linear import Linear, LowPrecisionLinear
+from hyper_parallel.components.modules.module_family import get_family_construction_context
 from hyper_parallel.components import ops
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
@@ -543,35 +545,48 @@ class DeepseekSparseAttentionModule(nn.Module):
         bias = getattr(config, "attention_bias", False)
         self._q_latent_output_size = self.q_lora_rank
         self._kv_latent_output_size = self.kv_lora_rank + self.qk_rope_head_dim
-        self.linear_qkv = nn.Linear(
+        self.linear_qkv = Linear.from_shape(
             config.hidden_size, self._q_latent_output_size + self._kv_latent_output_size,
-            bias=bias, **factory_kwargs,
-        )
+            bias=bias, **factory_kwargs, name="linear_qkv")
         eps = getattr(config, "rms_norm_eps", 1e-6)
         self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=eps, **factory_kwargs)
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=eps, **factory_kwargs)
-        self.q_b_proj = nn.Linear(
-            self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False, **factory_kwargs,
-        )
+        self.q_b_proj = Linear.from_shape(
+            self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False, **factory_kwargs, name="q_b_proj")
         self.kv_b_proj = nn.Linear(
             self.kv_lora_rank, self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             bias=False, **factory_kwargs,
         )
-        self.o_proj = nn.Linear(
-            self.num_heads * self.v_head_dim, config.hidden_size, bias=bias, **factory_kwargs,
-        )
+        self.o_proj = Linear.from_shape(
+            self.num_heads * self.v_head_dim, config.hidden_size, bias=bias, **factory_kwargs, name="o_proj")
         self.indexer = None
         if self._index_share_leader is not None and self._index_share_leader != self.layer_idx:
             return
         self.indexer = nn.Module()
         self.indexer.n_heads, self.indexer.head_dim = self.num_index_heads, self.index_head_dim
         self.indexer.index_topk = self.index_topk
-        self.indexer.wq_b = nn.Linear(
-            self.q_lora_rank, self.num_index_heads * self.index_head_dim, bias=False, **factory_kwargs,
+        self.indexer.wq_b = Linear.from_shape(
+            self.q_lora_rank,
+            self.num_index_heads * self.index_head_dim,
+            bias=False,
+            **factory_kwargs,
+            name='indexer.wq_b',
         )
-        self.indexer.wk = nn.Linear(config.hidden_size, self.index_head_dim, bias=False, **factory_kwargs)
+        self.indexer.wk = Linear.from_shape(
+            config.hidden_size,
+            self.index_head_dim,
+            bias=False,
+            **factory_kwargs,
+            name='indexer.wk',
+        )
         self.indexer.k_norm = nn.LayerNorm(self.index_head_dim, eps=1e-6, **factory_kwargs)
-        self.indexer.weights_proj = nn.Linear(config.hidden_size, self.num_index_heads, bias=False, **factory_kwargs)
+        self.indexer.weights_proj = Linear.from_shape(
+            config.hidden_size,
+            self.num_index_heads,
+            bias=False,
+            **factory_kwargs,
+            name='indexer.weights_proj',
+        )
 
     def _initialize_source_layers(self, module: nn.Module) -> None:
         """Fuse loaded down-projection values and retain the remaining Parameters."""
@@ -587,10 +602,9 @@ class DeepseekSparseAttentionModule(nn.Module):
         )
         if not can_fuse:
             raise ValueError("Q and KV latent projections cannot be represented by one fused projection")
-        self.linear_qkv = nn.Linear(
+        self.linear_qkv = Linear.from_shape(
             q_a.in_features, q_a.out_features + kv_a.out_features, bias=q_a.bias is not None,
-            device=q_a.weight.device, dtype=q_a.weight.dtype,
-        )
+            device=q_a.weight.device, dtype=q_a.weight.dtype, name="linear_qkv")
         self.linear_qkv.weight.requires_grad_(q_a.weight.requires_grad)
         if self.linear_qkv.bias is not None:
             self.linear_qkv.bias.requires_grad_(q_a.bias.requires_grad)
@@ -703,6 +717,11 @@ class DeepseekSparseAttentionModule(nn.Module):
         if not isinstance(exclude_indexer_recompute, bool):
             raise ValueError("exclude_indexer_recompute must be a bool")
         self.exclude_indexer_recompute = exclude_indexer_recompute
+        parent, context = get_family_construction_context()
+        resolver = getattr(context.get("low_precision"), "resolve_linear_scheme", None)
+        path = f"{parent}.kv_b_proj" if parent else "kv_b_proj"
+        if isinstance(getattr(module, "kv_b_proj", None), LowPrecisionLinear) or (resolver and resolver(path) is not None):
+            raise ValueError(f"Low-precision {path!r} is unsupported for absorbed KV projections")
         if exclude_indexer_recompute:
             self._enable_indexer_exclusion()
         self._dense_warmup_override = dense_warmup

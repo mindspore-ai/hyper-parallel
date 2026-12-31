@@ -22,6 +22,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.checkpoint import InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.ops import gdn
@@ -99,17 +100,17 @@ class GatedDeltaNetModule(nn.Module):
         self.conv_kernel_size = getattr(config, "linear_conv_kernel_dim", 4)
         self.activation = getattr(config, "hidden_act", "silu")
         self.layer_idx = getattr(config, "layer_idx", 0)
-        self.in_proj_qkv = nn.Linear(self.hidden_size, self.conv_dim, bias=False)
-        self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim, bias=False)
-        self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
-        self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.in_proj_qkv = Linear.from_shape(self.hidden_size, self.conv_dim, bias=False, name="in_proj_qkv")
+        self.in_proj_z = Linear.from_shape(self.hidden_size, self.value_dim, bias=False, name="in_proj_z")
+        self.in_proj_b = Linear.from_shape(self.hidden_size, self.num_v_heads, bias=False, name="in_proj_b")
+        self.in_proj_a = Linear.from_shape(self.hidden_size, self.num_v_heads, bias=False, name="in_proj_a")
         self.conv1d = nn.Conv1d(self.conv_dim, self.conv_dim, self.conv_kernel_size,
                                padding=self.conv_kernel_size - 1, groups=self.conv_dim, bias=False)
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         # A_log is the source model checkpoint key.
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads).uniform_(0, 16).log())  # pylint: disable=invalid-name
         self.norm = GatedDeltaNetRMSNorm(self.head_v_dim, getattr(config, "rms_norm_eps", 1e-6))
-        self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+        self.out_proj = Linear.from_shape(self.value_dim, self.hidden_size, bias=False, name="out_proj")
 
     def _adopt_source(self, module: nn.Module) -> None:
         """Adopt source parameters and dimensions without changing checkpoint keys."""

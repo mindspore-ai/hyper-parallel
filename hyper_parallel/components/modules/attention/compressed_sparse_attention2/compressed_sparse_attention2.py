@@ -28,6 +28,7 @@ from hyper_parallel.components.ops import (
     DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
@@ -206,20 +207,39 @@ class CSA2AttentionInputs:
     raw_key_offset: int = 0
 
 
-def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
+def _build_parameters(config: Any, layer_idx: int, *, module_fqn: str = "", context: Any = None) -> nn.Module:
     """Create the canonical V4.1 parameter tree without importing the model."""
-    # Transformers provides V4 parameter classes; CSA2 owns the V4.1 math below.
-    # Preserve their construction order so seeded initialization stays compatible.
-    # pylint: disable-next=import-outside-toplevel
-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention
-
-    module = DeepseekV4Attention(config, layer_idx)
-    module.q_a_norm = RMSNorm(module=module.q_a_norm)
-    module.kv_norm = RMSNorm(module=module.kv_norm)
-    # DeepSeek-V4 applies this unweighted RMSNorm after q_b_proj. V4.1
-    # explicitly removes it: q_norm remains between wq_a and wq_b, while
-    # the projected query heads go directly into RoPE.
-    del module.q_b_norm
+    prefix = f"{module_fqn}." if module_fqn else ""
+    module = nn.Module()
+    module.config = config
+    module.layer_idx = layer_idx
+    module.layer_type = config.layer_types[layer_idx]
+    module.rope_layer_type = "main" if module.layer_type == "sliding_attention" else "compress"
+    module.num_heads = config.num_attention_heads
+    module.num_key_value_groups = config.num_attention_heads
+    module.head_dim = config.head_dim
+    module.sliding_window = config.sliding_window
+    module.attention_dropout = config.attention_dropout
+    module.is_causal = True
+    module.scaling = config.head_dim ** -0.5
+    module.q_a_proj = Linear.from_shape(config.hidden_size, config.q_lora_rank, bias=False, name="q_a_proj")
+    module.q_a_norm = RMSNorm(
+        hidden_size=config.q_lora_rank, eps=config.rms_norm_eps, module_fqn=f"{prefix}q_a_norm", context=context,
+    )
+    module.q_b_proj = Linear.from_shape(
+        config.q_lora_rank, module.num_heads * module.head_dim, bias=False, name="q_b_proj")
+    module.kv_proj = Linear.from_shape(config.hidden_size, module.head_dim, bias=False, name="kv_proj")
+    module.kv_norm = RMSNorm(
+        hidden_size=module.head_dim, eps=config.rms_norm_eps, module_fqn=f"{prefix}kv_norm", context=context,
+    )
+    module.o_a_proj = Linear.from_shape(
+        module.num_heads * module.head_dim // config.o_groups, config.o_groups * config.o_lora_rank,
+        bias=False, name="o_a_proj", num_groups=config.o_groups,
+    )
+    module.o_b_proj = Linear.from_shape(
+        config.o_groups * config.o_lora_rank, config.hidden_size, bias=False, name="o_b_proj")
+    module.sinks = nn.Parameter(torch.empty(module.num_heads))
+    module.compressor = None
     module.compress_ratio = int(config.v41_compress_ratios[layer_idx])
     module.is_kv_source = layer_idx in config.v41_kv_source_layer_ids
     module.is_index_source = layer_idx in config.v41_index_source_layer_ids
@@ -263,12 +283,13 @@ class CompressedSparseAttention2Module(nn.Module):
             config: Any = None,
             layer_idx: int = 0,
             replace_indexer: bool = True,
+            module_fqn: str = "", context: Any = None,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if module is None:
-            module = _build_parameters(config, layer_idx)
+            module = _build_parameters(config, layer_idx, module_fqn=module_fqn, context=context)
         else:
             _validate_source(module)
         super().__init__()
@@ -278,6 +299,8 @@ class CompressedSparseAttention2Module(nn.Module):
             self.register_parameter(name, parameter)
         for name, buffer in module._buffers.items():  # pylint: disable=protected-access
             self.register_buffer(name, buffer, persistent=name not in module._non_persistent_buffers_set)
+        if config is None and getattr(self, "o_a_proj", None) is not None:
+            self.o_a_proj = Linear.from_linear(self.o_a_proj, num_groups=module.config.o_groups, name="o_a_proj")
         indexer = getattr(self, "indexer", None)
         if (
                 replace_indexer
@@ -691,13 +714,7 @@ class CompressedSparseAttention2Module(nn.Module):
         attention_output = _apply_v41_rope(attention_output, cos, -sin, unsqueeze_dim=2)
         num_groups = attention_output.shape[2] * self.head_dim // self.o_a_proj.weight.shape[1]
         grouped = attention_output.reshape(batch_size, sequence_length, num_groups, -1)
-        hidden_per_group = grouped.shape[-1]
-        output_per_group = self.o_a_proj.weight.shape[0] // num_groups
-        projection = self.o_a_proj.weight.view(
-            num_groups, output_per_group, hidden_per_group
-        ).transpose(1, 2)
-        flattened = grouped.reshape(-1, num_groups, hidden_per_group).transpose(0, 1)
-        projected = torch.bmm(flattened, projection).transpose(0, 1)
+        projected = self.o_a_proj(grouped)
         projected = projected.reshape(batch_size, sequence_length, -1)
         return self.o_b_proj(projected)
 

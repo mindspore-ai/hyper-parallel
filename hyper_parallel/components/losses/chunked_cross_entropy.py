@@ -352,6 +352,8 @@ class ChunkedCausalLMLoss(nn.Module):
         if getattr(model, "supports_chunked_loss", False):
             head = getattr(model, "lm_head", None)
             if not getattr(head, "supports_chunked_cross_entropy", False):
+                if reason := getattr(head, "chunked_loss_error", None):
+                    raise ValueError(reason)
                 raise TypeError("native chunked models must own a compatible terminal head")
             self._model_is_bound = True
             return

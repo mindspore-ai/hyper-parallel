@@ -30,23 +30,19 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.components.quantization.config import MX_BLOCK_SIZE_32
+from hyper_parallel.components.quantization.functional._saved_quantized import save_weight_references
+from hyper_parallel.components.quantization.functional.base_linear_func import LinearStrategy
+from hyper_parallel.components.quantization.tensor import MXFP8Tensor, QuantizedTensor
 from hyper_parallel.distributed.context_parallel.collectives import (
     async_ulysses_seq_to_head_launch,
 )
 from hyper_parallel.distributed.context_parallel.ulysses_overlap import UlyssesInputA2AState
 
 
-class CPMLAOutputLinear(nn.Linear):
+class CPMLAOutputLinear(Linear):
     """A managed Linear boundary with explicit optional CP output scheduling."""
-
-    def __init__(self, source: nn.Linear) -> None:
-        """Retain source Parameters without registering an extra child prefix."""
-        nn.Module.__init__(self)
-        if type(source) is not nn.Linear and not isinstance(source, CPMLAOutputLinear):  # pylint: disable=unidiomatic-typecheck
-            raise ValueError("MLA scheduled output requires a plain Linear")
-        self.in_features, self.out_features = source.in_features, source.out_features
-        self.weight, self.bias = source.weight, source.bias
-        self.train(source.training)
 
     def forward(self, attention_output: torch.Tensor, *, mla_output_state: Any = None) -> torch.Tensor:
         """Read materialized parameters after the normal Module pre-hooks.
@@ -56,22 +52,37 @@ class CPMLAOutputLinear(nn.Linear):
             mla_output_state: Invocation-local CP layout; absent for an ordinary projection.
         """
         if mla_output_state is None:
-            return F.linear(attention_output, self.weight, self.bias)
-        return _OutputProjection.apply(attention_output, self.weight, self.bias, mla_output_state)
+            return super().forward(attention_output)
+        return _OutputProjection.apply(attention_output, self.weight, self.bias, mla_output_state, self.strategy)
 
 
-class CPMLAKVLinear(nn.Linear):
+class CPMLAKVLinear(Linear):
     """Select computation heads inside the managed KV up-projection boundary."""
 
-    def __init__(self, source: nn.Linear, head_dim: int) -> None:
-        """Reuse full TP-local parameter storage; CP changes only computation ownership."""
-        nn.Module.__init__(self)
-        if type(source) is not nn.Linear and not isinstance(source, CPMLAKVLinear):  # pylint: disable=unidiomatic-typecheck
-            raise ValueError("MLA KV projection requires a plain Linear")
-        self.in_features, self.out_features = source.in_features, source.out_features
-        self.weight, self.bias = source.weight, source.bias
+    def __init__(self, module: nn.Linear | None = None, head_dim: int | None = None, **kwargs: Any) -> None:
+        """Keep the per-head row width supplied by the owning attention."""
+        super().__init__(module=module, **kwargs)
         self.head_dim = head_dim
-        self.train(source.training)
+
+    @staticmethod
+    def _slice_weight(weight: torch.Tensor, rows: slice, *, rowwise: bool) -> torch.Tensor:
+        """Select head rows from the current forward or backward weight buffers."""
+        if not isinstance(weight, QuantizedTensor):
+            return weight[rows]
+        width = rows.stop - rows.start
+        data, scale = (weight.row_data, weight.row_scale) if rowwise else (weight.col_data, weight.col_scale)
+        if isinstance(weight, MXFP8Tensor):
+            if rows.start % MX_BLOCK_SIZE_32 or width % MX_BLOCK_SIZE_32:
+                raise ValueError("MXFP8 projection row boundaries must be aligned to 32")
+            if rowwise:
+                scale = scale[rows]
+            else:
+                scale = weight.grouped_column_scales(1, rows.start, width).squeeze(0).contiguous()
+        direction = "row" if rowwise else "col"
+        return type(weight)(
+            (width, weight.shape[1]), weight.dtype, quantizer=weight.quantizer, requires_grad=weight.requires_grad,
+            **{f"{direction}_data": data[rows], f"{direction}_scale": scale},
+        )
 
     def forward(self, latent: torch.Tensor, *, mla_head_range: tuple[int, int] | None = None,
                 mla_gathered: torch.Tensor | None = None, mla_cp_mesh: Any = None) -> Any:
@@ -84,17 +95,23 @@ class CPMLAKVLinear(nn.Linear):
             mla_cp_mesh: CP mesh required by the scheduled latent derivative.
         """
         if mla_head_range is None:
-            return F.linear(latent, self.weight, self.bias)
+            return super().forward(latent)
+        if self.head_dim is None:
+            raise ValueError("MLA head slicing requires a configured head_dim")
         begin, end = mla_head_range
         if not 0 <= begin < end <= self.weight.shape[0] // self.head_dim:
             raise ValueError("MLA projection head range is outside the managed parameter")
         rows = slice(begin * self.head_dim, end * self.head_dim)
         bias = None if self.bias is None else self.bias[rows]
-        if mla_gathered is not None:
-            if mla_cp_mesh is None:
-                raise ValueError("Scheduled latent projection requires its CP mesh")
-            return _LatentKVLinear.apply(latent, self.weight[rows], bias, mla_gathered, mla_cp_mesh)
-        return F.linear(latent, self.weight[rows], bias)
+        if mla_gathered is not None and mla_cp_mesh is None:
+            raise ValueError("Scheduled latent projection requires its CP mesh")
+        if self.strategy is None:
+            # Slice outside the custom node so autograd restores the full floating weight gradient.
+            weight = self._slice_weight(self.weight, rows, rowwise=True)
+            if mla_gathered is None:
+                return F.linear(latent, weight, bias)
+            return _LatentKVLinear.apply(latent, weight, bias, mla_gathered, mla_cp_mesh)
+        return _LatentKVLinear.apply(latent, self.weight, bias, mla_gathered, mla_cp_mesh, self.strategy, rows)
 
 
 @dataclass
@@ -114,7 +131,8 @@ class _OutputProjection(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, attention_output: torch.Tensor, weight: torch.Tensor,
-                bias: torch.Tensor | None, state: MLAOutputProjectionState) -> torch.Tensor:
+                bias: torch.Tensor | None, state: MLAOutputProjectionState,
+                strategy: LinearStrategy | None = None) -> torch.Tensor:
         """Restore the FA output to local tokens, then apply Wo.
 
         Args:
@@ -122,6 +140,7 @@ class _OutputProjection(torch.autograd.Function):
             attention_output: FA output in [batch, sequence, local_heads, value_dim].
             weight: Managed output-projection weight.
             bias: Optional output-projection bias.
+            strategy: Optional native dense arithmetic.
             state: Ulysses output layout owned by this projection node.
 
         Returns:
@@ -131,11 +150,16 @@ class _OutputProjection(torch.autograd.Function):
         # Function.forward owns both the numeric A2A and its backward. The
         # collective's internal autograd wrapper is not recorded in this scope.
         local_output = output_a2a_handle.wait().flatten(2)
-        ctx.save_for_backward(local_output, weight)
+        ctx.strategy = strategy
+        if strategy is None:
+            ctx.save_for_backward(local_output, weight)
         ctx.state, ctx.has_bias = state, bias is not None
         ctx.device_type = local_output.device.type
         ctx.autocast_enabled = torch.is_autocast_enabled(ctx.device_type)
         ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type) if ctx.autocast_enabled else None
+        if strategy is not None:
+            output = strategy.forward(ctx, local_output, weight)
+            return output if bias is None else output + bias
         return F.linear(local_output, weight, bias)  # pylint: disable=not-callable
 
     @staticmethod
@@ -156,22 +180,35 @@ class _OutputProjection(torch.autograd.Function):
 
 def _output_projection_backward(ctx, gradient):
     """Keep the dO communication handle local to this backward invocation."""
-    local_output, weight = ctx.saved_tensors
     state = ctx.state
     needs_attention_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
+    strategy = ctx.strategy
+    grad_quant = None
+    if strategy is None:
+        local_output, weight = ctx.saved_tensors
+    elif needs_attention_grad or needs_weight_grad:
+        grad_quant, activation, weight = strategy.prepare_backward(ctx, gradient)
+
     grad_output_a2a = None
     if needs_attention_grad:
-        grad_local_output = gradient.matmul(weight).to(local_output.dtype)
-        grad_local_output = grad_local_output.reshape(*local_output.shape[:2], -1, state.head_dim)
+        if strategy is None:
+            grad_local_output = gradient.matmul(weight).to(local_output.dtype)
+        else:
+            grad_local_output = strategy.dgrad(ctx, grad_quant, weight)
+        grad_local_output = grad_local_output.reshape(*gradient.shape[:2], -1, state.head_dim)
         grad_output_a2a = async_ulysses_seq_to_head_launch(grad_local_output, 1, 2, state.mesh)
-    flat_input = local_output.reshape(-1, local_output.shape[-1])
     flat_gradient = gradient.reshape(-1, gradient.shape[-1])
     grad_weight = None
-    if needs_weight_grad:
+    if needs_weight_grad and strategy is not None:
+        grad_weight = strategy.wgrad(ctx, grad_quant, activation)
+    elif needs_weight_grad:
+        flat_input = local_output.reshape(-1, local_output.shape[-1])
         grad_weight = flat_input.transpose(0, 1).matmul(flat_gradient).transpose(0, 1)
+    if grad_quant is not None:
+        grad_quant.update_usage(rowwise=False, colwise=False)
     grad_bias = flat_gradient.sum(0) if ctx.has_bias and needs_bias_grad else None
     grad_attention_output = grad_output_a2a.wait() if grad_output_a2a is not None else None
-    return grad_attention_output, grad_weight, grad_bias, None
+    return grad_attention_output, grad_weight, grad_bias, None, None
 
 
 class _LatentInputA2AWait(torch.autograd.Function):
@@ -221,33 +258,51 @@ class _LatentKVLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, payload: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
-                gathered: torch.Tensor, mesh: Any) -> tuple:
-        """Reuse the completed gather inside the managed Linear module.
+                gathered: torch.Tensor | None, mesh: Any, strategy: LinearStrategy | None = None,
+                rows: slice | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Project selected heads, optionally owning the completed gather's backward.
 
         Args:
             ctx: Autograd state for this projection.
-            payload: Local payload supplying the single gather gradient edge.
-            weight: Selected head rows of the managed projection weight.
+            payload: Local latent or the single gradient edge for the gathered payload.
+            weight: Full quantized parameter or selected floating-point rows.
             bias: Optional selected projection bias.
             gathered: Completed full-sequence latent and shared-key payload.
+            strategy: Optional native dense arithmetic.
+            rows: Selected output interval for a packed weight.
             mesh: Chronological CP mesh used by the forward gather.
 
         Returns:
-            Expanded KV heads and the shared key, without duplicating its gradient.
+            Expanded KV heads plus the shared key when a gathered payload was supplied.
         """
-        del payload
-        latent = gathered[..., :weight.shape[-1]].contiguous()
-        shared_key = gathered[..., weight.shape[-1]:]
-        ctx.save_for_backward(latent, weight)
-        ctx.mesh, ctx.has_bias = mesh, bias is not None
+        latent = payload if gathered is None else gathered[..., :weight.shape[-1]].contiguous()
+        ctx.strategy, ctx.rows = strategy, rows
+        ctx.mesh = mesh if gathered is not None else None
+        ctx.has_bias = bias is not None
         ctx.device_type = latent.device.type
         ctx.autocast_enabled = torch.is_autocast_enabled(ctx.device_type)
         ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type) if ctx.autocast_enabled else None
-        return F.linear(latent, weight, bias), shared_key.view_as(shared_key)  # pylint: disable=not-callable
+        if strategy is None:
+            ctx.save_for_backward(latent, weight)
+            output = F.linear(latent, weight, bias)
+        else:
+            if not isinstance(weight, QuantizedTensor):
+                raise TypeError("KV weights must be prepared by prepare_quantized_parameters before forward")
+            ctx.weight_shape = weight.shape
+            selected = CPMLAKVLinear._slice_weight(weight, rows, rowwise=True)
+            output = strategy.forward(ctx, latent, selected)
+            # FSDP refreshes the full owner. Do not retain a slice of the forward gather.
+            save_weight_references(ctx, weight)
+            if bias is not None:
+                output = output + bias
+        if gathered is None:
+            return output
+        shared_key = gathered[..., weight.shape[-1]:]
+        return output, shared_key.view_as(shared_key)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx: Any, gradient: torch.Tensor, shared_gradient: torch.Tensor) -> tuple:
+    def backward(ctx: Any, gradient: torch.Tensor, shared_gradient: torch.Tensor | None = None) -> tuple:
         """Overlap SUM ReduceScatter with the independent KV weight gradient.
 
         Args:
@@ -264,11 +319,24 @@ class _LatentKVLinear(torch.autograd.Function):
 
 def _latent_projection_backward(ctx, gradient, shared_gradient):
     """Keep both reduction buffers alive until their local gradient is consumed."""
-    activation, weight = ctx.saved_tensors
     needs_payload_grad, needs_weight_grad, needs_bias_grad = ctx.needs_input_grad[:3]
-    work = None
+    strategy = ctx.strategy
+    grad_quant = None
+    if strategy is None:
+        activation, weight = ctx.saved_tensors
+    elif needs_payload_grad or needs_weight_grad:
+        grad_quant, activation, weight = strategy.prepare_backward(ctx, gradient)
+
+    grad_latent = None
     if needs_payload_grad:
-        grad_latent = gradient.matmul(weight).to(activation.dtype)
+        if strategy is None:
+            grad_latent = gradient.matmul(weight).to(activation.dtype)
+        else:
+            selected = CPMLAKVLinear._slice_weight(weight, ctx.rows, rowwise=False)
+            grad_latent = strategy.dgrad(ctx, grad_quant, selected)
+
+    work = None
+    if needs_payload_grad and ctx.mesh is not None:
         grad_payload = torch.cat((grad_latent, shared_gradient), dim=-1)
         send = grad_payload.movedim(1, 0).contiguous()
         shape = list(send.shape)
@@ -279,12 +347,18 @@ def _latent_projection_backward(ctx, gradient, shared_gradient):
         )
     flat_gradient = gradient.reshape(-1, gradient.shape[-1])
     grad_weight = None
-    if needs_weight_grad:
+    if needs_weight_grad and strategy is not None:
+        selected_grad = strategy.wgrad(ctx, grad_quant, activation)
+        grad_weight = selected_grad.new_zeros(ctx.weight_shape)
+        grad_weight[ctx.rows] = selected_grad
+    elif needs_weight_grad:
         flat_activation = activation.reshape(-1, activation.shape[-1])
         grad_weight = flat_gradient.transpose(0, 1).matmul(flat_activation)
     grad_bias = flat_gradient.sum(0) if ctx.has_bias and needs_bias_grad else None
-    local = None
+    if grad_quant is not None:
+        grad_quant.update_usage(rowwise=False, colwise=False)
+    local = grad_latent
     if work is not None:
         work.wait()
         local = receive.movedim(0, 1).contiguous()
-    return local, grad_weight, grad_bias, None, None
+    return local, grad_weight, grad_bias, None, None, None, None

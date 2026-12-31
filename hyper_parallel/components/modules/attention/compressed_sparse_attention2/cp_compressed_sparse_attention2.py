@@ -393,7 +393,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
                  index_k_comm: str = "all_gather",
-                 low_precision: Any = None, context: Any = None) -> None:
+                 low_precision: Any = None, context: Any = None, module_fqn: str = "") -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
             indexer_load_balance, indexer_balance_block_size,
@@ -405,7 +405,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("index_k_comm must be all_gather or all_to_all_v")
         super().__init__(module, config=config, layer_idx=layer_idx,
                          replace_indexer=replace_indexer,
-                         low_precision=low_precision, context=context)
+                         low_precision=low_precision, context=context, module_fqn=module_fqn)
         if (index_k_comm == "all_to_all_v" and self.is_index_source
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access
             raise NotImplementedError("Index K prefix dispatch does not support quantized Index K caches")

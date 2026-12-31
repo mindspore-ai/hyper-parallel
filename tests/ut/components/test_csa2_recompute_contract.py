@@ -33,12 +33,14 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
 import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 
 from hyper_parallel.components.modules import CompressedSparseAttention2
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementRequest
@@ -54,6 +56,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
+    compressed_sparse_attention2 as csa2_impl,
     quantized_compressed_sparse_attention2 as csa2_qat,
 )
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
@@ -641,9 +644,9 @@ def test_cp_selection_transfers_and_handles_execute_once_across_replay() -> None
 
 
 def test_attention_source_replacement_retains_norm_parameters() -> None:
-    """Feature: A complete CSA2 source remains eligible for family conversion.
-    Description: Replace a compressed source containing Compressor and Indexer norms.
-    Expectation: No nested direct-family conflict; every Parameter retains its identity.
+    """Feature: CSA2 conversion of an existing attention tree.
+    Description: Compare a native source with a tree already containing directly built Linear members.
+    Expectation: Native parameters are reused and a second replacement of direct members is rejected.
     """
     config = DeepseekV4Config.from_dict({
         "vocab_size": 32, "hidden_size": 16, "num_hidden_layers": 1,
@@ -655,8 +658,17 @@ def test_attention_source_replacement_retains_norm_parameters() -> None:
         "v41_compress_ratios": [2], "v41_kv_source_layer_ids": [0],
         "v41_index_source_layer_ids": [0], "v41_candidate_source_layer_id": -1,
     })
+
+    def native_projection(in_features, out_features, bias=True, **_):
+        """Model the pre-Family source layout, including the flat grouped output weight."""
+        return nn.Linear(in_features, out_features, bias=bias)
+
     with torch.random.fork_rng(devices=[]):
-        model = nn.Sequential(CompressedSparseAttention2Module(config=config, layer_idx=0))
+        direct = nn.Sequential(CompressedSparseAttention2Module(config=config, layer_idx=0))
+        with mock.patch.object(Linear, "from_shape", side_effect=native_projection), mock.patch.object(
+            csa2_impl, "RMSNorm", side_effect=lambda hidden_size, eps, **_: nn.RMSNorm(hidden_size, eps=eps),
+        ):
+            model = nn.Sequential(CompressedSparseAttention2Module(config=config, layer_idx=0))
     original = dict(model.named_parameters())
     context = {
         "cp_size": 1, "tp_size": 1,
@@ -665,6 +677,8 @@ def test_attention_source_replacement_retains_norm_parameters() -> None:
             kwargs={},
         ),),
     }
+    with pytest.raises(ValueError, match="overlaps a directly constructed family"):
+        prepare_model_components(direct, context)
     converted, _ = prepare_model_components(model, context)
     info = get_family_build_info(converted[0])
     assert info is not None, f"family provenance={info}, expected a converted CSA2 member"

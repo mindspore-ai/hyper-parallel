@@ -134,6 +134,11 @@ class HiFloat8Tensor(HiFloat8TensorStorage, QuantizedTensor):
         shape = tuple(shape)
         return shape, (shape[0],) if len(shape) == 3 else (1,)
 
+    def _grouped_scale(self, scale: torch.Tensor, shape: tuple[int, int, int], rowwise: bool) -> torch.Tensor:
+        """Broadcast the single FSDP-synchronized weight scale to every local group."""
+        del rowwise
+        return scale.reshape(1).expand(shape[0])
+
     def _gathered_payloads(self, payloads: dict, out: Optional["HiFloat8Tensor"]) -> dict:
         """Share gathered data and scales between both compute directions."""
         del out
