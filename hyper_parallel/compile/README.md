@@ -2,6 +2,8 @@
 
 Graph-mode architecture for automatic parallelization with FSDP.
 
+See [FSDP microbatch accumulation](fsdp_accumulation.md) for synchronization and weight retention options.
+
 > **Note**: The `compile/` subpackage relies on a patched autograd engine for
 > joint-graph capture (see Limitations). Its `torch.*` imports — including
 > `torch.fx.experimental` and `torch._guards` — are therefore intentional.

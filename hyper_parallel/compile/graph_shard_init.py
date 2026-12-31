@@ -69,7 +69,11 @@ def maybe_shard_meta_parameters(
     if not is_meta_device or load_base_model or validate_placement or external is not None:
         return
     strategy = getattr(distributed_setup, "strategy_config", None)
-    if mesh is None or strategy is None or not strategy.requires_grad_sync or strategy.replicate_params:
+    if mesh is None or strategy is None or strategy.replicate_params:
+        return
+    # Delayed synchronization changes the backward schedule only. Non-PP
+    # graphs must initialize the same local shards under both policies.
+    if not strategy.requires_grad_sync and mesh.pp_size > 1:
         return
     if max(strategy.dp_shard_size, strategy.edp_shard_size, mesh.dp_replicate_size) <= 1:
         return

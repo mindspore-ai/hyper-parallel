@@ -15,7 +15,7 @@
 """Finalize accumulated shard gradients with optional replica communication."""
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import NamedTuple, Optional
 
 import torch
@@ -63,6 +63,7 @@ class ReplicaGradients:
     ) -> None:
         """Build replica collectives in eager unit order without changing gradient output order."""
         self._indices = tuple(reductions)
+        self._members = frozenset(reductions)
         self._partials: dict[int, Tensor] = {}
         layouts = layouts or {}
         graph = fx.Graph()
@@ -99,20 +100,28 @@ class ReplicaGradients:
     def accumulate(self, grads: list[Tensor | None], synchronize: bool) -> None:
         """Consume joint-graph outputs in place, leaving only optimizer-ready gradients."""
         for index in self._indices:
-            partial = self._partials.get(index)
-            if partial is not None:
-                # Release the last microbatch's shard before allocating packed communication buffers.
-                grads[index] = partial.add_(grads[index])
-            if not synchronize:
-                if partial is None:
-                    self._partials[index] = grads[index].clone()
-                grads[index] = None
-
+            self.stage(index, grads[index], synchronize)
+            grads[index] = None
         if synchronize:
-            reduced = self._graph(*(grads[index] for index in self._indices))
-            for index, grad in zip(self._indices, reduced):
+            for index, grad in self.reduce():
                 grads[index] = grad
-            self.reset()
+
+    def stage(self, index: int, gradient: Tensor, synchronize: bool) -> bool:
+        """Consume one waited shard if it belongs to a deferred replica bucket."""
+        if index not in self._members:
+            return False
+        partial = self._partials.get(index)
+        if partial is None:
+            self._partials[index] = gradient if synchronize else gradient.clone()
+        else:
+            partial.add_(gradient)
+        return True
+
+    def reduce(self) -> Iterator[tuple[int, Tensor]]:
+        """Synchronize complete buckets in the original parameter order."""
+        reduced = self._graph(*(self._partials[index] for index in self._indices))
+        self.reset()
+        return zip(self._indices, reduced)
 
     def reset(self) -> None:
         """Discard any partial gradients at an optimizer-step boundary."""

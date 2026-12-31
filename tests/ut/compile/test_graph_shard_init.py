@@ -62,7 +62,8 @@ class TestGraphShardInit(unittest.TestCase):
             {"external": object()},
             {"mesh": None},
             {"distributed_setup": None},
-            {"distributed_setup": DistributedSetup(strategy_config=no_grad_sync)},
+            {"distributed_setup": DistributedSetup(strategy_config=no_grad_sync),
+             "mesh": MeshContext(dp_shard_size=2, pp_size=2)},
             {"distributed_setup": DistributedSetup(strategy_config=selective_replication)},
             {"distributed_setup": DistributedSetup(strategy_config=FSDP2Config())},
         )
@@ -77,6 +78,13 @@ class TestGraphShardInit(unittest.TestCase):
                     shard.assert_not_called()
             maybe_shard_meta_parameters(model, **build)
             manager.assert_called_once_with(setup.strategy_config, mesh)
+            shard.assert_called_once_with(model, manager.return_value, None)
+
+            manager.reset_mock()
+            shard.reset_mock()
+            delayed = DistributedSetup(mesh_context=mesh, strategy_config=no_grad_sync)
+            maybe_shard_meta_parameters(model, **(build | {"distributed_setup": delayed}))
+            manager.assert_called_once_with(no_grad_sync, mesh)
             shard.assert_called_once_with(model, manager.return_value, None)
 
             manager.reset_mock()
