@@ -56,7 +56,7 @@ from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, Stride
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.build_options import FSDP2Config, get_device_type
-from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.models.external_state import get_model_external_state, validate_host_joint_fsdp
 
 from . import checkpoint_metadata, optimizer_state
 from .gradient_accumulation import GradientSchedule
@@ -324,18 +324,38 @@ class GraphCompiler:
         parameters = dict(self.model.named_parameters())
         signature = tuple((id(param), tuple(param.shape), param.dtype, param.device) for param in parameters.values())
         if signature != self._layout_signature:
-            self._parameter_layouts = self._build_parameter_layouts(parameters)
+            layouts = self._build_parameter_layouts(parameters)
+            external = get_model_external_state(self.model)
+            bind = getattr(external, "bind_joint_layouts", None)
+            if bind is not None:
+                sharded = getattr(self._joint_graph.graph_module, "fsdp_sharded_param_names", ())
+                valid_rows = {
+                    param: self._valid_shard_rows(name, param)
+                    for name, param in parameters.items() if name in sharded
+                }
+                bind(layouts, valid_rows=valid_rows)
+            self._parameter_layouts = layouts
             self._layout_signature = signature
             self._joint_graph.graph_module.parameter_layouts = self._parameter_layouts
         return self._parameter_layouts
+
+    def _valid_shard_rows(self, name: str, parameter: torch.nn.Parameter) -> int:
+        """Count the local row prefix before padding, on this parameter's FSDP or EDP axis."""
+        mesh = self._parameter_fsdp_mesh(name)
+        axis = self._fsdp_shard_axis(mesh)
+        coordinate = mesh.get_coordinate()
+        if coordinate is None:
+            raise ValueError(f"Current rank is outside the FSDP mesh for graph optimizer parameter {name!r}")
+        rows = parameter.shape[0]
+        remaining = self._parameter_shapes[name][0] - coordinate[axis] * rows
+        return min(rows, max(remaining, 0))
 
     @property
     def optimizer_parameter_layouts(self) -> Optional[dict]:
         """Return logical layouts and valid local shapes after physical sharding.
 
-        Gradient clipping describes padded storage, whereas matrix optimizers
-        must exclude padding from their logical matrices. The valid local shape
-        follows the pass's ceil-chunk sharding, including empty trailing shards.
+        Matrix optimizers and external joint clipping share the pass's
+        ceil-chunk row bounds, including empty trailing shards.
         """
         layouts = self.parameter_layouts
         if layouts is None:
@@ -364,14 +384,7 @@ class GraphCompiler:
                 result[parameter] = (layout, local_shape)
                 continue
             if name in sharded:
-                mesh = self._parameter_fsdp_mesh(name)
-                axis = self._fsdp_shard_axis(mesh)
-                coordinate = mesh.get_coordinate()
-                if coordinate is None:
-                    raise ValueError(f"Current rank is outside the FSDP mesh for graph optimizer parameter {name!r}")
-                rank = coordinate[axis]
-                valid_rows = min(local_shape[0], max(shape[0] - rank * local_shape[0], 0))
-                local_shape = (valid_rows, *local_shape[1:])
+                local_shape = (self._valid_shard_rows(name, parameter), *local_shape[1:])
             source_layout = self.source_global_layout(name, len(shape))
             if source_layout is not None:
                 shape = source_layout.get_global_shape(shape)
@@ -449,8 +462,12 @@ class GraphCompiler:
     def _validate_compile_mode(self) -> None:
         """Reject unsupported ownership and dynamic pipeline combinations."""
         external = get_model_external_state(self.model)
-        if external is not None and external.parameters:
-            raise ValueError("GraphCompiler does not support externally managed parameters yet")
+        if external is not None and (external.parameters or hasattr(external, "validate_joint_graph")):
+            validate = getattr(external, "validate_joint_graph", None)
+            if not callable(validate):
+                raise ValueError("GraphCompiler does not support externally managed parameters without graph bindings")
+            validate_host_joint_fsdp(self._fsdp_config)
+            validate(self.pass_config, self._fp32_main_params)
 
         # Validate the terminal backend before tracing / partitioning mutates
         # the live model, so a missing DVM backend fails on a retry-safe state.
@@ -607,7 +624,9 @@ class GraphCompiler:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
-        self._run_post_compile_hooks([self._init_replica_gradients, *hooks, self._init_accumulation])
+        self._run_post_compile_hooks([
+            self._refresh_external_layouts, self._init_replica_gradients, *hooks, self._init_accumulation,
+        ])
 
     def _init_accumulation(self) -> None:
         """Specialize the final graph after parallel layout and replica setup."""
@@ -626,6 +645,12 @@ class GraphCompiler:
                 joint_graph.cast_shards = {name for name, (_, reduce) in dtypes.items() if reduce is not None}
         elif self._can_accumulate_shards():
             self._reusable_grad_slots = _reusable_shard_slots(joint_graph)
+
+    def _refresh_external_layouts(self) -> None:
+        """Publish final storage layouts before initial hooks and after parameter replacement."""
+        if hasattr(get_model_external_state(self.model), "bind_joint_layouts"):
+            # The property rebinds the external state only on cache invalidation.
+            _ = self.parameter_layouts
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
         """Keep a failed initialization from exposing a partially restored graph."""
@@ -1303,7 +1328,11 @@ class GraphCompiler:
             # Plain graph mode still needs metadata, without creating collectives.
             self._init_mesh_from_context(context, self.pass_config.dp_mode, register_groups=False)
         layouts = {}
+        external = get_model_external_state(self.model)
+        ignored = set(external.parameters.values()) if external is not None else set()
         for name, parameter in parameters.items():
+            if parameter in ignored:
+                continue
             # Frozen parameters still need a layout: they carry no gradient, but
             # checkpoint export/DCP still gather and chop their weights, so they
             # cannot be skipped here (grad clipping filters them separately).
@@ -1394,7 +1423,9 @@ class GraphCompiler:
         ):
             return
         manager = FSDP2Manager(self._fsdp_config, self._mesh_context)
-        units = manager.parameter_mesh_units(self.model, self.source_shard_info)
+        external = get_model_external_state(self.model)
+        options = {"ignored_params": set(external.parameters.values())} if external is not None else {}
+        units = manager.parameter_mesh_units(self.model, self.source_shard_info, **options)
         bindings = {
             param: (mesh, unit, position)
             for unit, (mesh, params) in enumerate(units)
@@ -2270,6 +2301,11 @@ class GraphCompiler:
                 "compiler.forward_backward() first."
             )
 
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
+        self._refresh_external_layouts()
         # The joint graph's parameters/buffers are static inputs: feed the
         # live (FSDP-sharded) model state in FQN order each step.
         return run_traced_graph(

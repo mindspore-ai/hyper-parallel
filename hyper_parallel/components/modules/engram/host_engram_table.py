@@ -23,6 +23,7 @@ from torch import nn
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo, ChunkStorageMetadata
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.vocab_parallel import VocabPartition
+from .host_graph import joint_lookup
 from .parallel_engram import host_lookup
 
 
@@ -81,12 +82,51 @@ class HostEngramTable(nn.Module):
         self.pending_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.pending: torch.Tensor | None = None
         self.pending_error: str | None = None
+        self._reset_stats()
+
+    def _reset_stats(self) -> None:
+        """Keep legacy payload counters and separately measure actual cross-device copies."""
+        self.transfers = {
+            key: {"calls": 0, "rows": 0, "bytes": 0, "dtype": None, "direction": direction}
+            for key, direction in (("forward_ids", "D2H"), ("weights", "H2D"),
+                                   ("backward_ids", "D2H"), ("gradients", "D2H"))
+        }
+        self.lookup_calls = 0
+        self.backward_calls = 0
+        self.device_to_host_bytes = 0
         self.lookup_requests = 0
         self.lookup_unique_ids = 0
         self.forward_a2a_bytes = 0
         self.host_to_device_bytes = 0
         self.max_synced_nnz = 0
         self.coalesce_seconds = 0.0
+
+    def record_transfer(self, kind: str, source: torch.Tensor, target: torch.Tensor) -> None:
+        """Count completed lookup transfers, excluding CPU-only work and sparse synchronization."""
+        if source.device.type == target.device.type:
+            return
+        self._count_payload(kind, source)
+
+    def record_gradient_copy(self, gradient: torch.Tensor) -> None:
+        """Observe the CPU endpoint of the eager autograd device copy."""
+        self._count_payload("gradients", gradient)
+
+    def _count_payload(self, kind: str, payload: torch.Tensor) -> None:
+        counts = self.transfers[kind]
+        counts["calls"] += 1
+        counts["rows"] += payload.shape[0]
+        counts["bytes"] += payload.nbytes
+        counts["dtype"] = str(payload.dtype)
+
+    def transfer_stats(self) -> dict:
+        """Snapshot both directions. Each total includes row IDs and payloads."""
+        result = {key: counts.copy() for key, counts in self.transfers.items()}
+        for direction in ("D2H", "H2D"):
+            result[direction] = {
+                metric: sum(c[metric] for c in self.transfers.values() if c["direction"] == direction)
+                for metric in ("calls", "rows", "bytes")
+            }
+        return result
 
     @property
     def rows_per_owner(self) -> int | None:
@@ -175,6 +215,11 @@ class HostEngramTable(nn.Module):
         finally:
             self.register_parameter("weight", weight)
 
+    def record_backward(self, rows: torch.Tensor) -> None:
+        """Count the transferred gradient payload separately from row IDs."""
+        self.backward_calls += 1
+        self.device_to_host_bytes += rows.numel() * self.lookup_compute_dtype.itemsize
+
     def append_rows(self, local_ids: torch.Tensor, grad_rows: torch.Tensor) -> None:
         """Append owner-local CPU gradients without making a dense table grad.
 
@@ -223,7 +268,7 @@ class HostEngramTable(nn.Module):
         if self.pending is None:
             raise RuntimeError("Host Engram sparse gradient has not been prepared")
         # An empty sparse gradient advances the shared bias-correction step without touching any row.
-        self.weight.grad = self.pending
+        self.weight.grad = self.pending if self.weight.requires_grad else None
 
     def clear_step(self) -> None:
         """Release sparse gradients after the optimizer step."""
@@ -231,12 +276,7 @@ class HostEngramTable(nn.Module):
         self.pending = None
         self.pending_chunks.clear()
         self.pending_error = None
-        self.lookup_requests = 0
-        self.lookup_unique_ids = 0
-        self.forward_a2a_bytes = 0
-        self.host_to_device_bytes = 0
-        self.max_synced_nnz = 0
-        self.coalesce_seconds = 0.0
+        self._reset_stats()
 
     def reset_parameters(self) -> None:
         """Preserve already materialized CPU rows during model initialization."""
@@ -256,4 +296,5 @@ class HostEngramTable(nn.Module):
         Args:
             global_ids: Global Engram row IDs to look up.
         """
-        return host_lookup(self, global_ids)
+        result = joint_lookup(self, global_ids)
+        return result if result is not None else host_lookup(self, global_ids)

@@ -860,6 +860,19 @@ def _request_matches(aliases: dict, request: ModuleReplacementRequest, cache: di
     return matches
 
 
+def _matches_direct_family(module: nn.Module, request: ModuleReplacementRequest) -> bool:
+    """Check an override against the selectors resolved when the module was constructed."""
+    direct = get_family_build_info(module)
+    family = direct.resolved.family
+    if request.target is not direct.request.target or not family.allow_identical_override:
+        return False
+    arguments = dict(request.kwargs)
+    if arguments.get("config") is None:
+        arguments.pop("config", None)
+    # Storage comes from the model config. Layer indices and topology are not replacement selectors.
+    return arguments == {name: direct.resolved.selectors[name] for name in family.selector_specs}
+
+
 def _compose_request_layer(aliases, requests, selected, direct_ids, cache, *, explicit):
     """Compose one precedence layer without allocating candidate modules."""
     current_ids = set()
@@ -869,7 +882,11 @@ def _compose_request_layer(aliases, requests, selected, direct_ids, cache, *, ex
         for identity, (module, paths) in _request_matches(aliases, request, cache).items():
             if identity in direct_ids:
                 if explicit:
-                    raise ValueError(f"explicit replacement conflicts with directly constructed family at {paths}")
+                    # A declaration repeating the exact family and selectors is
+                    # already satisfied. Never reconstruct a directly owned table.
+                    if identity in current_ids or not _matches_direct_family(module, request):
+                        raise ValueError(f"explicit replacement conflicts with directly constructed family at {paths}")
+                    current_ids.add(identity)
                 continue
             if any(id(child) in direct_ids for child in module.modules()):
                 raise ValueError(f"parent replacement at {paths} overlaps a directly constructed family")

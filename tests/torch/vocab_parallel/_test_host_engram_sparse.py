@@ -220,8 +220,9 @@ def test_host_engram_four_rank_gloo():
     """Save and reload owner replicas despite different norm reduction rounding."""
     dense_norm = host_state.dense_grad_norm_sq_and_refs
 
-    def _dense_norm_with_group_rounding(*args):
-        squared_norm, refs = dense_norm(*args)
+    def _dense_norm_with_group_rounding(*args, **kwargs):
+        """Forward the full norm call before simulating group-specific rounding."""
+        squared_norm, refs = dense_norm(*args, **kwargs)
         if dist.get_rank() >= 2:
             # Model a few ULPs of reduction rounding in the second rank group.
             squared_norm = squared_norm + 1.0e-5

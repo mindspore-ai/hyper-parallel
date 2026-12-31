@@ -25,11 +25,23 @@ from hyper_parallel.components.modules.engram.engram import engram_sharding, val
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, validate_family_context
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
+from hyper_parallel.models.replacement import ModuleReplacementRequest, compile_module_replacements
 from tests.common.engram_family import mock_vp_group, small_config
 
 
 class TestEngramFamilyBinding(unittest.TestCase):
     """Validate effective placements and resource injection without process groups."""
+
+    def test_direct_engram_matches_only_identical_storage(self) -> None:
+        """Matching declarations reuse the owner without hiding conflicts or duplicate rules."""
+        model = torch.nn.Sequential(Engram(small_config(storage_backend="host"), 0))
+        same = ModuleReplacementRequest(("0",), Engram, {"config": None, "engram_storage_backend": "host"})
+        conflict = ModuleReplacementRequest(("0",), Engram, {"engram_storage_backend": "device"})
+        layer_only = ModuleReplacementRequest(("0",), Engram, {"layer_idx": 0})
+        self.assertFalse(compile_module_replacements(model, overrides=(same,)).targets)
+        for rules in ((same, same), (conflict,), (layer_only,)):
+            with self.assertRaisesRegex(ValueError, "directly constructed"):
+                compile_module_replacements(model, overrides=rules)
 
     def test_omitted_replicate_axes_keep_the_same_effective_layout(self) -> None:
         """Sparse YAML axis maps are equivalent to complete module-owned placements."""

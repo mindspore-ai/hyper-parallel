@@ -107,7 +107,7 @@ def _build_engram(
 
 
 register_module_family(ModuleFamily(
-    name="engram", baseline=Engram,
+    name="engram", baseline=Engram, allow_identical_override=True,
     variants={"local": "hyper_parallel.components.modules.engram.engram.EngramModule",
               "host": "hyper_parallel.components.modules.engram.host_engram.HostEngramModule"},
     selector_specs={"engram_storage_backend": SelectorSpec(str, "device")},

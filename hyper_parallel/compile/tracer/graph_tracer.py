@@ -78,6 +78,8 @@ from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
+from hyper_parallel.models.external_state import get_model_external_state
+
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
@@ -238,6 +240,7 @@ class JointGraph:
     unused_params: set[str] = field(default_factory=set)
     accumulation_graph: torch.fx.GraphModule | None = None
     cast_shards: set[str] = field(default_factory=set)
+    external_trainability: dict[str, bool] = field(default_factory=dict)
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
@@ -251,8 +254,10 @@ def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
     gradient once per alias. The missing aliases are re-materialized only for
     tracing, via ``_reparametrize_train_state``'s ``tie_weights=True``.
     """
+    external = get_model_external_state(mod)
+    ignored = set(external.parameters.values()) if external is not None else set()
     return {
-        **dict(mod.named_parameters(remove_duplicate=True)),
+        **{name: param for name, param in mod.named_parameters() if param not in ignored},
         **dict(mod.named_buffers(remove_duplicate=True)),
     }
 
@@ -359,6 +364,8 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: in
     # forward (module boundaries); loss-source nodes are forward (the loss is
     # the backward's *source*, not part of it).
     seeds = _initial_backward_seeds(grad_seeds, fwd_loss_nodes)
+    # External optimizer writes have no gradient output slot.
+    seeds.extend(node for node in fx_g.graph.nodes if node.meta.get("external_backward"))
     bwd_nodes = set(seeds)
     dq = deque(seeds)
     while dq:
@@ -479,8 +486,10 @@ def _input_meta(x: Any) -> Any:
     return x
 
 
-def _reject_state_aliases(state: dict[str, torch.Tensor], inputs: list[Any]) -> None:
-    """Keep user inputs independent of state that graph passes may shard or prune."""
+def _reject_state_aliases(state: dict[str, torch.Tensor], inputs: list[Any], external=None) -> None:
+    """Protect all state from input mutations, including owners excluded from FX inputs."""
+    if external is not None:
+        state = {**state, **external.parameters}
     tensors = [value for value in inputs if isinstance(value, torch.Tensor)]
     identities = {id(value) for value in tensors}
     storages = {value.untyped_storage() for value in tensors if value.layout == torch.strided}
@@ -561,7 +570,12 @@ def _make_fwd_bwd_fn(
             # dtype here would round the gradient before the reduction cast.
             params = {fqn: model_state[fqn] for fqn, is_param in zip(state_fqns, state_is_param)
                       if is_param and model_state[fqn].requires_grad}
-            grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True)
+            external = get_model_external_state(model)
+            leaves = tuple(p for p in external.parameters.values() if p.requires_grad) if external else ()
+            grads = torch.autograd.grad(loss, (*params.values(), *leaves), allow_unused=True)
+            if any(grad is not None for grad in grads[len(params):]):
+                raise RuntimeError("External parameters cannot produce dense graph gradients")
+            grads = grads[:len(params)]
 
         # Replace None grads with zeros so the output arity is stable.
         processed_grads = []
@@ -626,6 +640,29 @@ def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
     }
 
 
+def _annotate_external_backward(traced_graph: torch.fx.GraphModule, external: Any) -> None:
+    """Mark external gradient writes before classifying the joint graph's backward nodes."""
+    if external and external.parameters:
+        for node in traced_graph.graph.nodes:
+            if node.target is external.joint_backward_op:
+                node.meta["external_backward"] = True
+
+
+def _trainable_parameter_names(model: nn.Module, model_state: dict[str, torch.Tensor]) -> list[str]:
+    """List trainable FX inputs in the model's parameter order for capture and replay."""
+    return [name for name, param in model.named_parameters() if param.requires_grad and name in model_state]
+
+
+def _external_trainability(external: Any) -> dict[str, bool]:
+    """Snapshot the gradient flags of parameters kept outside the FX inputs."""
+    return {name: param.requires_grad for name, param in external.parameters.items()} if external else {}
+
+
+def _external_graph_context(external: Any) -> contextlib.AbstractContextManager:
+    """Bind the same external parameters during joint graph capture and replay."""
+    return external.joint_graph_context() if external and external.parameters else contextlib.nullcontext()
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -672,7 +709,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(inputs)
 
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
-    _reject_state_aliases(model_state, user_inputs_flat)
+    external = get_model_external_state(model)
+    _reject_state_aliases(model_state, user_inputs_flat, external)
 
     if not isinstance(dynamic, bool):
         raise ValueError("dynamic must be a bool")
@@ -703,6 +741,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
 
     ctx = TracingContext(fake_mode)
     with (
+        _external_graph_context(external),
         fake_mode,
         tracing(ctx),
         preserve_node_meta(),
@@ -728,6 +767,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # fwd/bwd halves with no ``autograd_backward`` meta to key on.
     # ``_annotate_autograd_backward`` reconstructs the tag structurally so
     # ``PpPass`` can classify both halves.
+    _annotate_external_backward(traced_graph, external)
     _annotate_autograd_backward(traced_graph, len(loss_dict_keys_box))
 
     # Copy forward metadata (nn_module_stack/stack_trace) to backward nodes so
@@ -755,12 +795,9 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # outputs off the gradient range.
     traced_graph.loss_dict_keys = list(loss_dict_keys_box)
 
-    param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
+    param_names = _trainable_parameter_names(model, model_state)
     param_shapes = logical_parameter_shapes(model)
-
-    num_layers = 0
-    if hasattr(model, "layers"):
-        num_layers = len(model.layers)
+    num_layers = len(model.layers) if hasattr(model, "layers") else 0
 
     return JointGraph(
         graph_module=traced_graph,
@@ -772,13 +809,14 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         state_fqns=state_fqns,
         example_inputs=fake_args,
         unused_params=unused_params,
+        external_trainability=_external_trainability(external),
         input_guards=InputGuards(user_inputs_flat, fake_inputs, fake_mode.shape_env if symbolic else None),
     )
 
 
 def _validate_trainable_parameters(joint_graph: JointGraph, model: torch.nn.Module, model_state: dict) -> list[str]:
     """Validate live trainable names and order against the traced joint graph."""
-    trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+    trainable = _trainable_parameter_names(model, model_state)
     # PP slices state_fqns in place while param_names describes the full trace.
     expected = [name for name in joint_graph.param_names if name in model_state]
     if trainable != expected:
@@ -842,6 +880,24 @@ def _select_accumulation_graph(joint: JointGraph, model_state: dict, flat_inputs
     return joint.accumulation_graph
 
 
+def _validated_replay_state(joint_graph: JointGraph, model: torch.nn.Module) -> tuple:
+    """Check live model state and external gradient flags before flattening replay inputs."""
+    model_state = extract_module_state(model)
+    if list(model_state.keys()) != joint_graph.state_fqns:
+        raise ValueError(
+            "model has different parameter/buffer names than during tracing.\n"
+            f"  Traced: {joint_graph.state_fqns}\n"
+            f"  Got:    {list(model_state.keys())}"
+        )
+
+    external = get_model_external_state(model)
+    current = _external_trainability(external)
+    if current != getattr(joint_graph, "external_trainability", {}):
+        raise ValueError("External Host parameter requires_grad changed since tracing. Recompile before replay.")
+    trainable = _validate_trainable_parameters(joint_graph, model, model_state)
+    return model_state, external, trainable
+
+
 def run_traced_graph(
     joint_graph: JointGraph,
     model: torch.nn.Module,
@@ -886,15 +942,7 @@ def run_traced_graph(
         loss names to their graph outputs (empty when ``train_fn`` returned
         a bare loss tensor).
     """
-    model_state = extract_module_state(model)
-    if list(model_state.keys()) != joint_graph.state_fqns:
-        raise ValueError(
-            "model has different parameter/buffer names than during tracing.\n"
-            f"  Traced: {joint_graph.state_fqns}\n"
-            f"  Got:    {list(model_state.keys())}"
-        )
-
-    trainable = _validate_trainable_parameters(joint_graph, model, model_state)
+    model_state, external, trainable = _validated_replay_state(joint_graph, model)
 
     user_flat, user_spec = torch.utils._pytree.tree_flatten(inputs)
     traced_spec = getattr(joint_graph.graph_module, "user_inputs_spec", None)
@@ -910,7 +958,7 @@ def run_traced_graph(
 
     # The whole-step PP entry supplies all microbatches here even when it
     # validates their individual input layouts separately.
-    _reject_state_aliases(model_state, user_flat)
+    _reject_state_aliases(model_state, user_flat, external)
     if validate_inputs and joint_graph.input_guards is not None:
         pp_schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
         guard_inputs = pp_schedule.guard_inputs(user_flat) if pp_schedule is not None else user_flat
@@ -919,7 +967,8 @@ def run_traced_graph(
     flat_inputs = list(state_flat) + list(user_flat)
 
     module = joint_graph.graph_module
-    with torch.no_grad():
+    scope = _external_graph_context(external)
+    with torch.no_grad(), scope:
         if schedule is not None:
             outputs, publish = schedule.run(flat_inputs, *microbatch)
         else:

@@ -14,6 +14,7 @@
 # ============================================================================
 """One Trainer optimizer entry for dense parameters and CPU SparseAdam."""
 
+import json
 import logging
 import time
 from typing import Any, Mapping
@@ -61,14 +62,21 @@ class HostSparseOptimizerCoordinator:
             self.sparse.step()
             sparse_seconds = time.perf_counter() - started
         for fqn, table in self.tables.items():
+            # SparseAdam creates moments lazily and keeps them when a table is
+            # frozen. Read the live state without creating an entry for it.
+            moments = self.sparse.state.get(table.weight, {}) if self.sparse is not None else {}
+            moment_bytes = sum(moments[name].nbytes for name in ("exp_avg", "exp_avg_sq") if name in moments)
             logger.info(
                 "Host Engram %s: requests=%d unique_ids=%d forward_a2a_bytes=%d "
                 "host_to_device_bytes=%d cpu_weight_moments_bytes=%d max_synced_nnz=%d "
-                "coalesce_ms=%.3f sparse_adam_ms=%.3f",
+                "coalesce_ms=%.3f sparse_adam_ms=%.3f lookup_calls=%d backward_calls=%d "
+                "device_to_host_bytes=%d lookup_transfers=%s",
                 fqn, table.lookup_requests, table.lookup_unique_ids,
                 table.forward_a2a_bytes, table.host_to_device_bytes,
-                table.weight.numel() * 12, table.max_synced_nnz,
+                table.weight.nbytes + moment_bytes, table.max_synced_nnz,
                 table.coalesce_seconds * 1000.0, sparse_seconds * 1000.0,
+                table.lookup_calls, table.backward_calls, table.device_to_host_bytes,
+                json.dumps(table.transfer_stats(), separators=(",", ":")) if logger.isEnabledFor(logging.INFO) else "",
             )
         self.state = "STEPPED"
         return result

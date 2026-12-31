@@ -48,5 +48,8 @@ def allocate_owner_rows(model: nn.Module, tables: Mapping[str, HostEngramTable],
     for fqn, table in tables.items():
         rows = (torch.zeros((table.rows_per_owner, table.width), dtype=torch.float32)
                 if context.load_base_model else _seed_owner_rows(fqn, table))
-        torch.utils.swap_tensors(table.weight, nn.Parameter(rows.contiguous()))
+        # swap_tensors also swaps autograd metadata. Keep the trainability
+        # selected before sharding when materializing the owner storage.
+        owner = nn.Parameter(rows.contiguous(), requires_grad=table.weight.requires_grad)
+        torch.utils.swap_tensors(table.weight, owner)
         table.weight._is_hf_initialized = not context.load_base_model  # pylint: disable=protected-access

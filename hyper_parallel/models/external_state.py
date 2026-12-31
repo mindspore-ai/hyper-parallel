@@ -90,6 +90,23 @@ class CheckpointRuntime:
     persisted_optimizer_keys: frozenset[str] = frozenset()
 
 
+def validate_host_joint_fsdp(strategy: Any) -> None:
+    """Check the dense FSDP schedule independently of the Host table and dtype casts.
+
+    The joint graph reduces every microbatch, shards managed parameters by
+    mesh and keeps their storage on the accelerator. Only the external rows
+    are staged from CPU. Eager FSDP owns the other schedules.
+    """
+    if getattr(strategy, "enable_offload", False):
+        raise ValueError("Host joint graph does not support fsdp_config.enable_offload=true "
+                         "(dense weight and gradient CPU offload)")
+    if not getattr(strategy, "requires_grad_sync", True):
+        raise ValueError("Host joint graph does not support fsdp_config.requires_grad_sync=false "
+                         "(deferred gradient sync)")
+    if getattr(strategy, "replicate_params", None):
+        raise ValueError("Host joint graph does not support nonempty fsdp_config.replicate_params")
+
+
 def get_model_external_state(model: nn.Module) -> Any:
     """Return the optional model-owned external state object.
 
