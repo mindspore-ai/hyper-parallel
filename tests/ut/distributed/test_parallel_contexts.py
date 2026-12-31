@@ -16,12 +16,13 @@
 
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from tests.common.mark_utils import arg_mark
 
 
@@ -68,6 +69,69 @@ class TestParallelContexts(unittest.TestCase):
             pending.wait()
         result.sum().backward()
         torch.testing.assert_close(tensor.grad, torch.ones_like(tensor))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_cp_defers_local_rank_lookup_until_runtime_partition(self):
+        """Feature: Deferred CP local rank resolution.
+        Description: Construct CPContext on offline 1-D meshes before get_local_rank is available,
+            then resolve rank during runtime partitioning and collectives.
+        Expectation: Construction succeeds without querying local rank; partition resolves the
+            runtime rank; collectives forward the mesh unchanged without extra rank lookups.
+        """
+        get_local_rank = Mock(side_effect=RuntimeError("process group not initialized"))
+        mesh = SimpleNamespace(ndim=1, size=lambda: 4, get_local_rank=get_local_rank)
+        context = CPContext(mesh)
+        self.assertEqual(context.size, 4)
+        get_local_rank.assert_not_called()
+
+        with self.assertRaisesRegex(RuntimeError, "process group not initialized"):
+            _ = context.rank
+        with self.assertRaisesRegex(RuntimeError, "process group not initialized"):
+            context.partition(3)
+        self.assertEqual(get_local_rank.call_count, 2)
+
+        logical_context = CPContext(LogicalDeviceMesh(("cp",), (4,)))
+        self.assertEqual(logical_context.size, 4)
+
+        get_local_rank.side_effect = None
+        get_local_rank.return_value = 2
+        get_local_rank.reset_mock()
+
+        self.assertEqual(context.rank, 2)
+        partition = context.partition(3)
+        self.assertEqual(
+            (partition.lengths, partition.rank, partition.offset, partition.global_length),
+            ((3, 3, 3, 3), 2, 6, 12),
+        )
+        self.assertEqual(get_local_rank.call_count, 2)
+
+        cp_module = "hyper_parallel.distributed.context_parallel.cp_context"
+        tensor = torch.randn(1, 3, 4)
+        fake_collective = Mock()
+        with (
+            patch(f"{cp_module}.async_cp_allgather_launch", return_value=fake_collective) as mock_gather,
+            patch(f"{cp_module}.ulysses_seq_to_head", return_value=tensor) as mock_seq_to_head,
+            patch(f"{cp_module}.ulysses_head_to_seq", return_value=tensor) as mock_head_to_seq,
+        ):
+            get_local_rank.reset_mock()
+            pending = context.launch_gather_sequence(tensor, dim=1)
+            mock_gather.assert_called_once_with(tensor, 1, mesh)
+            self.assertIs(pending.collective, fake_collective)
+            self.assertEqual(
+                (pending.partition.lengths, pending.partition.rank, pending.partition.offset),
+                ((3, 3, 3, 3), 2, 6),
+            )
+            self.assertEqual(get_local_rank.call_count, 1)
+
+            get_local_rank.reset_mock()
+            context.sequence_to_head(tensor, seq_dim=1, head_dim=2)
+            context.head_to_sequence(tensor, seq_dim=1, head_dim=2)
+            mock_seq_to_head.assert_called_once_with(tensor, seq_dim=1, head_dim=2, cp_mesh=mesh)
+            mock_head_to_seq.assert_called_once_with(tensor, seq_dim=1, head_dim=2, cp_mesh=mesh)
+            get_local_rank.assert_not_called()
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
