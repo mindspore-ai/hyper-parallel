@@ -157,6 +157,7 @@ class TestHSDPParamV2(unittest.TestCase):
             mp_policy=kwargs.get('mp_policy', self.mp_policy),
             offload_policy=kwargs.get('offload_policy'),
             device=kwargs.get('device', self.device),
+            comm_fusion=kwargs.get('comm_fusion', False),
         )
 
     def _simulate_unsharded_state(self, param_v2):
@@ -203,12 +204,25 @@ class TestHSDPParamV2(unittest.TestCase):
                     )
                     self.assertEqual(param.sharded_size, (valid_rows, 16))
                     self.assertEqual(param.padded_sharded_param_size, (expected_sizes[0], 16))
+                    packed = param._prepare_reduce_input(full)
+                    self.assertEqual(packed.numel(), expected_sizes[0] * 2 * full.size(1))
+                    torch.testing.assert_close(packed[:full.numel()], full.flatten())
+                    self.assertEqual(packed[full.numel():].count_nonzero().item(), 0)
                     self.assertEqual(param.hsdp_placement, RaggedShard((rows, 16), 2, block_size=64))
                     start = min(rank * expected_sizes[0], rows)
                     torch.testing.assert_close(
                         param._sharded_param_data.view(param.padded_sharded_param_size)[:valid_rows],
                         full[start:start + valid_rows],
                     )
+
+    @patch.object(DTensor, "from_local")
+    def test_padding_is_only_enabled_for_non_fused_short_shards(self, mock_dtensor_from_local: MagicMock) -> None:
+        """Fused communication owns its buffers, and even shards require no extra storage."""
+        self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
+        for rows, fused, expected in ((5, False, True), (5, True, False), (6, False, False)):
+            with self.subTest(rows=rows, fused=fused):
+                param = self._create_param_v2(param=torch.nn.Parameter(torch.ones(rows, 16)), comm_fusion=fused)
+                self.assertEqual(param._padded_gradient is not None, expected)
 
     @patch.object(DTensor, "from_local")
     def test_block_shards_reject_mismatched_geometry(self, mock_dtensor_from_local):

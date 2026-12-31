@@ -14,7 +14,6 @@
 # ============================================================================
 """Coverage supplement tests for hyper_parallel.core.dtensor.tensor_redistribution."""
 
-import os
 import weakref
 from types import SimpleNamespace
 
@@ -22,7 +21,6 @@ import unittest
 from unittest.mock import patch, MagicMock, Mock
 
 import torch
-import numpy as np
 
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor, _LAYOUT_CACHE
@@ -41,7 +39,7 @@ def _setup_mock_dm_platform(platform_mock):
     mock_group = Mock()
     mock_group.group_name = "mock_group"
 
-    def _split_group_side_effect(split_ranks, parent_pg=None, timeout=None, pg_options=None, group_desc=None):
+    def _split_group_side_effect(split_ranks, *_, **_kwargs):
         """ split group side effect."""
         for sr in split_ranks:
             key = str(tuple(sorted(sr)))
@@ -129,7 +127,8 @@ class TestUnevenShardRedistribution(unittest.TestCase):
         def _slice_for(peer):
             """Construct the reference shard for a peer."""
             area = infer_slice_area_by_rank(
-                mesh_shape, mappings, ranks.index(peer), full.shape, source.uneven_shard_mesh_dims, source.shard_block_sizes,
+                mesh_shape, mappings, ranks.index(peer), full.shape,
+                source.uneven_shard_mesh_dims, source.shard_block_sizes,
             )
             return full[tuple(slice(start, end) for start, end in area)].clone()
 
@@ -161,15 +160,27 @@ class TestUnevenShardRedistribution(unittest.TestCase):
             axes.pop()
             mappings[dim] = tuple(axes) if axes else -1
 
+        def _gather_into(output, local, group):
+            """Fill final storage only when equal leading slices are in process group order."""
+            self.assertEqual(list(_current_group()), sorted(_current_group()))
+            self.assertEqual(output.shape[0], len(_current_group()) * local.shape[0])
+            _gather(output.chunk(len(_current_group())), local, group)
+
         with patch("hyper_parallel.core.dtensor.tensor_redistribution._utils.create_group",
                    return_value="mock_group"), patch(
+                       "hyper_parallel.core.dtensor.tensor_redistribution.dist.all_gather_into_tensor",
+                       side_effect=_gather_into,
+                   ), patch(
                        "hyper_parallel.core.dtensor.tensor_redistribution.dist.all_gather",
                        side_effect=_gather,
-                   ), patch(
+                   ) as gather_list, patch(
                        "hyper_parallel.core.dtensor.tensor_redistribution.dist.get_process_group_ranks",
                        side_effect=lambda group: sorted(_current_group()),
                    ), torch.no_grad():
             result = dtensor.full_tensor()
+        if (len(mesh_shape) == 1 and len(ranks) > 1 and full.numel()
+                and full.size(0) % len(ranks) == 0 and list(ranks) == sorted(ranks)):
+            gather_list.assert_not_called()
         torch.testing.assert_close(result, full, rtol=0, atol=0)
         self.assertFalse(result.requires_grad)
         self.assertIsNone(result.grad_fn)
@@ -194,6 +205,7 @@ class TestUnevenShardRedistribution(unittest.TestCase):
 
     def test_full_tensor_block_shards(self):
         """Export block shards, including empty ranks and TP on the same axis."""
+        self._check_full_tensor(torch.arange(8.), (2,), (RaggedShard((8,), 2),), (1, 0))
         for rows, sizes in ((25, (7, 7, 7, 4)), (10, (2, 2, 2, 2, 2, 0)), (3, (1, 1, 1, 0))):
             count = len(sizes)
             with self.subTest(rows=rows, count=count):
@@ -351,13 +363,12 @@ class TestConstructAllSplit(_MockedTestCase):
     """Tests for ConstructAllSplit."""
     def test_basic(self):
         """Test basic."""
-        from hyper_parallel.core.dtensor import tensor_redistribution as tr_mod
         tr = TensorRedistribution()
         tr.rank_id = 0
         x = torch.arange(16).reshape(2, 8)
 
         # args: (split_dim, split_size, group); rank 0 -> index 0 of the split.
-        with patch.object(tr_mod.torch, "chunk", wraps=torch.chunk) as mock_chunk:
+        with patch.object(torch, "chunk", wraps=torch.chunk) as mock_chunk:
             result = tr._construct_all_split(x, 1, 4, [0, 1, 2, 3])
         mock_chunk.assert_called_once_with(x, 4, dim=1)
         self.assertTrue(torch.equal(result, x.chunk(4, dim=1)[0]))

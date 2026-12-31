@@ -12,12 +12,88 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Format-independent parameter hooks for FSDP all-gather."""
+"""Parameter extensions for FSDP communication buffers."""
 
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_factor
+
+
+class PaddedGradient:
+    """Allocate logical gradients backed by equal-size dim-zero communication slots.
+
+    Only the gradient or the in-flight collective owns the allocation. A weak
+    storage identity survives autograd detaching a producer output, without
+    keeping unused gradients alive when a hook replaces them.
+    """
+
+    def __init__(self, shape: torch.Size, capacity: int) -> None:
+        """Record the logical gradient shape and the padded element count across ranks."""
+        self.shape = shape
+        self.capacity = capacity
+        self._storage: Optional[StorageWeakRef] = None
+
+    def _allocate(self, like: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        flat = like.new_empty(self.capacity, dtype=dtype)
+        flat[self.shape.numel():].zero_()
+        return flat, flat[:self.shape.numel()].view(self.shape)
+
+    def request_output(self, weight: torch.Tensor) -> Optional[torch.Tensor]:
+        """Offer a fresh logical view to a kernel that overwrites the entire gradient.
+
+        Args:
+            weight: Unsharded weight defining the output device and dtype.
+        """
+        # A hook can retain a detached alias. Keep it separate from in-place accumulation and scaling.
+        if weight._backward_hooks or weight._post_accumulate_grad_hooks:  # pylint: disable=protected-access
+            return None
+        if weight.grad is not None or (self._storage is not None and not self._storage.expired()):
+            return None
+        flat, output = self._allocate(weight, weight.dtype)
+        self._storage = StorageWeakRef(flat.untyped_storage())
+        return output
+
+    def _owns(self, grad: torch.Tensor, dtype: torch.dtype) -> bool:
+        return (self._storage is not None and grad.dtype == dtype and grad.shape == self.shape
+                and grad.is_contiguous() and grad.storage_offset() == 0
+                and not grad.is_neg() and not grad.is_conj()
+                and self._storage == StorageWeakRef(grad.untyped_storage())
+                and grad.untyped_storage().nbytes() == self.capacity * grad.element_size())
+
+    def prepare(self, grad: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Keep a valid logical view across accumulation steps.
+
+        Args:
+            grad: First local gradient in the accumulation window.
+            dtype: Precision for accumulation and reduction.
+        """
+        if self._owns(grad, dtype):
+            return grad
+        flat, logical = self._allocate(grad, dtype)
+        self._storage = StorageWeakRef(flat.untyped_storage())
+        return logical.copy_(grad)
+
+    def reduce_input(self, grad: torch.Tensor, dtype: torch.dtype, factor: Any) -> torch.Tensor:
+        """Scale valid elements once and expose the entire allocation to reduce-scatter.
+
+        Args:
+            grad: Logical gradient after local accumulation.
+            dtype: Reduction dtype.
+            factor: Optional scaling factor applied before reduction.
+        """
+        if self._owns(grad, dtype):
+            logical = grad
+            flat = logical.as_strided((self.capacity,), (1,))
+        else:
+            # A one-shot conversion does not need to register storage with autograd.
+            flat, logical = self._allocate(grad, dtype)
+            logical.copy_(grad)
+        apply_gradient_scaling_factor(logical, factor)
+        return flat
 
 
 @dataclass(frozen=True)

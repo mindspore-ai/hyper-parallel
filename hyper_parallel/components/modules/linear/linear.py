@@ -16,17 +16,22 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Mapping
 from typing import Any
 
 import torch
 from torch import nn
+from torch._C import _are_functorch_transforms_active
+from torch._C._functorch import is_legacy_batchedtensor
+from torch.nn import functional as F
 
 from hyper_parallel.components.quantization.functional.base_linear_func import (
     LinearStrategy,
     _LinearFunction,
 )
 from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.core.fully_shard.extension import PaddedGradient
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -37,6 +42,64 @@ def _adopt_linear_parameters(target: nn.Linear, source: nn.Linear) -> None:
     target.out_features = source.out_features
     target.register_parameter("weight", source.weight)
     target.register_parameter("bias", source.bias)
+
+
+def _supports_direct_backward(inputs: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Keep transforms and layouts that need native autograd on the standard path."""
+    if _are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0:  # pylint: disable=W0212
+        return False
+    if type(inputs) is not torch.Tensor or inputs.layout != torch.strided:  # pylint: disable=unidiomatic-typecheck
+        return False
+    return (inputs.is_contiguous() and inputs.dtype == weight.dtype and not inputs.is_complex()
+            and inputs.numel() > 0 and weight.numel() > 0 and not torch.is_autocast_enabled(inputs.device.type))
+
+
+class _LinearWithGradOutput(torch.autograd.Function):
+    """Let a dense weight-gradient GEMM fill an FSDP communication slot."""
+
+    @staticmethod
+    def forward(ctx: Any, inputs: torch.Tensor, weight: torch.Tensor,
+                bias: torch.Tensor | None, buffer: PaddedGradient) -> torch.Tensor:
+        """Preserve the native forward and remember the optional gradient destination.
+
+        Args:
+            ctx: Autograd context for this invocation.
+            inputs: Activations with the input features on the last axis.
+            weight: Unsharded dense weight.
+            bias: Optional output bias.
+            buffer: Storage provider for the weight gradient.
+        """
+        ctx.save_for_backward(inputs, weight if ctx.needs_input_grad[0] else None)
+        # Saved tensor hooks may unpack a different tensor. Check hooks on the original leaf.
+        ctx.weight_ref = weakref.ref(weight)
+        ctx.buffer = buffer
+        return F.linear(inputs, weight, bias)  # pylint: disable=not-callable
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        """Compute the input, weight and optional bias derivatives.
+
+        Args:
+            ctx: Context saved by the forward pass.
+            grad_output: Incoming derivative of the linear output.
+        """
+        inputs, weight = ctx.saved_tensors
+        grad_input = grad_output.matmul(weight) if ctx.needs_input_grad[0] else None
+        rows = grad_output.reshape(-1, grad_output.size(-1))
+        features = inputs.reshape(-1, inputs.size(-1))
+        # Batched VJPs and differentiable backward require a functional matmul.
+        leaf = ctx.weight_ref()
+        destination = None
+        if (leaf is not None and not torch.is_grad_enabled()
+                and not _are_functorch_transforms_active() and not is_legacy_batchedtensor(grad_output)):
+            destination = ctx.buffer.request_output(leaf)
+        if destination is None:
+            grad_weight = rows.t().mm(features)
+        else:
+            torch.mm(rows.t(), features, out=destination)
+            grad_weight = destination.detach()
+        grad_bias = rows.sum(0) if ctx.needs_input_grad[2] else None
+        return grad_input, grad_weight, grad_bias, None
 
 
 @module_replacement
@@ -60,6 +123,21 @@ class Linear(nn.Linear):
         del module_fqn, context
         _adopt_linear_parameters(self, module)
         self.train(module.training)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
+        """Use direct gradient output only for eligible ordinary dense tensors.
+
+        Args:
+            input: Activations with the input features on the last axis.
+        """
+        if torch.jit.is_scripting():
+            return F.linear(input, self.weight, self.bias)  # pylint: disable=not-callable
+        weight = self.weight
+        buffer = getattr(weight, "_hp_gradient_buffer", None)
+        if (isinstance(buffer, PaddedGradient) and torch.is_grad_enabled() and weight.requires_grad
+                and not torch.compiler.is_compiling() and _supports_direct_backward(input, weight)):
+            return _LinearWithGradOutput.apply(input, weight, self.bias, buffer)
+        return F.linear(input, weight, self.bias)  # pylint: disable=not-callable
 
 
 class LowPrecisionLinear(nn.Linear):
