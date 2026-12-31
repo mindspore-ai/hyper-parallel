@@ -1,0 +1,160 @@
+model:
+  _target_: hyper_parallel.models.HyperAutoModelForDiT.from_config
+  model_type: giga_world_policy
+  config:
+    train_config_path: hyper_parallel/models/giga_world_policy/recipes/model.yaml
+model_init_dtype: bfloat16
+training:
+  train_iters: 12
+  train_samples: null
+  eval_iters: 0
+  global_batch_size: 64
+  micro_batch_size: 8
+  backend: hccl
+  init_device: meta
+  loss_aggregation: rank_average
+  max_grad_norm: 1.0
+  seed: 6666
+  enable_full_determinism: false
+  gc_steps: 100
+  logging_steps: 1
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 1
+  replicate_params: []
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: bfloat16
+    cast_forward_inputs: false
+  reshard_after_forward: false
+  reshard_after_backward: false
+  requires_grad_sync: false
+  forward_prefetch_depth: 2
+  backward_prefetch_depth: 0
+  comm_fusion: true
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+compile:
+  enabled: false
+  mode: default
+  fullgraph: false
+  dynamic: false
+  backend: null
+  options: {}
+  dynamo_cache_size_limit: 256
+dataset:
+  _target_: hyper_parallel.models.giga_world_policy.adapter.data.GigaWorldPolicyDataset
+  # Point these paths at the Agilex LeRobot dataset and its norm/T5 assets.
+  data_path:
+    - /path/to/datasets/agilex_choose_toy_by_color
+  norm_stats_path: /path/to/datasets/agilex_choose_toy_by_color/meta/norm_stats_delta.json
+  t5_load_from: dir
+  t5_embedding_dir: /path/to/datasets/agilex_choose_toy_by_color/t5_embedding
+  t5_embedding_pattern: episode_{episode_index:06d}.pt
+  t5_embedding_key: t5_embedding
+  t5_cache_size: 4096
+  video_backend: pyav
+  num_frames: 48
+  dst_size: [320, 384]
+  fps: 16
+  view_keys:
+    - observation.images.cam_high
+    - observation.images.cam_left_wrist
+    - observation.images.cam_right_wrist
+  model_action_dim: 32
+  delta_mask_by_embodiment_id:
+    '0': [true, true, true, true, true, true, false, true, true, true, true, true, true, false]
+  robotype_to_embodiment_id:
+    agilex: 0
+    agilex_mobile: 0
+    agilex_cobot_magic: 0
+  robotype_default_embodiment_id: 0
+  image_cfg:
+    mask_generator:
+      max_ref_frames: 1
+      start: 1
+      factor: 4
+  max_prompt_len: 64
+  subtask_prob: 0
+  norm_use_quantiles: true
+  norm_enable_clamp: false
+  data_config:
+    max_seq_len: 1
+  loader_options:
+    num_workers: 2
+    pin_memory: true
+    prefetch_factor: 2
+dataloader:
+  _target_: hyper_parallel.models.giga_world_policy.adapter.data.build_dataloader
+  collate_fn:
+    _target_: hyper_parallel.models.giga_world_policy.adapter.data.GigaWorldPolicyCollator
+  get_batch:
+    _target_: hyper_parallel.models.giga_world_policy.adapter.data.GigaWorldPolicyBatch
+    source_type: offline
+  sampler_type: cyclic
+  data_rearrange_map: null
+  data_sharding: false
+  use_background_prefetcher: false
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  no_decay_params: []
+  adamw_config:
+    adamw_lr: 6.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+  fp32_main_params: false
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 6.0e-05
+    lr_warmup_steps: 0
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/giga_world_policy/checkpoints
+  save_steps: 1
+  save_epochs: 0
+  is_async: false
+  is_peft: false
+  save_optimizer: true
+  save_train_state: true
+  save_extra_state_per_rank: true
+  restore_from: null
+  restore_optimizer: true
+  restore_train_state: true
+peft: null
+loss_fn:
+  _target_: hyper_parallel.models.giga_world_policy.adapter.loss.GigaWorldPolicyLoss
+memory:
+  enable: false
+  start_step: 1
+  end_step: 3
+  save_path: ./outputs/giga_world_policy/memory_snapshot
+  dump_ranks: [0]
+  stacks: all
+profiler:
+  enable: false
+  start_step: 10
+  stop_step: 12
+  warmup_steps: 0
+  memory: false
+  rank_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+  output_path: ./outputs/giga_world_policy/profile
+  level: 1
+  with_stack: false
+  data_simplification: false
+  analysis:
+    enable: true
+    async_mode: false
