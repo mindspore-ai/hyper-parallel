@@ -47,6 +47,8 @@ class FLAKDAStagedOps:
     chunk_kda_bwd_wy_dqkg_fused: Callable[..., Any]
     chunk_kda_bwd_intra: Callable[..., Any]
     chunk_local_cumsum: Callable[..., Any]
+    chunk_kda_bwd_dv: Optional[Callable[..., Any]] = None
+    chunk_kda_bwd_da: Optional[Callable[..., Any]] = None
 
 
 @dataclass(frozen=True)
@@ -195,9 +197,20 @@ def is_fla_triton_kda_available() -> bool:
 @lru_cache(maxsize=1)
 def get_fla_kda_staged_ops() -> FLAKDAStagedOps:
     """Return FLA staged operators for Hyper's state-P2P autograd function."""
-    _require_fla_kda_runtime()
+    runtime = _require_fla_kda_runtime()
     _require_npu_backends()
+    # Match the pinned BF16-input joint kernel. Newer FLA releases can use FP32
+    # dot operands and a different reduction order, so retain their joint kernel.
+    dv = da = None
+    if runtime.version == "0.6.0":
+        from hyper_parallel.components.functional._triton.kimi_delta_attention.split_dav import (  # pylint: disable=import-outside-toplevel
+            chunk_kda_bwd_da,
+            chunk_kda_bwd_dv,
+        )
+        dv, da = chunk_kda_bwd_dv, chunk_kda_bwd_da
     return FLAKDAStagedOps(
+        chunk_kda_bwd_dv=dv,
+        chunk_kda_bwd_da=da,
         l2norm_fwd=_get_attribute("fla.modules.norm.l2norm", "l2norm_fwd"),
         l2norm_bwd=_get_attribute("fla.modules.norm.l2norm", "l2norm_bwd"),
         fused_beta_sigmoid=_get_attribute(

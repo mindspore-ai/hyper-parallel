@@ -14,6 +14,7 @@
 # ============================================================================
 """KDA layer CP scheduling, state protocols and backend-specific state autograd."""
 from __future__ import annotations
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -338,14 +339,31 @@ class KDAStateAllGather(NativeStateAllGather):
         Returns:
             This rank's outgoing recurrent-state gradient.
         """
+        return self.backward_with_work(gradient, cache, None)[0]
+
+    def backward_with_work(self, gradient: torch.Tensor, cache: tuple[torch.Tensor, ...],
+                           rebuild: Callable[[], tuple] | None) -> tuple[torch.Tensor, tuple]:
+        """Overlap local reconstruction with gathering reverse maps.
+
+        Args:
+            gradient: Local gradient summary G.
+            cache: This invocation's local forward transition.
+            rebuild: Local work independent of the incoming state gradient, or None to gather synchronously.
+
+        Returns:
+            The outgoing gradient and any reconstructed tensors.
+        """
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
         # Load optional Triton math only for this protocol implementation.
         from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             merge_affine_summaries,
         )
-        maps = _gather_maps(gradient, matrix, self.group, self.size)
-        return merge_affine_summaries(maps[..., :128], maps[..., 128:], self.rank, False)
+        if rebuild is None:
+            maps, local = _gather_maps(gradient, matrix, self.group, self.size), ()
+        else:
+            maps, local = self.gather_with_work(torch.cat((gradient, matrix), dim=-1), rebuild)
+        return merge_affine_summaries(maps[..., :128], maps[..., 128:], self.rank, False), local
 
 
 class KDAStateAllToAllV(KDAStateAllGather):
@@ -628,9 +646,16 @@ def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_
     return initial_state, state_cache, send_handle, send_state
 
 
-def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
-                       state_shape, state_cache, grad_final_state, recv_handle):
-    """Produce G and reverse the state exchange without changing local backward arithmetic."""
+def _can_overlap_backward(ctx, attention, grad_output):
+    """Keep other protocols, including the AllToAllV subclass, on the joint FLA kernel."""
+    return (isinstance(ctx.state_cp, KDAStateAllGather) and not isinstance(ctx.state_cp, KDAStateAllToAllV)
+            and ctx.state_cp.size > 1
+            and grad_output.device.type == "npu" and attention.dtype == grad_output.dtype == torch.bfloat16
+            and ctx.chunk_size == 64 and grad_output.shape[-1] == 128 and attention.is_contiguous())
+
+
+def _gradient_summary(ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local, state_shape):
+    """Summarize the first local document using the existing reset policy."""
     sequence_info = ctx.sequence_info
     grad_state_ext = None
     if ctx.state_cp is not None or ctx.receive_previous:
@@ -643,6 +668,14 @@ def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_v
                 query_gated[:, head], key_gated[:, head], w[:, head], gate[:, head],
                 grad_output[:, head], grad_value_local[:, head], ctx.scale, chunk_size=ctx.chunk_size,
             )
+    return grad_state_ext
+
+
+def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
+                       state_shape, state_cache, grad_final_state, recv_handle):
+    """Produce G and reverse the state exchange without changing local backward arithmetic."""
+    sequence_info = ctx.sequence_info
+    grad_state_ext = _gradient_summary(ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local, state_shape)
     if recv_handle is not None and (sequence_info is None or sequence_info.transfer_active):
         recv_handle.wait()
         recv_handle = None
@@ -861,19 +894,39 @@ class _KDAStateCPFunction(torch.autograd.Function):
         # Both the local recurrence and its boundary summary must accumulate
         # feedback without casting the incoming FP32 adjoint to BF16.
         key_gated, w = key_gated.float(), w.float()
-        states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
-            k=key_gated, w=w, u=u.float(), gk=gate, initial_state=kernel_initial_state, output_final_state=False,
-            chunk_size=ctx.chunk_size, **recurrent_varlen,
-        )
-        states, value_new = states.to(query.dtype), value_new.to(query.dtype)
-        grad_attention_qk, grad_value_local = ops.chunk_kda_bwd_dav(
-            q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
-            chunk_size=ctx.chunk_size, **varlen,
-        )
-        grad_final_state, send_handle, send_state_gradient = _exchange_backward(
-            ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
-            (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]),
-            state_cache, grad_final_state, recv_handle)
+
+        def reconstruct():
+            h, updated, _ = ops.chunk_gated_delta_rule_fwd_h(
+                k=key_gated, w=w, u=u.float(), gk=gate, initial_state=kernel_initial_state,
+                output_final_state=False, chunk_size=ctx.chunk_size, **recurrent_varlen,
+            )
+            return h.to(query.dtype), updated.to(query.dtype)
+
+        state_shape = (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1])
+        if ops.chunk_kda_bwd_dv is not None and _can_overlap_backward(ctx, attention_qk, grad_output):
+            # dV depends on A and dO. Only dA needs the reconstructed values.
+            grad_value_local = ops.chunk_kda_bwd_dv(attention_qk, grad_output, **varlen)
+            summary = _gradient_summary(
+                ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local, state_shape)
+
+            def rebuild() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                """Recompute local states and dA without waiting for the incoming gradient."""
+                h, updated = reconstruct()
+                return h, updated, ops.chunk_kda_bwd_da(updated, grad_output, ctx.scale, **varlen)
+
+            grad_final_state, (states, value_new, grad_attention_qk) = ctx.state_cp.backward_with_work(
+                summary, state_cache, rebuild)
+            send_handle = send_state_gradient = None
+            del summary
+        else:
+            states, value_new = reconstruct()
+            grad_attention_qk, grad_value_local = ops.chunk_kda_bwd_dav(
+                q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
+                chunk_size=ctx.chunk_size, **varlen,
+            )
+            grad_final_state, send_handle, send_state_gradient = _exchange_backward(
+                ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local, state_shape,
+                state_cache, grad_final_state, recv_handle)
         kernel_grad_final = grad_final_state if sequence_info is None else sequence_info.last_state(grad_final_state)
         grad_states, _, grad_value = ops.chunk_gated_delta_rule_bwd_dhu(
             q=query_gated, k=key_gated, w=w, gk=gate, h0=kernel_initial_state, dht=kernel_grad_final, do=grad_output,
