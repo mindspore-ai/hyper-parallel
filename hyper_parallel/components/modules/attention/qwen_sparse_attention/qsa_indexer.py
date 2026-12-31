@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm
 
 from hyper_parallel.components.csa_layout import CSATNDPlan
@@ -61,7 +62,12 @@ class QSAIndexer(nn.Module):
             self.n_heads, self.head_dim = config.indexer_n_heads, config.indexer_head_dim
             self.pool_size, self.topk = config.indexer_compress_ratio, config.indexer_budget
             kv_heads = config.indexer_kv_heads
-            self.index_qk_proj = nn.Linear(config.hidden_size, (self.n_heads + 1) * self.head_dim, bias=False)
+            self.index_qk_proj = Linear.from_shape(
+                config.hidden_size,
+                (self.n_heads + 1) * self.head_dim,
+                bias=False,
+                name='indexer.index_qk_proj',
+            )
             self.q_layernorm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
             self.k_layernorm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
         if kv_heads != 1:

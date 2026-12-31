@@ -96,7 +96,7 @@ def _build_engram(
     with torch.device("meta"):
         result = member(config, int(source.layer_id))
     result.embed = _LocalRowEmbedding.adopt(source.embed) if isinstance(source.embed, nn.Embedding) else source.embed
-    result.wkv = _ReplicatedProjection.adopt(source.wkv)
+    result.wkv = _ReplicatedProjection.from_linear(source.wkv, name="wkv")
     result.q_weight = source.q_weight
     result.k_weight = source.k_weight
     result.train(source.training)

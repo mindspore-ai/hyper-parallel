@@ -31,9 +31,14 @@ from hyper_parallel.components.modules import RotaryEmbedding
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
-from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.core.activation_memory import CheckpointWrapper
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMLoss
+from hyper_parallel.components.modules.linear import LowPrecisionLinear
+from hyper_parallel.components.modules.module_family import get_family_build_info, get_family_construction_context
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
+from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.distributed import ShardingPlanner
 from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
@@ -41,9 +46,11 @@ from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
 from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41DSpark
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig, SelectiveCheckpointConfig
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
+    DeepseekV41DSpark, DeepseekV41ForCausalLM, DeepseekV41VisionAligner, DeepseekV41VisionTower,
+)
+from tests.ut.components.quantization.test_mxfp8_memory import IdentityMXOps, PreparedWeight
 
 
 def _small_config() -> SimpleNamespace:
@@ -100,7 +107,9 @@ def _build(config: SimpleNamespace) -> tuple[DeepseekV41DSpark, nn.Linear]:
         dim=int(config.head_dim * config.partial_rotary_factor), base=config.rope_theta, rope_type="default",
         factor=1.0, attention_factor=1.0, max_position_embeddings=4096, mrope_section=(),
     ))
-    dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size), rotary_emb=rotary)
+    dspark = DeepseekV41DSpark(
+        config, mlp_factory=lambda *, module_fqn: _TinyMlp(config.hidden_size), rotary_emb=rotary,
+    )
     head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
     return dspark, head
 
@@ -118,6 +127,53 @@ def _batch(config: SimpleNamespace, batch: int = 2, seq: int = 10):
 
 class DSparkComponentTest(unittest.TestCase):
     """Validate structure, gradient isolation, and target alignment."""
+
+    def test_low_precision_projection_gradients(self) -> None:
+        """Feature: Vision and draft projection training.
+        Description: Run real module forwards with identity MXFP8 operators on aligned shapes.
+        Expectation: Outputs and all eight selected weight gradients match dense execution.
+        """
+        self.addCleanup(torch.set_rng_state, torch.get_rng_state())
+        torch.manual_seed(7)
+        config = _small_config()
+        config.v41_dspark_markov_rank = 32
+        vision = SimpleNamespace(
+            hidden_size=32, v41_vision_hidden_size=32, v41_vision_patch_size=8, v41_vision_num_attention_heads=4,
+            v41_vision_intermediate_size=64, v41_vision_num_hidden_layers=1, v41_vision_rope_theta=10000.0,
+            v41_vision_downsample_ratio=2,
+        )
+        paths = ("model.vision.patch_embed.proj", "model.vision.blocks.*.mlp.*", "model.aligner.*",
+                 "dspark.main_proj", "dspark.markov_head.head")
+        context = {"low_precision": LowPrecisionConfig(enabled=True, linear=[{"match": p} for p in paths])}
+        draft, head = _build(config)
+        ids, labels, targets, embeds = _batch(config)
+        cases = (
+            (DeepseekV41VisionTower(vision), DeepseekV41VisionTower, (torch.randn(16, 3, 8, 8), 4, 4), 4),
+            (DeepseekV41VisionAligner(vision), DeepseekV41VisionAligner, (torch.randn(16, 32), 4, 4), 2),
+            (draft, DeepseekV41DSpark, (targets, ids, labels, embeds, head), 2),
+        )
+        for reference, cls, args, count in cases:
+            with self.subTest(cls=cls), patch(
+                "hyper_parallel.components.modules.linear.linear_family.build_linear_strategy",
+                side_effect=lambda *a, **kw: MXFP8LinearStrategy(MXFP8Quantizer(npu_ops=IdentityMXOps())),
+            ):
+                if cls is DeepseekV41DSpark:
+                    model = cls(config, mlp_factory=lambda *, module_fqn: _TinyMlp(config.hidden_size),
+                                rotary_emb=draft.rotary_emb, context=context, module_fqn="dspark")
+                else:
+                    model = cls(vision, context=context)
+                model.load_state_dict(reference.state_dict(), strict=True)
+                weights = {f"{name}.weight": PreparedWeight.apply(layer.weight, layer.strategy.quantizer)
+                           for name, layer in model.named_modules() if isinstance(layer, LowPrecisionLinear)}
+                self.assertEqual(len(weights), count)
+                expected = reference(*args)
+                actual = torch.func.functional_call(model, weights, args)
+                if cls is DeepseekV41DSpark:
+                    actual, expected = actual[0], expected[0]
+                torch.testing.assert_close(actual, expected)
+                grads = torch.autograd.grad(actual.sum(), [model.get_parameter(name) for name in weights])
+                oracle = torch.autograd.grad(expected.sum(), [reference.get_parameter(name) for name in weights])
+                torch.testing.assert_close(grads, oracle)
 
     def test_forward_produces_finite_losses_and_metrics(self):
         """A full forward returns finite loss values and metric entries."""
@@ -360,6 +416,71 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
             config = build_config(fields, str(path))
             with init_empty_weights():
                 return DeepseekV41ForCausalLM(config, context=context)
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    def test_vision_and_draft_projection_paths(self, _mx, _hi) -> None:
+        """Feature: Vision tower, aligner and draft projections.
+        Description: Bind both formats to eight paths in a full meta model.
+        Expectation: Only selected weights use low precision and all checkpoint shapes are preserved.
+        """
+        mx = {"model.vision.blocks.0.mlp.gate_proj", "model.vision.blocks.0.mlp.up_proj",
+              "model.vision.blocks.0.mlp.down_proj", "model.aligner.w1", "model.aligner.w2", "dspark.main_proj"}
+        hi = {"model.vision.patch_embed.proj", "dspark.markov_head.head"}
+        rules = [{"match": path, "weight_format": fmt, "act_format": fmt}
+                 for fmt, paths in (("mxfp8", mx), ("hif8", hi)) for path in sorted(paths)]
+        reference = self._model(1)
+        model = self._model(1, low_precision=LowPrecisionConfig(enabled=True, linear=rules))
+        selected = {name for name, layer in model.named_modules() if isinstance(layer, LowPrecisionLinear)}
+        self.assertEqual(selected, mx | hi)
+        self.assertEqual({k: v.shape for k, v in model.state_dict().items()},
+                         {k: v.shape for k, v in reference.state_dict().items()})
+        self.assertIs(type(model.dspark.confidence_head.proj), nn.Linear)
+        self.assertEqual(model.dspark.confidence_head.proj.weight.dtype, torch.float32)
+        self.assertEqual(get_family_construction_context()[0], "")
+
+    def test_vision_patch_mxfp8_alignment(self) -> None:
+        """Feature: Patch embedding tile validation.
+        Description: Select a 14x14 RGB projection with 588 input features.
+        Expectation: MXFP8 rejects the selected path before launching a device kernel.
+        """
+        policy = LowPrecisionConfig(enabled=True, linear=[{"match": "model.vision.patch_embed.proj"}])
+        with self.assertRaisesRegex(ValueError, r"model\.vision\.patch_embed\.proj.*588.*multiples of 32"):
+            self._model(0, low_precision=policy)
+        self.assertEqual(get_family_construction_context()[0], "")
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    def test_shared_projection_paths(self, probe) -> None:
+        """
+        Feature: Independent shared expert policies for the backbone and drafter.
+        Description: Target one decoder layer and one draft stage on meta.
+        Expectation: Only the two selected projections use low precision.
+        """
+        del probe
+        targets = {"model.layers.1.mlp.shared_experts.gate_proj", "dspark.stages.0.mlp.shared_experts.down_proj"}
+        policy = LowPrecisionConfig(enabled=True, linear=[{"match": path} for path in sorted(targets)])
+        model = self._model(2, low_precision=policy)
+        actual = {name for name, module in model.named_modules() if isinstance(module, LowPrecisionLinear)}
+        self.assertEqual(actual, targets)
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    def test_lm_head_policy(self, probe) -> None:
+        """Feature: Vocabulary projection selection.
+        Description: Match the top-level head with and without a drafter reading its weight.
+        Expectation: DSpark reuses the head while the standalone Chunk Loss remains unsupported.
+        """
+        del probe
+        policy = LowPrecisionConfig(enabled=True, linear=[{"match": "lm_head"}])
+        context = {"low_precision": policy}
+        model = self._model(0, **context)
+        self.assertEqual(model.lm_head._hp_linear_rule, policy.linear[0])
+        self.assertEqual(model.lm_head.quantized_parameter_specs()[0][0], "weight")
+        self.assertIn("lm_head.weight", model.state_dict())
+        with self.assertRaisesRegex(ValueError, "Chunk Loss.*lm_head"):
+            ChunkedCausalLMLoss(chunk_size=2).bind_model(model)
+        draft_model = self._model(1, **context)
+        self.assertEqual(draft_model.lm_head._hp_linear_rule, policy.linear[0])
+        self.assertNotIn("dspark.lm_head.weight", draft_model.state_dict())
 
     def _drafter_leaves(self) -> set:
         """Collapse stage and expert indices in drafter checkpoint names."""

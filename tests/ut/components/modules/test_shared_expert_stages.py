@@ -18,12 +18,16 @@ import copy
 from itertools import product
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from examples.torch.module_family.config import SharedExpertConfig
-from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
+from hyper_parallel.components.modules.moe.shared_expert import SharedExpert, SharedExpertModule
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from tests.common.mark_utils import arg_mark
+from tests.ut.components.modules.test_grouped_output_projection import _inject_cpu_ops
+from tests.ut.components.quantization.test_mxfp8_memory import PreparedWeight
 
 
 def _original_forward(module, hidden):
@@ -58,6 +62,49 @@ class TestSharedExpertStages(unittest.TestCase):
         """Isolate CPU cases from callers' random streams."""
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         torch.manual_seed(65)
+
+    def test_fused_low_precision_stages(self) -> None:
+        """Feature: Low precision fused shared expert.
+        Description: Exercise both strategies with CPU operator doubles and nonzero biases.
+        Expectation: Full and staged outputs, bias protocol and all gradients match the local projection.
+        """
+        factory = "hyper_parallel.components.quantization.functional.linear_strategy_factory."
+        cases = ((False, False, True), (True, False, True), (True, True, True), (True, True, False))
+        for fmt, (bias, as_tuple, skip) in product(("mxfp8", "hif8"), cases):
+            with self.subTest(fmt=fmt, bias=bias, as_tuple=as_tuple, skip=skip), patch(
+                factory + "validate_npu_runtime"
+            ), patch(factory + "validate_hifloat8_runtime"):
+                policy = LowPrecisionConfig(enabled=True, linear=[
+                    {"match": "block.linear_fc*", "weight_format": fmt, "act_format": fmt},
+                ])
+                config = SharedExpertConfig(32, 64, bias=bias, return_bias_tuple=as_tuple)
+                shared = SharedExpert(config=config, module_fqn="block", context={"low_precision": policy}).bfloat16()
+                reference = SharedExpert(config=config).bfloat16()
+                weights = {}
+                for name in ("linear_fc1", "linear_fc2"):
+                    layer = getattr(shared, name)
+                    layer.skip_bias_add = skip
+                    if bias:
+                        with torch.no_grad():
+                            layer.bias.fill_(0.125)
+                    _inject_cpu_ops(layer, fmt)
+                    param, quantizer, direction = layer.quantized_parameter_specs()[0]
+                    self.assertEqual((param, direction), ("weight", "row"))
+                    weights[f"{name}.weight"] = PreparedWeight.apply(layer.weight, quantizer)
+                reference.load_state_dict(shared.state_dict(), strict=True)
+                hidden = torch.randn(2, 16, 32, dtype=torch.bfloat16, requires_grad=True)
+                expected = _combined_output(reference(hidden))
+                full = torch.func.functional_call(shared, weights, (hidden,))
+                mid = torch.func.functional_call(shared, weights, (hidden,), {"stage": "fc1"})
+                staged = torch.func.functional_call(shared, weights, (mid,), {"stage": "fc2"})
+                for result in (full, staged):
+                    self.assertEqual(isinstance(result, tuple), as_tuple)
+                    if as_tuple:
+                        self.assertIs(result[1], shared.linear_fc2.bias if skip else None)
+                    torch.testing.assert_close(_combined_output(result), expected)
+                actual = torch.autograd.grad(_combined_output(staged).float().sum(), (hidden, *shared.parameters()))
+                oracle = torch.autograd.grad(expected.float().sum(), (hidden, *reference.parameters()))
+                torch.testing.assert_close(actual, oracle)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_split_forward_matches_original_outputs_and_all_gradients(self) -> None:

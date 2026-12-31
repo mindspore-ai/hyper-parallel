@@ -32,6 +32,8 @@ from hyper_parallel.components.modules import PipelinedMhc
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
+from hyper_parallel.components.modules.common.causal_lm_head import frozen_projection_weight
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.mhc import pipelined_mhc_post
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, ModuleFamily, VariantRule, build_family, collect_family_modules, register_module_family,
@@ -261,14 +263,15 @@ def _sequence_sharding(**kwargs: Any) -> ModuleShardingSpec:
     return ModuleShardingSpec(params={}, in_src={}, in_dst={}, is_boundary=False)
 
 
-def dspark_sequence(*, config: Any, context: Mapping[str, Any] | None = None) -> nn.Module:
+def dspark_sequence(*, config: Any, context: Mapping[str, Any] | None = None,
+                    module_fqn: str = "") -> nn.Module:
     """Select sequence handling from the job topology.
 
     Args:
         config: Draft window and block dimensions.
         context: Family selection and parallel topology.
     """
-    return build_family(dspark_sequence, config=config, context=context)
+    return build_family(dspark_sequence, config=config, module_fqn=module_fqn, context=context)
 
 
 register_module_family(ModuleFamily(
@@ -303,14 +306,25 @@ class DSparkDraftAttention(nn.Module):
         if self.num_heads % self.o_groups:
             raise ValueError("num_attention_heads must divide into o_groups")
         self.scaling = self.head_dim ** -0.5
-        self.wq_a = nn.Linear(self.hidden_size, self.q_lora_rank, bias=False)
+        self.wq_a = Linear.from_shape(
+            self.hidden_size, self.q_lora_rank, bias=False, name="wq_a",
+        )
         self.q_norm = nn.RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-        self.wq_b = nn.Linear(self.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.wkv = nn.Linear(self.hidden_size, self.head_dim, bias=False)
+        self.wq_b = Linear.from_shape(
+            self.q_lora_rank, self.num_heads * self.head_dim, bias=False, name="wq_b",
+        )
+        self.wkv = Linear.from_shape(
+            self.hidden_size, self.head_dim, bias=False, name="wkv",
+        )
         self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         heads_per_group = self.num_heads // self.o_groups
-        self.wo_a = nn.Linear(heads_per_group * self.head_dim, self.o_lora_rank * self.o_groups, bias=False)
-        self.wo_b = nn.Linear(self.o_lora_rank * self.o_groups, self.hidden_size, bias=False)
+        self.wo_a = Linear.from_shape(
+            heads_per_group * self.head_dim, self.o_lora_rank * self.o_groups, bias=False,
+            name="wo_a", num_groups=self.o_groups,
+        )
+        self.wo_b = Linear.from_shape(
+            self.o_lora_rank * self.o_groups, self.hidden_size, bias=False, name="wo_b",
+        )
         self.attn_sink = nn.Parameter(torch.zeros(self.num_heads))
 
     def forward(
@@ -357,8 +371,7 @@ class DSparkDraftAttention(nn.Module):
         weights = joined.float().softmax(dim=-1).to(query.dtype)[..., :-1]
         context = torch.einsum("bshjw,bswd->bsjhd", weights, gathered_value.to(query.dtype))
         grouped = context.reshape(batch, seq, block, self.o_groups, -1)
-        wo_a = self.wo_a.weight.view(self.o_groups, self.o_lora_rank, -1)
-        reduced = torch.einsum("bsjgd,grd->bsjgr", grouped, wo_a.to(context.dtype))
+        reduced = self.wo_a(grouped)
         return self.wo_b(reduced.flatten(3))
 
 
@@ -380,9 +393,10 @@ def _draft_attention_sharding(
     )
 
 
-def dspark_attention(*, config: Any, context: Mapping[str, Any] | None = None, mesh: Any = None) -> nn.Module:
+def dspark_attention(*, config: Any, context: Mapping[str, Any] | None = None, mesh: Any = None,
+                     module_fqn: str = "") -> nn.Module:
     """Build the draft attention family without changing its checkpoint paths."""
-    return build_family(dspark_attention, config=config, context=context, mesh=mesh)
+    return build_family(dspark_attention, config=config, module_fqn=module_fqn, context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
@@ -395,11 +409,12 @@ register_module_family(ModuleFamily(
 class DSparkMarkovHead(nn.Module):
     """Low-rank 2-gram head biasing draft logits with the previous token."""
 
-    def __init__(self, vocab_size: int, markov_rank: int) -> None:
+    def __init__(self, vocab_size: int, markov_rank: int, *, module_fqn: str = "",
+                 context: Mapping[str, Any] | None = None) -> None:
         """Create the tied-rank embedding and output projections."""
         super().__init__()
         self.embed = nn.Embedding(vocab_size, markov_rank)
-        self.head = nn.Linear(markov_rank, vocab_size, bias=False)
+        self.head = Linear.from_shape(markov_rank, vocab_size, bias=False, module_fqn=module_fqn, context=context)
 
     def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the vocabulary bias and the rank-space embedding.
@@ -441,6 +456,7 @@ class DSparkChunkLoss(nn.Module):
             head_weight: torch.Tensor,
             markov_head: nn.Module,
             confidence_head: nn.Module,
+            project: Callable = functional.linear,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sum token loss, confidence loss and correct predictions for one sequence chunk.
 
@@ -450,10 +466,11 @@ class DSparkChunkLoss(nn.Module):
             targets: Future token IDs or IGNORE_INDEX.
             head_weight: Detached backbone output projection.
             markov_head: Drafter's vocabulary bias and embedding projection.
+            project: Vocabulary projection using frozen backbone weights.
             confidence_head: Drafter's acceptance predictor.
         """
         markov_bias, markov_embed = markov_head(markov_ids)
-        logits = functional.linear(hidden, head_weight) + markov_bias  # pylint: disable=not-callable
+        logits = project(hidden, head_weight) + markov_bias
         mask = targets != IGNORE_INDEX
         ce_sum = functional.cross_entropy(
             logits.reshape(-1, logits.shape[-1]).float(), targets.reshape(-1),
@@ -473,27 +490,30 @@ class DSparkChunkLoss(nn.Module):
 class DSparkStage(nn.Module):
     """One trainable DSpark Transformer stage with pipelined-mHC semantics."""
 
-    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, mlp_factory: Any, context: Mapping[str, Any] | None = None,
+                 *, module_fqn: str = "") -> None:
         """Create the stage from the shared crop configuration.
 
         Args:
             config: Crop configuration carrying ``v41_dspark_*`` fields.
-            mlp_factory: Zero-argument callable building the stage MoE FFN.
+            mlp_factory: Callable receiving the stage FFN's complete ``module_fqn``.
+            module_fqn: Complete stage path used by nested Family construction.
             context: Logical parallel topology for family selection.
         """
         super().__init__()
+        prefix = f"{module_fqn}." if module_fqn else ""
         self.hc_mult = int(config.hc_mult)
         mhc_config = SimpleNamespace(
             num_stream=self.hc_mult, hidden_size=config.hidden_size, sinkhorn_iters=config.hc_sinkhorn_iters,
             hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=True,
             init_scale=1.0, init_method_std=config.initializer_range,
         )
-        self.attn_hc = PipelinedMhc(config=mhc_config, context=context)
-        self.ffn_hc = PipelinedMhc(config=mhc_config, context=context)
+        self.attn_hc = PipelinedMhc(config=mhc_config, module_fqn=f"{prefix}attn_hc", context=context)
+        self.ffn_hc = PipelinedMhc(config=mhc_config, module_fqn=f"{prefix}ffn_hc", context=context)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = dspark_attention(config=config, context=context)
-        self.mlp = mlp_factory()
+        self.self_attn = dspark_attention(config=config, module_fqn=f"{prefix}self_attn", context=context)
+        self.mlp = mlp_factory(module_fqn=f"{prefix}mlp")
 
     def forward(
             self,
@@ -545,6 +565,7 @@ class DeepseekV41DSpark(nn.Module):
 
     def __init__(
             self, config: Any, mlp_factory: Any, rotary_emb: nn.Module, context: Mapping[str, Any] | None = None,
+            *, module_fqn: str = "",
     ) -> None:
         """Create ``num_stages`` DSpark stages plus entry/exit components."""
         super().__init__()
@@ -557,10 +578,16 @@ class DeepseekV41DSpark(nn.Module):
         if self.block_size <= 0 or self.num_targets == 0:
             raise ValueError("DSpark requires a positive block size and target layers")
         hidden = int(config.hidden_size)
-        self.main_proj = nn.Linear(hidden * self.num_targets, hidden, bias=False)
+        prefix = f"{module_fqn}." if module_fqn else ""
+        self.main_proj = Linear.from_shape(
+            hidden * self.num_targets, hidden, bias=False, module_fqn=f"{prefix}main_proj", context=context,
+        )
         self.main_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
         depth = int(config.v41_dspark_depth)
-        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory, context) for _ in range(depth))
+        self.stages = nn.ModuleList(
+            DSparkStage(config, mlp_factory, context, module_fqn=f"{prefix}stages.{index}")
+            for index in range(depth)
+        )
         # v1 deviation (recorded): the released checkpoint feeds the noise
         # placeholder through the tied backbone embedding row; a drafter-owned
         # vector is training-equivalent and avoids sharded-embedding lookups
@@ -571,17 +598,17 @@ class DeepseekV41DSpark(nn.Module):
         self.noise_embedding = nn.Parameter(
             torch.randn(hidden) * float(config.initializer_range))
         self.norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.markov_head = DSparkMarkovHead(int(config.vocab_size), int(config.v41_dspark_markov_rank))
+        self.markov_head = DSparkMarkovHead(
+            int(config.vocab_size), int(config.v41_dspark_markov_rank),
+            module_fqn=f"{prefix}markov_head.head", context=context,
+        )
         self.confidence_head = DSparkConfidenceHead(hidden + int(config.v41_dspark_markov_rank))
         self.chunk_loss = DSparkChunkLoss()
-        self.sequence = dspark_sequence(config=config, context=context)
+        self.sequence = dspark_sequence(config=config, module_fqn=f"{prefix}sequence", context=context)
 
     def _head_weight(self, lm_head: nn.Module) -> torch.Tensor:
         """Recover the frozen vocabulary projection from a DTensor or a local TP shard."""
-        weight = lm_head.weight
-        if hasattr(weight, "full_tensor"):
-            weight = weight.full_tensor()
-        weight = weight.detach()
+        weight = frozen_projection_weight(lm_head.weight)
         vocab = self.markov_head.head.out_features
         if weight.shape[0] == vocab:
             return weight
@@ -661,7 +688,7 @@ class DeepseekV41DSpark(nn.Module):
                 hidden_out[:, start:stop],
                 markov_inputs[:, start:stop],
                 targets[:, start:stop],
-                head_weight, self.markov_head, self.confidence_head,
+                head_weight, self.markov_head, self.confidence_head, getattr(lm_head, "project", functional.linear),
             )
             ce_total = ce_total + ce_sum
             bce_total = bce_total + bce_sum
@@ -701,21 +728,25 @@ def _dspark_sharding(
 
 def _build_drafter(
     *, config: Any, moe: type[nn.Module], rotary_factory: Callable[..., nn.Module], context: Mapping[str, Any],
+    module_fqn: str = "",
 ) -> DeepseekV41DSpark:
     """Bind the model's factories to the selected job without capturing a mesh in the request."""
     return DeepseekV41DSpark(
         config, mlp_factory=partial(moe, config, context=context),
-        rotary_emb=rotary_factory(config=config, context=context), context=context,
+        rotary_emb=rotary_factory(config=config, context=context,
+                                  module_fqn=f"{module_fqn}.rotary_emb" if module_fqn else "rotary_emb"),
+        module_fqn=module_fqn, context=context,
     )
 
 
 def deepseek_v41_dspark(
     *, config: Any, moe: type[nn.Module], rotary_factory: Callable[..., nn.Module],
-    context: Mapping[str, Any] | None = None, mesh: Any = None,
+    context: Mapping[str, Any] | None = None, mesh: Any = None, module_fqn: str = "",
 ) -> DeepseekV41DSpark:
     """Build the complete drafter with model-provided MoE and rotary embedding factories."""
     return build_family(
-        deepseek_v41_dspark, config=config, moe=moe, rotary_factory=rotary_factory, context=context, mesh=mesh,
+        deepseek_v41_dspark, config=config, moe=moe, rotary_factory=rotary_factory,
+        module_fqn=module_fqn, context=context, mesh=mesh,
     )
 
 

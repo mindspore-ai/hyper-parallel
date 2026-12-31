@@ -21,6 +21,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear, LowPrecisionLinear
+from hyper_parallel.components.modules.module_family import get_family_construction_context
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.components.ops import prepare_block_routes, pooled_attention_kl, block_sparse_mla
@@ -46,6 +48,11 @@ class KPoolSparseAttentionModule(nn.Module):
         super().__init__()
         if (config is None) == (module is None):
             raise ValueError('provide exactly one of config or module')
+        parent, context = get_family_construction_context()
+        resolver = getattr(context.get("low_precision"), "resolve_linear_scheme", None)
+        path = f"{parent}.kv_b_proj" if parent else "kv_b_proj"
+        if isinstance(getattr(module, "kv_b_proj", None), LowPrecisionLinear) or (resolver and resolver(path) is not None):
+            raise ValueError(f"Low-precision {path!r} is unsupported for absorbed KV projections")
         validate_training_options(indexer_loss_coeff)
         self.config = module.config if module is not None else config
         self.layer_idx = getattr(module, 'layer_idx', layer_idx)
@@ -59,13 +66,28 @@ class KPoolSparseAttentionModule(nn.Module):
         self.indexer_loss_coeff = float(indexer_loss_coeff)
         if module is None:
             bias = getattr(config, 'attention_bias', False)
-            self.q_a_proj = nn.Linear(config.hidden_size, config.q_lora_rank, bias=bias)
+            self.q_a_proj = Linear.from_shape(config.hidden_size, config.q_lora_rank, bias=bias, name="q_a_proj")
             self.q_a_layernorm = RMSNorm(hidden_size=config.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads*self.qk_head_dim, bias=False)
-            self.kv_a_proj_with_mqa = nn.Linear(config.hidden_size, self.kv_lora_rank, bias=bias)
+            self.q_b_proj = Linear.from_shape(
+                config.q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                name='q_b_proj',
+            )
+            self.kv_a_proj_with_mqa = Linear.from_shape(
+                config.hidden_size,
+                self.kv_lora_rank,
+                bias=bias,
+                name='kv_a_proj_with_mqa',
+            )
             self.kv_a_layernorm = RMSNorm(hidden_size=self.kv_lora_rank, eps=config.rms_norm_eps)
             self.kv_b_proj = nn.Linear(self.kv_lora_rank, self.num_heads*(self.qk_head_dim+self.v_head_dim), bias=False)
-            self.o_proj = nn.Linear(self.num_heads*self.v_head_dim, config.hidden_size, bias=bias)
+            self.o_proj = Linear.from_shape(
+                self.num_heads * self.v_head_dim,
+                config.hidden_size,
+                bias=bias,
+                name='o_proj',
+            )
             self.indexer = None if self.skip_topk else KPoolIndexer(config=config)
             self.reset_parameters()
         else:

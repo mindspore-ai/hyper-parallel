@@ -16,6 +16,7 @@
 # pylint: disable=wrong-import-position
 
 import copy
+import json
 import unittest
 from itertools import product
 from types import SimpleNamespace
@@ -40,11 +41,13 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.components.modules.module_family import FamilyShardingContext
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model,
     DeepseekV41MoE,
 )
+from tests.common.engram_family import small_config
 from tests.common.rms_norm_reference import rms_norm_reference
 
 
@@ -294,6 +297,27 @@ class TestV41SharedExpert(unittest.TestCase):
             for name in ("indexer.q_b_proj.weight", "indexer.weights_proj.weight"):
                 self.assertTrue(layout.params[name]["tp"].is_replicate())
             self.assertEqual(attn.indexer.weights_proj.weight.shape[0], 3)
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    def test_engram_projection_path(self, probe) -> None:
+        """Feature: Decoder-owned Engram path.
+        Description: Construct device and host tables with a rule matching layer zero.
+        Expectation: Both storage choices keep the WKV key and select only its matrix multiply.
+        """
+        del probe
+        assets = dict(small_config().assets, num_embeddings=[12], head_dim=16)
+        policy = LowPrecisionConfig(enabled=True, linear=[{"match": "model.layers.0.engram.wkv"}])
+        for backend in ("device", "host"):
+            cfg = _config()
+            cfg.hidden_size = 32
+            cfg.engram_storage_backend = backend
+            with self.subTest(backend=backend), patch(
+                    "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
+                    mock_open(read_data=json.dumps(assets))):
+                model = DeepseekV41Model(cfg, module_fqn="model", context={"low_precision": policy})
+                engram = model.layers[0].engram
+                self.assertEqual(engram.wkv._hp_linear_rule, policy.linear[0])
+                self.assertIn("layers.0.engram.wkv.weight", dict(model.named_parameters()))
+                self.assertEqual(engram.embed.weight.is_meta, backend == "host")
 
     def test_model_constructor_binds_text_and_multimodal_shared_experts(self) -> None:
         """The real backbone installs the math before any EP recipe runs."""

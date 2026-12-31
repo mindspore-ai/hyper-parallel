@@ -31,6 +31,7 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 from hyper_parallel.components.functional.swiglu import (
     local_swiglu, swiglu_activation, _resolve_activation_dtype,
 )
+from hyper_parallel.components.modules.linear import Linear
 
 
 def _validate_mlp_config(config: Any) -> None:
@@ -93,9 +94,15 @@ class SwiGLUMLPModule(nn.Module):
         if activation is not None and activation not in ("silu", "swiglu"):
             raise ValueError(f"SwiGLU requires a SiLU activation, but got {activation}")
         _validate_mlp_config(config)
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
+        self.gate_proj = Linear.from_shape(
+            config.hidden_size, config.intermediate_size, bias=config.bias, name="gate_proj",
+        )
+        self.up_proj = Linear.from_shape(
+            config.hidden_size, config.intermediate_size, bias=config.bias, name="up_proj",
+        )
+        self.down_proj = Linear.from_shape(
+            config.intermediate_size, config.hidden_size, bias=config.bias, name="down_proj",
+        )
         self.hidden_size = self.gate_proj.in_features
         self.intermediate_size = self.gate_proj.out_features
 

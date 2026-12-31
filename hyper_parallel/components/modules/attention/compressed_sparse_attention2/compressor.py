@@ -22,6 +22,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from .document_layout import GraphDocumentBlockPlan
 
@@ -36,9 +37,9 @@ class CSA2Compressor(nn.Module):
             raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
         self.compress_ratio = compress_ratio
         self.apply_rope = apply_rope
-        self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
+        self.wkv = Linear.from_shape(config.hidden_size, config.head_dim, bias=False, name="compressor.wkv")
         if compress_ratio > 1:
-            self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False)
+            self.wgate = Linear.from_shape(config.hidden_size, config.head_dim, bias=False, name="compressor.wgate")
         # The enclosing source attention remains eligible for whole-module family replacement.
         self.norm = RMSNormModule(hidden_size=config.head_dim, eps=config.rms_norm_eps)
 

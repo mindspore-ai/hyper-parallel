@@ -20,6 +20,7 @@ HyperParallel 模型训练提供由 YAML 配置驱动的文本与多模态 Train
 | `training` | 配置训练步数、batch、随机种子、梯度裁剪及日志和评估周期 | — |
 | `accelerator` / `fsdp_config` | 配置并行拓扑和 FSDP/HSDP 参数分片 | — |
 | `mixed_precision` | 配置 Trainer 混合精度开关 | — |
+| `training.low_precision` | 按模块匹配路由专家、CSA2 QAT 和投影精度 | [按模块配置低精度](../components/quantization/README.zh.md) |
 | `plan_overrides` | 按模块匹配规则替换模型组件或覆盖并行计划 | — |
 | `activation_checkpoint` | 配置激活重计算与换入换出 | [Activation Checkpoint](../../docs/guide/activation_checkpoint.zh.md) |
 | `compile` | 配置模型编译 | — |

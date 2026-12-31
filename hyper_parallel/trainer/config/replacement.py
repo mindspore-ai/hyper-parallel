@@ -25,6 +25,7 @@ from hyper_parallel.components.modules.module_family import (
     get_family_selector_specs,
     get_module_family,
     normalize_family_selectors,
+    resolve_family,
     resolve_module_family_target,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionDtypeScheme
@@ -83,6 +84,12 @@ class ReplacementTarget(Target):
         resolved, arguments = resolve_module_family_target(self.requested_target, {
             **self._kwargs, **self.selectors, **formats,
         })
+        family = get_module_family(resolved)
+        if family is not None and family.default_variant is not None:
+            if not (family.parallel_axis or family.topology_axes or family.derive_selectors):
+                # Reject invalid format pairs during planning without allocating a member.
+                resolve_family(FamilyRequest(resolved, arguments))
+            return ReplacementTarget(resolved, target_path=self._target_path, **arguments)
         return Target(resolved, target_path=self._target_path, **arguments)
 
     def build(self, **runtime_kwargs: Any) -> Any:

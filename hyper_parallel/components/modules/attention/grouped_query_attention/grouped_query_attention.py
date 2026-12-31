@@ -23,6 +23,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.checkpoint import InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.ops import grouped_query_attention
@@ -203,13 +204,12 @@ class GroupedQueryAttentionModule(nn.Module):
             self._initialize_separate_projections(module)
             return
         projection_size = self.num_key_value_heads * self.qkv_group_width
-        self.linear_qkv = nn.Linear(
+        self.linear_qkv = Linear.from_shape(
             source_qkv.in_features,
             projection_size,
             bias=source_qkv.bias is not None,
             device=source_qkv.weight.device,
-            dtype=source_qkv.weight.dtype,
-        )
+            dtype=source_qkv.weight.dtype, name="linear_qkv")
         self.linear_qkv.weight.requires_grad_(source_qkv.weight.requires_grad)
         if self.linear_qkv.bias is not None:
             self.linear_qkv.bias.requires_grad_(source_qkv.bias.requires_grad)
@@ -295,7 +295,13 @@ class GroupedQueryAttentionModule(nn.Module):
         self._source_is_fused = False
         self._source_projection_names = ()
         self._initialize_config_projections(config, bias, dtype)
-        self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, config.hidden_size, bias=output_bias, dtype=dtype)
+        self.o_proj = Linear.from_shape(
+            self.num_heads * self.v_head_dim,
+            config.hidden_size,
+            bias=output_bias,
+            dtype=dtype,
+            name='o_proj',
+        )
         # Norm presence is an algorithm choice, not something inferred from model_type
         # or rms_norm_eps. Native gamma is direct scale; source Norms keep their own convention.
         self.q_norm = (
@@ -310,14 +316,25 @@ class GroupedQueryAttentionModule(nn.Module):
     def _initialize_config_projections(self, config: Any, bias: bool, dtype: torch.dtype | None) -> None:
         """Allocate native grouped rows or independent Q/K/V projections."""
         if self.fuse_qkv:
-            self.linear_qkv = nn.Linear(
-                config.hidden_size, self.num_key_value_heads * self.qkv_group_width, bias=bias, dtype=dtype)
+            self.linear_qkv = Linear.from_shape(
+                config.hidden_size,
+                self.num_key_value_heads * self.qkv_group_width,
+                bias=bias,
+                dtype=dtype,
+                name='linear_qkv',
+            )
         else:
-            self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.qk_head_dim, bias=bias, dtype=dtype)
-            self.k_proj = nn.Linear(
-                config.hidden_size, self.num_key_value_heads * self.qk_head_dim, bias=bias, dtype=dtype)
-            self.v_proj = nn.Linear(
-                config.hidden_size, self.num_key_value_heads * self.v_head_dim, bias=bias, dtype=dtype)
+            self.q_proj = Linear.from_shape(
+                config.hidden_size,
+                self.num_heads * self.qk_head_dim,
+                bias=bias,
+                dtype=dtype,
+                name='q_proj',
+            )
+            self.k_proj = Linear.from_shape(
+                config.hidden_size, self.num_key_value_heads * self.qk_head_dim, bias=bias, dtype=dtype, name="k_proj")
+            self.v_proj = Linear.from_shape(
+                config.hidden_size, self.num_key_value_heads * self.v_head_dim, bias=bias, dtype=dtype, name="v_proj")
 
     def reset_parameters(self) -> None:
         """Initialize native/meta parameters without resetting converted source weights."""

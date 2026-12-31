@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
+    FamilyRequest,
     FamilyShardingContext,
     ModuleFamily,
     ResolvedFamily,
@@ -42,6 +43,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_ex
     EPMegaGroupedExperts, _MegaExpertsRuntime,
 )
 from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
+from hyper_parallel.components.quantization.config import GroupedExpertsPrecisionConfig, LowPrecisionDtypeScheme
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
@@ -130,6 +132,27 @@ def _build_grouped_experts(
             capacity_growth_factor=options["capacity_growth_factor"],
         )
     return result
+
+
+def _configure_precision(
+    *, request: FamilyRequest, rule: GroupedExpertsPrecisionConfig, module_fqn: str,
+) -> tuple[FamilyRequest, LowPrecisionDtypeScheme]:
+    """Translate expert precision without changing routing, activation or transport semantics."""
+    if not isinstance(rule, GroupedExpertsPrecisionConfig):
+        raise TypeError(f"{module_fqn}: grouped_experts requires GroupedExpertsPrecisionConfig")
+    arguments = dict(request.kwargs)
+    if arguments.get("megakernel", False):
+        raise ValueError(
+            f"{module_fqn}: grouped_experts low precision requires megakernel=False; "
+            "disable MegaMoE for this expert group"
+        )
+    if any(arguments.get(name, default) != default for name, default in _DEFAULT_LOW_PRECISION_SELECTORS.items()):
+        raise ValueError(
+            f"{module_fqn}: precision is configured in both the module family and training.low_precision"
+        )
+    selectors = {"weight_format": rule.weight_format, "act_format": rule.act_format,
+                 "is_fake_quantize": rule.is_fake_quantize, "fused": rule.fused}
+    return FamilyRequest(request.target, {**arguments, **selectors}), rule.dtype_scheme()
 
 
 def validate_grouped_experts(
@@ -277,4 +300,5 @@ register_module_family(ModuleFamily(
     sharding=grouped_experts_sharding, validate=validate_grouped_experts,
     member_builder=_build_grouped_experts, option_mapper=_map_grouped_experts_options,
     construction_options=("activation_dtype",),
+    precision_config="grouped_experts", configure_precision=_configure_precision,
 ))

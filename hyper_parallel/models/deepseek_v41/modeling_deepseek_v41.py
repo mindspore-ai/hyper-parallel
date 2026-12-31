@@ -63,11 +63,12 @@ from hyper_parallel.components.modules.config import resolve_optimized_modules
 from hyper_parallel.components.modules.engram import Engram, EngramModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.mhc import pipelined_mhc_post
 from hyper_parallel.components.modules.mhc.pipelined_mhc import ShiftedPipelinedMhcModule
 from hyper_parallel.components.modules.mlp import SwiGLUMLPModule, swiglu_activation
 from hyper_parallel.components.modules.module_family import (
-    ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
+    ModuleFamily, SelectorSpec, VariantRule, build_family, family_construction_context, register_module_family,
 )
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.moe_utils import router_sharding
@@ -197,7 +198,7 @@ class DeepseekV41MegaGateModule(MegaGateModule, DeepseekV41GateModule):
 
 
 def deepseek_v41_gate(*, config: Any, context: Mapping[str, Any] | None = None,
-                      megakernel: bool = False) -> GateModule:
+                      module_fqn: str = "", megakernel: bool = False) -> GateModule:
     """Build the V4.1 router with separate text and image expert counts.
 
     Args:
@@ -214,7 +215,8 @@ def deepseek_v41_gate(*, config: Any, context: Mapping[str, Any] | None = None,
         moe_router_bias_update_rate=getattr(config, "router_bias_update_rate", 0.001),
         moe_router_force_load_balancing=getattr(config, "moe_router_force_load_balancing", False),
     )
-    gate = build_family(deepseek_v41_gate, config=settings, context=context, megakernel=megakernel)
+    gate = build_family(deepseek_v41_gate, config=settings, context=context,
+                        module_fqn=module_fqn, megakernel=megakernel)
     # The model initializes local projections. Only the fused variant resets after materialization.
     gate._hp_reset_after_materialization = megakernel  # pylint: disable=protected-access
     return gate
@@ -231,9 +233,10 @@ register_module_family(ModuleFamily(
 
 
 def _build_experts(
-        config: DeepseekV4Config, context: Mapping[str, Any] | None, *, draft: bool = False,
+        config: DeepseekV4Config, context: Mapping[str, Any] | None, *, module_fqn: str = "", draft: bool = False,
 ) -> tuple[nn.Module, nn.Module]:
     """Build the packed routed experts and separate shared projections used by both decoders."""
+    prefix = f"{module_fqn}." if module_fqn else ""
     # The drafter evaluates clamped SiLU in the input dtype. The backbone uses FP32.
     activation = partial(swiglu_activation, limit=config.swiglu_limit, activation_dtype="input") if draft else None
     experts = GroupedExperts(
@@ -244,7 +247,8 @@ def _build_experts(
             swiglu_limit=None if draft else config.swiglu_limit, activation_dtype="input" if draft else "float32",
             routing_weight_mode="output", init_method_std=config.initializer_range,
         ),
-        context=context, megakernel=False if draft else None, moonep=False if draft else None,
+        context=context, module_fqn=f"{prefix}experts",
+        megakernel=False if draft else None, moonep=False if draft else None,
         overlap_shared_expert=True if draft else None,
     )
     shared_options = resolve_optimized_modules(config)["shared_expert"]
@@ -259,7 +263,7 @@ def _build_experts(
             swiglu_limit=config.swiglu_limit,
             optimized_modules={"shared_expert": shared_options},
         ),
-        context=context,
+        context=context, module_fqn=f"{prefix}shared_experts",
     )
     # V4.1 initializes all three projections without Megatron down-projection scaling.
     if draft:
@@ -273,16 +277,19 @@ class DeepseekV41MoE(nn.Module):
 
     def __init__(
             self, config: Any, *, context: Mapping[str, Any] | None,
+            module_fqn: str = "",
     ) -> None:
         """Keep the two modality counters and the checkpoint's three shared projections."""
         super().__init__()
+        prefix = f"{module_fqn}." if module_fqn else ""
         self.is_hash = False
         self.num_experts = config.num_local_experts
         gate_options = resolve_optimized_modules(config)["gate"]
         self.gate = deepseek_v41_gate(
-            config=config, context=context, megakernel=gate_options["implementation"] == "mega",
+            config=config, context=context, module_fqn=f"{prefix}gate",
+            megakernel=gate_options["implementation"] == "mega",
         )
-        self.experts, self.shared_experts = _build_experts(config, context)
+        self.experts, self.shared_experts = _build_experts(config, context, module_fqn=module_fqn)
 
     def forward(
             self,
@@ -368,7 +375,7 @@ def _identity_residual_mix(reference: torch.Tensor) -> torch.Tensor:
 
 
 def _build_mhc(
-        config: Any, context: Mapping[str, Any] | None,
+        config: Any, context: Mapping[str, Any] | None, *, module_fqn: str = "",
 ) -> nn.Module:
     """Build the backbone's shifted coefficient predictor."""
     mhc_options = resolve_optimized_modules(config)["pipelined_mhc"]
@@ -380,7 +387,7 @@ def _build_mhc(
             init_scale=1.0, init_method_std=config.initializer_range,
             optimized_modules={"pipelined_mhc": mhc_options},
         ),
-        context=context,
+        context=context, module_fqn=module_fqn,
     )
 
 
@@ -390,29 +397,38 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
     def __init__(
             self, config: Any, layer_idx: int, *, context: Mapping[str, Any] | None,
             options: DeepseekV41BuildOptions, engram_assets: dict[str, Any] | None = None,
+            module_fqn: str = "",
     ) -> None:
         """Create the layer from family members selected for the training topology."""
         super().__init__()
         self.layer_idx = layer_idx
+        prefix = f"{module_fqn}." if module_fqn else ""
         self.self_attn = CompressedSparseAttention2(
             config=config,
             layer_idx=layer_idx,
-            context=context,
+            module_fqn=f"{prefix}self_attn", context=context,
             main_kv_comm=options.main_kv_comm,
             index_k_comm=options.index_k_comm,
             indexer_load_balance=options.indexer_load_balance,
             indexer_balance_block_size=options.indexer_balance_block_size,
             indexer_zigzag_min_length=options.indexer_zigzag_min_length,
         )
-        self.mlp = DeepseekV41MoE(config, context=context)
-        self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
-        self.post_attention_layernorm = RMSNorm(
-            hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context,
+        self.mlp = DeepseekV41MoE(config, context=context, module_fqn=f"{prefix}mlp")
+        self.input_layernorm = RMSNorm(
+            hidden_size=config.hidden_size, eps=config.rms_norm_eps,
+            module_fqn=f"{prefix}input_layernorm", context=context,
         )
-        self.attn_hc = _build_mhc(config, context)
-        self.ffn_hc = _build_mhc(config, context)
+        self.post_attention_layernorm = RMSNorm(
+            hidden_size=config.hidden_size, eps=config.rms_norm_eps,
+            module_fqn=f"{prefix}post_attention_layernorm", context=context,
+        )
+        self.attn_hc = _build_mhc(config, context, module_fqn=f"{prefix}attn_hc")
+        self.ffn_hc = _build_mhc(config, context, module_fqn=f"{prefix}ffn_hc")
         if engram_assets is not None:
-            self.engram = Engram(_engram_config(config, layer_idx, engram_assets), layer_idx, context=context)
+            self.engram = Engram(
+                _engram_config(config, layer_idx, engram_assets), layer_idx,
+                module_fqn=f"{prefix}engram", context=context,
+            )
 
     def forward(
             self,
@@ -514,10 +530,12 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
 class DeepseekV41VisionPatchEmbed(nn.Module):
     """Project flattened RGB patches into the vision hidden space."""
 
-    def __init__(self, patch_size: int, hidden_size: int) -> None:
+    def __init__(self, patch_size: int, hidden_size: int, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the released linear patch projection."""
         super().__init__()
-        self.proj = nn.Linear(3 * patch_size ** 2, hidden_size)
+        self.proj = Linear.from_shape(
+            3 * patch_size ** 2, hidden_size, bias=True, module_fqn="model.vision.patch_embed.proj", context=context,
+        )
 
     def forward(self, patches: torch.Tensor) -> torch.Tensor:
         """Embed ``[patches, 3, patch, patch]`` RGB patches.
@@ -534,17 +552,21 @@ class DeepseekV41VisionBlock(nn.Module):
     """One pre-normalized full-attention vision Transformer block."""
 
     def __init__(self, hidden_size: int, num_attention_heads: int, intermediate_size: int,
-                 *, layer_idx: int = 0) -> None:
+                 *, layer_idx: int = 0, module_fqn: str = "",
+                 context: Mapping[str, Any] | None = None) -> None:
         """Create a released V4.1 vision block."""
         super().__init__()
         self.norm1 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
         self.attn = deepseek_v41_vision_attention(
             hidden_size=hidden_size, num_attention_heads=num_attention_heads,
-            module_fqn=f"model.vision.blocks.{layer_idx}.attn",
+            module_fqn=f"{module_fqn}.attn" if module_fqn else f"model.vision.blocks.{layer_idx}.attn",
+            context=context,
         )
         self.norm2 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
-        self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
-            hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
+        # Vision rows keep the encoder layout instead of the text MLP's sequence sharding.
+        with family_construction_context(f"model.vision.blocks.{layer_idx}.mlp", context):
+            self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
+                hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
 
     def forward(
             self,
@@ -566,7 +588,8 @@ class DeepseekV41VisionBlock(nn.Module):
 class DeepseekV41VisionTower(nn.Module):
     """DeepSeek V4.1 ViT over one independently processed image grid."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, module_fqn: str = "",
+                 context: Mapping[str, Any] | None = None) -> None:
         """Create the configured vision tower from V4.1 extension fields."""
         super().__init__()
         # Let the model-owned checkpoint policy discover every vision block.
@@ -580,13 +603,14 @@ class DeepseekV41VisionTower(nn.Module):
         self.rope_dim = self.hidden_size // self.num_attention_heads // 2
         if self.rope_dim <= 0 or self.rope_dim % 2:
             raise ValueError("V4.1 vision RoPE dimension must be a positive even number")
-        self.patch_embed = DeepseekV41VisionPatchEmbed(self.patch_size, self.hidden_size)
+        self.patch_embed = DeepseekV41VisionPatchEmbed(self.patch_size, self.hidden_size, context=context)
         self.blocks = nn.ModuleList([
             DeepseekV41VisionBlock(
                 self.hidden_size,
                 self.num_attention_heads,
                 int(config.v41_vision_intermediate_size),
                 layer_idx=index,
+                module_fqn=f"{module_fqn}.blocks.{index}" if module_fqn else f"blocks.{index}", context=context,
             )
             for index in range(int(config.v41_vision_num_hidden_layers))
         ])
@@ -619,12 +643,14 @@ class DeepseekV41VisionTower(nn.Module):
 class DeepseekV41VisionAligner(SpatialMergeProjectorModule):
     """Pixel-unshuffle 3x3 (or configured) ViT features into LLM hidden rows."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
         """Create the released two-layer aligner."""
-        super().__init__(config=SimpleNamespace(
-            input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
-            output_size=int(config.hidden_size), downsample_ratio=int(config.v41_vision_downsample_ratio), bias=True,
-        ))
+        with family_construction_context("model.aligner", context):
+            super().__init__(config=SimpleNamespace(
+                input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
+                output_size=int(config.hidden_size), bias=True,
+                downsample_ratio=int(config.v41_vision_downsample_ratio),
+            ))
 
 
 class _MPipeVision(nn.Module):
@@ -693,7 +719,8 @@ def _restore_default_frequency(rotary: RotaryEmbeddingModule, context: Materiali
     rotary.inv_freq.copy_(frequency)
 
 
-def _build_rotary_embedding(config: DeepseekV4Config, name: str, context: Mapping[str, Any] | None) -> nn.Module:
+def _build_rotary_embedding(config: DeepseekV4Config, name: str, context: Mapping[str, Any] | None,
+                            *, module_fqn: str = "") -> nn.Module:
     """Build one family member for the main or compressed attention frequency table."""
     params = config.rope_parameters[name]
     settings = SimpleNamespace(
@@ -702,7 +729,7 @@ def _build_rotary_embedding(config: DeepseekV4Config, name: str, context: Mappin
         max_position_embeddings=config.max_position_embeddings, attention_factor=params.get("attention_factor", 1.0),
         rope_parameters=params, mrope_section=(),
     )
-    rotary = RotaryEmbedding(config=settings, context=context)
+    rotary = RotaryEmbedding(config=settings, module_fqn=module_fqn, context=context)
     if settings.rope_type == "default":
         if not rotary.inv_freq.is_meta:
             _restore_default_frequency(rotary)
@@ -753,11 +780,12 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
 
     def __init__(
         self, config: Any, *, context: Mapping[str, Any] | None = None,
-        options: DeepseekV41BuildOptions | None = None,
+        options: DeepseekV41BuildOptions | None = None, module_fqn: str = "",
     ) -> None:
         """Create the configured backbone and attach active V4.1 modules."""
         super().__init__(config)
         options = options or DeepseekV41BuildOptions()
+        prefix = f"{module_fqn}." if module_fqn else ""
         if config.num_hidden_layers < 1:
             raise ValueError("DeepseekV41Model requires at least one decoder layer")
         if len(config.v41_compress_ratios) != config.num_hidden_layers:
@@ -782,20 +810,22 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         engram_layers = set(getattr(config, "v41_engram_layer_ids", assets["layer_ids"]))
         self.layers = nn.ModuleList(
             DeepseekV41DecoderLayer(
-                config, layer_idx, context=context, options=options,
+                config, layer_idx, context=context, options=options, module_fqn=f"{prefix}layers.{layer_idx}",
                 engram_assets=assets if layer_idx in engram_layers else None,
             )
             for layer_idx in range(config.num_hidden_layers)
         )
-        self.norm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
+        self.norm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps,
+                            module_fqn=f"{prefix}norm", context=context)
         self.rotary_emb = nn.ModuleDict({
-            name: _build_rotary_embedding(config, name, context) for name in ("main", "compress")
+            name: _build_rotary_embedding(config, name, context, module_fqn=f"{prefix}rotary_emb.{name}")
+            for name in ("main", "compress")
         })
         self.vision = None
         self.aligner = None
         if bool(getattr(config, "v41_vision_enabled", False)):
-            self.vision = DeepseekV41VisionTower(config)
-            self.aligner = DeepseekV41VisionAligner(config)
+            self.vision = DeepseekV41VisionTower(config, module_fqn=f"{prefix}vision", context=context)
+            self.aligner = DeepseekV41VisionAligner(config, context=context)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
@@ -1421,17 +1451,21 @@ def get_pipeline_spec() -> PipelineAdapterSpec:
 class DSparkMoE(nn.Module):
     """Route draft tokens to packed experts and a shared expert."""
 
-    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, config: Any, *, context: Mapping[str, Any] | None = None,
+                 module_fqn: str = "") -> None:
         """Keep draft routing independent of the backbone's MegaMoE selection."""
         super().__init__()
+        prefix = f"{module_fqn}." if module_fqn else ""
         draft = copy.copy(config)
         draft.num_local_experts = int(getattr(config, "v41_dspark_n_routed_experts", config.num_local_experts))
         draft.n_routed_experts = draft.num_local_experts
         draft.num_experts_per_tok = int(getattr(config, "v41_dspark_top_k", config.num_experts_per_tok))
         self.is_hash = False
         self.num_experts = draft.num_local_experts
-        self.gate = deepseek_v41_gate(config=draft, context=context)
-        self.experts, self.shared_experts = _build_experts(draft, context, draft=True)
+        self.gate = deepseek_v41_gate(config=draft, module_fqn=f"{prefix}gate", context=context)
+        self.experts, self.shared_experts = _build_experts(
+            draft, context, module_fqn=module_fqn, draft=True,
+        )
 
     def forward(
             self,
@@ -1471,9 +1505,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
     ) -> None:
         """Create the decoder, vocabulary projection and optional draft stages."""
         super().__init__(config)
-        self.model = DeepseekV41Model(config, context=context, options=options)
+        self.model = DeepseekV41Model(config, context=context, options=options, module_fqn="model")
         self.vocab_size = config.vocab_size
-        self.lm_head = CausalLMHead(config.hidden_size, config.vocab_size, context=context)
+        self.lm_head = CausalLMHead(model_config=config, module_fqn="lm_head", context=context)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -1482,7 +1516,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         if int(getattr(config, "v41_dspark_depth", 0) or 0) > 0:
             self.dspark = deepseek_v41_dspark(
                 config=config, moe=DSparkMoE, rotary_factory=partial(_build_rotary_embedding, name="main"),
-                context=context,
+                module_fqn="dspark", context=context,
             )
             self.dspark_loss_coeff = float(getattr(config, "v41_dspark_loss_coeff", 1.0))
         self.post_init()

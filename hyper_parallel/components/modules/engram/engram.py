@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
@@ -88,30 +89,14 @@ class _LocalRowEmbedding(nn.Embedding):
         return F.embedding(input, weight)
 
 
-class _ReplicatedProjection(nn.Linear):
+class _ReplicatedProjection(Linear):
     """Consume local lookup results while retaining the projection's FSDP hooks."""
-
-    @classmethod
-    def adopt(cls, source: nn.Module) -> nn.Module:
-        """Preserve existing projection parameters without allocating a second weight."""
-        # Preserve custom Linear subclasses with their own forward implementations.
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(source) is not nn.Linear:
-            return source
-        result = cls(
-            source.in_features, source.out_features, bias=source.bias is not None,
-            dtype=source.weight.dtype, device="meta",
-        )
-        result.weight = source.weight
-        result.bias = source.bias
-        result.train(source.training)
-        return result
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
         """Use the restored replicated parameter after the child pre-forward hook."""
         weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
         bias = self.bias.to_local() if isinstance(self.bias, DTensor) else self.bias
-        return F.linear(input, weight, bias)  # pylint: disable=not-callable
+        return self.project(input, weight, bias)
 
 
 class EngramModule(nn.Module):
@@ -207,7 +192,9 @@ class EngramModule(nn.Module):
             raise ValueError("padded_num_embeddings must cover all logical hash rows")
         self.padded_num_embeddings = rows
         self.embed = self._create_embedding(self.padded_num_embeddings, width)
-        self.wkv = _ReplicatedProjection(columns * width, (self.hc_mult + 1) * self.hidden_size, bias=False)
+        self.wkv = _ReplicatedProjection.from_shape(
+            columns * width, (self.hc_mult + 1) * self.hidden_size, bias=False, name="wkv",
+        )
         self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
 

@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
@@ -61,10 +62,30 @@ class QwenSparseAttentionModule(nn.Module):
         self.indexer_loss_coeff = float(indexer_loss_coeff)
         if module is None:
             bias = getattr(config, 'attention_bias', False)
-            self.q_proj = nn.Linear(config.hidden_size, 2 * self.num_heads * self.head_dim, bias=bias)
-            self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
-            self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
-            self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=bias)
+            self.q_proj = Linear.from_shape(
+                config.hidden_size,
+                2 * self.num_heads * self.head_dim,
+                bias=bias,
+                name='q_proj',
+            )
+            self.k_proj = Linear.from_shape(
+                config.hidden_size,
+                self.num_kv_heads * self.head_dim,
+                bias=bias,
+                name='k_proj',
+            )
+            self.v_proj = Linear.from_shape(
+                config.hidden_size,
+                self.num_kv_heads * self.head_dim,
+                bias=bias,
+                name='v_proj',
+            )
+            self.o_proj = Linear.from_shape(
+                self.num_heads * self.head_dim,
+                config.hidden_size,
+                bias=bias,
+                name='o_proj',
+            )
             self.q_norm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
             self.indexer = QSAIndexer(config=config)

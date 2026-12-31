@@ -96,7 +96,8 @@ class LinearStrategy(ABC):
         """Run the complete bias-free Dense forward lifecycle."""
 
         input_matrix = _as_matrix(inputs)
-        needs_grad_input = inputs.requires_grad
+        # A CP collective inside Function.forward can detach the local activation.
+        needs_grad_input = ctx.needs_input_grad[0]
         needs_grad_weight = weight.requires_grad
         input_quant = self.quantize_input(
             input_matrix,
@@ -116,6 +117,7 @@ class LinearStrategy(ABC):
         )
 
         ctx.input_shape = inputs.shape
+        ctx.input_dtype = inputs.dtype
         ctx.weight_dtype = weight.dtype
         ctx.strategy = self
         input_quant.update_usage(rowwise=False, colwise=needs_grad_weight)
@@ -143,16 +145,17 @@ class LinearStrategy(ABC):
             output = output.reshape(*inputs.shape[:-1], output.shape[-1])
         return output
 
-    def backward(
+    def prepare_backward(
         self,
         ctx: torch.autograd.function.FunctionCtx,
         grad_output: torch.Tensor,
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Run the complete Dense dgrad/wgrad lifecycle."""
+    ) -> tuple[QuantizedTensorStorage, Optional[QuantizedTensorStorage], Optional[QuantizedTensorStorage]]:
+        """Restore operands and quantize the output gradient once for both products.
 
-        grad_matrix = _as_matrix(grad_output)
-        needs_grad_input = ctx.needs_input_grad[0]
-        needs_grad_weight = ctx.needs_input_grad[1]
+        Returns:
+            Output gradient, saved activation and current weight, in that order.
+        """
+        needs_grad_input, needs_grad_weight = ctx.needs_input_grad[:2]
         if ctx.quantized_operands_saved:
             _, input_quant, weight_quant = restore_quantized_operands(ctx)
         else:
@@ -161,33 +164,44 @@ class LinearStrategy(ABC):
         if needs_grad_input and isinstance(weight_quant, QuantizedTensor):
             weight_quant = self.quantize_weight(weight_quant, rowwise=False, colwise=True)
         grad_quant = self.quantize_grad_output(
-            grad_matrix,
+            _as_matrix(grad_output),
             rowwise=needs_grad_input,
             colwise=needs_grad_weight,
         )
 
-        grad_input = None
-        grad_weight = None
-        if needs_grad_input:
-            grad_input = self.matmul(
-                grad_quant,
-                weight_quant,
-                layout="NN",
-                output_dtype=grad_output.dtype,
-            )
-            if len(ctx.input_shape) != MATRIX_NDIM:
-                grad_input = grad_input.reshape(ctx.input_shape)
-        if needs_grad_weight:
-            grad_weight = self.matmul(
-                grad_quant,
-                input_quant,
-                layout="TN",
-                output_dtype=ctx.weight_dtype,
-            )
-
-        grad_quant.update_usage(rowwise=False, colwise=False)
         ctx.input_quant = None
         ctx.weight_quant = None
+        return grad_quant, input_quant, weight_quant
+
+    def dgrad(
+        self,
+        ctx: torch.autograd.function.FunctionCtx,
+        grad_quant: QuantizedTensorStorage,
+        weight_quant: QuantizedTensorStorage,
+    ) -> torch.Tensor:
+        """Compute the input gradient in the original activation layout."""
+        gradient = self.matmul(grad_quant, weight_quant, layout="NN", output_dtype=ctx.input_dtype)
+        return gradient.reshape(ctx.input_shape)
+
+    def wgrad(
+        self,
+        ctx: torch.autograd.function.FunctionCtx,
+        grad_quant: QuantizedTensorStorage,
+        input_quant: QuantizedTensorStorage,
+    ) -> torch.Tensor:
+        """Compute the weight gradient in parameter orientation."""
+        return self.matmul(grad_quant, input_quant, layout="TN", output_dtype=ctx.weight_dtype)
+
+    def backward(
+        self,
+        ctx: torch.autograd.function.FunctionCtx,
+        grad_output: torch.Tensor,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Run both Dense products consecutively for an ordinary Linear."""
+        grad_quant, input_quant, weight_quant = self.prepare_backward(ctx, grad_output)
+        grad_input = self.dgrad(ctx, grad_quant, weight_quant) if ctx.needs_input_grad[0] else None
+        grad_weight = self.wgrad(ctx, grad_quant, input_quant) if ctx.needs_input_grad[1] else None
+        grad_quant.update_usage(rowwise=False, colwise=False)
         return grad_input, grad_weight
 
 

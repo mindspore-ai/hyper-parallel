@@ -380,7 +380,12 @@ class TestMLPSharding(unittest.TestCase):
             layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
             self.assertEqual(set(layout.params), set(dict(module.named_parameters())))
             for name in ("gate_proj", "up_proj", "down_proj"):
-                self.assertIsNone(get_family_build_info(module.get_submodule(name)))
+                info = get_family_build_info(module.get_submodule(name))
+                self.assertEqual(info.origin, "direct")
+                self.assertEqual(info.resolved.family.name, "linear")
+                self.assertEqual(info.resolved.variant, "local")
+                self.assertIsNone(info.resolved.family.sharding)
+                self.assertIsNone(info.layout)
                 self.assertEqual(layout.params[f"{name}.weight"],
                                  {"tp": Shard(1 if name == "down_proj" else 0), "cp": Replicate()})
                 if bias:

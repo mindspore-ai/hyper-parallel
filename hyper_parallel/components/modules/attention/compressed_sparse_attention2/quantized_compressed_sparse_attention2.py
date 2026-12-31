@@ -26,6 +26,7 @@ from typing import Any
 
 from torch import Tensor, nn
 
+from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.components.quantization.config import (
     CSA2MainKVFormat,
     CSA2SWAKVFormat,
@@ -100,7 +101,7 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
     def __init__(self, module: nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True,
                  low_precision: LowPrecisionConfig | None = None,
-                 context: Mapping[str, Any] | None = None) -> None:
+                 context: Mapping[str, Any] | None = None, module_fqn: str = "") -> None:
         """Construct attention and bind explicit or enabled context cache policies.
 
         Args:
@@ -112,11 +113,22 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
             context: Runtime context containing the enabled cache policy.
         """
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer)
+                         replace_indexer=replace_indexer, module_fqn=module_fqn, context=context)
         if low_precision is None:
             policy = context.get("low_precision") if isinstance(context, Mapping) else None
             if isinstance(policy, LowPrecisionConfig) and policy.enabled:
                 low_precision = policy
+        if low_precision is not None and context and context.get("model_low_precision") is not None:
+            for rule in low_precision.linear:
+                name = rule.match.removeprefix(f"{module_fqn}.")
+                if name == "indexer.q_b_proj" and not self.is_index_source:
+                    continue
+                try:
+                    source = self.get_submodule(name)
+                except AttributeError as error:
+                    raise ValueError(f"CSA2 quantized Linear target {rule.match!r} does not exist") from error
+                if module is not None:
+                    self.set_submodule(name, Linear.from_linear(source, name=name))
         self._main_kv_qat_strategy = None
         self._swa_kv_qat_strategy = None
         if low_precision is not None:

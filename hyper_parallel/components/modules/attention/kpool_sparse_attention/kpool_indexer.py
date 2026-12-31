@@ -22,6 +22,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.components.modules.module_family import get_family_construction_context
+from hyper_parallel.components.quantization.functional.base_linear_func import _LinearFunction
+from hyper_parallel.components.quantization.functional.linear_strategy_factory import build_linear_strategy
 from hyper_parallel.components.csa_layout import CSATNDPlan
 
 from hyper_parallel.components.ops import pooled_indexer, select_block_routes
@@ -29,6 +33,29 @@ from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.components.modules.common.pooled_teacher import PooledBlockTeacher
 
 from ..compressed_sparse_attention2.document_layout import document_ranges, document_pool_indices
+
+
+class KPoolGateProjection:
+    """Apply the pooling gate while its raw parameter remains registered on the indexer."""
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        parent, context = get_family_construction_context()
+        resolver = getattr(context.get("low_precision"), "resolve_linear_scheme", None)
+        path = ".".join(filter(None, (parent, "indexer.index_kpool_compress_gate")))
+        self.scheme = resolver(path) if resolver else None
+        self.strategy = None
+        if self.scheme is not None:
+            if context.get("pp"):
+                raise NotImplementedError("Low-precision KPool gate does not support pipeline parallelism")
+            self.strategy = build_linear_strategy(
+                self.scheme, in_features=weight.shape[1], out_features=weight.shape[0],
+            )
+
+    def __call__(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Read the current parameter after the indexer's materialization hooks."""
+        if self.strategy is None:
+            return F.linear(hidden, weight)  # pylint: disable=not-callable
+        return _LinearFunction.apply(hidden, weight, self.strategy)
 
 
 class KPoolIndexer(nn.Module):
@@ -49,10 +76,20 @@ class KPoolIndexer(nn.Module):
         if config.qk_rope_head_dim != 0 or not config.index_kpool_always_select_tail:
             raise ValueError("this GLM KPool reference requires NoPE and always-select-tail")
         if module is None:
-            self.wq_b = nn.Linear(config.q_lora_rank, self.n_heads * self.head_dim, bias=False)
-            self.wk = nn.Linear(config.hidden_size, self.head_dim, bias=False)
+            self.wq_b = Linear.from_shape(
+                config.q_lora_rank,
+                self.n_heads * self.head_dim,
+                bias=False,
+                name='indexer.wq_b',
+            )
+            self.wk = Linear.from_shape(config.hidden_size, self.head_dim, bias=False, name="indexer.wk")
             self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-            self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+            self.weights_proj = Linear.from_shape(
+                config.hidden_size,
+                self.n_heads,
+                bias=False,
+                name='indexer.weights_proj',
+            )
             self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.pool_size, self.head_dim))
             self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, config.hidden_size))
         else:
@@ -60,6 +97,18 @@ class KPoolIndexer(nn.Module):
                          "index_kpool_compress_gate"):
                 setattr(self, name, getattr(module, name))
             self.train(module.training)
+
+        self.gate_projection = KPoolGateProjection(self.index_kpool_compress_gate)
+        if self.gate_projection.scheme is not None:
+            self._hp_linear_rule = self.gate_projection.scheme
+
+    def quantized_parameter_specs(self) -> tuple:
+        """Prepare the raw gate without adding a checkpoint prefix."""
+        strategy = self.gate_projection.strategy
+        if strategy is None:
+            return ()
+        quantizer = getattr(strategy, "weight_quantizer", None) or strategy.quantizer
+        return (("index_kpool_compress_gate", quantizer, "row"),)
 
     def enable_selection_exclude(self) -> None:
         """Cache discrete routes in each checkpoint invocation, preserving KL recomputation."""
@@ -93,8 +142,7 @@ class KPoolIndexer(nn.Module):
         hidden = hidden_states.detach()
         key = self.wk(hidden)
         key = self.k_norm(key).to(key.dtype)
-        # PyTorch exposes linear as a C binding; pylint infers a non-callable object.
-        gates = F.linear(hidden, self.index_kpool_compress_gate)  # pylint: disable=not-callable
+        gates = self.gate_projection(hidden, self.index_kpool_compress_gate)
         return key, gates
 
     def pool(self, key: torch.Tensor, gates: torch.Tensor,

@@ -25,6 +25,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.linear import LowPrecisionLinear
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
 from hyper_parallel.trainer.config.resolver import resolve_config
@@ -35,7 +36,7 @@ from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanCo
 from hyper_parallel.distributed.context_parallel.compressed_document import document_compression_plan
 from hyper_parallel.components.modules import CompressedSparseAttention2
 from hyper_parallel.components.modules.module_family import (
-    FamilyShardingContext, get_family_build_info, validate_family_context,
+    FamilyRequest, FamilyShardingContext, get_family_build_info, validate_family_context,
 )
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding, validate_parallel_module
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, dsa_indexer_kl, ops
@@ -59,8 +60,7 @@ from hyper_parallel.components.quantization.tensor.quantized_tensor import Quant
 from hyper_parallel.distributed.context_parallel.indexer_balance import indexer_task_plan, indexer_route
 from hyper_parallel.distributed.context_parallel.index_key_dispatch import index_key_plan
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import document_prefix_route, sliding_window_route
-from hyper_parallel.trainer.config import entries_to_module_replacements
-from hyper_parallel.models.replacement import _apply_module_replacement_actions
+from tests.ut.components.modules.test_linear_construction import _csa_config
 from tests.ut.components.quantization.csa2_cpu_reference import install_cache_standins
 from tests.ut.components.quantization.test_memory_contracts import IdentityQuantizer
 from tests.ut.components.quantization.test_mxfp8_memory import IdentityMXOps
@@ -1020,8 +1020,11 @@ class TestCSA2Family(unittest.TestCase):
 
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
-    def test_linear_replacement_pipeline(self, mxfp8_probe: Mock, hif8_probe: Mock) -> None:
-        """Explicit paths preserve parameters, modes and independent cache QAT through the config pipeline."""
+    def test_linear_construction_with_cache_qat(self, mxfp8_probe: Mock, hif8_probe: Mock) -> None:
+        """Feature: Independent CSA2 projection and cache policies.
+        Description: Select dense projections by path with cache QAT on local and CP members.
+        Expectation: Only existing selected projections use the requested strategy and cache policies remain active.
+        """
         del mxfp8_probe, hif8_probe
         names = ["q_a_proj", "indexer.q_b_proj", "compressor.wkv"]
         for fmt, strategy in (("mxfp8", MXFP8LinearStrategy), ("hif8", HiFloat8LinearStrategy)):
@@ -1031,69 +1034,40 @@ class TestCSA2Family(unittest.TestCase):
                 "training": {"low_precision": {"enabled": True, "dtype_schemes": {
                     "main_kv": {"act_format": "fp4_e2m1", "scale_format": "e4m3"},
                     "swa_kv": {"act_format": "fp8_e4m3"}, "indexer_qk": {"act_format": "mxfp4"},
-                }}},
-                "plan_overrides": [{"match": "attn", "replace": {"kind": "module", "implementation": {
-                    "_target_": "hyper_parallel.components.modules.CompressedSparseAttention2",
-                    "linear_format": fmt, "quantized_linears": names,
-                }}}],
+                }, "linear": [
+                    {"match": f"attn.{name}", "weight_format": fmt, "act_format": fmt} for name in names
+                ]}},
             })
             policy = config.training.low_precision
-            rules = entries_to_module_replacements(config.plan_overrides, low_precision_config=policy)
             for cp_size, index_source in product((1, 2), (False, True)):
                 with self.subTest(fmt=fmt, cp_size=cp_size, index_source=index_source):
-                    model = nn.Module()
-                    model.attn = _projection_source(index_source).eval()
-                    model.attn.compressor = nn.Module()
-                    model.attn.compressor.wkv = nn.Linear(32, 64)
-                    if index_source:
-                        model.attn.indexer.q_b_proj.train()
-                    model.attn.q_a_proj.weight.requires_grad_(False)
-                    original = dict(model.attn.named_parameters())
+                    settings = _csa_config()
+                    if not index_source:
+                        settings.v41_index_source_layer_ids = []
                     context = {"cp_size": cp_size, "cp": cp_size > 1, "low_precision": policy}
-                    selected = _apply_module_replacement_actions(
-                        model, rules, context=context, weights_mapping=[],
-                    )[0].attn
+                    selected = CompressedSparseAttention2(config=settings, module_fqn="attn", context=context)
                     expected = set(names) - ({"indexer.q_b_proj"} if not index_source else set())
                     actual = {name for name, child in selected.named_modules() if isinstance(child, LowPrecisionLinear)}
                     self.assertEqual(actual, expected)
-                    self.assertEqual(selected.state_dict().keys(), original.keys())
-                    for name, parameter in original.items():
-                        self.assertIs(selected.get_parameter(name), parameter)
-                    self.assertIsInstance(selected.q_a_proj.strategy, strategy)
-                    self.assertFalse(selected.training)
-                    self.assertFalse(selected.q_a_proj.weight.requires_grad)
+                    for name in expected:
+                        self.assertIsInstance(selected.get_submodule(name).strategy, strategy)
                     self.assertEqual(isinstance(selected, family.CPCompressedSparseAttention2), cp_size > 1)
                     self.assertIs(selected._main_kv_qat_strategy.format_config, policy.main_kv)
                     self.assertIs(selected._swa_kv_qat_strategy.format_config, policy.swa_kv)
                     if index_source:
-                        self.assertTrue(selected.indexer.q_b_proj.training)
                         self.assertIsNotNone(selected.indexer._qk_policy)
 
-    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
-    def test_invalid_linear_selection_leaves_source_unchanged(self, runtime_probe: Mock) -> None:
-        """Reject malformed, unsupported and unaligned targets without installing partial replacements."""
-        del runtime_probe
-        cases = (
-            ({"linear_format": "mxfp8"}, ValueError, "explicitly configured"),
-            ({"quantized_linears": ["q_a_proj"]}, ValueError, "requires linear_format"),
-            ({"linear_format": "unknown", "quantized_linears": ["q_a_proj"]}, ValueError, "linear_format"),
-        )
-        for options, error, message in cases:
-            with self.subTest(options=options), self.assertRaisesRegex(error, message):
-                CompressedSparseAttention2(module=_projection_source(), **options)
-        for names, error, message in (([], ValueError, "quantized_linears"),
-                                      (["q_a_proj", "q_a_proj"], ValueError, "quantized_linears"),
-                                      (["q_a_proj", "missing"], ValueError, "does not exist"),
-                                      (["q_a_proj", "o_a_proj"], NotImplementedError, "grouped BMM"),
-                                      (["indexer.q_b_proj", "indexer"], TypeError, "exact nn.Linear"),
-                                      (["indexer.q_b_proj", "q_b_proj"], ValueError, "not tile aligned")):
-            source = _projection_source()
-            source.q_b_proj = nn.Linear(31, 64)
-            original = source.indexer.q_b_proj
-            with self.subTest(names=names), self.assertRaisesRegex(error, message):
-                CompressedSparseAttention2(module=source, linear_format="mxfp8", quantized_linears=names)
-            self.assertIs(source.indexer.q_b_proj, original)
-            self.assertIs(type(source.q_a_proj), nn.Linear)
+    def test_reject_removed_linear_options(self) -> None:
+        """Feature: CSA2 exposes topology and cache settings independently of Linear rules.
+        Description: Pass each retired option through the public entry and deferred replacement request.
+        Expectation: Both entry points reject unsupported arguments before constructing any projections.
+        """
+        for name, value in (("linear_format", "mxfp8"), ("quantized_linears", ["q_a_proj"])):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(TypeError, name):
+                    CompressedSparseAttention2(config=_csa_config(), **{name: value})
+                with self.assertRaisesRegex(TypeError, name):
+                    FamilyRequest(CompressedSparseAttention2, {name: value})
 
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
@@ -1102,14 +1076,15 @@ class TestCSA2Family(unittest.TestCase):
         """Prepare once, reuse in compute, and refresh from the updated FP32 main weight."""
         for format_name in ("mxfp8", "hif8"):
             with self.subTest(format_name=format_name):
-                source = _projection_source()
-                reference = nn.Linear(32, 64, bias=False)
-                reference.load_state_dict(source.q_a_proj.state_dict())
+                policy = LowPrecisionConfig(enabled=True, linear=[{
+                    "match": "attn.q_a_proj", "weight_format": format_name, "act_format": format_name,
+                }])
                 selected = CompressedSparseAttention2(
-                    module=source, linear_format=format_name,
-                    quantized_linears=["q_a_proj"],
+                    config=_csa_config(), module_fqn="attn", context={"low_precision": policy},
                 )
                 projection = selected.q_a_proj
+                reference = nn.Linear(projection.in_features, projection.out_features, bias=False)
+                reference.load_state_dict(projection.state_dict())
                 strategy = projection.strategy
                 main_weight = nn.Parameter(projection.weight.detach().float().clone())
                 optimizer = torch.optim.SGD([main_weight], lr=0.01, foreach=False, fused=False)

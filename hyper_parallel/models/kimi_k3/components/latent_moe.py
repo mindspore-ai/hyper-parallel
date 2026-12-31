@@ -28,10 +28,10 @@ from transformers.core_model_loading import Concatenate, MergeModulelist
 
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.ops import situ
-from hyper_parallel.components.modules import GroupedExperts, MLP, RMSNorm
+from hyper_parallel.components.modules import GroupedExperts, Linear, MLP, RMSNorm
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, ModuleFamily, ResolvedFamily, build_family, get_family_build_info,
-    get_module_family, register_module_family,
+    get_family_construction_context, get_module_family, register_module_family,
 )
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.router import ScoreCorrectedTopKRouterModule
@@ -201,8 +201,9 @@ class KimiLatentMoEModule(nn.Module):
         if config.num_shared_experts is None:
             return
         shared_width = config.moe_intermediate_size * config.num_shared_experts
+        parent, _ = get_family_construction_context()
         self.shared_experts = MLP(
-            context=context,
+            module_fqn=f"{parent}.shared_experts" if parent else "shared_experts", context=context,
             config=SimpleNamespace(
                 hidden_size=config.hidden_size, intermediate_size=shared_width, hidden_act="situ", mlp_bias=False,
                 activation_situ_beta=config.activation_situ_beta,
@@ -214,8 +215,12 @@ class KimiLatentMoEModule(nn.Module):
         """Build the optional latent width projection and RMS normalization."""
         if not self.use_latent_moe:
             return
-        self.routed_expert_down_proj = nn.Linear(config.hidden_size, self.moe_hidden_size, bias=False)
-        self.routed_expert_up_proj = nn.Linear(self.moe_hidden_size, config.hidden_size, bias=False)
+        self.routed_expert_down_proj = Linear.from_shape(
+            config.hidden_size, self.moe_hidden_size, bias=False, name="routed_expert_down_proj",
+        )
+        self.routed_expert_up_proj = Linear.from_shape(
+            self.moe_hidden_size, config.hidden_size, bias=False, name="routed_expert_up_proj",
+        )
         if self.latent_moe_use_norm:
             self.routed_expert_norm = RMSNorm(
                 hidden_size=self.moe_hidden_size, eps=config.rms_norm_eps, context=context,
@@ -331,10 +336,10 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
 
 
 def KimiLatentMoE(  # pylint: disable=invalid-name
-    *, config: Any, context: Any = None, mesh: Any = None,
+    *, config: Any, module_fqn: str = "", context: Any = None, mesh: Any = None,
 ) -> nn.Module:
     """Build the trainable K3 latent MoE family."""
-    return build_family(KimiLatentMoE, config=config, context=context, mesh=mesh)
+    return build_family(KimiLatentMoE, config=config, module_fqn=module_fqn, context=context, mesh=mesh)
 
 
 register_module_family(
