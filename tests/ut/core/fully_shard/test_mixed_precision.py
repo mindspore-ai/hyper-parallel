@@ -26,7 +26,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mes
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate
 from hyper_parallel.core.fully_shard.api import fully_shard
-from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
+from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy, SourceShardMetaInfo
 
 
 class TestMixedPrecisionCustomParams(unittest.TestCase):
@@ -163,6 +163,35 @@ class TestMixedPrecisionCustomParams(unittest.TestCase):
         self.assertTrue(state.hsdp_params[0].source_shard_info.origin_is_dtensor)
         self.assertEqual(state.hsdp_params[0].all_gather_inputs[0].dtype, torch.float32)
         self.assertEqual(state.hsdp_params[0].reduce_comm_dtype(torch.ones(4)), torch.float32)
+
+    def test_dtype_swap_preserves_replica_axis_with_replicated_tp(self) -> None:
+        """Feature: Replica metadata across dtype conversions.
+        Description: Swap a BF16 embedding to FP32 with replicated TP under HSDP and FSDP.
+        Expectation: Keep parameter identity, the initialization flag and the replica axis (0 or None).
+        """
+        previous = torch.__future__.get_swap_module_params_on_conversion()
+        self.addCleanup(torch.__future__.set_swap_module_params_on_conversion, previous)
+        torch.__future__.set_swap_module_params_on_conversion(True)
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+            mesh = DeviceMesh(
+                "cpu", torch.arange(8).reshape(2, 2, 2),
+                mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"), _init_backend=False,
+            )
+            source = SourceShardMetaInfo(mesh["tp"], (Replicate(),))
+            for dp_mesh, axis in ((mesh["fsdp_replicate", "fsdp_shard"], 0), (mesh["fsdp_shard"], None)):
+                with self.subTest(replica_axis=axis):
+                    model = nn.Embedding(8, 4, dtype=torch.bfloat16)
+                    fully_shard(model, mesh=dp_mesh, source_shard_infos={model.weight: source})
+                    weight = model.weight
+
+                    model.to(dtype=torch.float32)
+
+                    self.assertIs(model.weight, weight)
+                    self.assertEqual(weight.dtype, torch.float32)
+                    self.assertEqual(weight._hsdp_replica_mesh_dim, axis)  # pylint: disable=protected-access
+                    self.assertTrue(weight._hsdp_param_initialized)  # pylint: disable=protected-access
 
     def test_override_values_are_copied(self) -> None:
         """Feature: Policy configuration ownership.
