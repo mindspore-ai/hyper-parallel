@@ -17,11 +17,13 @@
 import shutil
 import tempfile
 import unittest
+from inspect import unwrap
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as hf
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForConditionalGeneration,
@@ -123,6 +125,7 @@ class Qwen35MoeVlmBuildTest(unittest.TestCase):
             self.assertGreater(rotary.inv_freq.numel(), 0)
             self.assertTrue(torch.isfinite(rotary.inv_freq).all())
 
+    @mock.patch.object(hf, "torch_chunk_gated_delta_rule", unwrap(hf.torch_chunk_gated_delta_rule))
     def test_forward_with_one_image(self) -> None:
         """A single merged image token reaches the decoder without shape drift."""
         config = _tiny_vlm_config()
@@ -155,6 +158,7 @@ class Qwen35MoeVlmBuildTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(output.logits).all())
 
 
+@mock.patch.object(hf, "torch_chunk_gated_delta_rule", unwrap(hf.torch_chunk_gated_delta_rule))
 class TestQwenVLMPlaceholderVision(unittest.TestCase):
     """Text-only DP ranks still execute the vision tower so its FSDP collectives stay aligned."""
 
@@ -232,7 +236,8 @@ class TestQwenVLMPlaceholderVision(unittest.TestCase):
         )
         with mock.patch.object(vision_parallel.dist, "is_initialized", return_value=True), \
                 mock.patch.object(vision_parallel.dist, "get_world_size", return_value=2), \
-                mock.patch.object(vision_parallel, "placeholder_vision_anchor", wraps=placeholder_vision_anchor) as anchor:
+                mock.patch.object(vision_parallel, "placeholder_vision_anchor",
+                                  wraps=placeholder_vision_anchor) as anchor:
             output = self.model(input_ids=ids[:, 3:], vlm_cp_inputs=geometry)
         anchor.assert_called_once_with(self.model)
         self.assertEqual(output.loss.item(), 0.0)

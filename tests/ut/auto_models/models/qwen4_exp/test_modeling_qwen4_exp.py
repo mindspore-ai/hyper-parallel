@@ -280,6 +280,7 @@ class TestDirectModel(unittest.TestCase):
                     expected[expected.index("past_key_values")] = "cache"
                 self.assertEqual(list(candidate.parameters), expected)
 
+    @patch.object(hf, "torch_chunk_gated_delta_rule", inspect.unwrap(hf.torch_chunk_gated_delta_rule))
     def test_causal_lm_embeddings_and_tuple(self) -> None:
         """Compare the text-only class, embedded inputs and tuple outputs with HF."""
         config = tiny_config().text_config
@@ -552,6 +553,7 @@ class TestDirectModel(unittest.TestCase):
         self.assertFalse(text_inputs["encoder_parallel_plan"].active)
         torch.testing.assert_close(candidate(**text_inputs).logits, reference(**text).logits)
 
+    @patch.object(hf, "torch_chunk_gated_delta_rule", inspect.unwrap(hf.torch_chunk_gated_delta_rule))
     def test_multimodal_hf_forward_and_gradients(self) -> None:
         """Match independent HF logits, auxiliary loss and all backbone gradients."""
         config = tiny_config()

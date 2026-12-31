@@ -251,6 +251,9 @@ They run local zero-state math. The CP module owns recurrent state exchange and 
 
 ### Triton / FLA
 
+For uv, use the [Torch-NPU 2.10 setup](../../../docs/installation.md#linear-attention-triton-backend).
+Check the Ascend extension in the same Python environment that runs the tests.
+
 Install the official [FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0)
 and Triton-Ascend 3.6.0 or later. Use the release tag because development
 builds may report the same version. Follow Triton-Ascend's installation
