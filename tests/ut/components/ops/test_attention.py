@@ -17,10 +17,13 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.ops.impl import _fusion_attention, attention
+from hyper_parallel.components.ops.registry import builtin_registry
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
@@ -43,8 +46,82 @@ class TestAttentionPrecision(unittest.TestCase):
                     check_case(case, backend="sdpa")
 
 
+class TestMlaFusionDtype(unittest.TestCase):
+    """Check the operands reaching FA, including paths that cast the result back to the input dtype."""
+
+    @staticmethod
+    def _fusion(query, key, value, heads, layout, **kwargs):
+        del kwargs
+        output = (query + key)[..., :value.size(-1)] + value
+        shape = (query.size(0), heads, 8) if layout == "TND" else (*query.shape[:-1], 8)
+        return output, torch.zeros(shape), torch.ones(shape)
+
+    def test_npu_mla_preserves_input_precision(self) -> None:
+        """Feature: Ascend MLA.
+        Description: Inspect actual FA inputs for dense, sliding and packed attention, including teacher statistics.
+        Expectation: The kernel receives the original dtype and backward reaches all three inputs.
+        """
+        kernel = Mock(side_effect=self._fusion)
+        with patch.dict("sys.modules", torch_npu=SimpleNamespace(npu_fusion_attention=kernel)):
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                for mode in ("dense", "window", "packed", "stats", "no_stats"):
+                    with self.subTest(dtype=dtype, mode=mode):
+                        self._check_mla_call(kernel, dtype, mode)
+
+    def _check_mla_call(self, kernel, dtype, mode):
+        inputs = tuple(torch.ones(1, 2, 4, width, dtype=dtype, requires_grad=True) for width in (8, 8, 4))
+        ends = (2, 4)
+        stats_path = mode in ("stats", "no_stats")
+        spec = attention.MULTI_LATENT_ATTENTION_WITH_STATS if stats_path else attention.MULTI_LATENT_ATTENTION
+        backend, operation = builtin_registry.resolve(spec, "auto", torch.device("npu"))
+        self.assertEqual(backend, "torch_npu")
+        kernel.reset_mock()
+        if stats_path:
+            output, maximum, total = operation(
+                *(tensor.transpose(1, 2) for tensor in inputs), ends, ends, scale=0.25, need_stats=mode == "stats",
+            )
+            if mode == "stats":
+                for statistic in (maximum, total):
+                    self.assertEqual(statistic.dtype, torch.float32)
+                    self.assertEqual(statistic.shape, (2, 4, 1))
+                    self.assertFalse(statistic.requires_grad)
+            else:
+                self.assertIsNone(maximum)
+                self.assertIsNone(total)
+        else:
+            output = operation(
+                *inputs, None, causal=True, scale=0.25, dropout=0.0, query_offset=None,
+                window=2 if mode == "window" else None, lengths=(ends, ends) if mode == "packed" else None,
+            )
+        kernel.assert_called_once()
+        self.assertEqual(tuple(t.dtype for t in kernel.call_args.args[:3]), (dtype,) * 3)
+        self.assertEqual(output.dtype, dtype)
+        self.assertEqual(output.shape, (1, 4, 2, 4))
+        gradients = torch.autograd.grad(output.sum(), inputs)
+        for gradient in gradients:
+            self.assertEqual(gradient.dtype, dtype)
+            torch.testing.assert_close(gradient[..., :4], torch.ones_like(gradient[..., :4]))
+
+
 class TestAttentionMasks(unittest.TestCase):
     """Public mask normalization must preserve global and packed document coordinates."""
+
+    def test_right_aligned_causal_mask_with_longer_keys(self) -> None:
+        """Feature: Rectangular causal attention on Ascend.
+        Description: Prepare a two-query suffix with four keys and an explicit padding mask.
+        Expectation: The mask encodes the offset once and the kernel cannot apply a second local cutoff.
+        """
+        query = torch.zeros(1, 2, 2, 8)
+        key = torch.zeros(1, 2, 4, 8)
+        mask = torch.tensor([[False, True, True, True]])
+        prepare = _fusion_attention._prepare_fusion_attention_context
+        context = prepare(SimpleNamespace(), query, key, key, mask, {})
+        expected = torch.tensor([[True, False, False, True], [True, False, False, False]])
+        torch.testing.assert_close(context.attention_mask[0, 0], expected)
+        self.assertEqual(context.next_tokens, 2147483647)
+        self.assertEqual(prepare(SimpleNamespace(), query, key, key, mask, {"next_tokens": 3}).next_tokens, 3)
+        self.assertEqual(prepare(SimpleNamespace(), query, query, query, None, {}).next_tokens, 0)
+        self.assertEqual(prepare(SimpleNamespace(), key, query, query, None, {}).next_tokens, 0)
 
     def setUp(self) -> None:
         """Restore process selections after each mask regression."""
