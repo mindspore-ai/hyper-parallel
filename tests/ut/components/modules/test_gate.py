@@ -62,7 +62,8 @@ class TestGate(unittest.TestCase):
         """
         config = GateConfig(8, 6, 2, scoring_func="sigmoid")
         local = Gate(config=config)
-        mega = Gate(config=config, implementation="mega")
+        options = {"gate": {"implementation": "mega"}}
+        mega = Gate(config=SimpleNamespace(**vars(config), optimized_modules=options))
         self.assertIsInstance(mega, GateModule)
         self.assertEqual(MegaGateModule.__bases__, (GateModule,))
         self.assertNotIsInstance(mega, SourceMegaGate)
@@ -73,7 +74,7 @@ class TestGate(unittest.TestCase):
             torch.testing.assert_close(value, reference, atol=0, rtol=0)
         self.assertEqual(get_family_build_info(mega).resolved.variant, "mega")
         with self.assertRaises(ValueError):
-            Gate(config=replace(config, normalize_topk=False), implementation="mega")
+            Gate(config=SimpleNamespace(**vars(replace(config, normalize_topk=False)), optimized_modules=options))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_base_owns_projection_state_and_initialization(self):

@@ -43,24 +43,10 @@ class SiTUMLPModule(nn.Module):
 
     activation_name = "situ"
 
-    def __init__(
-        self,
-        *,
-        config: Any = None,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Any = None,
-    ) -> None:
-        """Construct directly or adopt the exact source parameter identities without packing weights."""
+    def __init__(self, config: Any) -> None:
+        """Construct the three independent projections from model settings."""
         super().__init__()
-        del module_fqn, context
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        if module is not None:
-            config = module.config
-            state_layout = "w1_w3_w2" if all(hasattr(module, name) for name in ("w1", "w3", "w2")) else "gate_up_down"
-        else:
-            state_layout = getattr(config, "mlp_state_layout", "gate_up_down")
+        state_layout = getattr(config, "mlp_state_layout", "gate_up_down")
         self.config = config
         if state_layout not in ("gate_up_down", "w1_w3_w2"):
             raise ValueError("SiTU MLP supports gate_up_down or w1_w3_w2 source state")
@@ -72,21 +58,18 @@ class SiTUMLPModule(nn.Module):
         linear_beta = getattr(config, "activation_situ_linear_beta", None)
         if getattr(config, "hidden_act", "situ") != "situ":
             raise ValueError("SiTU MLP requires a SiTU source activation contract")
-        if module is not None:
-            self._adopt_source(module, beta, linear_beta)
-        else:
-            self.hidden_size, self.intermediate_size = config.hidden_size, config.intermediate_size
-            registration_order = ("w1", "w2", "w3") if state_layout == "w1_w3_w2" else self.projection_names
-            for name in registration_order:
-                source, destination = (
-                    (self.intermediate_size, self.hidden_size)
-                    if name == self.projection_names[2]
-                    else (self.hidden_size, self.intermediate_size)
-                )
-                self.add_module(name, nn.Linear(source, destination, bias=getattr(config, "mlp_bias", False)))
-            self.act_fn = SiTUActivation(beta, linear_beta)
+        self.hidden_size, self.intermediate_size = config.hidden_size, config.intermediate_size
+        registration_order = ("w1", "w2", "w3") if state_layout == "w1_w3_w2" else self.projection_names
+        for name in registration_order:
+            source, destination = (
+                (self.intermediate_size, self.hidden_size)
+                if name == self.projection_names[2]
+                else (self.hidden_size, self.intermediate_size)
+            )
+            self.add_module(name, nn.Linear(source, destination, bias=getattr(config, "mlp_bias", False)))
+        self.act_fn = SiTUActivation(beta, linear_beta)
 
-    def _adopt_source(self, module: nn.Module, beta: float, linear_beta: float | None) -> None:
+    def _adopt_source(self, module: nn.Module) -> None:
         """Validate and retain separate SiTU matrices and the source activation contract."""
         expected = set(self.projection_names) | {"act_fn"}
         if set(dict(module.named_children())) != expected or list(module.named_parameters(recurse=False)):
@@ -99,12 +82,13 @@ class SiTUMLPModule(nn.Module):
             raise ValueError("SiTU source projection dimensions do not compose")
         if len({(p.device, p.dtype) for item in (gate, up, down) for p in item.parameters()}) != 1:
             raise ValueError("SiTU source projections must share device and dtype")
-        if module.act_fn.beta != beta or module.act_fn.linear_beta != linear_beta:
+        activation = self.act_fn
+        if module.act_fn.beta != activation.beta or module.act_fn.linear_beta != activation.linear_beta:
             raise ValueError("SiTU source activation and config disagree")
-        self.hidden_size, self.intermediate_size = gate.in_features, gate.out_features
+        self._modules.clear()
         for name, child in module.named_children():
-            self.add_module(name, SiTUActivation(beta, linear_beta) if name == "act_fn" else child)
-        self.get_submodule("act_fn").training = module.act_fn.training
+            self.add_module(name, activation if name == "act_fn" else child)
+        activation.training = module.act_fn.training
         self.training = module.training
 
     def make_transforms(self) -> list:

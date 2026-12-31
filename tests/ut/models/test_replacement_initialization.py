@@ -94,8 +94,8 @@ def _child_module_cases() -> tuple:
         "pad_token_id": 0, "primes": [[[5, 7], [11, 13]]], "multipliers": [[1, 3, 5]],
     }
     return (
-        (SpatialMergeProjector, SpatialMergeProjectorModule, SpatialMergeProjectorConfig(4, 8, 4)),
-        (Engram, EngramModule, EngramConfig(assets, 0, 8, 2, 4, padded_num_embeddings=40)),
+        (SpatialMergeProjector, SpatialMergeProjectorModule, {"config": SpatialMergeProjectorConfig(4, 8, 4)}),
+        (Engram, EngramModule, {"config": EngramConfig(assets, 0, 8, 2, 4, padded_num_embeddings=40), "layer_idx": 0}),
     )
 
 
@@ -207,10 +207,10 @@ class TestReplacementInitialization(unittest.TestCase):
         Description: The materialization pipeline never replaces native child initialization with Torch defaults.
         Expectation: Adopted children keep native initialization.
         """
-        for factory, implementation, config in _child_module_cases():
+        for factory, implementation, arguments in _child_module_cases():
             with self.subTest(factory=factory.__name__):
                 with torch.device("meta"):
-                    source = implementation(config=config)
+                    source = implementation(**arguments)
                     model = _NativeChildrenModel(source)
                 source_parameters = dict(source.named_parameters())
                 plan = compile_module_replacements(model, [ModuleReplacementSpec(("component",), factory)])
@@ -238,12 +238,12 @@ class TestReplacementInitialization(unittest.TestCase):
         Description: Direct and replacement builds initialize owned scales and each Torch child once.
         Expectation: Fallback initializes children once.
         """
-        for factory, implementation, config in _child_module_cases():
+        for factory, implementation, arguments in _child_module_cases():
             for replace_source in (False, True):
                 with self.subTest(factory=factory.__name__, replacement=replace_source):
                     with torch.device("meta"):
                         constructor = implementation if replace_source else factory
-                        model = nn.Sequential(constructor(config=config))
+                        model = nn.Sequential(constructor(**arguments))
                     if replace_source:
                         plan = compile_module_replacements(model, [ModuleReplacementSpec(("0",), factory)])
                         apply_module_replacements(model, plan, weights_mapping=[])

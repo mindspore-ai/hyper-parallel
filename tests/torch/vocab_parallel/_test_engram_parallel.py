@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.modules.engram import Engram, EngramModule, NgramHashMapping
+from hyper_parallel.components.modules.engram import Engram, NgramHashMapping
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
@@ -77,7 +77,7 @@ def _run_engram_vp_lookup_cp_hash_gloo(validate_mode):
         world_size = dist.get_world_size()
         assert world_size == 4
         torch.manual_seed(17)
-        reference = EngramModule(module=_EngramSource())
+        reference = Engram(module=_EngramSource())
         mesh = MeshContext(cp_size=4, dp_shard_size=4, vp_size=2, vdp_shard_size=2)
         mesh.build_meshs("cpu", world_size)
         reference_weight = reference.embed.weight.detach()

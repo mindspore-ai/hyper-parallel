@@ -14,7 +14,6 @@
 # ============================================================================
 """Shared-expert initialization and explicit MoE model configuration contracts."""
 
-from functools import partial
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -28,7 +27,7 @@ from examples.torch.module_family.config import SharedExpertConfig
 from hyper_parallel.components.modules import SharedExpert
 from hyper_parallel.models._transformers.auto_model import _load_pretrained_config
 from hyper_parallel.models.replacement import (
-    ModuleReplacementSpec, apply_module_replacements, compile_module_replacements, module_replacement,
+    ModuleReplacementSpec, apply_module_replacements, compile_module_replacements,
 )
 from tests.common.mark_utils import arg_mark
 
@@ -44,9 +43,9 @@ class TestMoEModelComponents(unittest.TestCase):
         """
         source = DeepseekV3MLP(DeepseekV3Config.from_dict({"hidden_size": 16, "intermediate_size": 24}))
         model = nn.Module()
+        model.config = SimpleNamespace(optimized_modules={"shared_expert": {"preserve_source_layout": True}})
         model.shared = source
-        rules = [ModuleReplacementSpec(match=("shared",),
-                                       factory=module_replacement(partial(SharedExpert, preserve_source_layout=True)))]
+        rules = [ModuleReplacementSpec(match=("shared",), factory=SharedExpert)]
         model, _ = apply_module_replacements(model, compile_module_replacements(model, rules), weights_mapping=[])
         self.assertIs(model.shared.act_fn, source.act_fn)
         hidden = torch.randn(2, 3, 16)
@@ -79,9 +78,12 @@ class TestMoEModelComponents(unittest.TestCase):
             "hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 8, "initializer_range": .11,
         })
         config.init_method_std = .03
+        config.optimized_modules = {
+            "shared_expert": {"preserve_source_layout": True, "swiglu_limit": 5.,
+                              "activation_dtype": "float32"},
+        }
         source = DeepseekV3MLP(config)
-        shared = SharedExpert(module=source, module_fqn="shared", context={"num_layers": 2},
-                              preserve_source_layout=True, activation_dtype="float32", swiglu_limit=5.)
+        shared = SharedExpert(module=source, module_fqn="shared", context={"num_layers": 2})
         projections = (shared.gate_proj, shared.up_proj, shared.down_proj)
         torch.manual_seed(249)
         expected = [torch.empty_like(part.weight).normal_(mean=0., std=std)
@@ -99,8 +101,11 @@ class TestMoEModelComponents(unittest.TestCase):
         """
         for separate in (False, True):
             with self.subTest(separate=separate):
-                shared = SharedExpert(config=SharedExpertConfig(16, 24, bias=True, num_layers=8),
-                                      preserve_source_layout=separate)
+                config = SimpleNamespace(
+                    **vars(SharedExpertConfig(16, 24, bias=True, num_layers=8)),
+                    optimized_modules={"shared_expert": {"preserve_source_layout": separate}},
+                )
+                shared = SharedExpert(config=config)
                 projections = ((shared.gate_proj, shared.up_proj, shared.down_proj) if separate
                                else (shared.linear_fc1, shared.linear_fc2))
                 deviations = (.02, .02, .005) if separate else (.02, .005)

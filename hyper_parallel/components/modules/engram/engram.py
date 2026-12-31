@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from math import isfinite
 from typing import Any
 
@@ -71,7 +70,6 @@ class _LocalRowEmbedding(nn.Embedding):
     """Consume owner-local row indices while preserving ordinary child/FSDP hooks."""
 
     @classmethod
-
     def adopt(cls, source: nn.Embedding) -> "_LocalRowEmbedding":
         """Preserve the source Parameter identity without initializing or copying weights."""
         if source.padding_idx is not None or source.max_norm is not None or source.scale_grad_by_freq or source.sparse:
@@ -121,39 +119,18 @@ class EngramModule(nn.Module):
 
     _sparse_lookup = staticmethod(vocab_lookup)
 
-    def __init__(
-        self,
-        *,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-        config: Any = None,
-    ) -> None:
-        """Reuse a source Engram module's parameters and hash mapping."""
+    def __init__(self, config: Any, layer_idx: int) -> None:
+        """Allocate an Engram layer with its hash assets.
+
+        Args:
+            config: Engram dimensions and hash assets.
+            layer_idx: Zero-based decoder layer index.
+        """
         super().__init__()
-        del module_fqn, context
-        if (module is None) == (config is None):
-            raise ValueError("provide exactly one of config or module")
-        if config is not None:
-            self._init_from_config(config)
-            return
-        required = ("hash_mapping", "embed", "wkv", "q_weight", "k_weight")
-        missing = [name for name in required if not hasattr(module, name)]
-        if missing:
-            raise TypeError(f"Engram source is missing required attributes: {missing}")
-        self.hash_mapping = module.hash_mapping
-        self.embed = _LocalRowEmbedding.adopt(module.embed) if isinstance(module.embed, nn.Embedding) else module.embed
-        self.wkv = _ReplicatedProjection.adopt(module.wkv)
-        self.q_weight = module.q_weight
-        self.k_weight = module.k_weight
-        self.layer_id = int(module.layer_id)
-        self.hidden_size = int(module.hidden_size)
-        self.hc_mult = int(module.hc_mult)
-        self.eps = float(module.eps)
-        self.clamp_value = float(module.clamp_value)
-        self.logical_num_embeddings = int(module.logical_num_embeddings)
-        self.padded_num_embeddings = int(module.padded_num_embeddings)
-        self.train(module.training)
+        if isinstance(layer_idx, bool) or not isinstance(layer_idx, int):
+            raise ValueError("layer_idx must be an integer")
+        self.layer_id = layer_idx
+        self._init_from_config(config)
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Borrow existing job groups; Engram owns its sparse row transport and hash halo."""
@@ -202,38 +179,37 @@ class EngramModule(nn.Module):
         )
 
     def _init_from_config(self, config: Any) -> None:
-        """Validate hash assets and allocate local fusion parameters for direct construction."""
-        for name in ("hidden_size", "hc_mult", "embedding_dim"):
-            value = getattr(config, name)
+        """Resolve the hash layout and initialize the table and fusion parameters."""
+        columns = getattr(config, "_hash_columns", None)
+        width, self.eps, self.clamp_value = config.embedding_dim, config.eps, config.clamp_value
+        self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
+        for name, value in (("hidden_size", self.hidden_size), ("hc_mult", self.hc_mult), ("embedding_dim", width)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        if isinstance(config.layer_id, bool) or not isinstance(config.layer_id, int):
-            raise ValueError("layer_id must be an integer")
         for name in ("eps", "clamp_value"):
-            value = getattr(config, name)
+            value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        self.layer_id, self.hidden_size, self.hc_mult = config.layer_id, config.hidden_size, config.hc_mult
-        self.eps, self.clamp_value = config.eps, config.clamp_value
-        self._init_table_from_config(config)
+        if columns is None:
+            self.hash_mapping = NgramHashMapping(config.assets, self.layer_id)
+            self.logical_num_embeddings = self.hash_mapping.logical_num_embeddings
+            columns = (self.hash_mapping.max_ngram_size - 1) * self.hash_mapping.num_heads
+        else:
+            self.hash_mapping = config.hash_mapping
+            self.logical_num_embeddings = config.logical_num_embeddings
+        self._init_table(config.padded_num_embeddings, columns, width)
 
-    def _init_table_from_config(self, config: Any) -> None:
+    def _init_table(self, rows: int | None, columns: int, width: int) -> None:
         """Validate the physical row budget before allocating the table and fusion projections."""
-        self.hash_mapping = NgramHashMapping(config.assets, config.layer_id)
-        self.logical_num_embeddings = self.hash_mapping.logical_num_embeddings
-        rows = config.padded_num_embeddings
         if rows is None:
             rows = self.logical_num_embeddings
         if isinstance(rows, bool) or not isinstance(rows, int) or rows < self.logical_num_embeddings:
             raise ValueError("padded_num_embeddings must cover all logical hash rows")
         self.padded_num_embeddings = rows
-        columns = (self.hash_mapping.max_ngram_size - 1) * self.hash_mapping.num_heads
-        self.embed = self._create_embedding(self.padded_num_embeddings, config.embedding_dim)
-        self.wkv = _ReplicatedProjection(
-            columns * config.embedding_dim, (config.hc_mult + 1) * config.hidden_size, bias=False,
-        )
-        self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
-        self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
+        self.embed = self._create_embedding(self.padded_num_embeddings, width)
+        self.wkv = _ReplicatedProjection(columns * width, (self.hc_mult + 1) * self.hidden_size, bias=False)
+        self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
+        self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
 
     def _create_embedding(self, rows: int, width: int) -> nn.Embedding:
         """Allocate the device-table representation for direct construction."""

@@ -218,7 +218,7 @@ def module_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> lis
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(7201)
         for offset in (False, True):
-            member = (OffsetRMSNormModule if offset else RMSNormModule)(hidden_size=width)
+            member = (OffsetRMSNormModule if offset else RMSNormModule)(width)
             nn.init.uniform_(member.weight, 0.1, 0.9)
             variant = "fp32_affine" if offset else "standard"
             cases.append(ModulePrecisionCase(f"rms_{offset}", member, _rms,

@@ -33,6 +33,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.mesh import LogicalDeviceMesh
+from hyper_parallel.models.module_build import construct_family_model, prepare_model_components
 from hyper_parallel.models.replacement import (
     ModuleReplacementSpec, apply_module_replacements, compile_module_replacements,
 )
@@ -155,7 +156,7 @@ class TestRoutedGroupedExperts(unittest.TestCase):
                 self.assertIs(model.experts.gate_up_proj, source.gate_up_proj)
                 self.assertIs(model.experts.down_proj, source.down_proj)
         implementation = config.to_dict()["plan_overrides"][0]["replace"]["implementation"]
-        self.assertEqual(implementation["_target_"], path)
+        self.assertEqual(implementation, path)
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
@@ -241,6 +242,26 @@ class TestRoutedGroupedExperts(unittest.TestCase):
         self.assertEqual(result.config.num_layers, 8)
         self.assertEqual(result.config.init_method_std, 0.03)
         self.assertEqual(result.config.routing_weight_mode, "output")
+
+    def test_adopted_experts_inherit_root_precision_at_construction(self) -> None:
+        """Packed experts use the root precision on first adoption and keep their weights during preparation."""
+        config = SimpleNamespace(optimized_modules={"grouped_experts": {"activation_dtype": "float32"}})
+        source = _PackedExperts()
+
+        def factory(config: SimpleNamespace) -> nn.Module:
+            """Adopt packed projections while the root is still under construction."""
+            model = nn.Module()
+            model.config = config
+            model.experts = GroupedExperts(module=source, context={"num_layers": 8})
+            return model
+
+        model = construct_family_model(factory, config, context={})
+        experts = model.experts
+        self.assertEqual(experts.config.activation_dtype, "float32")
+        model, _ = prepare_model_components(model, {})
+        self.assertIs(model.experts, experts)
+        self.assertIs(experts.gate_up_proj, source.gate_up_proj)
+        self.assertIs(experts.down_proj, source.down_proj)
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

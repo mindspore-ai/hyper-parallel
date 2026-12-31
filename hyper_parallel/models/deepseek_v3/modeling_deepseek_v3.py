@@ -179,6 +179,7 @@ class _SharedExpertConfig:
     bias: bool = False
     activation_dtype: str = "input"
     return_bias_tuple: bool = False
+    preserve_source_layout: bool = True
 
 
 class DeepseekV3MoE(nn.Module):
@@ -202,7 +203,6 @@ class DeepseekV3MoE(nn.Module):
                 num_layers=config.num_hidden_layers, init_method_std=config.initializer_range,
             ),
             context=context,
-            preserve_source_layout=True,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

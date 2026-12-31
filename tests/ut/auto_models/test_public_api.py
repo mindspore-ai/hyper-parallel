@@ -162,7 +162,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
         """Check AcceleratorConfig field order and defaults.
 
         Feature: Public API contracts.
-        Description: The accelerator config includes the vocabulary parallel degree.
+        Description: The accelerator config includes the vocabulary parallel degree and expert parallel settings.
         Expectation: Public signatures, fields and exports match their snapshots.
         """
         self.assertEqual(
@@ -181,6 +181,12 @@ class TestTrainerConfigContracts(unittest.TestCase):
                     "balance_cost='attention')",
                 ),
                 ("vp_size", "1"),
+                (
+                    "ep_config",
+                    "<factory> ExpertParallelConfig(megakernel=False, moonep=False, overlap_shared_expert=True, "
+                    "dispatch_mode='push', initial_capacity_factor=None, capacity_growth_factor=None, "
+                    "moonep_replica_capacity=None)",
+                ),
             ],
         )
 

@@ -34,7 +34,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
     """Balance execution with temporary replicas while retaining home Shard(0) Parameters."""
 
     def __init__(
-        self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
+        self, config: GroupedExpertsConfig | None = None, *, module: nn.Module | None = None,
         module_fqn: str = "", context: Any = None, moonep_replica_capacity: int | None = None,
         overlap_shared_expert: bool = True,
         activation_dtype: str = "input", swiglu_limit: float | None = None,

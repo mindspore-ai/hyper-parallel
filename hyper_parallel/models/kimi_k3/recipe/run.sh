@@ -13,7 +13,7 @@ case "${1:-}" in
     --distributed)
         launch=(--standalone --nproc-per-node=8)
         overrides=(--accelerator.tp_size=2 --accelerator.cp_size=2 --accelerator.ep_size=4
-                   --accelerator.sequence_parallel=true --model.config_overrides.text_config.moonep=true
+                   --accelerator.sequence_parallel=true --accelerator.ep_config.moonep=true
                    --fsdp_config.dp_shard_size=4 --fsdp_config.edp_shard_size=2
                    --training.global_batch_size=8 --checkpoint.checkpoint_dir=./outputs/kimi_k3/crop_8p)
         ;;

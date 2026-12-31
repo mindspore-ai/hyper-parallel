@@ -10,6 +10,10 @@ model:
   torch_dtype: bfloat16
   attn_implementation: eager
   config_overrides:
+    optimized_modules:
+      shared_expert:
+        preserve_source_layout: true
+        activation_dtype: float32
     # Keep the four-layer prefix and use matching reduced Engram assets.
     num_hidden_layers: 4
     n_routed_experts: 96

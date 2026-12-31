@@ -62,8 +62,8 @@ class QSAIndexer(nn.Module):
             self.pool_size, self.topk = config.indexer_compress_ratio, config.indexer_budget
             kv_heads = config.indexer_kv_heads
             self.index_qk_proj = nn.Linear(config.hidden_size, (self.n_heads + 1) * self.head_dim, bias=False)
-            self.q_layernorm = OffsetRMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps)
-            self.k_layernorm = OffsetRMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps)
+            self.q_layernorm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
+            self.k_layernorm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
         if kv_heads != 1:
             raise ValueError("QSA indexer requires one index KV head")
         validate_budget(self.pool_size, self.topk)

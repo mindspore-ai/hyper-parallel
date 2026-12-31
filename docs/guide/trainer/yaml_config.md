@@ -84,6 +84,33 @@ Explicit collections such as those requested by
 By default, `manual_gc: false` leaves Python's automatic GC setting unchanged.
 Setting only `gc_steps` adds periodic full collections. Its default of `0` disables periodic collection.
 
+### Expert Parallelism (EP) Configuration
+
+`accelerator.ep_size` sets the EP group size and must divide the total number of experts. Configure the EP backend and
+communication for standard `GroupedExperts` under [`accelerator.ep_config`](../../../hyper_parallel/trainer/config/parallelism.py#L56).
+
+```yaml
+accelerator:
+  ep_size: 8
+  ep_config:
+    megakernel: true
+    dispatch_mode: push
+```
+
+`megakernel` enables the MegaKernel backend, which fuses expert computation and communication. `moonep` enables the
+MoonEP backend, which supports dynamic expert replicas. Both default to `false`. Enable at most one. With `ep_size > 1`
+and both disabled, GroupedExperts uses standard EP. With `ep_size: 1`, it uses the local implementation. Enabling either
+backend at that size emits a warning and falls back to the local implementation.
+
+- `overlap_shared_expert` defaults to `true`. With standard EP or MoonEP, it overlaps computation in the bound SharedExpert
+  with token exchange.
+- `dispatch_mode` sets how MegaKernel dispatches tokens. The default is `push`, which uses PUT. `pull` uses GET.
+- `initial_capacity_factor` sets the initial multiplier for the MegaKernel receive buffer capacity. `capacity_growth_factor`
+  sets the multiplier used when the buffer grows. Both apply only to `push` mode and default to `null`, which uses the
+  backend defaults. Explicit values must be finite numbers at least `1.0`.
+- `moonep_replica_capacity` sets the maximum number of distinct remote experts MoonEP can replicate on each rank.
+  It accepts nonnegative integers and defaults to `null`, which uses the total number of experts divided by `ep_size`.
+
 ### Online NPU Operator Stress Testing
 
 Configure stress testing through [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py),

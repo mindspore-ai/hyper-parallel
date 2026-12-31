@@ -141,7 +141,8 @@ class TestMHCFamily(unittest.TestCase):
                  ("out_dst", "post"), ("out_dst", "residual"))
         for sp in (False, True):
             for mega in (False, True):
-                model = torch.nn.Sequential(PipelinedMhc(config=config, shifted=True, megakernel=mega))
+                config.optimized_modules = {"pipelined_mhc": {"shifted": True, "megakernel": mega}}
+                model = torch.nn.Sequential(PipelinedMhc(config))
                 plan = ShardingPlanner(derive=False).plan(model, mesh, tp_size=2, sequence_parallel=sp)
                 self.assertEqual(plan.modules["0"].in_src, plan.modules["0"].in_dst)
                 self.assertEqual(plan.modules["0"].out_src, plan.modules["0"].out_dst)
@@ -281,23 +282,23 @@ class TestMHCFamily(unittest.TestCase):
         Expectation: TP/CP retain the native member; invalid selector combinations still fail.
         """
         config = SimpleNamespace(num_stream=4, hidden_size=16, sinkhorn_iters=20,
-                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
-        member = PipelinedMhc(config=config, context={"cp_size": 4}, shifted=True, megakernel=True)
+                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False,
+                                 optimized_modules={"pipelined_mhc": {"shifted": True, "megakernel": True}})
+        member = PipelinedMhc(config, context={"cp_size": 4})
         resolved = get_family_build_info(member).resolved
         cp_size = resolved.axis_sizes["cp"]
         self.assertEqual(cp_size, 4, f"The fused member must retain CP4, got CP{cp_size}")
         self.assertEqual(resolved.variant, "shifted_npu",
                          f"megakernel=True must select shifted_npu, got {resolved.variant}")
-        self.assertRaisesRegex(TypeError, "use_fused_ops", PipelinedMhc,
-                               config=config, shifted=True, use_fused_ops=True)
+        self.assertRaisesRegex(TypeError, "use_fused_ops", PipelinedMhc, config, use_fused_ops=True)
         for tp_size, cp_size in ((2, 1), (4, 1), (2, 2), (4, 2)):
             with self.subTest(tp=tp_size, cp=cp_size):
-                member = PipelinedMhc(config=config, context={"tp_size": tp_size, "cp_size": cp_size},
-                                      shifted=True, megakernel=True)
+                member = PipelinedMhc(config, context={"tp_size": tp_size, "cp_size": cp_size})
                 resolved = get_family_build_info(member).resolved
                 self.assertEqual(resolved.variant, "shifted_npu")
                 self.assertEqual(resolved.axis_sizes["tp"], tp_size)
                 self.assertEqual(resolved.axis_sizes["cp"], cp_size)
                 self.assertEqual(type(member).__name__, "MegaShiftedPipelinedMhcModule")
+        config.optimized_modules["pipelined_mhc"]["shifted"] = False
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
-            PipelinedMhc(config=config, shifted=False, megakernel=True)
+            PipelinedMhc(config)

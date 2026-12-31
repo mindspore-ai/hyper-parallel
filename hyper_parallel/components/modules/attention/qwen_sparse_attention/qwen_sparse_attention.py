@@ -65,8 +65,8 @@ class QwenSparseAttentionModule(nn.Module):
             self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
             self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
             self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=bias)
-            self.q_norm = OffsetRMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps)
-            self.k_norm = OffsetRMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps)
+            self.q_norm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = OffsetRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
             self.indexer = QSAIndexer(config=config)
             self.reset_parameters()
         else:

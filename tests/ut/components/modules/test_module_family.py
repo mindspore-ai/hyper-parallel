@@ -84,17 +84,17 @@ class TestModuleFamilyArguments(unittest.TestCase):
         self.addCleanup(registry_patch.stop)
 
     def test_explicit_dimensions_construct_public_norm_families(self) -> None:
-        """Both public norm factories retain direct dimensions and their initialization."""
-        for factory, initial in ((RMSNorm, 1.0), (OffsetRMSNorm, 0.0)):
+        """Both public norm factories accept their member's constructor keywords."""
+        for factory, width_name, initial in ((RMSNorm, "hidden_size", 1.0), (OffsetRMSNorm, "dim", 0.0)):
             with self.subTest(factory=factory.__name__):
-                member = factory(hidden_size=8, eps=1e-4)
+                member = factory(eps=1e-4, **{width_name: 8})
                 info = get_family_build_info(member)
                 self.assertEqual(member.hidden_size, 8)
                 self.assertEqual(member.eps, 1e-4)
                 torch.testing.assert_close(member.weight, torch.full((8,), initial))
                 self.assertEqual(info.origin, "direct")
                 self.assertIsNone(info.config_snapshot)
-                self.assertEqual(info.request.kwargs, {"hidden_size": 8, "eps": 1e-4})
+                self.assertEqual(info.request.kwargs, {width_name: 8, "eps": 1e-4})
                 self.assertTrue(getattr(member, "_hp_reset_after_materialization", False))
 
     def test_saved_request_and_registered_name_accept_dimensions(self) -> None:

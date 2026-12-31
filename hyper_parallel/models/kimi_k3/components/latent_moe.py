@@ -63,13 +63,11 @@ def _routed_experts_sharding(
 
 
 def _kimi_routed_experts(
-    *, config: GroupedExpertsConfig, context: Any, moonep: bool, moonep_replica_capacity: int | None,
-    overlap_shared_expert: bool,
+    *, config: GroupedExpertsConfig, context: Any, overlap_shared_expert: bool,
 ) -> nn.Module:
     """Use the standard local and EP implementations under the K3 token layout."""
     return build_family(
-        _kimi_routed_experts, config=config, context=context, moonep=moonep,
-        moonep_replica_capacity=moonep_replica_capacity, overlap_shared_expert=overlap_shared_expert,
+        _kimi_routed_experts, config=config, context=context, overlap_shared_expert=overlap_shared_expert,
     )
 
 
@@ -182,8 +180,6 @@ class KimiLatentMoEModule(nn.Module):
                 init_method_std=getattr(config, "initializer_range", 0.02),
             ),
             context=context,
-            moonep=getattr(config, "moonep", False),
-            moonep_replica_capacity=getattr(config, "moonep_replica_capacity", None),
             overlap_shared_expert=False,
         )
         router_config = SimpleNamespace(
