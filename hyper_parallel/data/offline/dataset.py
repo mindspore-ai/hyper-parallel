@@ -30,8 +30,9 @@ from numpy.random import RandomState
 
 from hyper_parallel.data.constants import IGNORE_INDEX, PAD_TOKEN_ID
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.offline.cache import publish_cache_file
 from hyper_parallel.data.offline.data_config import GPTDatasetConfig
-from hyper_parallel.data.offline.data_reader import ArrowDataReader, IndexedDataReader
+from hyper_parallel.data.offline.data_reader import ArrowDataReader, IndexedDataReader, S3IndexedDataReader
 
 logger = get_dataset_logger(__name__)
 
@@ -468,12 +469,11 @@ class GPTDataset(_IndexedPretrainDataset):
             shuffle_index = _build_shuffle_index(sample_index.shape[0] - 1, sample_index.shape[0] - 1, random_state)
 
         os.makedirs(cache_directory, exist_ok=True)
-        np.save(cache_paths["document"], document_index)
-        np.save(cache_paths["sample"], sample_index)
-        np.save(cache_paths["shuffle"], shuffle_index)
+        publish_cache_file(cache_paths["document"], document_index)
+        publish_cache_file(cache_paths["sample"], sample_index)
+        publish_cache_file(cache_paths["shuffle"], shuffle_index)
         # Write the description last so readers treat it as the cache completion marker.
-        with open(cache_paths["description"], "w", encoding="utf-8") as description_file:
-            description_file.write(self.unique_description)
+        publish_cache_file(cache_paths["description"], self.unique_description)
 
         logger.debug(
             "Built indexed sample cache: samples=%d, epochs=%d, elapsed=%.4f seconds",
@@ -492,6 +492,10 @@ class GPTDataset(_IndexedPretrainDataset):
         config: GPTDatasetConfig,
     ) -> IndexedDataReader:
         """Open the low-level indexed token reader."""
+        if dataset_path.startswith("s3://"):
+            if not config.path_to_cache:
+                raise ValueError("S3 Indexed training requires a filesystem data_cache_path")
+            return S3IndexedDataReader(dataset_path, config.path_to_cache)
         return IndexedDataReader(dataset_path, mmap=config.mmap_bin_files)
 
     def __len__(self) -> int:
