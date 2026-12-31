@@ -13,17 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""AutoGit - Automated Git workflow tool for GitCode.
+"""AutoGitHub - Automated Git workflow tool for GitHub.
 
 Entry point shim. All logic lives in commands.py and its dependencies.
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from commands import main  # pylint: disable=wrong-import-position
+from commands import main
 
 if __name__ == "__main__":
     main()

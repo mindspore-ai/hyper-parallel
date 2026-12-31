@@ -13,21 +13,21 @@
 """gate-doctor CLI: diagnose / autofix / retest / check-pr.
 
 Read-only subcommands (diagnose) and write subcommands (retest, check-pr)
-operate against the GitCode API; autofix is a driver that emits a JSON plan
+operate against the GitHub API; autofix is a driver that emits a JSON plan
 the calling LLM consumes to edit files, then delegates the commit step to the
-sibling `autogit` skill.
+sibling `autogithub` skill.
 
 Environment:
-    GITCODE_TOKEN   PRIVATE-TOKEN value (same one autogit uses)
+    GH_TOKEN or GITHUB_TOKEN   GitHub credential, defaults to gh auth
     GATE_DOCTOR_REPO   owner/repo used for bare PR numbers
-    JENKINS_URL   Jenkins base URL for diagnose and autofix
+    JENKINS_URL   Optional base URL for explicit --jenkins-job diagnostics
 
 Subcommands:
-    diagnose <pr>       Print a JSON report of the latest pipeline failure.
+    diagnose <pr>       Print GitHub checks for the PR head or optional Jenkins diagnostics.
     retest <pr>         Post `/retest` on the PR.
     check-pr <pr>       Post `/check-pr` on the PR.
     autofix <pr>        Drive the diagnose -> propose-plan workflow. The
-                        actual file edits + autogit commit + retest are
+                        actual file edits, PR amendments and reruns are
                         performed by the caller (the AI agent), since they require
                         code judgement; this command only emits the plan.
 """
@@ -37,6 +37,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -44,19 +45,7 @@ import urllib.request
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
-GITCODE_API = "https://gitcode.com/api/v5"
-
-
-def jenkins_job_for(owner: str, repo: str, override: Optional[str] = None) -> str:
-    """Resolve the Jenkins job name for a (owner, repo)."""
-    if override:
-        return override
-    if repo == "hyper-parallel":
-        return "Hyper-Parallel_Atomgit_Gate"
-    raise GateDoctorError(
-        f"No Jenkins gate job mapped for {owner}/{repo}. "
-        "Pass --jenkins-job=<name>."
-    )
+GITHUB_API = "https://api.github.com"
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +73,7 @@ def _jenkins_base() -> str:
 # PR ref parsing
 # ---------------------------------------------------------------------------
 _PR_URL_RE = re.compile(
-    r"^https?://(?:[^/]+/)+([^/]+)/([^/]+)/(?:pulls|pull|merge_requests)/(\d+)/?"
+    r"^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)/?$"
 )
 
 
@@ -94,40 +83,36 @@ def parse_pr_ref(ref: str) -> tuple[str, str, int]:
     Accepted forms:
       - ``647`` or ``#647`` -> repository configured by ``GATE_DOCTOR_REPO``
       - ``owner/hyper-parallel#647`` -> explicit owner/repo
-      - ``https://gitcode.com/owner/hyper-parallel/pull/647`` -> explicit URL
+      - ``https://github.com/owner/hyper-parallel/pull/647`` -> explicit URL
 
     Set ``GATE_DOCTOR_REPO=owner/hyper-parallel`` to use bare PR numbers.
     Explicit repository references take precedence over that configuration.
+
+    Args:
+        ref: GitHub PR URL, qualified reference or number.
     """
-    ref = ref.strip().lstrip("#")
-    m = _PR_URL_RE.match(ref)
+    ref = ref.strip()
+    m = _PR_URL_RE.fullmatch(ref) or re.fullmatch(r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)#([1-9]\d*)", ref)
     if m:
         return m.group(1), m.group(2), int(m.group(3))
-    if "#" in ref:
-        repo_part, num = ref.split("#", 1)
-        owner, repo = repo_part.split("/", 1)
-        return owner, repo, int(num)
-    if ref.isdigit():
+    if re.fullmatch(r"#?[1-9]\d*", ref):
         configured_repo = os.environ.get("GATE_DOCTOR_REPO", "").strip()
-        match = re.fullmatch(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", configured_repo)
+        match = re.fullmatch(r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)", configured_repo)
         if not match:
-            raise GateDoctorError(
-                "Set GATE_DOCTOR_REPO=owner/repo for bare PR numbers, "
-                "or pass a full GitCode PR URL or owner/repo#N."
-            )
-        return match.group(1), match.group(2), int(ref)
+            raise GateDoctorError("Set GATE_DOCTOR_REPO=owner/repo for bare numbers or use a GitHub PR URL.")
+        return match.group(1), match.group(2), int(ref.lstrip("#"))
     raise GateDoctorError(f"Cannot parse PR reference: {ref!r}")
 
 
 # ---------------------------------------------------------------------------
-# GitCode API helpers (no external deps; urllib is enough)
+# GitHub API helpers (no external deps; urllib is enough)
 # ---------------------------------------------------------------------------
 def _request(method: str, url: str, token: str,
              body: Optional[dict] = None, timeout: int = 20) -> tuple[int, dict | list | str]:
-    """Send one HTTP request to the GitCode API and decode the response."""
+    """Send one HTTP request to the GitHub API and decode the response."""
     headers = {
-        "PRIVATE-TOKEN": token,
-        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
     }
     data = None
     if body is not None:
@@ -150,17 +135,24 @@ def _request(method: str, url: str, token: str,
 
 def get_pr_comments(owner: str, repo: str, pr: int, token: str,
                     max_pages: int = 10) -> list[dict]:
-    """Fetch *all* PR comments by paginating, then sort newest-first.
+    """Collect PR conversation comments up to the page limit, newest first.
 
-    GitCode's `?per_page=100` cap means PRs with >100 comments need pagination;
+    GitHub's `?per_page=100` cap means PRs with >100 comments need pagination;
     we also can't rely on the server's default ordering being chronological, so
     we re-sort by `created_at` descending after collection.
+
+    Args:
+        owner: GitHub account or organization.
+        repo: Repository name.
+        pr: Pull request number.
+        token: GitHub credential.
+        max_pages: Maximum number of comment pages to request.
     """
     collected: list[dict] = []
     for page in range(1, max_pages + 1):
         status, data = _request(
             "GET",
-            f"{GITCODE_API}/repos/{owner}/{repo}/pulls/{pr}/comments"
+            f"{GITHUB_API}/repos/{owner}/{repo}/issues/{pr}/comments"
             f"?per_page=100&page={page}",
             token,
         )
@@ -182,10 +174,16 @@ def get_pr_labels(owner: str, repo: str, pr: int, token: str) -> list[str]:
     Used by bypass-build detection to distinguish a real lint-only green
     (label ``ci-pipeline-passed`` present, ~50-90s duration) from a true
     bypass build (no label, ~17s duration, ran nothing).
+
+    Args:
+        owner: GitHub account or organization.
+        repo: Repository name.
+        pr: Pull request number.
+        token: GitHub credential.
     """
     status, data = _request(
         "GET",
-        f"{GITCODE_API}/repos/{owner}/{repo}/pulls/{pr}",
+        f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr}",
         token,
     )
     if status != 200 or not isinstance(data, dict):
@@ -202,10 +200,19 @@ def get_pr_labels(owner: str, repo: str, pr: int, token: str) -> list[str]:
 
 
 def post_pr_comment(owner: str, repo: str, pr: int, body: str, token: str) -> dict:
-    """Post one command or report to the selected PR."""
+    """Post one command to an open pull request, never to a plain issue.
+
+    Args:
+        owner: GitHub account or organization.
+        repo: Repository name.
+        pr: Pull request number.
+        body: Authorized conversation command.
+        token: GitHub credential.
+    """
+    _open_pull(owner, repo, pr, token)
     status, data = _request(
         "POST",
-        f"{GITCODE_API}/repos/{owner}/{repo}/pulls/{pr}/comments",
+        f"{GITHUB_API}/repos/{owner}/{repo}/issues/{pr}/comments",
         token,
         body={"body": body},
     )
@@ -326,15 +333,13 @@ def find_latest_pr_build(pr_number: int, job: str,
                          scan_depth: int = 60) -> Optional[dict]:
     """Find the newest non-ABORTED Jenkins build that belongs to this PR.
 
-    Queries the Jenkins job's builds API and filters builds whose
-    `description` contains "Pull Request #<pr>". Returns the build dict
-    (with keys ``number``, ``result``, ``building``, ``description``,
-    ``url``, ``timestamp``) for the *most recent* such build, OR None if no
-    build is associated with the PR.
+    Args:
+        pr_number: Exact pull request number in the build description.
+        job: Verified Jenkins job for the target repository.
+        scan_depth: Number of recent builds to examine.
 
-    ABORTED builds are skipped: when the user spams `/retest`, intermediate
-    builds get aborted and the *previous* fully-completed result is what
-    actually represents the gate verdict.
+    Returns:
+        A build record or None. A matching PR number alone cannot identify the tested commit.
     """
     url = (f"{_jenkins_base()}/job/{job}/api/json"
            f"?tree=builds[number,result,building,description,timestamp,duration,url]"
@@ -346,24 +351,10 @@ def find_latest_pr_build(pr_number: int, job: str,
     except urllib.error.URLError as e:
         raise GateDoctorError(f"Jenkins builds API failed: {e}") from e
 
-    needle = f"Pull Request #{pr_number}"
-    candidates = []
-    for b in data.get("builds", []):
-        desc = b.get("description") or ""
-        if needle not in desc:
-            continue
-        if b.get("result") == "ABORTED":
-            continue
-        if b.get("building"):
-            # In progress; remember but only return if nothing else newer.
-            candidates.append(b)
-            continue
-        candidates.append(b)
-    if not candidates:
-        return None
-    # Newest-first by build number
-    candidates.sort(key=lambda b: int(b.get("number") or 0), reverse=True)
-    return candidates[0]
+    needle = re.compile(rf"\bPull Request #{pr_number}\b")
+    candidates = (b for b in data.get("builds", [])
+                  if b.get("result") != "ABORTED" and needle.search(b.get("description") or ""))
+    return max(candidates, key=lambda b: int(b.get("number") or 0), default=None)
 
 
 def fetch_jenkins_console(pipeline_url_or_num: str | int,
@@ -462,23 +453,38 @@ def parse_console_failures(console: str) -> list[FailureEntry]:
 # Subcommands
 # ---------------------------------------------------------------------------
 def _token() -> str:
-    tok = os.environ.get("GITCODE_TOKEN", "").strip()
-    if not tok:
-        raise GateDoctorError("GITCODE_TOKEN not set. export GITCODE_TOKEN=<token>")
-    return tok
+    tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if tok:
+        return tok.strip()
+    try:
+        proc = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"],
+                              text=True, capture_output=True, check=False, timeout=10)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise GateDoctorError("Use gh auth login --hostname github.com, GH_TOKEN or GITHUB_TOKEN.")
 
 
 def cmd_retest(args: argparse.Namespace) -> int:
-    """Request a CI rerun on the selected PR."""
+    """Request a CI rerun on the selected PR.
+
+    Args:
+        args: Parsed command with a GitHub PR reference.
+    """
     owner, repo, pr = parse_pr_ref(args.pr)
     post_pr_comment(owner, repo, pr, "/retest", _token())
     print(f"/retest posted on {owner}/{repo}#{pr}")
-    print(f"https://gitcode.com/{owner}/{repo}/pulls/{pr}")
+    print(f"https://github.com/{owner}/{repo}/pull/{pr}")
     return 0
 
 
 def cmd_check_pr(args: argparse.Namespace) -> int:
-    """Request description and checklist validation on the selected PR."""
+    """Request description and checklist validation on the selected PR.
+
+    Args:
+        args: Parsed command with a GitHub PR reference.
+    """
     owner, repo, pr = parse_pr_ref(args.pr)
     post_pr_comment(owner, repo, pr, "/check-pr", _token())
     print(f"/check-pr posted on {owner}/{repo}#{pr}")
@@ -517,13 +523,7 @@ def _failure_log_excerpt(console: str) -> str:
 def _build_report_from_jenkins(owner: str, repo: str, pr: int,
                                jenkins_build: dict, job: str,
                                labels: Optional[list[str]] = None) -> dict:
-    """Pull Jenkins console for a build dict and turn it into a diagnose report.
-
-    ``labels`` is the current set of PR labels. When present, bypass-build
-    detection AND-s with ``ci-pipeline-passed not in labels`` — the bot only
-    applies that label to real green builds, so a labelled fast SUCCESS is a
-    legitimate lint-only run, not a bypass.
-    """
+    """Extract log evidence. PR labels and build duration cannot establish the tested SHA."""
     labels = labels or []
     build_num = int(jenkins_build["number"])
     build_url = jenkins_build.get("url") or f"{_jenkins_base()}/job/{job}/{build_num}/"
@@ -546,20 +546,15 @@ def _build_report_from_jenkins(owner: str, repo: str, pr: int,
     test_failures = _parse_test_failures(console)
 
     duration_ms = int(jenkins_build.get("duration") or 0)
-    # A bypass build is a fake green: someone posted /retest while
-    # pr-check-pass was missing, Jenkins ran a ~17-second no-op build that
-    # returns SUCCESS but proves nothing. The bot does NOT apply the
-    # ci-pipeline-passed label to those, so when the label IS present the
-    # build is a legitimate (often lint-only) green even if duration < 60s.
+    # A short, empty run is only a hint. Check the current head separately.
     is_bypass_build = (
         result == "SUCCESS"
         and 0 < duration_ms < _BYPASS_DURATION_MS
         and not parsed and not test_failures and not stages_failed
-        and "ci-pipeline-passed" not in labels
     )
     return {
         "pr": {"owner": owner, "repo": repo, "number": pr,
-               "url": f"https://gitcode.com/{owner}/{repo}/pulls/{pr}"},
+               "url": f"https://github.com/{owner}/{repo}/pull/{pr}"},
         "pipeline_number": build_num,
         "pipeline_url": build_url,
         "pipeline_result": result,
@@ -572,46 +567,23 @@ def _build_report_from_jenkins(owner: str, repo: str, pr: int,
         # Filled in by cmd_diagnose from comment stream (parse_latest_failure).
         "check_pr_failure": None,
         "gate_trigger_blocked": None,
-        # gate_ok aggregates pipeline-side + /check-pr-side verdicts. Set by
-        # cmd_diagnose after the comment stream is parsed.
+        "note": "Confirm the tested SHA and GitHub checks for the current PR head.",
         "gate_ok": None,
         "raw_log_excerpt": _failure_log_excerpt(console),
     }
 
 
 def _diagnose_finished_build(owner, repo, pr, build, job) -> int:
-    """Emit the report + gate_ok verdict for a completed Jenkins build."""
-    # Fetch PR labels up front so bypass-build detection can AND on
-    # whether the bot has applied `ci-pipeline-passed` (the
-    # label-authoritative real-green signal).
+    """Report log and comment evidence without declaring the current head green."""
     labels = get_pr_labels(owner, repo, pr, _token())
     report = _build_report_from_jenkins(owner, repo, pr, build, job,
                                         labels=labels)
-    # The bot's /check-pr verdict is independent of the Jenkins build —
-    # a "SUCCESS" build can be a 17-second bypass when the PR still
-    # lacks the pr-check-pass label. Always attach the comment-side signals.
     comments = get_pr_comments(owner, repo, pr, _token())
     summary = parse_latest_failure(comments)
     if summary.check_pr_failure:
         report["check_pr_failure"] = summary.check_pr_failure
     if summary.gate_trigger_blocked:
         report["gate_trigger_blocked"] = summary.gate_trigger_blocked
-    # Aggregate verdict: green when the bot has applied BOTH terminal
-    # labels (`pr-check-pass` AND `ci-pipeline-passed`) on the PR.
-    # Label-side truth supersedes the comment-stream-derived
-    # `check_pr_failure` text (which can lag stale across builds) and
-    # the script's `is_bypass_build` heuristic (which can false-
-    # positive on lint-only sub-60s pipelines).
-    labels_now = report.get("labels") or []
-    has_both_labels = (
-        "pr-check-pass" in labels_now and "ci-pipeline-passed" in labels_now
-    )
-    report["gate_ok"] = has_both_labels or (
-        report["pipeline_result"] == "SUCCESS"
-        and not report["is_bypass_build"]
-        and report["check_pr_failure"] is None
-        and report["gate_trigger_blocked"] is None
-    )
     json.dump(report, sys.stdout, indent=2, ensure_ascii=False)
     sys.stdout.write("\n")
     # exit 0 even when pipeline failed — diagnose is informational
@@ -637,11 +609,12 @@ def _build_pending_report(owner: str, repo: str, pr: int, build: Optional[dict],
         stale_pipe = None
     report = {
         "pr": {"owner": owner, "repo": repo, "number": pr,
-               "url": f"https://gitcode.com/{owner}/{repo}/pulls/{pr}"},
+               "url": f"https://github.com/{owner}/{repo}/pull/{pr}"},
         "pipeline_number": pipe_num,
         "pipeline_url": pipe_url,
         "pipeline_result": pipe_res,
         "previous_pipeline_number": stale_pipe,
+        "gate_ok": None,
         "failed_stages": [s.name for s in summary.failed_stages] if not pipe_res else [],
         "failures": [],
         "test_failures": [],
@@ -661,33 +634,63 @@ def _diagnose_pending(owner, repo, pr, build, job) -> int:
     comments = get_pr_comments(owner, repo, pr, _token())
     summary = parse_latest_failure(comments)
     report = _build_pending_report(owner, repo, pr, build, summary)
-    if summary.pipeline_url:
+    if not build and summary.pipeline_url:
         console = fetch_jenkins_console(
             summary.pipeline_number or summary.pipeline_url, default_job=job)
         failures = parse_console_failures(console)
         report["failures"] = [asdict(f) for f in failures]
-    # gate_ok aggregate (same definition as the Jenkins-direct path).
-    # In the fallback path we don't have build duration, so we can't detect
-    # a bypass build; we only mark gate_ok = True when comments show no
-    # failed stages AND no /check-pr fail AND no trigger-blocked notice.
-    report["gate_ok"] = (
-        not report["failed_stages"]
-        and report["check_pr_failure"] is None
-        and report["gate_trigger_blocked"] is None
-        and report["pipeline_result"] != "BUILDING"
-    )
     json.dump(report, sys.stdout, indent=2, ensure_ascii=False)
     sys.stdout.write("\n")
-    return 0 if (summary.failed_stages or summary.check_pr_failure
-                 or summary.gate_trigger_blocked or summary.pipeline_number) else 1
+    return 0 if (report["pipeline_number"] or summary.failed_stages or summary.check_pr_failure
+                 or summary.gate_trigger_blocked) else 1
+
+
+def _open_pull(owner: str, repo: str, pr: int, token: str) -> dict:
+    """Resolve a pull request before using the shared issue conversation endpoint."""
+    status, data = _request("GET", f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr}", token)
+    if status != 200 or not isinstance(data, dict) or data.get("state") != "open":
+        raise GateDoctorError(f"Expected an open GitHub PR at {owner}/{repo}#{pr} (HTTP {status})")
+    return data
+
+
+def _github_report(owner: str, repo: str, pr: int, *, plan: bool = False) -> int:
+    """Report GitHub signals scoped to an observed head. Labels alone cannot prove success."""
+    token = _token()
+    pull = _open_pull(owner, repo, pr, token)
+    sha = pull["head"]["sha"]
+    base = f"{GITHUB_API}/repos/{owner}/{repo}/commits/{sha}"
+    report = {
+        "pr": {"url": pull["html_url"], "head": sha, "author": pull["user"]["login"]},
+        "labels": [label["name"] for label in pull["labels"]],
+        "diagnose_only": not plan,
+    }
+    for path, key in (("status", "statuses"), ("check-runs", "check_runs")):
+        status, data = _request("GET", f"{base}/{path}?per_page=100", token)
+        if status != 200 or not isinstance(data, dict):
+            raise GateDoctorError(f"Cannot read {key} for {sha} (HTTP {status})")
+        signals = data[key]
+        report[key] = [{k: item.get(k) for k in ("context", "state", "target_url", "name",
+                                                "status", "conclusion", "details_url") if k in item}
+                       for item in signals]
+        if data.get("total_count", len(signals)) > len(signals):
+            report["incomplete"] = True
+    if plan:
+        report["actions"] = ["Inspect failing checks and the Jenkins report for this head before editing or retrying."]
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_diagnose(args: argparse.Namespace) -> int:
-    """Emit a JSON report of the PR's latest pipeline + ``/check-pr`` state."""
+    """Emit a JSON report of the PR's latest pipeline + ``/check-pr`` state.
+
+    Args:
+        args: PR reference and optional Jenkins job name.
+    """
     owner, repo, pr = parse_pr_ref(args.pr)
 
-    # Source of truth #1: Jenkins API — newest non-ABORTED build for this PR.
-    job = jenkins_job_for(owner, repo, getattr(args, "jenkins_job", None))
+    job = getattr(args, "jenkins_job", None)
+    if not job:
+        return _github_report(owner, repo, pr, plan=False)
     build = find_latest_pr_build(pr, job=job)
     if build and not build.get("building"):
         return _diagnose_finished_build(owner, repo, pr, build, job)
@@ -696,18 +699,25 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 
 
 def cmd_autofix(args: argparse.Namespace) -> int:
-    """Emit a structured plan; the LLM caller executes the patch+commit step."""
+    """Emit a structured plan; the LLM caller executes the patch+commit step.
+
+    Args:
+        args: PR reference and optional Jenkins job name.
+    """
     owner, repo, pr = parse_pr_ref(args.pr)
+
+    # Use the same source as diagnose.
+    job = getattr(args, "jenkins_job", None)
+    if not job:
+        return _github_report(owner, repo, pr, plan=True)
 
     plan: dict = {
         "pr": {"owner": owner, "repo": repo, "number": pr,
-               "url": f"https://gitcode.com/{owner}/{repo}/pulls/{pr}"},
+               "url": f"https://github.com/{owner}/{repo}/pull/{pr}"},
         "diagnose_only": False,
         "actions": [],
     }
 
-    # Prefer Jenkins-direct latest build over PR comments.
-    job = jenkins_job_for(owner, repo, getattr(args, "jenkins_job", None))
     build = find_latest_pr_build(pr, job=job)
     if build and not build.get("building"):
         labels = get_pr_labels(owner, repo, pr, _token())
@@ -715,22 +725,26 @@ def cmd_autofix(args: argparse.Namespace) -> int:
                                             labels=labels)
         plan.update(report)
         if report["pipeline_result"] == "SUCCESS":
-            plan["actions"] = ["Pipeline already green - nothing to do."]
+            plan["actions"] = [report["note"]]
         else:
             plan["actions"] = [
                 "Read references/common-failures.md for each stage in failed_stages.",
                 ("For each entry in `failures` and `test_failures`, run the "
-                 "3-question triage from references/workflow.md before assuming "
+                 "3-question triage from references/flake-policy.md before assuming "
                  "the failure is unrelated. Out-of-diff failures CAN be "
                  "PR-induced via submodule pins, env vars, or site-packages."),
                 "Edit only the files truly responsible.",
                 "Run pylint --rcfile=.pylintrc on touched .py files; resolve reported violations.",
-                (f"`autogit commit -m \"fix(...): satisfy "
-                 f"{', '.join(plan['failed_stages']) or 'gate'}\"`"),
+                f"Verify the tested SHA and authorization before `autogithub pr --to {pr} --amend --no-rebase`.",
                 f"`gate_doctor.py retest {owner}/{repo}#{pr}`",
             ]
         json.dump(plan, sys.stdout, indent=2, ensure_ascii=False)
         sys.stdout.write("\n")
+        return 0
+
+    if build and build.get("building"):
+        plan["actions"] = [f"Build #{build['number']} is running. Recheck this build before acting."]
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
 
     comments = get_pr_comments(owner, repo, pr, _token())
@@ -748,7 +762,7 @@ def cmd_autofix(args: argparse.Namespace) -> int:
             "Read references/common-failures.md for each unique stage above.",
             "Edit the offending files using the Read+Edit tools.",
             "Run pylint --rcfile=.pylintrc on touched .py files; resolve reported violations.",
-            f"`autogit commit -m \"fix(...): satisfy {', '.join(plan['failed_stages'])}\"`",
+            f"Verify the tested SHA and authorization before `autogithub pr --to {pr} --amend --no-rebase`.",
             f"`gate_doctor.py retest {owner}/{repo}#{pr}`",
         ]
     elif summary.check_pr_failure:
@@ -756,7 +770,7 @@ def cmd_autofix(args: argparse.Namespace) -> int:
         plan["failed_stages"] = ["/check-pr"]
         plan["actions"] = [
             "Update PR description to satisfy the failing check-list / template item.",
-            "Use `autogit update <pr> --title --body` to push the new description.",
+            "Use `autogithub update <pr> --title --body` to push the new description.",
             f"`gate_doctor.py check-pr {owner}/{repo}#{pr}`",
         ]
     else:
@@ -787,16 +801,14 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "pr",
             help=("PR reference. A bare number / '#N' uses GATE_DOCTOR_REPO. Use full URL "
-                  "'https://gitcode.com/<owner>/<repo>/pull/<N>' or "
+                  "'https://github.com/<owner>/<repo>/pull/<N>' or "
                   "'<owner>/<repo>#<N>' to specify the repository explicitly.")
         )
         if name in ("diagnose", "autofix"):
             sp.add_argument(
                 "--jenkins-job",
                 default=None,
-                help=("Override the Jenkins gate job. The HyperParallel job is selected "
-                      "for repositories named hyper-parallel; other repositories require "
-                      "this option. Set JENKINS_URL to the Jenkins base URL.")
+                help="Opt into Jenkins log analysis using this job name and JENKINS_URL.",
             )
         sp.set_defaults(func=fn)
     return p

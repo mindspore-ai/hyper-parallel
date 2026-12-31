@@ -18,7 +18,7 @@ autofix close-the-gate loop.
 
 | Pattern across consecutive builds | Action |
 |---|---|
-| Any failure judged PR-INDUCED | Patch the file. Local pylint 10.00/10. `autogit commit`. `/retest`. |
+| Any failure judged PR-INDUCED | Patch the file. Local pylint 10.00/10. Follow the [PR update workflow](workflow.md). |
 | All UNRELATED, **same** test fails ≥2 builds, PR-author authorized | **Path C (temp comment-out).** Apply a `gate-doctor: temp-skip` marker on the failing test in the PR branch, commit, `/retest`. Remember the entry in conversation memory so the final report can flag it for revert. See "Path C" below. |
 | All UNRELATED, **same** test fails ≥2 builds, NOT PR-author authorized | **Path B (sticky flake comment).** Post a PR comment with triage evidence, escalate to maintainer. Do NOT silently `@skip` upstream tests. |
 | All UNRELATED, **different** tests each build | **Path A (random flake).** Just `/retest`. No patch, no comment. Cap at 5 in a row, then escalate. |
@@ -169,16 +169,11 @@ This appears unrelated to the PR's changes. Please advise whether to
 back-off until the PR carries `ci-pipeline-passed`.
 ```
 
-Post via a direct API call with the `GITCODE_TOKEN` env var (the
-same shape the existing `retest` / `check-pr` subcommands use under
-the hood):
+For an authorized comment, verify the current head, check for an existing
+report, then submit the reviewed English text on the GitHub PR.
 
 ```bash
-curl -sX POST \
-  -H "PRIVATE-TOKEN: $GITCODE_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"body\": \"$BODY\"}" \
-  "https://gitcode.com/api/v5/repos/<owner>/<repo>/pulls/<N>/comments"
+gh pr comment "$PR_NUMBER" --repo "$OWNER/$REPO" --body "$BODY"
 ```
 
 ## Path C — PR-author-authorized temp comment-out
@@ -237,7 +232,7 @@ Properties (the agent MUST follow all of these):
   application. Before editing, grep the file for any existing
   `gate-doctor: temp-skip` block that already mentions this test —
   if one exists, leave it alone (don't stack duplicates).
-- A separate fix commit is produced via autogit:
+- Use [autogithub](../../autogithub/SKILL.md) for an authorized PR update:
   `fix(<area>): temp-skip <test-name> as unrelated flake (gd-tmpskip-…)`.
   The commit message is greppable for later cleanup.
 - Class methods (`TestX::test_y`) and parametrized IDs (`test_y[param-1]`)

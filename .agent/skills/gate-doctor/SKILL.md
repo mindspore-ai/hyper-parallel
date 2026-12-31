@@ -1,75 +1,60 @@
 ---
 name: gate-doctor
-description: >
-  Drive a red HyperParallel GitCode PR gate to green: diagnose,
-  /check-pr → /retest, triage failures, patch or escalate, loop until
-  both pr-check-pass and ci-pipeline-passed. Use for 门禁/CI/retest/
-  check-pr/autofix/把 PR 修绿, or any HyperParallel GitCode PR gate request.
-  Use a full PR URL or owner/repo#N; configure GATE_DOCTOR_REPO for bare
-  numbers. Details load from references/ on demand.
+description: >-
+  Diagnose GitHub PR checks and Jenkins failures for the current head. Use for 门禁, /check-pr
+  or /retest. A status inquiry is read-only.
 ---
 
 # Gate Doctor
 
-End-to-end PR gate diagnose + autofix for HyperParallel on GitCode.
-**This file is the index + hard red lines.** Load the matching
-`references/*.md` before acting on that topic — do not improvise policy.
+Start with a read-only diagnosis of the current GitHub head. Use
+[autogithub](../autogithub/SKILL.md) for submission or PR metadata changes.
 
 ## Tool Requirements
 
-- `GITCODE_TOKEN` (PR-comment write), same as autogit
-- `GATE_DOCTOR_REPO=owner/hyper-parallel` when using bare PR numbers
-- `JENKINS_URL` set to the deployment's Jenkins base URL for diagnose/autofix
-- `git` with `origin` (fork) + `upstream` (main)
-- `python3.8+` with `pylint==3.3.7` (CI parity)
-- Working `autogit` skill (autofix commits via it)
+- Authenticate on github.com with `gh auth login`, `GH_TOKEN` or `GITHUB_TOKEN`.
+  Posting commands requires permission to comment on the PR.
+- Set `GATE_DOCTOR_REPO=owner/hyper-parallel` when using bare PR numbers.
+- For optional Jenkins log analysis, set `JENKINS_URL` and pass the verified `--jenkins-job` name.
+- Check [the submission workflow](../autogithub/SKILL.md) before publishing fixes.
 
 ## Subcommands
 
 | Intent | Command | Purpose |
 |---|---|---|
-| 看情况 / 诊断 / bare PR link | `diagnose <pr>` | Read-only Jenkins + labels → JSON |
+| Check status / 诊断门禁 | `diagnose <pr>` | Read-only GitHub status, check runs and labels |
 | 触发门禁 / `/retest` | `retest <pr>` | Post `/retest` |
 | 校验描述 / `/check-pr` | `check-pr <pr>` | Post `/check-pr` |
-| 修绿 / autofix / 一直跑到通过 | `autofix <pr>` | Closed loop until terminal |
+| 修绿 / autofix / 一直跑到通过 | `autofix <pr>` | Read-only plan for the caller |
 
 ```bash
-python3 {skill_dir}/scripts/gate_doctor.py <subcommand> <pr_ref> [options]
+python3 .agent/skills/gate-doctor/scripts/gate_doctor.py diagnose OWNER/REPO#N
 ```
 
-PR refs: `#647` uses `GATE_DOCTOR_REPO`; a full GitCode URL or `owner/repo#N`
-selects the repository explicitly. HyperParallel uses `Hyper-Parallel_Atomgit_Gate`;
-other repositories need `--jenkins-job=<name>`.
-No PR id → resolve from current branch via GitCode API, else ask once.
-
-Announce at start: `Running gate-doctor <subcommand> …`
+Use a full GitHub PR URL or `owner/repo#N` to select a repository explicitly.
+Always start with `diagnose`. Neither `diagnose` nor `autofix` edits files, posts a comment or starts a watcher.
 
 ## Load-by-phase navigation
 
 | When | Read first |
 |---|---|
 | Any subcommand mechanics, stuck gate, pylint invoke | [references/workflow.md](references/workflow.md) |
-| Interpreting diagnose JSON / bypass / dual labels | [references/diagnose-signals.md](references/diagnose-signals.md) |
-| autofix persistence, ScheduleWakeup, 7 terminal states | [references/closed-loop.md](references/closed-loop.md) |
-| Failure routing Path A/B/C, 3-question triage, temp-skip | [references/flake-policy.md](references/flake-policy.md) |
+| GitHub checks and optional Jenkins evidence | [references/diagnose-signals.md](references/diagnose-signals.md) |
+| Monitoring a PR and stopping conditions | [references/closed-loop.md](references/closed-loop.md) |
+| Triage of regressions, flaky tests and inconclusive failures | [references/flake-policy.md](references/flake-policy.md) |
 | PR-INDUCED production fix vs deep→ask-human | [references/root-cause-fix.md](references/root-cause-fix.md) |
 | Before editing for a `Check_*` / `/check-pr` failure | [references/common-failures.md](references/common-failures.md) |
 | Every terminal exit (success or escalate) | [references/final-report.md](references/final-report.md) |
 
-**Canonical autofix shape:** `/check-pr` before every `/retest` → triage
-via flake-policy → fix via common-failures / root-cause-fix → both
-labels for green. Always start a bare PR link with `diagnose`.
+## GitHub review and CI
 
-## Hard rules (must not violate)
+Follow the [current CI and review rules](../../../CONTRIBUTING.md#ci-review-and-merge).
+Check the PR head SHA again before reporting success. Review approval, CLA and CI are distinct.
+A label or an older successful build alone cannot establish the current head's result.
+Report missing or incomplete checks explicitly. Post a single command only for an authorized request.
 
-**Loop**
-
-- Trust only `diagnose` Jenkins fields — never invent build numbers.
-- Never `/retest` without fresh `pr-check-pass` (else bypass build).
-- Poll via ScheduleWakeup 60s → 270s → 1200s → 1800s; no raw `sleep` > 60s.
-- Terminal success = **both** `pr-check-pass` and `ci-pipeline-passed`.
-- `autofix` returns only on a documented terminal state (see closed-loop).
-- Patch ceiling: **2** fix commits per invocation, then `patch-ceiling`.
+The Jenkins-specific procedures in the references apply only with a verified job and build
+for this PR and head. Use the GitHub rules above for PR status and merge eligibility.
 
 **Edits**
 
@@ -89,7 +74,7 @@ labels for green. Always start a bare PR link with `diagnose`.
 - `diagnose` read-only; `retest`/`check-pr` only post one comment.
 - `autofix` stays inside the PR diff; never edit `upstream/master`;
   touch PR template only if that is the failing check.
-- No AI attribution trailers in commits (`autogit` hook rejects them).
+- No AI attribution trailers in commits (`autogithub` hook rejects them).
 - Do not touch submodules unless the
   failure is inside tracked submodule files.
 - If `.agent/rules/code-style.md` exists, load it before patching
@@ -99,9 +84,9 @@ labels for green. Always start a bare PR link with `diagnose`.
 
 | Error | Fix |
 |---|---|
-| `GITCODE_TOKEN not found` | `export GITCODE_TOKEN=<token>` |
-| Missing repository or Jenkins configuration | Set `GATE_DOCTOR_REPO` or pass an explicit PR reference; set `JENKINS_URL` for diagnosis |
+| Missing credential | Check `gh auth status --hostname github.com` or the process token |
+| Missing repository or Jenkins configuration | Set `GATE_DOCTOR_REPO` or pass an explicit PR reference; set `JENKINS_URL` only with `--jenkins-job` |
 | Cannot reach the configured Jenkins host | Verify `JENKINS_URL` and the network path |
-| `No failure comments on PR` | `retest` then re-`diagnose` |
+| No failure comments | Read checks and statuses for the current head |
 | Same failure after autofix | Stop; ask user (may need manual root cause) |
-| autogit refuses (submodule dirty) | `git -C <submodule> clean -fdx` then retry |
+| autogithub refuses (submodule dirty) | Inspect `git -C <submodule> status --short` and preserve unrelated changes |

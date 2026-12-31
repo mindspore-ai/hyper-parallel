@@ -16,7 +16,7 @@ case "$FILE_PATH" in
 esac
 
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-SCRIPT_PATH="$REPO_ROOT/.agent/skills/autogit/scripts/code_style_guard.py"
+SCRIPT_PATH="$REPO_ROOT/.agent/skills/autogithub/scripts/code_style_guard.py"
 
 if [ ! -f "$SCRIPT_PATH" ]; then
     exit 0

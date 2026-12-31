@@ -1,7 +1,7 @@
 # /gen-commit-msg — Generate Commit Message
 
 Generate a well-formatted commit message based on staged changes, without running the
-full `autogit commit` workflow.
+full `autogithub commit` workflow.
 
 ## Usage
 
@@ -61,7 +61,7 @@ Infer scope from changed file paths:
 
 **Format:**
 
-```
+```text
 <type>(<scope>): <subject>
 
 <body>
@@ -78,7 +78,7 @@ Infer scope from changed file paths:
 
 Show preview:
 
-```
+```text
 ─────────────────────────────────────
 feat(ops): add parallel conv3d operator
 
@@ -100,7 +100,7 @@ EOF
 
 **Single op addition:**
 
-```
+```text
 feat(ops): add parallel unbind operator
 
 Support unbind with automatic layout derivation for
@@ -109,7 +109,7 @@ sharded tensors along any dimension.
 
 **Distributed-tensor fix:**
 
-```
+```text
 fix(dtensor): align reduce_scatter return type across call sites
 
 One path returned a raw local tensor while the other returned
@@ -119,7 +119,7 @@ layout.
 
 **FSDP change:**
 
-```
+```text
 refactor(fsdp): simplify parameter unsharding lifecycle
 
 Consolidate pre-forward and pre-backward unsharding into
@@ -128,5 +128,5 @@ a shared helper to remove duplicated lifecycle code.
 
 ## See Also
 
-- `/commit` — Full stage, lint-check, commit, push workflow via autogit
+- `/commit` — Full stage, lint-check, commit, push workflow via autogithub
 - `.agent/rules/code-style.md` — Commit convention rules

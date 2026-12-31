@@ -5,6 +5,9 @@ This catalog describes the agent workflows, standalone tooling, and examples
 in this directory. Model bring-up and performance experiments use the
 training interfaces available in the selected checkout.
 
+Write GitHub PR titles and descriptions and issue titles and bodies in English.
+Use the [upstream PR template and issue forms](skills/autogithub/references/orchestration.md#language-and-templates).
+
 ## Workflow catalog
 
 ### Skills
@@ -13,7 +16,7 @@ training interfaces available in the selected checkout.
 |---|---|
 | **add-unit-test** | [Unit test authoring](skills/add-unit-test/SKILL.md) |
 | **ascend-profiling-timeline** | [Interactive Ascend timelines and layer SVG reports](skills/ascend-profiling-timeline/SKILL.md) |
-| **autogit** | [Commit and review workflow](skills/autogit/SKILL.md) |
+| **autogithub** | [GitHub fork submissions](skills/autogithub/SKILL.md) |
 | **autoresearch** | [Bounded experiment loop and experience consolidation](skills/autoresearch/SKILL.md) |
 | **bringup-benchmark** | [Bring-up asset evaluation](skills/bringup-benchmark/SKILL.md) |
 | **cluster-debug** | [Multi-rank failure diagnosis](skills/cluster-debug/SKILL.md) |
@@ -23,9 +26,8 @@ training interfaces available in the selected checkout.
 | **dist-op-dev** | [Distributed operator development](skills/dist-op-dev/SKILL.md) |
 | **feature-doc** | [Feature and model documentation](skills/feature-doc/SKILL.md) |
 | **formal-verification** | [Training contracts and formal verification](skills/formal-verification/SKILL.md) |
-| **gate-doctor** | [CI gate diagnosis](skills/gate-doctor/SKILL.md) |
+| **gate-doctor** | [GitHub CI diagnosis](skills/gate-doctor/SKILL.md) |
 | **hyper-insight** | [HyperInsight offline profiling reports, parallel timelines and operator analysis](skills/hyper-insight/SKILL.md) |
-| **op-select-dev** | [OpSelect operator family development](skills/op-select-dev/SKILL.md) |
 | **hf-model-integration** | [Model adaptation and migration](skills/hf-model-integration/SKILL.md) |
 | **hf-model-precision-validation** | [Model parity and numerical acceptance](skills/hf-model-precision-validation/SKILL.md) |
 | **knowledge-retrieval** | [Repository evidence retrieval](skills/knowledge-retrieval/SKILL.md) |

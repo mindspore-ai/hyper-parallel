@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Token management and GitCode HTTP API operations for AutoGit."""
+"""Token management and GitHub HTTP API operations for AutoGitHub."""
 
 import json
 import os
@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from models import CREDENTIAL_HOST, GITCODE_API_BASE
+from models import AutoGitHubError, GITHUB_API_BASE
 
 
 # ============================================================================
@@ -30,53 +30,40 @@ from models import CREDENTIAL_HOST, GITCODE_API_BASE
 # ============================================================================
 
 def get_token() -> Optional[str]:
-    """Get the GitCode API token from environment or git credentials.
-
-    Checks ``GITCODE_TOKEN`` environment variable first, then falls back
-    to ``git credential fill``.
-
-    Returns:
-        Token string, or None if not found.
-    """
-    token = os.environ.get("GITCODE_TOKEN")
+    """Use a process token or the active github.com account in GitHub CLI."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
-        return token
-
+        return token.strip()
     try:
         proc = subprocess.run(
-            ["git", "credential", "fill"],
-            input=f"protocol=https\nhost={CREDENTIAL_HOST}\n",
-            capture_output=True, text=True, timeout=10,
-            check=False
+            ["gh", "auth", "token", "--hostname", "github.com"],
+            capture_output=True, text=True, timeout=10, check=False,
         )
-        if proc.returncode == 0:
-            for line in proc.stdout.strip().split("\n"):
-                if line.startswith("password="):
-                    return line.split("=", 1)[1]
-    except Exception:  # pylint: disable=broad-except
-        pass
-    return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 # ============================================================================
-# GitCode API
+# GitHub API
 # ============================================================================
 
 def api_request(method: str, endpoint: str, token: str,
                 data: Optional[Dict] = None) -> Tuple[int, Any]:
-    """Send an HTTP request to the GitCode API.
+    """Send an HTTP request to the GitHub API.
 
     Args:
         method: HTTP method (GET, POST, PATCH, etc.).
-        endpoint: API endpoint path (appended to GITCODE_API_BASE).
+        endpoint: API endpoint path (appended to GITHUB_API_BASE).
         token: Bearer token for authorization.
         data: Optional JSON-serializable request body.
 
     Returns:
         Tuple of (HTTP status code, parsed JSON response).
     """
-    url = f"{GITCODE_API_BASE}{endpoint}"
+    url = f"{GITHUB_API_BASE}{endpoint}"
     headers = {
+        "Accept": "application/vnd.github+json",
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
     }
@@ -97,7 +84,7 @@ def api_request(method: str, endpoint: str, token: str,
 
 def get_pr_info(owner: str, repo: str, pr_number: int,
                 token: str) -> Tuple[int, Any]:
-    """Get PR information from GitCode.
+    """Get PR information from GitHub.
 
     Args:
         owner: Repository owner.
@@ -109,70 +96,6 @@ def get_pr_info(owner: str, repo: str, pr_number: int,
         Tuple of (status_code, response_data).
     """
     return api_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}", token)
-
-
-def get_pr_commits(owner: str, repo: str, pr_number: int,
-                   token: str) -> Tuple[int, Any]:
-    """Get the list of commits for a PR.
-
-    Args:
-        owner: Repository owner.
-        repo: Repository name.
-        pr_number: Pull request number.
-        token: API token.
-
-    Returns:
-        Tuple of (status_code, response_data).
-    """
-    return api_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/commits", token)
-
-
-def get_pr_files(owner: str, repo: str, pr_number: int,
-                 token: str) -> Tuple[int, Any]:
-    """Get the list of changed files for a PR.
-
-    Args:
-        owner: Repository owner.
-        repo: Repository name.
-        pr_number: Pull request number.
-        token: API token.
-
-    Returns:
-        Tuple of (status_code, response_data).
-    """
-    return api_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/files", token)
-
-
-def get_pr_stats(owner: str, repo: str, pr_number: int,
-                 token: str) -> Dict[str, int]:
-    """Get PR statistics via commits/files sub-endpoints.
-
-    GitCode PR detail does not include commits/additions/deletions/changed_files,
-    so this fetches them from sub-endpoints.
-
-    Args:
-        owner: Repository owner.
-        repo: Repository name.
-        pr_number: Pull request number.
-        token: API token.
-
-    Returns:
-        Dict with keys: commits, changed_files, additions, deletions.
-    """
-    stats: Dict[str, int] = {"commits": 0, "changed_files": 0, "additions": 0, "deletions": 0}
-
-    status, data = get_pr_commits(owner, repo, pr_number, token)
-    if status == 200 and isinstance(data, list):
-        stats["commits"] = len(data)
-
-    status, data = get_pr_files(owner, repo, pr_number, token)
-    if status == 200 and isinstance(data, list):
-        stats["changed_files"] = len(data)
-        for f in data:
-            stats["additions"] += f.get("additions", 0)
-            stats["deletions"] += f.get("deletions", 0)
-
-    return stats
 
 
 def add_reviewers(owner: str, repo: str, pr_number: int, token: str,
@@ -212,7 +135,7 @@ def get_pr_status_display(owner: str, repo: str, pr_number: int,
     """
     status_code, pr_data = get_pr_info(owner, repo, pr_number, token)
     if status_code != 200:
-        return f"Cannot get PR #{pr_number} info: {pr_data}"
+        raise AutoGitHubError(f"Cannot get PR #{pr_number} (HTTP {status_code}): {pr_data}")
 
     title = pr_data.get("title", "N/A")
     state = pr_data.get("state", "unknown")
@@ -229,11 +152,10 @@ def get_pr_status_display(owner: str, repo: str, pr_number: int,
     user = pr_data.get("user", {})
     author = user.get("login", "unknown")
 
-    stats = get_pr_stats(owner, repo, pr_number, token)
-    additions = pr_data.get("additions") or stats["additions"]
-    deletions = pr_data.get("deletions") or stats["deletions"]
-    changed_files = pr_data.get("changed_files") or stats["changed_files"]
-    commits = pr_data.get("commits") or stats["commits"]
+    additions = pr_data["additions"]
+    deletions = pr_data["deletions"]
+    changed_files = pr_data["changed_files"]
+    commits = pr_data["commits"]
 
     if merged:
         status_icon = "Merged"
@@ -252,7 +174,7 @@ PR #{pr_number}: {title[:50]}
 
 Status: {status_icon}
 Author: {author}
-Branch: {head_ref} -> {base_ref}
+Branch: {head_ref} -> {base_ref} ({head_info.get("sha", "unknown")})
 Created: {created}  Updated: {updated}
 
 Stats: +{additions} -{deletions} | {changed_files} files | {commits} commits
@@ -260,14 +182,13 @@ Stats: +{additions} -{deletions} | {changed_files} files | {commits} commits
     if reviewer_names:
         output += f"Reviewers: {', '.join(reviewer_names)}\n"
 
-    output += f"\nhttps://gitcode.com/{owner}/{repo}/pull/{pr_number}\n"
+    output += f"\nhttps://github.com/{owner}/{repo}/pull/{pr_number}\n"
     return output
 
 
 def create_pr(owner: str, repo: str, token: str, title: str, body: str,
-              head: str, base: str, fork_owner: str,
-              fork_repo: str) -> Tuple[int, Any]:
-    """Create a PR on GitCode.
+              head: str, base: str, fork_repo: str) -> Tuple[int, Any]:
+    """Create a PR on GitHub.
 
     Args:
         owner: Upstream repository owner.
@@ -277,7 +198,6 @@ def create_pr(owner: str, repo: str, token: str, title: str, body: str,
         body: PR description body.
         head: Head branch reference (e.g. 'fork_owner:branch').
         base: Target branch name.
-        fork_owner: Fork repository owner.
         fork_repo: Fork repository name.
 
     Returns:
@@ -288,15 +208,10 @@ def create_pr(owner: str, repo: str, token: str, title: str, body: str,
         "body": body,
         "head": head,
         "base": base,
-        "fork_path": f"{fork_owner}/{fork_repo}"
     }
-    status, result = api_request("POST", f"/repos/{owner}/{repo}/pulls", token, data)
-
-    if status in [200, 201] and isinstance(result, dict):
-        pr_number = result.get("number") or result.get("iid")
-        if pr_number:
-            result["html_url"] = f"https://gitcode.com/{owner}/{repo}/pull/{pr_number}"
-    return status, result
+    if head.partition(":")[0].casefold() == owner.casefold():
+        data["head_repo"] = fork_repo
+    return api_request("POST", f"/repos/{owner}/{repo}/pulls", token, data)
 
 
 def update_pr_description(owner: str, repo: str, pr_number: int, token: str,

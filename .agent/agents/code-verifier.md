@@ -33,16 +33,16 @@ C/C++ → clang-format · md → markdownlint.
 ### 2 — Style & lint
 
 ```bash
-python3 .agent/skills/autogit/scripts/code_style_guard.py --fix <files>
-python3 .agent/skills/autogit/scripts/autogit.py check
+python3 .agent/skills/autogithub/scripts/code_style_guard.py --fix <files>
+python3 .agent/skills/autogithub/scripts/autogithub.py check
 ```
 
-Fallback tools if autogit missing: pylint / lizard / codespell / markdownlint /
-clang-format (see autogit `check` implementation).
+Fallback tools if autogithub missing: pylint / lizard / codespell / markdownlint /
+clang-format (see autogithub `check` implementation).
 
 ### 3 — Tests
 
-Prefer path-scoped pytest; else `autogit.py test` (`tests/ut`). Skip
+Prefer path-scoped pytest; else `autogithub.py test` (`tests/ut`). Skip
 distributed ST without GPU/NPU and document skips. Patterns:
 `.agent/rules/testing.md`.
 

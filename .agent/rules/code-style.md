@@ -12,7 +12,7 @@ Use these rules as the default coding style and convention set for HyperParallel
 ## File And Formatting Rules
 
 - All `.py` files must start with the Apache 2.0 license header at lines 1-16.
-- **Copyright year**: for a **new file**, write `Copyright <current_year>` (the calendar year at creation — read the date from the environment). For an **existing file** whose header year differs from the current year, the header becomes `Copyright <existing_year>-<current_year>` (e.g. `2025-2026`). `autogit` extends this range automatically on commit; do not hand-edit to a past year on a new file.
+- **Copyright year**: for a **new file**, write `Copyright <current_year>` (the calendar year at creation — read the date from the environment). For an **existing file** whose header year differs from the current year, the header becomes `Copyright <existing_year>-<current_year>` (e.g. `2025-2026`). `autogithub` extends this range automatically on commit; do not hand-edit to a past year on a new file.
 - Keep Python lines to about 120 characters, following PEP 8 where practical.
 - Keep C++ lines to 120 characters, following the project `.clang-format` and Google style expectations.
 - Keep module-level function and class definitions separated by two blank lines.
@@ -184,4 +184,4 @@ Allowed types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`.
 - Body (optional): explain *why*, wrap reasonably; keep business-side only.
 - Do not include AI-assistant or IDE attribution trailers such as `Made-with: <tool>` or `Co-authored-by: <AI assistant>`.
 - Do not include third-party AI tool/service names in commit messages.
-- Enforced by `autogit` and the optional git hook `.agent/hooks/commit-msg` (install into `.git/hooks/commit-msg`). Canonical detail also summarized in `AGENTS.md` § Git Workflow.
+- Enforced by `autogithub` and the optional git hook `.agent/hooks/commit-msg` (install into `.git/hooks/commit-msg`). Canonical detail also summarized in `AGENTS.md` § Git Workflow.

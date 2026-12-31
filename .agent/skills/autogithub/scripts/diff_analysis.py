@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Pure diff parsing and structural analysis for AutoGit."""
+"""Pure diff parsing and structural analysis for AutoGitHub."""
 
 import re
-from typing import List
+from typing import List, Optional
 
 from models import DiffAnalysis, FileChanges
 
@@ -172,6 +172,13 @@ def _classify_modified(result: DiffAnalysis) -> None:
 # Main analysis entry point
 # ============================================================================
 
+def _destination_path(header: str) -> Optional[str]:
+    """Read the destination from a Git diff header, allowing quoted and space-separated paths."""
+    if ' "b/' in header:
+        return header.partition(' "b/')[2].removesuffix('"')
+    return header.partition(" b/")[2] or None
+
+
 def analyze_diff(diff_content: str) -> DiffAnalysis:
     """Deeply analyze diff content and extract detailed code change information.
 
@@ -190,15 +197,14 @@ def analyze_diff(diff_content: str) -> DiffAnalysis:
     file_removed_lines: List[str] = []
 
     for line in diff_content.split("\n"):
-        if line.startswith("diff --git"):
+        if line.startswith("diff --git "):
             if current_file:
                 _merge_file_changes(
                     result, current_file, file_adds, file_dels,
                     file_added_lines, file_removed_lines
                 )
 
-            parts = line.split(" ")
-            current_file = parts[3][2:] if len(parts) >= 4 else None
+            current_file = _destination_path(line)
             if current_file:
                 result.files.append(current_file)
                 path_parts = current_file.split('/')
@@ -209,12 +215,15 @@ def analyze_diff(diff_content: str) -> DiffAnalysis:
             file_added_lines = []
             file_removed_lines = []
 
-        elif line.startswith("+") and not line.startswith("+++"):
+        elif current_file and line.startswith("new file mode "):
+            result.new_files.append(current_file)
+
+        elif line.startswith("+") and not line.startswith("+++ "):
             result.additions += 1
             file_adds += 1
             file_added_lines.append(line[1:])
 
-        elif line.startswith("-") and not line.startswith("---"):
+        elif line.startswith("-") and not line.startswith("--- "):
             result.deletions += 1
             file_dels += 1
             file_removed_lines.append(line[1:])
@@ -228,12 +237,9 @@ def analyze_diff(diff_content: str) -> DiffAnalysis:
     _classify_modified(result)
     result.modules = list(modules)
 
-    for filename, changes in result.file_changes.items():
-        if changes.key_changes:
-            result.change_summary.append({
-                'file': filename.split('/')[-1],
-                'full_path': filename,
-                'changes': changes.key_changes[:5]
-            })
+    result.change_summary = [
+        {"file": filename.split("/")[-1], "full_path": filename, "changes": changes.key_changes[:5]}
+        for filename, changes in result.file_changes.items() if changes.key_changes
+    ]
 
     return result

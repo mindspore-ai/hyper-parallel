@@ -1035,7 +1035,7 @@ git push --force-with-lease=refs/heads/YOUR_BRANCH:EXPECTED_REMOTE_SHA \
 | P1 | 合并方式与共享分支 | 仓库全局开关和规则一致，共享开发分支保护范围明确 |
 | P1 | 权限与凭据 | Admin 名单按来源和职责复核，Actions 默认权限与 App 权限按需配置 |
 | P1 | 例外治理 | 旁路权限、触发条件、审批记录和事后处理责任明确 |
-| P1 | 旧工具迁移 | autogit / gate-doctor 等支持边界清楚，GitHub 路径有验收记录 |
+| P1 | 旧工具迁移 | autogithub / gate-doctor 等支持边界清楚，GitHub 路径有验收记录 |
 | P2 | 自动合并与清理 | 基础质量规则稳定后，评估启用并验收 |
 | P2 | 持续维护 | 定期复查成员、Owner、保护分支、令牌和手册 |
 
@@ -1168,13 +1168,13 @@ Fixes #<真实 GitHub Issue 编号>
 
 ### I. 旧 GitCode 工具与 GitHub 替代流程
 
-本次检查中，仓库 `autogit` 仍存在 “Only GitCode is supported” 限制；`gate-doctor` 的已描述流程也以 GitCode 为目标。不要将工具名称相同等同于 GitHub 支持已经完成。
+GitHub fork 提交见 [AutoGitHub](../../.agent/skills/autogithub/SKILL.md)，当前 PR 提交的门禁检查见 [Gate Doctor](../../.agent/skills/gate-doctor/SKILL.md)。
 
 | 旧入口 / 行为 | GitHub 迁移期做法 | 后续验收 |
 |---|---|---|
-| autogit 创建 Fork / PR | 按第 2、4 章使用 Git / gh / GitHub 页面 | 验证账号、origin/upstream、base/head |
-| autogit 提交 | 使用本地 Git 签名提交，保留适用的检查 | 提交风格、签名、钩子行为一致 |
-| autogit 本地检查 | 只使用已确认不依赖 GitCode 的部分 | 查清脚本是否含远程调用和平台假设 |
+| autogithub 创建 Fork / PR | 按第 2、4 章使用 Git / gh / GitHub 页面 | 验证账号、origin/upstream、base/head |
+| autogithub 提交 | 使用本地 Git 签名提交，保留适用的检查 | 提交风格、签名、钩子行为一致 |
+| autogithub 本地检查 | 本地运行 `autogithub check` 或 `autogithub test` | 查清脚本是否含远程调用和平台假设 |
 | gate-doctor / 评论重测 | 按当前 GitHub CI 入口和支持命令诊断 | 验证触发与结果回传 |
 | GitCode 用户名与 Owner | 建立 GitHub login / 团队映射 | 用户名存在、权限有效 |
 | 旧文档仓库链接 | 新开发采用本文 GitHub remote 约定 | 保留必要历史链接，标清平台 |

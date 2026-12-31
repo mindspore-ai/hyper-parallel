@@ -17,7 +17,7 @@ to land, what's forbidden, when to stop and ask for human guidance.
 
 | The failure is | Verdict | Action |
 |---|---|---|
-| Trivial, recipe in [common-failures.md](common-failures.md) | PR-INDUCED | Patch the file the linter named; pass repository pylint checks; `autogit commit`; `/retest`. |
+| Trivial, recipe in [common-failures.md](common-failures.md) | PR-INDUCED | Patch the file the linter named; pass repository pylint checks; follow the [PR update workflow](workflow.md). |
 | Smoke/UT assertion, shape/dispatch/numerical, multi-file, or no canonical recipe | PR-INDUCED | **Stop before patching.** Set `terminal_state = "needs-human-guidance"`, emit the final report with the diagnose JSON, and ask the user to describe the production fix or hand over the specific production file to edit. |
 | Test contract genuinely changed by PR (rare, needs user authorization) | PR-INDUCED | Update the test in a follow-up commit per the user's confirmation. |
 | Confirmed unrelated, sticky across ≥2 builds, PR-author authorized | UNRELATED | Path C temp comment-out on the test in the PR branch, with revert-before-merge marker. See [flake-policy.md](flake-policy.md) § "Path C". |
@@ -248,8 +248,8 @@ Before committing any production-code fix:
    modified, no decorators added, no tolerances loosened, no
    parametrize entries removed.
 
-Then `autogit commit -m "fix(<area>): <one-line root cause>"` and
-/retest.
+For an authorized fix, [amend the single PR commit](../../autogithub/references/orchestration.md#existing-pull-request)
+and confirm the new head before requesting a retest.
 
 ## Counter-example: do not do this
 

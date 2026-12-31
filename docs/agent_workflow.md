@@ -68,7 +68,7 @@ For common development work, the main available skills are:
   for distributed operator development
 - `platform-dev`
   for platform abstraction and backend feature development
-- `autogit`
+- `autogithub`
   for Git workflow operations
 
 Typical usage value:
@@ -101,19 +101,19 @@ commit.
 
 - `/test`
 
-This command delegates to `autogit test` and runs the test stage:
+This command delegates to `autogithub test` and runs the test stage:
 
 - `pytest` on `tests/ut`
 
 Lint checks (`code-style`, `pylint`, Markdown lint) are handled separately
-through `autogit check` or the `pre-commit` git hook, not by `/test`. It is
+through `autogithub check` or the `pre-commit` git hook, not by `/test`. It is
 the most direct repository-level test entry for a normal developer.
 
 ### 2.2 Supporting Capabilities
 
 The AI agent can also use:
 
-- `autogit check`
+- `autogithub check`
   for lint-only checking (skill subcommand)
 - `code-verifier`
   for lint and test verification assistance (specialized agent, not a skill)
@@ -141,22 +141,22 @@ safer and more standardized Git workflow.
 
 ### 3.2 What `/commit` Provides
 
-`/commit` delegates to `autogit commit` and can help with:
+`/commit` delegates to `autogithub commit` and can help with:
 
 - loading `code-style.md` first
-- auto-fixing style issues before commit
-- running commit-stage lint checks
+- running `autogithub check` separately for mechanical fixes
+- running lint through the installed pre-commit hook
 - validating commit message format
-- committing and pushing to origin
+- committing and pushing to the configured fork
 
 ### 3.3 What `/create-pr` Provides
 
-`/create-pr` delegates to `autogit pr` and can help with:
+`/create-pr` delegates to `autogithub pr` and can help with:
 
 - verifying branch and remote prerequisites
 - pushing branch updates
 - generating PR content
-- creating a new PR or appending to an existing PR
+- creating a PR or updating it with `--to N --amend`
 
 ### 3.4 Submission Safety Features
 
@@ -165,7 +165,7 @@ The AI agent submission workflow also includes:
 - no silent overwrite
 - no implicit force push
 - branch protection awareness
-- optional backup for dangerous operations
+- backups before rewriting a PR branch
 - commit message restrictions
 
 ## 4. Code Review
@@ -217,14 +217,14 @@ For most team members, the most practical AI agent entry points are:
   create or update a PR
 - `/code-review`
   review local branch or PR
-- `autogit check`
+- `autogithub check`
   run lint-only checking
-- `autogit test`
+- `autogithub test`
   run repository test-stage checks
-- `autogit commit`
+- `autogithub commit`
   commit and push through the Git automation workflow
-- `autogit pr`
-  create or append PRs through the Git automation workflow
+- `autogithub pr`
+  create or amend a GitHub PR
 - `dist-op-dev`
   use when developing distributed operators
 - `platform-dev`
@@ -236,9 +236,9 @@ For daily work, a simple and efficient usage pattern is:
 
 1. Use the AI agent to implement or modify code with repository rules
    loaded.
-2. Use `pre-commit` and `/test` or `autogit test` to check changes.
-3. Run `/commit` or `autogit commit` to complete guarded commit and push.
-4. Run `/create-pr` or `autogit pr` when the branch is ready.
+2. Use `pre-commit` and `/test` or `autogithub test` to check changes.
+3. Run `/commit` or `autogithub commit` to complete guarded commit and push.
+4. Run `/create-pr` or `autogithub pr` when the branch is ready.
 5. Use `/code-review` for self-review or PR review.
 
 ## Workflow Diagram
@@ -250,17 +250,17 @@ flowchart LR
     C --> D["Code Review"]
 
     A1["Project context<br/>AGENTS.md + rules"] --> A
-    A2["Skills<br/>dist-op-dev / platform-dev / autogit"] --> A
+    A2["Skills<br/>dist-op-dev / platform-dev / autogithub"] --> A
     A3["Auto hooks<br/>style fix + coupling reminders"] --> A
 
     B1["pre-commit<br/>pylint + markdownlint"] --> B
     B2["/test"] --> B
-    B3["autogit check / autogit test"] --> B
+    B3["autogithub check / autogithub test"] --> B
     B4["Checks<br/>code-style / pylint / lint / pytest"] --> B
 
     C1["/commit"] --> C
-    C2["autogit commit"] --> C
-    C3["/create-pr / autogit pr"] --> C
+    C2["autogithub commit"] --> C
+    C3["/create-pr / autogithub pr"] --> C
     C4["Capabilities<br/>lint gate / commit message check / push / PR"] --> C
 
     D1["/code-review"] --> D

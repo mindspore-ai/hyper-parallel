@@ -13,15 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""PR title and body generation from diff analysis for AutoGit."""
+"""PR title and body generation from diff analysis for AutoGitHub."""
 
-import os
+import json
 import re
 from typing import Dict, List, Optional, Tuple
 
 import yaml
 
-from models import COMMIT_TYPE_LABELS, CONVENTIONAL_RE, DiffAnalysis, FileChanges
+from models import AutoGitHubError, COMMIT_TYPE_LABELS, CONVENTIONAL_RE, DiffAnalysis, FileChanges
 from git_utils import run_git
 from diff_analysis import analyze_diff
 
@@ -30,74 +30,29 @@ from diff_analysis import analyze_diff
 # PR template loading
 # ============================================================================
 
-# Relative path to the PR template inside the repo
-_PR_TEMPLATE_REL = os.path.join(".gitcode", "PULL_REQUEST_TEMPLATE.zh-CN.md")
+_PR_TEMPLATES = (".github/PULL_REQUEST_TEMPLATE.md", ".github/PULL_REQUEST_TEMPLATE.en.md")
+# The default template separates fields with bold headings. The localized
+# template also uses horizontal rules. Keep the checklist outside any fill.
+_SECTION_END = re.compile(r"^(?:[ \t]*-{3,}[ \t]*|\*\*[^\n]+\*\*[^\n]*)$", re.MULTILINE)
 
 
-def _get_repo_root() -> str:
-    """Return the git repo root directory."""
-    return run_git("rev-parse", "--show-toplevel").stdout.strip()
-
-
-def _load_pr_template() -> Optional[str]:
-    """Load the PR template from the repo's .gitcode directory.
-
-    Returns:
-        Template content string, or None if not found.
-    """
-    template_path = os.path.join(_get_repo_root(), _PR_TEMPLATE_REL)
-    if os.path.isfile(template_path):
-        with open(template_path, encoding="utf-8") as f:
-            return f.read()
-    return None
-
-
-# HR line: a line containing only 3+ hyphens, tolerating leading/trailing
-# horizontal whitespace. Matches CommonMark's thematic-break rule so both
-# `---` and `----` (the repo template's style) parse correctly.
-_HR_LINE_RE = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
+def _load_pr_template(base_ref: str) -> str:
+    """Use the target revision even when the PR changes its own template."""
+    for path in _PR_TEMPLATES:
+        template = run_git("show", f"{base_ref}:{path}", check=False)
+        if template.returncode == 0 and template.stdout.strip():
+            return template.stdout
+    raise AutoGitHubError(f"No English GitHub PR template found at {base_ref}. Check the target branch.")
 
 
 def _fill_template(template: str, fill: Dict[str, str]) -> str:
-    """Fill the PR template in-place, preserving its original structure.
-
-    The template file at ``.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`` is
-    the single source of truth. This function does **targeted string
-    replacement** on the raw template — it never rebuilds the body from
-    scratch. Concretely, for each ``(header_substring, replacement)``
-    pair:
-
-      1. Find the bold header line containing ``header_substring``
-         (e.g. ``**What does this PR do / why do we need it**:``).
-      2. Locate the body region: everything after the header line up to
-         the next HR (``\\n-{3,}\\n``) or end of file.
-      3. Extract any HTML comments inside that body region and preserve
-         them (they carry contributor instructions like the ``/kind``
-         label options).
-      4. Replace the body region with: preserved comments + the new
-         content.
-
-    Consequences:
-
-      - Sections *not* in ``fill`` (e.g. the Self-checklist) are left
-        byte-identical to the template.
-      - HTML comments are kept so the rendered PR keeps the hints.
-      - Fill keys whose headers aren't found are silently skipped —
-        the rest of the template still ships. Worst case (no key
-        matches anything) the raw template is returned verbatim, which
-        is exactly what GitCode shows in the PR web editor anyway.
+    """Populate only named sections, preserving comments and unchecked checklist items.
 
     Args:
-        template: Raw template markdown (contents of the .gitcode file).
-        fill: Mapping of header-substring → replacement body text.
-
-    Returns:
-        Filled template string with the template's original structure,
-        comments, HRs, and Self-checklist preserved.
+        template: GitHub pull request template.
+        fill: Header fragments mapped to proposed field values.
     """
-    # Normalize line endings so the HR regex matches regardless of editor
     result = template.replace("\r\n", "\n").replace("\r", "\n")
-
     for header_sub, new_body in fill.items():
         header_re = re.compile(
             rf"^(\*\*[^\n]*{re.escape(header_sub)}[^\n]*\*\*[^\n]*)$",
@@ -109,9 +64,8 @@ def _fill_template(template: str, fill: Dict[str, str]) -> str:
             continue
 
         body_start = m.end()
-        # Body ends at the next HR line (relative search in the tail)
-        hr_match = _HR_LINE_RE.search(result, pos=body_start)
-        body_end = hr_match.start() if hr_match else len(result)
+        boundary = _SECTION_END.search(result, pos=body_start)
+        body_end = boundary.start() if boundary else len(result)
 
         body_region = result[body_start:body_end]
         preserved_comments = re.findall(
@@ -836,7 +790,7 @@ def _build_semantic_summary(  # pylint: disable=W0613
 # ============================================================================
 
 # Mapping from conventional commit types to /kind labels used by the
-# GitCode PR template.
+# GitHub PR template.
 _COMMIT_TYPE_TO_KIND: Dict[str, str] = {
     'feat': 'feature',
     'feature': 'feature',
@@ -848,8 +802,9 @@ _COMMIT_TYPE_TO_KIND: Dict[str, str] = {
     'test': 'task',
     'chore': 'task',
     'ci': 'task',
-    'style': 'clean_code',
-    'cleanup': 'clean_code',
+    'style': 'task',
+    'cleanup': 'task',
+    'build': 'task',
 }
 
 
@@ -862,7 +817,7 @@ def _infer_kind_label(commit_data: List[Dict[str, str]],
         analysis: DiffAnalysis result.
 
     Returns:
-        One of: bug, task, feature, refactor, clean_code.
+        One of: bug, task, feature, refactor.
     """
     type_counts: Dict[str, int] = {}
     for cd in commit_data:
@@ -874,19 +829,7 @@ def _infer_kind_label(commit_data: List[Dict[str, str]],
     if type_counts:
         return max(type_counts, key=lambda k: type_counts[k])
 
-    # Fallback: infer from file patterns
-    has_test_only = bool(analysis.files) and all(
-        'test' in f.lower() for f in analysis.files
-    )
-    has_new_files = bool(analysis.new_files)
-
-    if has_test_only:
-        return 'task'
-    if has_new_files and analysis.additions > analysis.deletions * 2:
-        return 'feature'
-    if analysis.deletions > analysis.additions:
-        return 'refactor'
-    return 'task'
+    return _COMMIT_TYPE_TO_KIND[_infer_title_type(commit_data, analysis)]
 
 
 def _build_reason_section(analysis: DiffAnalysis,
@@ -991,32 +934,23 @@ def _generate_pr_title(analysis: DiffAnalysis, commits: List[str],
         return "refactor: update code"
 
     if analysis.added_classes:
-        return f"feat: add {', '.join(analysis.added_classes[:2])}"
+        return f"add {', '.join(analysis.added_classes[:2])}"
     if analysis.added_funcs:
-        return f"feat: add {', '.join(analysis.added_funcs[:2])}"
+        return f"add {', '.join(analysis.added_funcs[:2])}"
     if analysis.modified_classes:
-        return f"refactor: update {', '.join(analysis.modified_classes[:2])}"
+        return f"update {', '.join(analysis.modified_classes[:2])}"
     if analysis.modified_funcs:
-        return f"refactor: update {', '.join(analysis.modified_funcs[:2])}"
+        return f"update {', '.join(analysis.modified_funcs[:2])}"
     if analysis.files:
-        return f"refactor: update {analysis.files[0].split('/')[-1]}"
+        return f"update {analysis.files[0].split('/')[-1]}"
     return "Update code"
 
 
-def _collect_related_issues(commits: List[str]) -> str:
-    """Extract related issues from commit messages.
-
-    Args:
-        commits: List of commit SHA strings.
-
-    Returns:
-        Comma-separated issue references, or 'N/A'.
-    """
-    all_issues: set = set()
-    for sha in commits:
-        msg = run_git("log", "-1", "--pretty=format:%s%n%b", sha).stdout
-        all_issues.update(re.findall(r"#\d+", msg))
-    return ", ".join(sorted(all_issues)) if all_issues else ""
+def _closing_references(commits: List[Dict[str, str]]) -> str:
+    """Retain explicit local closing directives without converting mentions or PR numbers into fixes."""
+    pattern = re.compile(r"^(?:fixes|closes|resolves) +#([1-9]\d*)[.]?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+    numbers = dict.fromkeys(number for commit in commits for number in pattern.findall(commit["body"]))
+    return "\n".join(f"Fixes #{number}" for number in numbers) or "No linked issue."
 
 
 def _build_architecture_overview(analysis: DiffAnalysis) -> List[str]:
@@ -1062,6 +996,22 @@ def _build_architecture_overview(analysis: DiffAnalysis) -> List[str]:
     return desc_parts
 
 
+def _summarize_test_changes(analysis: DiffAnalysis, group_files: List[str]) -> List[str]:
+    """Summarize a test-only group without enumerating every method."""
+    group_changes: List[str] = []
+    entries = [analysis.file_changes.get(path, FileChanges()) for path in group_files]
+    total_test_classes = sum(len(entry.added_classes) for entry in entries)
+    total_test_funcs = sum(len(entry.added_funcs) for entry in entries)
+    parts = []
+    if total_test_classes:
+        parts.append(f"{total_test_classes} 个测试类")
+    if total_test_funcs:
+        parts.append(f"{total_test_funcs} 个测试方法")
+    if parts:
+        group_changes.append(f"新增 {', '.join(parts)}")
+    return group_changes
+
+
 def _extract_group_changes(analysis: DiffAnalysis,
                            group_files: List[str]) -> List[str]:
     """Extract key changes for a file group.
@@ -1080,22 +1030,7 @@ def _extract_group_changes(analysis: DiffAnalysis,
     is_test_group = all('test' in f.lower() for f in group_files)
 
     if is_test_group:
-        total_test_funcs = 0
-        total_test_classes = 0
-        for f in group_files:
-            changes = analysis.file_changes.get(f, FileChanges())
-            for cls in changes.added_classes:
-                total_test_classes += 1
-            for func in changes.added_funcs:
-                total_test_funcs += 1
-        parts = []
-        if total_test_classes:
-            parts.append(f"{total_test_classes} 个测试类")
-        if total_test_funcs:
-            parts.append(f"{total_test_funcs} 个测试方法")
-        if parts:
-            group_changes.append(f"新增 {', '.join(parts)}")
-        return group_changes
+        return _summarize_test_changes(analysis, group_files)
 
     for f in group_files:
         changes = analysis.file_changes.get(f, FileChanges())
@@ -1201,7 +1136,7 @@ def _build_test_section(analysis: DiffAnalysis) -> str:
     """
     test_files = [f for f in analysis.files if "test" in f.lower()]
     if not test_files:
-        return "N/A（本次变更未涉及测试文件）"
+        return "No test files changed."
 
     test_info: List[str] = []
     for tf in test_files[:5]:
@@ -1242,25 +1177,26 @@ def _infer_title_type(commit_data: List[Dict[str, str]],
         return commit_data[0]["type"]
     if commit_data:
         subject = commit_data[0].get("subject", "").strip().lower()
-        if subject.startswith(("refactor", "rework", "cleanup")):
-            return "refactor"
-        if subject.startswith(("fix", "resolve")):
-            return "fix"
-        if subject.startswith(("add", "support", "implement")):
-            return "feat"
-        if subject.startswith(("doc", "docs", "readme")):
-            return "docs"
-        if subject.startswith(("test", "tests")):
-            return "test"
-    if analysis.added_classes or analysis.added_funcs:
-        return "feat"
-    if analysis.modified_classes or analysis.modified_funcs:
-        return "refactor"
-    if analysis.files and all(_classify_file_bucket(f) == "tests" for f in analysis.files):
+        prefixes = {
+            "refactor": ("refactor", "rework", "cleanup"),
+            "fix": ("fix", "resolve"),
+            "feat": ("add", "support", "implement"),
+            "docs": ("doc", "readme"),
+            "test": ("test",),
+        }
+        for kind, starts in prefixes.items():
+            if subject.startswith(starts):
+                return kind
+    buckets = {_classify_file_bucket(path) for path in analysis.files}
+    if buckets == {"tests"}:
         return "test"
-    if analysis.files and all(_classify_file_bucket(f) == "docs" for f in analysis.files):
+    if buckets == {"docs"}:
         return "docs"
-    return "refactor"
+    if analysis.new_files and analysis.additions > analysis.deletions * 2:
+        return "feat"
+    if analysis.deletions > analysis.additions:
+        return "refactor"
+    return "chore"
 
 
 def _normalize_title_with_type(title: str,
@@ -1278,39 +1214,17 @@ def _normalize_title_with_type(title: str,
 # ============================================================================
 
 def generate_pr_content(diff: str, commits: List[str],
-                        pr_info: Optional[Dict] = None) -> Tuple[str, str]:
-    """Produce a FACTUAL draft (title, body) from git metadata only.
-
-    Autogit's contract with callers in an AI agent is: Python supplies
-    mechanical facts, the AI supplies the narrative. This function
-    therefore does NOT try to synthesize a
-    "why we need this PR" paragraph, summarize architecture, classify
-    changes into "Skill 创作规范", or build a file-stats table.
-    Everything it emits is traceable to a concrete git fact:
-
-      - ``/kind <label>``: inferred from the conventional-commit type
-        of the first commit subject.
-      - "What does this PR do": the **commit message body of the first
-        commit, verbatim**. No truncation, no bullet extraction. If the
-        commit message is one-line, this stays empty — the AI fills it
-        via ``--body``.
-      - ``Fixes #<n>``: extracted from explicit "Fixes #N" references
-        in commit messages.
-      - "Test Plan": list of test files touched in the diff, or
-        "N/A" when no test files changed.
-
-    The AI-provided ``--body`` always wins — this function's output is
-    only used to seed interactive review in a TTY. In non-interactive
-    (AI agent) mode, callers are required to pass ``--body`` explicitly
-    and this function's body output is discarded.
+                        pr_info: Optional[Dict] = None, *, base_ref: str = "HEAD") -> Tuple[str, str]:
+    """Draft GitHub fields from the submitted diff and commit messages.
 
     Args:
         diff: Raw unified diff text.
-        commits: List of commit SHA strings.
-        pr_info: Optional existing PR info dict (for title continuity).
+        commits: Commit SHAs, newest first.
+        pr_info: Optional existing PR metadata.
+        base_ref: Fetched upstream target for publication. Standalone local drafts default to HEAD.
 
     Returns:
-        Tuple of (title, body).
+        Title and body for review. The author supplies rationale and actual validation evidence.
     """
     analysis = analyze_diff(diff)
     # Reverse so oldest is first — primary intent leads
@@ -1318,53 +1232,18 @@ def generate_pr_content(diff: str, commits: List[str],
     commit_data = _parse_conventional_commits(ordered_commits) if ordered_commits else []
 
     title = _normalize_title_with_type(
-        _sanitize_framework_refs(_generate_pr_title(analysis, ordered_commits, pr_info)),
+        _generate_pr_title(analysis, ordered_commits, pr_info),
         commit_data,
         analysis,
     )
     kind_label = _infer_kind_label(commit_data, analysis)
-    related_issue = _collect_related_issues(commits) if commits else ""
-    fixes_line = f"Fixes {related_issue}" if related_issue else ""
-
-    # "What does this PR do / why do we need it" is intentionally left
-    # empty here. Commit message and PR description serve different
-    # audiences — commit = code history for engineers reading `git log`,
-    # PR description = reviewer-facing narrative — so copying the
-    # commit body into this slot would produce a PR that just duplicates
-    # the commit (low-signal, lazy-looking).
-    #
-    # In the intended AI-first workflow the caller always passes
-    # `--body` with an AI-composed, reviewer-focused description, and
-    # this empty placeholder is overwritten before the PR ships.
-    # If `--body` is omitted (interactive TTY preview, or AI forgot to
-    # pass it), an empty section is a clear signal that the reviewer
-    # narrative is still pending — better than a stale commit-body dup.
-    what_section = ""
-
-    test_cases = _build_test_section(analysis)
-
-    fill: Dict[str, str] = {
+    fill = {
         "What type of PR is this": f"/kind {kind_label}",
-        "What does this PR do": what_section,
-        "Which issue": fixes_line,
-        "Test Plan": test_cases,
+        "What does this PR do": "",
+        "Which issue": _closing_references(commit_data),
+        "Test Plan": _build_test_section(analysis),
     }
-
-    template = _load_pr_template()
-    if template is not None:
-        body = _sanitize_framework_refs(_fill_template(template, fill))
-    else:
-        # Template file missing — don't paper over with a Python-side
-        # copy (that would drift). Show the raw fills with a warning.
-        body = _sanitize_framework_refs(
-            f"<!-- WARNING: {_PR_TEMPLATE_REL} not found in repo; "
-            f"please add it and regenerate this description. -->\n\n"
-            f"/kind {kind_label}\n\n"
-            f"{what_section}\n\n"
-            f"{fixes_line}\n\n"
-            f"{test_cases}\n"
-        )
-    return title, body
+    return title, _fill_template(_load_pr_template(base_ref), fill)
 
 
 def _extract_name(item: object) -> str:
@@ -1423,8 +1302,6 @@ def prepare_pr_analysis(diff: str, commits: List[str]) -> str:
     Returns:
         JSON string with structured analysis data.
     """
-    import json  # pylint: disable=C0415
-
     analysis = analyze_diff(diff)
 
     ordered_commits = list(reversed(commits)) if commits else []

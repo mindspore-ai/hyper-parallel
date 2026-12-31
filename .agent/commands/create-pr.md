@@ -1,19 +1,23 @@
 # /create-pr — Create Pull Request to Upstream
 
-Delegates to the `autogit` skill's `pr` command.
+Use [autogithub](../skills/autogithub/references/commands.md) for GitHub. Verify the fork and upstream remotes first.
+
+Write the PR title and description in English. Follow the
+[upstream template and issue rules](../skills/autogithub/references/orchestration.md#language-and-templates)
+for both new and updated PRs.
 
 ## Usage
 
 ```bash
-/create-pr                      # create new PR to upstream/master
-/create-pr --to #N              # append commits to existing PR #N
-/create-pr --squash             # squash commits before creating PR
-/create-pr --reviewer zhangsan  # assign reviewer
-/create-pr --no-test            # skip autogit test before PR flow
+/create-pr                          # choose test scopes interactively
+/create-pr --ut changed --st skip   # explicit scopes for a non-interactive run
+/create-pr --to 123 --amend --no-rebase --ut changed  # amend a checked-out PR
+/create-pr --reviewer zhangsan      # request review
 ```
 
 ## What It Does
 
-Invokes `autogit pr` with any provided arguments. See `.agent/skills/autogit/SKILL.md` for full workflow details.
-
-The workflow covers: run `autogit test` by default -> verify prerequisites -> sync with upstream -> push to origin -> generate PR content -> create PR via GitCode API.
+Pass the arguments to `autogithub pr`. Without a TTY, specify `--ut` and `--st` for a new PR.
+Each accepts `skip`, `changed` or `full`. An update requires `--to N --amend`. ST defaults to `skip` on updates.
+Run the owning launcher explicitly for worker-only edits.
+Review the commits and test results before publishing the branch and PR.

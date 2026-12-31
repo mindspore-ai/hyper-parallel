@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Data models, constants, and shared error types for AutoGit."""
+"""Data models, constants, and shared error types for AutoGitHub."""
 
 import re
 from dataclasses import dataclass, field
@@ -24,8 +24,7 @@ from typing import Dict, List, Optional, Tuple
 # Constants
 # ============================================================================
 
-GITCODE_API_BASE = "https://api.gitcode.com/api/v5"
-CREDENTIAL_HOST = "api.gitcode.com"
+GITHUB_API_BASE = "https://api.github.com"
 
 COMMIT_TYPE_LABELS = {
     'feat': '新增功能', 'fix': '问题修复', 'refactor': '代码重构',
@@ -45,8 +44,8 @@ CONVENTIONAL_RE = re.compile(
 # Error
 # ============================================================================
 
-class AutoGitError(Exception):
-    """Base error class for AutoGit operations."""
+class AutoGitHubError(Exception):
+    """Base error class for AutoGitHub operations."""
 
 
 # ============================================================================
@@ -58,14 +57,14 @@ class EnvConfig:
     """Validated environment configuration for the fork workflow.
 
     Args:
-        token: GitCode API token (may be None when not required).
+        token: GitHub API token (may be None when not required).
         origin_owner: Owner of the origin (fork) remote.
         origin_repo: Repository name of the origin remote.
         upstream_owner: Owner of the upstream (main) remote.
         upstream_repo: Repository name of the upstream remote.
         default_branch: Default branch of the upstream remote.
     """
-    token: Optional[str]
+    token: Optional[str] = field(repr=False)
     origin_owner: str
     origin_repo: str
     upstream_owner: str
@@ -103,6 +102,7 @@ class DiffAnalysis:
 
     Args:
         files: List of changed file paths.
+        new_files: Paths with a Git new-file header, including empty files.
         file_stats: Per-file (additions, deletions) tuples.
         file_changes: Per-file FileChanges instances.
         additions: Total number of added lines.
@@ -135,3 +135,4 @@ class DiffAnalysis:
     added_constants: List[str] = field(default_factory=list)
     modules: List[str] = field(default_factory=list)
     change_summary: List[Dict[str, object]] = field(default_factory=list)
+    new_files: List[str] = field(default_factory=list)
