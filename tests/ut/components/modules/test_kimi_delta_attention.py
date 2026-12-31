@@ -446,3 +446,23 @@ def test_glm_kda_source_preserves_checkpoint_and_gradients():
     torch.testing.assert_close(actual_input.grad, reference_input.grad, rtol=2e-4, atol=2e-6)
     for name, parameter in target.named_parameters():
         torch.testing.assert_close(parameter.grad, gradients[name], rtol=2e-4, atol=2e-6)
+
+
+def test_strong_decay_gradients_match_recurrence():
+    """Both eager chunk outputs and CP summaries must ignore future log gates before exp."""
+    data = _make_inputs(num_k_heads=1, num_v_heads=1, sequence_length=65)
+    with torch.no_grad():
+        data["gate"].fill_(-3.0)
+    args = tuple(data[name] for name in ("query", "key", "value", "gate", "beta"))
+    initial = data["initial_state"]
+    expected, final = torch_recurrent_kda(*args, initial_state=initial, output_final_state=True)
+    actual, state = torch_chunk_kda(*args, initial_state=initial, output_final_state=True)
+    composed = torch_apply_kda_state_summary(*torch_kda_state_summary(*args), initial)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(state, final)
+    torch.testing.assert_close(composed, final)
+    inputs = (*args, initial)
+    reference = torch.autograd.grad(expected.sum() + 2 * final.sum(), inputs)
+    gradients = torch.autograd.grad(actual.sum() + state.sum() + composed.sum(), inputs)
+    for grad, ref in zip(gradients, reference):
+        torch.testing.assert_close(grad, ref)

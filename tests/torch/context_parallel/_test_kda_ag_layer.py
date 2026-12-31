@@ -18,6 +18,7 @@ from datetime import timedelta
 import os
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch_npu
@@ -197,3 +198,35 @@ def _run_layer() -> None:
             del repeated
         print(f"PASS KDA {protocol}/U{ulysses}/g{width} gradients and local-M cache", flush=True)
         del result, model
+
+
+def test_kda_long_summary_offsets() -> None:
+    """Feature: KDA summary pointer arithmetic beyond the signed 32-bit element range.
+
+    Description: Insert zero chunks between nonzero boundary chunks with a guarded storage prefix.
+    Expectation: S, M and the reverse feedback G exactly match the short sequence.
+    """
+    if torch.npu.mem_get_info()[0] < 44 * 1024**3:
+        pytest.skip("Guarded KDA long-offset regression needs 44 GiB of free NPU memory.")
+
+    def guarded(dtype):
+        # A narrowed offset would wrap into the zero prefix instead of escaping the allocation.
+        return torch.zeros((2, 174849, 96, 128), device="npu", dtype=dtype)[1:]
+
+    def summaries(x, feedback, gate):
+        state, matrix = kda_state_summary_forward_from_prepared(x, x, x, gate)
+        gradient = kda_state_gradient_summary_from_prepared(x, feedback, feedback, gate, x, x, 0.125)
+        return state, matrix, gradient
+
+    inputs = (guarded(torch.bfloat16), guarded(torch.float32), guarded(torch.float32))
+    for data in inputs[:2]:
+        data[:, 0, :, 1] = 0.125
+        data[:, -1, :, 2] = 0.375
+        data[:, -1, 64:, 69] = 0.25
+    inputs[2][:, -1, 64:] = -1
+    inputs[2][:, -66, 64:] = -1
+    inputs[2][:, 63, :, 1] = -2
+    # Only whole, all-zero chunks can be removed without changing the recurrence.
+    short = [torch.cat((data[:, :64], data[:, -129:]), dim=1) for data in inputs]
+    for result, expected in zip(summaries(*inputs), summaries(*short)):
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
