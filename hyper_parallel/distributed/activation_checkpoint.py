@@ -142,7 +142,8 @@ def _find_transformer_block_modules(
 
     The owner marker and depth-first registered child order are structural
     contracts. No model family, class name, or conventional ``model.layers``
-    path is used.
+    path is used. Owners can restrict discovery to direct container names
+    with _activation_checkpoint_containers when they also own non-block lists.
     """
     block_infos = []
     discovered_block_ids = set()
@@ -154,11 +155,13 @@ def _find_transformer_block_modules(
             return
         visited_module_ids.add(owner_id)
         is_checkpoint_owner = hasattr(owner, "gradient_checkpointing")
+        selected = getattr(owner, "_activation_checkpoint_containers", None)
 
         for container_name, container in owner.named_children():
             container_fqn = f"{owner_fqn}.{container_name}" if owner_fqn else container_name
             children = list(container.named_children())
-            if not is_checkpoint_owner or not _is_repeated_block_container(container, children):
+            eligible = is_checkpoint_owner and (selected is None or container_name in selected)
+            if not eligible or not _is_repeated_block_container(container, children):
                 _visit(container_fqn, container)
                 continue
 
@@ -653,6 +656,10 @@ def resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
         selective_cpu_pool_mb=getattr(selective_config, "cpu_pool_mb", None),
     )
     _validate_resolved_conflicts(plan)
+    # Check model-specific replay constraints before changing flags or installing hooks.
+    validate_plan = getattr(model, "validate_activation_plan", None)
+    if callable(validate_plan):
+        validate_plan(plan)
     return plan
 
 

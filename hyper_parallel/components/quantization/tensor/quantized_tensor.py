@@ -42,6 +42,19 @@ class QuantizedTensor(torch.Tensor):
     fsdp_forward_direction = "row"
     fsdp_payload_names = ("row_data", "row_scale", "col_data", "col_scale")
 
+    def get_storage(self) -> dict[str, torch.Tensor]:
+        """Expose live activation data and scales to storage-based swap.
+
+        The logical wrapper owns no data storage. Moving the returned physical
+        tensors together preserves quantization and directional layout.
+        """
+        tensors = {}
+        for name in ("row_data", "row_scale", "col_data", "col_scale"):
+            value = getattr(self, name, None)
+            if value is not None:
+                tensors[name] = value
+        return tensors
+
     def directional_view(self, *, rowwise: bool, colwise: bool) -> "QuantizedTensor":
         """Select compute directions without mutating persistent weight buffers.
 

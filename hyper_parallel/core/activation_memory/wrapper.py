@@ -30,7 +30,7 @@ from torch.distributed.utils import _replace_by_prefix
 from hyper_parallel.core.activation_memory.policy import CheckpointPolicy
 from hyper_parallel.core.activation_memory.pinned_memory_pool import PinnedMemoryPool
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
-from hyper_parallel.core.activation_memory.swap import SwapManager, SwapTensor, Storage
+from hyper_parallel.core.activation_memory.swap import SwapManager, SwapTensor, Storage, _iter_storage_tensors
 from . import checkpoint_exclude as _checkpoint_exclude
 from .reentrant_exclude import current_frame, run_exclude
 
@@ -183,9 +183,7 @@ def base_check_fn(tensor) -> bool:
     """
     if isinstance(tensor._base, torch.nn.parameter.Parameter) or isinstance(tensor, torch.nn.parameter.Parameter):  # pylint: disable=W0212
         return False
-    if tensor.untyped_storage().size() == 0:
-        return False
-    return True
+    return any(value.untyped_storage().size() > 0 for value in _iter_storage_tensors(tensor))
 
 
 class AsyncSaveOnCpu(torch.autograd.graph.saved_tensors_hooks):
@@ -222,10 +220,12 @@ class AsyncSaveOnCpu(torch.autograd.graph.saved_tensors_hooks):
                 self.add_to_storage = True
             funcname = f"{group_name}::{tensor.shape}"
             detached = tensor.detach()
-            self.storage[self.count_idx].append(
-                SwapTensor(detached, funcname, group_swap=group_swap, cpu_pool=cpu_pool)
-            )
-            self.count_idx += 1
+            for value in _iter_storage_tensors(detached):
+                if base_check_fn(value):
+                    self.storage[self.count_idx].append(
+                        SwapTensor(value, funcname, group_swap=group_swap, cpu_pool=cpu_pool)
+                    )
+                    self.count_idx += 1
             return detached
 
         def unpack_from_cpu(tensor) -> torch.Tensor:
@@ -501,10 +501,12 @@ def swap_tensor_wrapper(target, tag: Optional[str] = None, group_swap: bool = Fa
 
         tensor_tag = tag or f"{group_name}_swap_tensor"
         funcname = f"{tensor_tag}::{tuple(tensor.shape)}"
-        storage[count_idx].append(
-            SwapTensor(tensor, funcname, group_swap=group_swap, cpu_pool=cpu_pool)
-        )
-        count_idx += 1
+        for value in _iter_storage_tensors(tensor):
+            if base_check_fn(value):
+                storage[count_idx].append(
+                    SwapTensor(value, funcname, group_swap=group_swap, cpu_pool=cpu_pool)
+                )
+                count_idx += 1
         return tensor
 
     wrapped = torch.utils._pytree.tree_map(  # pylint: disable=protected-access
