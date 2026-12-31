@@ -1489,7 +1489,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
 
     def _forward_chunked(
             self, *, chunk_loss_targets: torch.Tensor, chunk_loss_mask: torch.Tensor | None,
-            chunk_loss_chunk_size: int, chunk_loss_ignore_index: int, **inputs: Any,
+            chunk_loss_chunk_size: int, chunk_loss_ignore_index: int,
+            chunk_loss_fp32_accum: bool = False, chunk_loss_skip_ignored_tokens: bool = True, **inputs: Any,
     ) -> ChunkedCausalLMOutput:
         """Pass aligned targets to the shared head without materializing full logits."""
         if inputs.get("past_key_values") is not None or inputs.get("use_cache"):
@@ -1504,6 +1505,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         result = self.lm_head(
             outputs.last_hidden_state, targets=chunk_loss_targets, loss_mask=chunk_loss_mask,
             chunk_size=chunk_loss_chunk_size, ignore_index=chunk_loss_ignore_index,
+            fp32_accum=chunk_loss_fp32_accum,
+            skip_ignored_tokens=chunk_loss_skip_ignored_tokens,
         )
         result.hidden_states = outputs.hidden_states
         result.attentions = outputs.attentions
@@ -1529,7 +1532,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         partition = getattr(self.model, "pipeline_partition", None)
         if partition is not None and not partition.is_last:
             for name in ("shift_labels", "loss_mask", "chunk_loss_targets", "chunk_loss_mask",
-                         "chunk_loss_chunk_size", "chunk_loss_ignore_index"):
+                         "chunk_loss_chunk_size", "chunk_loss_ignore_index", "chunk_loss_fp32_accum",
+                         "chunk_loss_skip_ignored_tokens"):
                 kwargs.pop(name, None)
             return self.model(input_ids=input_ids, **kwargs)
         if "chunk_loss_targets" in kwargs:

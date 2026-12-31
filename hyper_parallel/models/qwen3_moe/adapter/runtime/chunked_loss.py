@@ -69,6 +69,8 @@ def _assemble_qwen3_moe_chunk_loss(
     chunk_loss_ignore_index: int,
     attention_mask: torch.Tensor | None,
     output_router_logits: bool,
+    chunk_loss_fp32_accum: bool = False,
+    chunk_loss_skip_ignored_tokens: bool = True,
 ) -> ChunkedCausalLMOutput:
     """Build the chunked loss and optional router loss from decoder outputs."""
     hidden_states = outputs.last_hidden_state
@@ -84,6 +86,8 @@ def _assemble_qwen3_moe_chunk_loss(
         model.lm_head.weight,
         chunk_size=chunk_loss_chunk_size,
         ignore_index=chunk_loss_ignore_index,
+        fp32_accum=chunk_loss_fp32_accum,
+        skip_ignored_tokens=chunk_loss_skip_ignored_tokens,
     )
     valid_token_count = aligned_targets.ne(chunk_loss_ignore_index).sum()
 
@@ -130,6 +134,8 @@ def _qwen3_moe_chunk_loss_forward(
     chunk_loss_mask: torch.Tensor | None,
     chunk_loss_chunk_size: int,
     chunk_loss_ignore_index: int,
+    chunk_loss_fp32_accum: bool = False,
+    chunk_loss_skip_ignored_tokens: bool = True,
     **kwargs: Any,
 ) -> ChunkedCausalLMOutput:
     """Run Qwen3-MoE through final hidden states and skip full logits."""
@@ -163,6 +169,8 @@ def _qwen3_moe_chunk_loss_forward(
         chunk_loss_ignore_index,
         attention_mask,
         output_router_logits,
+        chunk_loss_fp32_accum=chunk_loss_fp32_accum,
+        chunk_loss_skip_ignored_tokens=chunk_loss_skip_ignored_tokens,
     )
 
 
