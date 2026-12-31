@@ -38,8 +38,10 @@ def _setup_mock_platform(platform_mock):
     mock_group = Mock()
     mock_group.group_name = "mock_group"
 
-    def _split_group_side_effect(split_ranks, parent_pg=None, timeout=None, pg_options=None, group_desc=None):
+    def _split_group_side_effect(split_ranks, parent_pg=None, timeout=None, pg_options=None, group_desc=None,
+                                 timing_name=None):
         """ split group side effect."""
+        del timing_name
         for sr in split_ranks:
             key = str(tuple(sorted(sr)))
             EXISTING_COMM_GROUPS[key] = mock_group

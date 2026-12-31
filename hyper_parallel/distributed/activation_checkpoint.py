@@ -16,6 +16,7 @@
 
 import logging
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -608,8 +609,6 @@ def resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
         required=_requires_layer_targets(mode, full_config, selective_config),
     )
     blocks = flatten_layer_container_infos(containers)
-    for layer_index, block in enumerate(blocks):
-        logger.info("Activation checkpoint layer index=%d fqn=%s", layer_index, block.fqn)
 
     plan = _ActivationPlan(
         mode=mode,
@@ -787,7 +786,7 @@ def _wire_prefetch_chain(
             current_module, next_module = current[2], next_node[2]
             wired_modules.extend((current_module, next_module))
             swap_manager.set_forward_prefetch_layer(current_module, next_module)
-            logger.info("Activation swap prefetch %s -> %s", current[3], next_node[3])
+            logger.debug("Activation swap prefetch %s -> %s", current[3], next_node[3])
     except BaseException:
         _teardown_wired_swap_layers(_dedupe_modules(wired_modules))
         raise
@@ -817,7 +816,7 @@ def _install_full_save_wrappers(
     for target in _sorted_targets(targets):
         wrapped = checkpoint_exclude_wrapper(target.module, swap=False)
         _replace_target(target, wrapped, replacements)
-        logger.info(
+        logger.debug(
             "Activation wrapper=CheckpointExcludeWrapper(save) layer=%d layer_fqn=%s "
             "module=%s module_fqn=%s pool=none",
             target.layer_index,
@@ -842,7 +841,7 @@ def _install_full_swap_wrappers(
             cpu_pool=cpu_pool,
         )
         _replace_target(target, wrapped, replacements)
-        logger.info(
+        logger.debug(
             "Activation wrapper=CheckpointExcludeWrapper(swap) layer=%d layer_fqn=%s "
             "module=%s module_fqn=%s pool=full",
             target.layer_index,
@@ -852,6 +851,16 @@ def _install_full_swap_wrappers(
         )
 
 
+@contextmanager
+def _warn_recompute_failure(path: str):
+    """Keep module context when the surrounding transaction rolls back."""
+    try:
+        yield
+    except Exception as exc:
+        logger.warning("Failed to enable recomputation for %s: %s", path, exc)
+        raise
+
+
 def _install_full_layer_wrappers(
     full_layers: Sequence[tuple[int, _TransformerBlockInfo]],
     replacements: list[_ReplacementRecord],
@@ -859,15 +868,11 @@ def _install_full_layer_wrappers(
     """Wrap full-mode transformer blocks, returning wrappers keyed by layer index."""
     full_wrappers: dict[int, nn.Module] = {}
     for layer_index, block_info in full_layers:
-        current_layer = _current_block(block_info)
-        wrapped = checkpoint_wrapper(current_layer)
-        _replace_layer(block_info, wrapped, replacements)
-        full_wrappers[layer_index] = wrapped
-        logger.info(
-            "Activation wrapper=CheckpointWrapper(full) layer=%d layer_fqn=%s",
-            layer_index,
-            block_info.fqn,
-        )
+        with _warn_recompute_failure(block_info.fqn):
+            current_layer = _current_block(block_info)
+            wrapped = checkpoint_wrapper(current_layer)
+            _replace_layer(block_info, wrapped, replacements)
+            full_wrappers[layer_index] = wrapped
     return full_wrappers
 
 
@@ -877,16 +882,9 @@ def _install_selective_recompute_wrappers(
 ) -> None:
     """Wrap selective-mode layer-relative recompute targets."""
     for target in _sorted_targets(targets):
-        wrapped = checkpoint_wrapper(target.module)
-        _replace_target(target, wrapped, replacements)
-        logger.info(
-            "Activation wrapper=CheckpointWrapper(selective) layer=%d layer_fqn=%s "
-            "module=%s module_fqn=%s",
-            target.layer_index,
-            target.layer_fqn,
-            target.module_path,
-            target.module_fqn,
-        )
+        with _warn_recompute_failure(target.module_fqn):
+            wrapped = checkpoint_wrapper(target.module)
+            _replace_target(target, wrapped, replacements)
 
 
 def _install_selective_model_wrappers(
@@ -895,14 +893,9 @@ def _install_selective_model_wrappers(
 ) -> None:
     """Wrap selective-mode model-root-relative recompute targets."""
     for target in targets:
-        wrapped = checkpoint_wrapper(target.module)
-        _replace_target(target, wrapped, replacements)
-        logger.info(
-            "Activation wrapper=CheckpointWrapper(selective) scope=model "
-            "module=%s module_fqn=%s",
-            target.module_path,
-            target.module_fqn,
-        )
+        with _warn_recompute_failure(target.module_fqn):
+            wrapped = checkpoint_wrapper(target.module)
+            _replace_target(target, wrapped, replacements)
 
 
 def _install_selective_swap_wrappers(
@@ -921,7 +914,7 @@ def _install_selective_swap_wrappers(
         )
         _replace_target(target, wrapped, replacements)
         swap_wrappers.append((target, wrapped))
-        logger.info(
+        logger.debug(
             "Activation wrapper=SwapWrapper layer=%d layer_fqn=%s module=%s "
             "module_fqn=%s pool=selective",
             target.layer_index,
@@ -953,6 +946,10 @@ def _collect_prefetch_nodes(
 
 def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module:
     """Create pools, install wrappers, and register one prefetch chain."""
+    paths = [block.fqn for _, block in plan.full_layers]
+    paths.extend(target.module_fqn for target in plan.selective_recompute_targets)
+    paths.extend(target.module_fqn for target in plan.selective_recompute_model_targets)
+    logger.info("Activation recomputation: mode=%s, count=%d, modules=[%s]", plan.mode, len(paths), ", ".join(paths))
     full_pool = _create_cpu_pool(
         plan.full_cpu_pool_mb,
         has_targets=bool(plan.full_swap_targets),
@@ -992,7 +989,7 @@ def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module
         _restore_overlap_marks(overlap_marks)
         raise
 
-    logger.info(
+    logger.debug(
         "Activation checkpoint mode=%s: full_layers=%s, full_save_regions=%d, "
         "full_swap_regions=%d, full_pool=%s; selective_recompute_regions=%d, "
         "selective_recompute_modules=%d, selective_swap_regions=%d, selective_pool=%s",

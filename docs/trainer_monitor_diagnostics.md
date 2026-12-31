@@ -17,7 +17,7 @@
 | 1. 启动与构建 | 进程到齐，通信组、模型/权重、tokenizer、dataset/loader 构建完成 | revision、依赖、完整配方、模型/数据版本及各 rank 启动日志；按实际阶段顺序查看 timing，卡住时查各 rank 调用栈 |
 | 2. 取数与输入 | batch 可复现，模板、input/label、shift、mask 和 packing 与训练目标一致，有效监督量合理 | 数据游标或输入身份、形状、token 数；需要时开启 datasets，先看检查覆盖再看失败数 |
 | 3. 前向与路由 | forward 完成、输出形状符合目标；MoE 路由计数与 top-k/输入域一致 | forward 日志；怀疑 EP 时采集对应层 assignment，不把不同 rank 的局部分布要求成相同 |
-| 4. Loss 与累积 | local micro loss 有效，按有效 token 加权得到 step loss，全局规约口径一致 | local_micro_loss/local_step_loss 与全局 loss；零监督 micro 不强行产生有效 loss |
+| 4. Loss 与累积 | local step loss 有效，按有效 token 加权得到 step loss，全局规约口径一致 | local_step_loss 与全局 loss；零监督 micro 不强行产生有效 loss |
 | 5. Backward 与梯度 | backward 和梯度通信完成，参与训练的参数有预期梯度，裁剪正常 | 全局 norm、必要时每 rank、每参数的规约前 micro norm mean/max；与裁剪前全局 norm 区分 |
 | 6. Optimizer 与调度 | 更新和 scheduler 完成，step/lr 推进，训练可持续进入后续 step | 连续 step 的 loss/norm/lr；Muon 更新有疑点时再采集 NS norm |
 | 7. 保存、恢复与退出 | 按配方验证保存；需要续训时恢复后能继续推进，输出正常关闭 | 保存/恢复状态、step/累计量和数据游标；不含续训的基线注明该项未验证 |
@@ -40,15 +40,15 @@
 先排除代码、权重、数据、拓扑和工作量变化，再一次改变一个可疑因素，按同一窗口复验。
 以下是排查提示，不是自动告警；按训练顺序列出数值/运行问题，最后分析性能。
 
-- 对齐 run、optimizer step、micro-step、rank、PP stage、module、采样窗口和实际输入；不同数据的 rank loss 可以不同。
+- 对齐 run、optimizer step、rank、PP stage、module、采样窗口和实际输入；不同数据的 rank loss 可以不同。
 - 区分 input/有效监督 token、local/global、裁剪前/后、规约前/后；不同口径不能直接比较。
 - 无 loss 的 PP stage、未持有的 expert/module 标为不适用；未采样或缺失不能当成零。
 - 先查 unavailable、采集覆盖和 SDK 告警；单次尖峰只是线索。monitor 没有通用 NaN/Inf 强制检查。
 
 ### 先确认记录是否可用
 
-查看启动器保存的各 rank stdout/stderr，按 `training metrics: step=N rank=R` 对齐。
-每个 rank 的本地指标都写日志；W&B/TensorBoard 只写 `monitor.report_rank`（默认最后一个 rank）
+按 Training 进度、Rank 和 Epoch 对齐主日志。需要详细诊断时开启 `monitor.report_to: [console, jsonl]`。
+每个 rank 的本地指标写入独立 JSONL；W&B/TensorBoard 只写 `monitor.report_rank`（默认最后一个 rank）
 持有的数据，不自动汇聚其他 rank 的局部值。需要补采时缩短对应 `sampler_steps`，local loss/norm
 则跟随 `training.logging_steps`；不用同时开启所有 recorder。
 
@@ -61,22 +61,22 @@
 ### 按 step 提取各 rank 的证据
 
 ```bash
-rg -n 'Training:|training metrics:|timing:|Traceback|Error|unavailable/' /path/to/rank_logs
-rg -n 'training metrics: step=120 rank=' /path/to/rank_logs
-rg -n 'local_grad_norm=|local_micro_loss/|moe/' /path/to/rank_logs
+rg -n 'Training:|timing:|Traceback|Error|unavailable/' /path/to/rank_logs
+rg -n 'Training:.*120/.*Rank ' /path/to/rank_logs
+jq 'select(.step == 120) | {rank,training,data,moe,unavailable}' /path/to/metrics/rank_*.jsonl
 ```
 
 保留原文件路径、行号和 rank/step。
 长度直方图、Top-N 与 expert 向量在对应采样步日志中；定位 expert 热点时按向量下标还原 expert ID。
-没有 monitor JSONL 文件；原始 batch 不在监控日志中，需要保留可复现的数据游标或输入身份。
+原始 batch 不在监控日志中，需要保留可复现的数据游标或输入身份。
 
 ### 启动慢或启动卡住
 
-设置 `monitor.enabled: true` 后，启动和持久化计时默认打印；关闭 monitor 时不采集这些耗时。检查 `timing:` 日志的 `rank/step`、`phase`、`duration_seconds` 和 `outcome`。
+设置 `monitor.enabled: true` 后，启动和持久化计时默认打印；关闭 monitor 时不采集这些耗时。检查 `timing:` 日志的阶段名、耗时和 rank/step。通信组按维度汇总，Created 包含该维度所有子组的创建时间，Reused 表示复用。
 
 | 耗时集中在哪里 | agent 执行动作与判别 |
 | --- | --- |
-| `distributed_init` / `process_groups` | 对照各 rank 的进程启动日志，确认是否全部到齐、world size/rank 与启动配置是否一致；仍卡住时获取各 rank 调用栈，区分 rendezvous 等待和创建子组等待 |
+| `Distributed initialization` / `Parallel topology setup` | 对照各 rank 的进程启动日志，确认是否全部到齐、world size/rank 与启动配置是否一致；仍卡住时获取各 rank 调用栈，区分 rendezvous 等待和创建子组等待 |
 | `pretrained_weights_load` / `model_build` | 先核对权重路径、分片数量和缓存状态；权重加载慢就检查存储读取，加载正常而构建慢则沿模型构建/并行包装阶段继续查。外层耗时包含内层，不能相加 |
 | `data_build` | 数据准备总耗时，覆盖 tokenizer/processor、数据转换、dataset、collator、dataloader 及后续数据管线初始化。检查资源缓存、文件扫描、索引重建与 loader 初始化；需要细分时单独复现可疑构建函数。此项不统计训练中的逐 batch 数据处理 |
 
@@ -119,14 +119,14 @@ packing 只检查 `cu_seq_lens` 的整数类型、顺序、覆盖范围和跨行
 
 先设置 `monitor.enabled: true`，再按需设置 `monitor.local_loss: true`、`monitor.local_grad_norm: true`，采集跟随 `training.logging_steps`；
 后者按权重名输出每个参数的 micro norm `mean/max`；也可以设置权重名正则或正则列表缩小范围。
-按日志的 `step/rank/参数名` 对齐，micro loss 还需对齐 `micro_N`。这些 norm 在规约前采集，
+按日志的 `step/rank/参数名` 对齐。这些 norm 在规约前采集，
 包含训练原有 loss 权重/缩放；不是累计梯度的 norm，不应与全局 norm 直接比较数值。
 先确认参数参与本步且未冻结，避免把无梯度当成梯度消失。
 
 | 看到的现象 | agent 执行动作与判别 |
 | --- | --- |
-| total/foundation loss 突升 | 先对齐异常步的 lr、有效 token、目标组成，再用 `local_step_loss` 找 rank、`local_micro_loss` 找 micro-step；复现对应输入检查模板、标签和 packing，不能仅凭不同 rank 的 loss 不同判并行错误 |
-| micro loss 平稳但 step loss 不符合预期 | 用同一 loss 名称的 micro 原始均值与 token 数复算 `Σ(loss×tokens)/Σtokens`，检查零监督 micro 和 MTP 分支的分母；再对照 trainer 的全局加权，不能拿 micro 的算术平均替代 |
+| total/foundation loss 突升 | 先对齐异常步的 lr、有效 token、目标组成，再用 `training.local_foundation_loss` 找 rank；复现对应输入检查模板、标签和 packing，不能仅凭不同 rank 的 loss 不同判并行错误 |
+| step loss 不符合预期 | 复现输入后用同一 loss 名称的 micro 原始均值与 token 数复算 `Σ(loss×tokens)/Σtokens`，检查零监督 micro 和 MTP 分支的分母；再对照 trainer 的全局加权，不能拿 micro 的算术平均替代 |
 | global grad norm 尖峰或持续触发裁剪 | 联查同一步 loss、有效 token 和 lr；查看 `training/local_grad_norm` 中各参数的 `max` 找尖峰、`mean` 看整体水平，再用同输入复现定位异常 micro。核对参数形状、数据分片和 loss 缩放后才比较各 rank；TP/EP 持有的参数域可能不同 |
 | Muon 更新异常但 loss/梯度暂未异常 | 开启 `optimizer.ns_norm`，按日志的 matrix owners、transform/call 对齐 `ns_norm`，核对矩阵形状、NS 参数及更新缩放；必要时对可疑矩阵离线复算。这个值取自 NS 后、缩放前，不能直接当成实际参数更新量 |
 
@@ -134,8 +134,8 @@ packing 只检查 `cu_seq_lens` 的整数类型、顺序、覆盖范围和跨行
 
 | 看到的现象 | agent 执行动作与判别 |
 | --- | --- |
-| 保存步暂停明显 | 查看唯一的 `checkpoint_save` 总耗时，覆盖本次 callback 的状态收集、DCP 保存、可选 HF 导出及清理；核对保存大小、路径和保存配置，并对照各 rank，不能把包含通信与等待的总时间全部归因于本地写盘 |
-| 异步提交快但后续等待长 | 仅异步 DCP 时，`checkpoint_save` 计到提交返回，不代表后台落盘完成；同时保存 HF 时包含原流程对 DCP 的等待及 HF 导出。检查保存后端日志、异常、空间和 I/O；监控不为计时新增等待，也不单独记录 persist/wait 耗时 |
+| 保存步暂停明显 | 查看`Checkpoint saved in` 总耗时，覆盖本次 callback 的状态收集、DCP 保存、可选 HF 导出及清理；核对保存大小、路径和保存配置，并对照各 rank，不能把包含通信与等待的总时间全部归因于本地写盘 |
+| 异步提交快但后续等待长 | 异步 DCP 的 `Async DCP checkpoint persisted` 从调用异步保存计到持久化回调完成；同时保存 HF 时包含原流程对 DCP 的等待及 HF 导出。检查保存后端日志、异常、空间和 I/O；监控不为计时新增等待 |
 | resume 后 step/累计量异常 | 核对实际加载的 checkpoint、是否恢复 train state、dataloader 游标和 monitor extra state；旧 checkpoint 未保存的累计计数无法靠监控补回，不应直接判为重复消费 |
 
 ### Step 变慢与实际每卡 TFLOP/s 下降

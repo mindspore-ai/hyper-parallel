@@ -22,6 +22,25 @@ from hyper_parallel.distributed.mesh import (
 )
 
 
+class TestLayoutErrors(unittest.TestCase):
+    """Check that the failed constraint includes the actual operands."""
+
+    def test_invalid_layout_messages(self) -> None:
+        """Exercise dense and expert factorizations before any group creation."""
+        for degrees, expected in (
+            ((3, 1, 1, 1, 1, 1), "world_size should be divisible by TP*CP*PP, but 8 % 3 (TP=3, CP=1, PP=1) != 0."),
+            ((1, 2, 1, 1, 3, 1), "DP*CP size should be divisible by dp_shard_size, but 8 (DP=4, CP=2) % 3 != 0."),
+            ((1, 1, 1, 3, 1, 1), "expert domain size should be divisible by ep_size, but 8 % 3 != 0."),
+            ((1, 1, 1, 2, 1, 3), "expert data-parallel size should be divisible by edp_shard_size, "
+                                 "but 4 (expert domain size=8, EP=2) % 3 != 0."),
+        ):
+            with self.subTest(degrees=degrees):
+                spec = ParallelTopologySpec(*degrees, False, False)
+                with self.assertRaises(ValueError) as error:
+                    resolve_parallel_layout(spec, 8)
+                self.assertEqual(str(error.exception), expected)
+
+
 class TestVocabMesh(unittest.TestCase):
     """Verify VP and EP partition the stage independently."""
 
@@ -56,11 +75,14 @@ class TestVocabMesh(unittest.TestCase):
         for field, value in (("vp_size", 0), ("vp_size", 2.0), ("vdp_shard_size", True)):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
                 ParallelTopologySpec(1, 1, 1, 1, 1, 1, False, False, **{field: value})
-        for vocab_degree, shard_degree in ((3, 1), (4, 3)):
+        for vocab_degree, shard_degree, expected in (
+            (3, 1, r"stage size should be divisible by vp_size, but 8 .* % 3 != 0"),
+            (4, 3, r"VDP size should be divisible by vdp_shard_size, but 2 .* % 3 != 0"),
+        ):
             with (self.subTest(vp=vocab_degree, shard=shard_degree),
                   patch("hyper_parallel.distributed.mesh._init_topology_mesh") as create):
                 mesh = MeshContext(dp_size=8, dp_shard_size=8, vp_size=vocab_degree, vdp_shard_size=shard_degree)
-                with self.assertRaisesRegex(ValueError, r"vp_size=.*vdp_shard_size=.*N=8.*VDP=.*PP=1"):
+                with self.assertRaisesRegex(ValueError, expected):
                     mesh.build_meshs("cpu", 8)
                 create.assert_not_called()
 

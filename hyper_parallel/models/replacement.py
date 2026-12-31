@@ -175,10 +175,7 @@ def apply_method_replacements(
         The same model with replacement callables bound to selected instances.
     """
     targets = _compile_method_replacements(model, specs)
-    if targets:
-        logger.info("method replacements resolved: %s", [
-            fqn for _, method_fqns, _, _ in targets for fqn in method_fqns
-        ])
+    changes = {}
     frozen_context = MappingProxyType(dict(context or {}))
     for module, method_fqns, original, spec in targets:
         method_fqn = method_fqns[0]
@@ -189,6 +186,12 @@ def apply_method_replacements(
             raise TypeError(f"method replacement factory for {method_fqn!r} must return a callable")
         _validate_callable_compatibility(original, replacement, method_fqn)
         setattr(module, method_fqn.rpartition(".")[2], replacement)
+        source = getattr(original, "__qualname__", type(original).__name__)
+        destination = getattr(replacement, "__qualname__", type(replacement).__name__)
+        changes.setdefault((source, destination), []).extend(method_fqns)
+    for (source, destination), paths in changes.items():
+        logger.info("Replaced method %s -> %s, count=%d, methods=[%s]",
+                    source, destination, len(paths), ", ".join(paths))
     return model
 
 
@@ -807,14 +810,20 @@ def apply_module_replacements(
         context = MappingProxyType({**context, "module_contexts": collect_module_contexts(model, context)})
     source_shapes = None
     extra_transforms: list[WeightRenaming | WeightConverter] = []
+    changes = {}
     for prepared in _prepare_replacement_batches(plan, context, weights_mapping):
         if capture_checkpoint_metadata and source_shapes is None and any(transforms for _, _, transforms in prepared):
             source_shapes = _named_tensor_shapes(model)
+        for target, candidate, transforms in prepared:
+            pair = (type(target.source).__qualname__, type(candidate).__qualname__)
+            changes.setdefault(pair, []).extend(target.module_fqns)
+            extra_transforms.extend(transforms)
         model = _install_module_candidates(
             model, ((target.module_fqns, target.source, candidate) for target, candidate, _ in prepared),
         )
-        for _, _, transforms in prepared:
-            extra_transforms.extend(transforms)
+    for (source, destination), paths in changes.items():
+        logger.info("Replaced module %s -> %s, count=%d, modules=[%s]",
+                    source, destination, len(paths), ", ".join(paths))
     if extra_transforms:
         if capture_checkpoint_metadata:
             model._hp_checkpoint_source_shapes = source_shapes  # pylint: disable=protected-access
