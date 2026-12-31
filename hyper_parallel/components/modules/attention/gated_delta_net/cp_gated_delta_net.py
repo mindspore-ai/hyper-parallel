@@ -65,12 +65,15 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
                  chunk_size: int = 64,
                  input_layout: str = "BSH", ulysses_degree: int | None = 1,
                  state_cp_method: str = "p2p", allgather_group_size: int = 1,
-                 p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False) -> None:
+                 p2p_head_chunks: int = 1, summary_group_size: int = 1, summary_exchange: str = "alltoall",
+                 reuse_cp_state_on_recompute: bool = False) -> None:
         """Retain the explicitly requested algorithm and deferred CP resources."""
         del module_fqn, context
         self.ulysses_degree = ulysses_degree
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
+        self.summary_group_size = summary_group_size
+        self.summary_exchange = summary_exchange
         self.p2p_head_chunks = p2p_head_chunks
         if reuse_cp_state_on_recompute and state_backend not in ("triton", "ascendc"):
             raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
@@ -130,9 +133,13 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         if not self.convolve_after_exchange and self.cp_size > 1:
             if self.state_backend not in ("triton", "ascendc"):
                 raise NotImplementedError("GDN state CP requires Triton or Ascend C")
-            self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
+            self.state_cp = build_kda_state_cp(
+                self.state_mesh, self.state_cp_method, self.allgather_group_size,
+                summary_group_size=self.summary_group_size, state_backend=self.state_backend,
+                summary_exchange=self.summary_exchange,
+            )
             # Bind is collective; a reset-pruned first forward need not be.
-            if self.state_cp_method == "recursive_doubling" and self.state_cp is not None:
+            if self.state_cp_method == "recursive_doubling" and self.summary_group_size == 1:
                 self.state_cp.initialize_group()
 
     def _exchange_raw_inputs(self, operands: tuple) -> tuple:

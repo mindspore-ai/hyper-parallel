@@ -53,7 +53,7 @@ See [module families](linear_attention_module_families.md) for ownership, TND la
 
 With CP8, this example creates U2, state CP4, within-group AG2, and a two-owner P2P chain.
 Total CP size comes from the training parallel configuration. `state_cp_method` selects only the state CP method; the full strategy also depends on
-`ulysses_degree` and `allgather_group_size`. For example, `state_cp_method: p2p` with `ulysses_degree: 2`
+`ulysses_degree` and the applicable group size and summary exchange. For example, `state_cp_method: p2p` with `ulysses_degree: 2`
 means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends require 64, while native accepts other positive sizes.
 
 | Parameter | Default | Meaning and constraints |
@@ -62,6 +62,8 @@ means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends requ
 | `state_cp_method` | `p2p` | State CP method: `p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, or `recursive_doubling`. |
 | `p2p_head_chunks` | `1` | Ascend C state P2P only: relay H/dH in this many head packets. Prepare and S/M/G/N production retain the full local head count. Packet count must not exceed heads after TP/Ulysses; uneven head partitions are allowed. |
 | `ulysses_degree` | `1` | U, a positive integer dividing CP size; both query/key and value head counts must be divisible by U. |
+| `summary_group_size` | `1` | Consecutive state ranks that share summary heads. Works with outer RD or AllGather. |
+| `summary_exchange` | `alltoall` | For summary groups larger than one, distribute heads directly or use `allgather` to replicate maps first. |
 | `allgather_group_size` | `1` | g, the number of state ranks per within-group AllGather, which must divide R. Used only for `grouped_allgather_p2p`; pure `allgather` gathers the full R group automatically and leaves this at 1. |
 
 Common CP8 combinations:
@@ -80,7 +82,8 @@ Common CP8 combinations:
 | Pure Ulysses | `p2p` | 8 | 1 |
 
 With `U=1`, Ulysses is skipped. With `U=P`, state CP size is 1 and only local KDA runs.
-The grouped protocol reduces to P2P at `g=1` and to AG at `g=R`.
+See [grouped summaries](kda_recursive_doubling.md) for hierarchical RD and AG.
+`grouped_allgather_p2p` reduces to P2P at `g=1` and to AG at `g=R`.
 Legacy wrappers have been removed. Migrate their configuration to the complete module family.
 Choose convolution independently with `ops.causal_conv1d`, and use `input_layout: TH` for flat packed tokens.
 `ulysses_degree: null` selects pure-U scheduling with convolution after head exchange; integer `U=P` preserves pre-exchange halo/convolution.
@@ -133,11 +136,15 @@ local M on every rank. Each invocation owns its state cache independently to sup
 
 ## Recursive Doubling and TND
 
-`state_cp_method: recursive_doubling` propagates state summaries through ordered recursive doubling and computes backward state gradients using transitions cached during forward.
-It composes with `ulysses_degree`, with `allgather_group_size` fixed at 1; it does not use intragroup AllGather.
-This option reuses the same Triton local operators and supports dense inputs and the linked
-[TND contiguous sharding](linear_attention_tnd_cp.md). Actual resets use zero effective transitions and do not propagate state across documents.
-The TND entry therefore prunes sends/receives, summary production, and caches that have no consumers, without extra configuration or changes to existing process groups.
+After Ulysses, the state group has `R = CP / ulysses_degree` members. Set `summary_group_size: g` to
+[share summary heads](kda_recursive_doubling.md) with `recursive_doubling` or `allgather`.
+The width g must divide R. Uneven head splits are supported. The default AllToAll sends each head to its owner.
+Choosing `summary_exchange: allgather` replicates all maps within the group first. Both paths use AllToAll
+to restore the entry states. Leave `allgather_group_size` at 1.
+
+At g=1 the original protocol runs. The per-round cache and adjacent handoff below describe flat Triton RD,
+which supports dense inputs and [contiguous TND shards](linear_attention_tnd_cp.md). Grouped Triton scans
+reuse local transitions. Ascend C KDA builds G/N in backward. All paths reset state at document boundaries.
 
 Planning reads only actual document boundaries on CPU. Each rank locates the rank interval covered by its final document and retains doubling rounds
 and adjacent entry handoffs with consumers in that interval. Backward reverses the same plan. Without consumers, no summaries or full zero-state placeholders are allocated.
@@ -158,9 +165,9 @@ for layer in local_layers:
 Passing raw `cu_seq_lens` to every layer remains correct but rebuilds the snapshot and loses the benefit of reusing metadata within a batch.
 Sharing CPU plans does not share communication buffers or backward-state caches, which remain isolated per call.
 
-Communication and caches are isolated per call, supporting reverse-order backward and non-reentrant checkpointing. Triton RD transition caches grow with the number of rounds;
-AG's single-local-M retention rule cannot be used to estimate RD. Graph capture, empty ranks, and unequal-length ranks are currently unsupported. TP/SP uses the module-family layouts above.
-All low-level communication uses the public `torch.distributed.batch_isend_irecv`, leaving internal implementation selection to the backend.
+Each call owns its communication buffers and caches, supporting reverse-order backward and non-reentrant checkpointing.
+Flat Triton RD keeps per-round transfers. Hierarchical Triton RD only retains the local M on through intervals. Graph capture, empty ranks, and unequal-length ranks are currently unsupported. TP/SP uses the module-family layouts above.
+Flat RD uses the public `torch.distributed.batch_isend_irecv`, leaving internal implementation selection to the backend.
 The framework does not switch private coalescing APIs by version or device model. Protocol qualification and full-layer training qualification must be assessed separately;
 logarithmic round counts do not guarantee performance at arbitrary CP sizes.
 

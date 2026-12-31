@@ -108,3 +108,32 @@ def kda_affine_scan_kernel(
             if index + 1 == prefix_count:
                 tl.store(prefix_output + output_offsets, value)
     tl.store(output + output_offsets, value)
+
+
+@triton.jit
+def scan_all_entries_kernel(
+    maps: tl.tensor, out: tl.tensor, slabs: tl.constexpr, width: tl.constexpr,
+    reverse: tl.constexpr, block_v: tl.constexpr,
+) -> None:
+    """Write every exclusive state in physical rank order for a zero-entry group.
+
+    Backward maps already contain the reverse transfer. Traverse them backwards
+    without transposing again or copying reversed rank stacks.
+    """
+    cols = tl.program_id(0) * block_v + tl.arange(0, block_v)
+    head = tl.program_id(1)
+    rows = tl.arange(0, 128)
+    ij = rows[:, None] * 128 + cols[None, :]
+    start = width - 1 if reverse else 0
+    stride = -1 if reverse else 1
+    tl.store(out + (start * slabs + head) * 16384 + ij, tl.zeros((128, block_v), tl.float32))
+    first = maps + (start * slabs + head) * 32768
+    state = tl.load(first + rows[:, None] * 256 + cols[None, :])
+    tl.store(out + ((start + stride) * slabs + head) * 16384 + ij, state)
+    for i in range(1, width - 1):
+        src = start + stride * i
+        pointer = maps + (src * slabs + head) * 32768
+        s = tl.load(pointer + rows[:, None] * 256 + cols[None, :])
+        m = tl.load(pointer + 128 + rows[:, None] * 256 + rows[None, :])
+        state = tl.dot(m, state, input_precision="ieee") + s
+        tl.store(out + ((src + stride) * slabs + head) * 16384 + ij, state)

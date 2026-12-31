@@ -42,6 +42,33 @@ def _layer(kind, **options):
 class TestLinearAttentionFamily(unittest.TestCase):
     """Test contracts introduced by structure migration, reusing existing mathematical tests."""
 
+    def test_summary_group_configuration(self):
+        """Validate local head ownership and state groups before creating any process groups."""
+        config = SimpleNamespace(hidden_size=16, linear_num_key_heads=2, linear_num_value_heads=4,
+                                 linear_key_head_dim=128, linear_value_head_dim=128)
+        for family, dims in ((KimiDeltaAttention, {"hidden_size": 16, "num_heads": 4}),
+                             (GatedDeltaNet, {"config": config})):
+            options = {**dims, "context": {"cp_size": 8}, "state_backend": "triton",
+                       "state_cp_method": "recursive_doubling"}
+            self.assertEqual(family(**options).summary_group_size, 1)
+            # Summary ownership permits empty shards without changing token ownership.
+            for method in ("allgather", "recursive_doubling"):
+                args = {**options, "state_cp_method": method}
+                for exchange in ("alltoall", "allgather"):
+                    model = family(summary_group_size=8, summary_exchange=exchange, **args)
+                    self.assertEqual(model.summary_exchange, exchange)
+            for width in (0, True, 3):
+                with self.assertRaisesRegex(ValueError, "summary_group_size"):
+                    family(summary_group_size=width, **options)
+            with self.assertRaisesRegex(ValueError, "summary_group_size"):
+                family(ulysses_degree=2, summary_group_size=8, **options)
+            with self.assertRaisesRegex(ValueError, "summary_group_size"):
+                family(summary_group_size=2, **{**options, "state_cp_method": "p2p"})
+            with self.assertRaisesRegex(ValueError, "summary_exchange"):
+                family(summary_exchange="allgather", **options)
+            with self.assertRaisesRegex(ValueError, "summary_exchange"):
+                family(summary_group_size=2, summary_exchange="invalid", **options)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
     def test_source_identity_alias_and_promotion(self):
