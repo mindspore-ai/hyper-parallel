@@ -28,6 +28,7 @@ from hyper_parallel.components.attention_layout import (
     PACKED_SEQUENCE_ARGUMENTS, resolve_packed_sequence_lengths,
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
+from hyper_parallel.distributed.context_parallel.packed_layout import PackedCPLayout
 from hyper_parallel.distributed.context_parallel.ring_attention import ring_attention
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule, _prepare_attention_mask
@@ -64,14 +65,19 @@ def _query_documents(lengths: tuple[int, ...], batch: int, global_length: int,
 def _select_document_keys(tensor: torch.Tensor, ranges: tuple) -> torch.Tensor:
     """Select batch-major KV document fragments while autograd sums reused prefixes."""
     flat = tensor.flatten(0, 1)
-    # Preserve document boundaries in FA metadata without copying a complete
-    # contiguous KV span. Keep partial multi-document spans compact: a view
-    # would otherwise retain the entire gathered storage until FA backward.
-    if (ranges[0][0] == 0 and ranges[-1][1] == flat.shape[0]
-            and all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))):
-        return flat.unsqueeze(0)
+    # FA keeps separate document endpoints. One slice avoids a dense slice
+    # backward per adjacent prefix. A partial multi-document view would keep
+    # the whole gathered storage alive, so retain only the selected rows.
+    if all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])):
+        begin, end = ranges[0][0], ranges[-1][1]
+        if begin == 0 and end == flat.shape[0]:
+            return flat.unsqueeze(0)
+        span = flat.narrow(0, begin, end - begin)
+        if len(ranges) > 1:
+            span = span.clone(memory_format=torch.contiguous_format)
+        return span.unsqueeze(0)
     pieces = [flat.narrow(0, begin, end - begin) for begin, end in ranges]
-    return (pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)).unsqueeze(0)
+    return torch.cat(pieces, dim=0).unsqueeze(0)
 
 
 def _local_mask(mask: torch.Tensor, global_length: int, query_length: int,
@@ -151,6 +157,26 @@ class RingGQAPreparedInputs:
     output_state: CPGQAOutputState
 
 
+def _validate_packed_attention(module: torch.nn.Module, layout: PackedCPLayout,
+                               attention_mask: torch.Tensor | None, kwargs: dict[str, Any]) -> None:
+    """Check module geometry and per-call overrides before using noncontiguous rows."""
+    if (not isinstance(layout, PackedCPLayout) or module.ring_cp_size != 1
+            or module.ulysses_cp_size != layout.ulysses_cp_size):
+        raise ValueError("Packed CP input layout requires a matching Ulysses degree and no Ring CP")
+    if module.training and module.attention_dropout != 0:
+        raise ValueError("Packed CP input layout requires attention dropout=0")
+    if (attention_mask is not None or kwargs.get("is_causal", module.is_causal) is not True
+            or kwargs.get("sliding_window", module.sliding_window) is not None):
+        raise ValueError("Packed CP input layout requires full causal attention without an explicit mask")
+
+
+def _uses_shared_boundaries(layout: PackedCPLayout, actual_seq_len: Any, kwargs: dict[str, Any]) -> bool:
+    """Only skip parsing when the input adapter passed the original validated tuples."""
+    return (actual_seq_len is None and kwargs.get("cu_seq_lens_q") is layout.cu_seq_lens
+            and kwargs.get("cu_seq_lens_k") is layout.cu_seq_lens
+            and PACKED_SEQUENCE_ARGUMENTS.intersection(kwargs) == {"cu_seq_lens_q", "cu_seq_lens_k"})
+
+
 def _prepare_cp_attention_metadata(module: torch.nn.Module, hidden_states: torch.Tensor,
                                    attention_mask: torch.Tensor | None, past_key_values: Any,
                                    actual_seq_len: Any, kwargs: dict[str, Any]) -> tuple:
@@ -159,6 +185,12 @@ def _prepare_cp_attention_metadata(module: torch.nn.Module, hidden_states: torch
         raise ValueError("GQA CP training does not support a KV cache")
     batch, local_length = hidden_states.shape[:2]
     global_length = local_length * module.cp_context.size
+    layout = kwargs.get("packed_cp_layout")
+    if layout is not None:
+        _validate_packed_attention(module, layout, attention_mask, kwargs)
+        if _uses_shared_boundaries(layout, actual_seq_len, kwargs):
+            layout.validate(module.cp_context.rank, module.cp_context.size, hidden_states, layout.cu_seq_lens)
+            return None, {k: v for k, v in kwargs.items() if k not in PACKED_SEQUENCE_ARGUMENTS}
     options = dict(kwargs, actual_seq_len=actual_seq_len)
     q_lengths, k_lengths = resolve_packed_sequence_lengths(
         options, query_tokens=batch * global_length, key_tokens=batch * global_length)
@@ -166,6 +198,8 @@ def _prepare_cp_attention_metadata(module: torch.nn.Module, hidden_states: torch
         raise ValueError("GQA CP self-attention requires matching global query/KV document lengths")
     if q_lengths is not None and attention_mask is not None:
         raise ValueError("GQA CP packed lengths cannot be combined with an explicit mask")
+    if layout is not None:
+        layout.validate(module.cp_context.rank, module.cp_context.size, hidden_states, (0, *(q_lengths or ())))
     options = {name: value for name, value in kwargs.items() if name not in PACKED_SEQUENCE_ARGUMENTS}
     return q_lengths, options
 
@@ -347,6 +381,24 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
 class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
     """GQA CP member for Ulysses and KV AllGather execution."""
 
+    def supports_packed_cp_layout(self, *, rank: int, size: int, ulysses: int) -> bool:
+        """Check input ownership before the first packed training batch.
+
+        Args:
+            rank: Physical input rank in the CP group.
+            size: Total CP size of the data pipeline.
+            ulysses: Number of adjacent input ranks per head exchange.
+
+        Returns:
+            Whether this layer can consume the shared full-causal layout.
+        """
+        context = getattr(self, "cp_context", None)
+        return (
+            context is not None and (context.rank, context.size) == (rank, size)
+            and self.ulysses_cp_size == ulysses and self.kv_cp_size * ulysses == size
+            and self.is_causal and self.sliding_window is None and self.attention_dropout == 0
+        )
+
     def bind_parallel(self, binding: Any) -> None:
         """Bind ordinary CP and identify the KV rank that owns local queries."""
         super().bind_parallel(binding)
@@ -381,6 +433,14 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
             value = self.query_context.gather_sequence(value)[0]
         return query, key, value
 
+    @staticmethod
+    def _global_attention_mask(attention_mask: torch.Tensor | None, mask_kind: str, batch: int,
+                               global_length: int) -> torch.Tensor | None:
+        if (mask_kind == "padding" and attention_mask is not None and attention_mask.dtype == torch.bool
+                and attention_mask.shape == (batch, 1, 1, global_length)):
+            attention_mask = attention_mask[:, 0, 0, :]
+        return _prepare_attention_mask(attention_mask, global_length, global_length, mask_kind)
+
     def _attention_operands(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                             attention_mask: torch.Tensor | None, lengths: Any, options: dict,
                             output_state: Any) -> GQAInputs:
@@ -392,12 +452,19 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         window = options.pop("sliding_window", self.sliding_window)
         packed_options = {}
         mask_kind = options.pop("attention_mask_kind", "auto")
-        if (mask_kind == "padding" and attention_mask is not None and attention_mask.dtype == torch.bool
-                and attention_mask.shape == (batch, 1, 1, global_length)):
-            attention_mask = attention_mask[:, 0, 0, :]
-        attention_mask = _prepare_attention_mask(attention_mask, global_length, global_length, mask_kind)
+        attention_mask = self._global_attention_mask(attention_mask, mask_kind, batch, global_length)
         valid_queries = _valid_query_rows(attention_mask, batch, global_length, query_length, query_rank)
-        if lengths is not None and self.kv_cp_size == 1:
+        layout = options.pop("packed_cp_layout", None)
+        if layout is not None:
+            # Each Q interval [a,b) sees its own document prefix [0,b). Autograd
+            # accumulates repeated prefix addresses before the gather's SUM backward.
+            key = layout.select_kv(key)
+            value = layout.select_kv(value)
+            if self.kv_cp_size == 1:
+                packed_options = {"actual_seq_len": layout.q_ends}
+            else:
+                packed_options = {"actual_seq_qlen": layout.q_ends, "actual_seq_kvlen": layout.kv_ends}
+        elif lengths is not None and self.kv_cp_size == 1:
             # Pure Ulysses already owns the complete sequence. Do not repack KV
             # by document: FA can consume the original batch-major TND directly.
             packed_options = {"actual_seq_len": lengths}
@@ -452,11 +519,18 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         )
         if self.fuse_qkv:
             query, key, value, output_state = self.split_projection(hidden_states)
-            query = self.normalize_position(query, self.q_norm, positions)
-            query, query_pending = self._transfer_input(query, is_query=True)
+            early_kv = (self.cp_comm_overlap and self.ulysses_cp_size == 1
+                        and options.get("packed_cp_layout") is not None)
+            query_pending = None
+            if not early_kv:
+                query = self.normalize_position(query, self.q_norm, positions)
+                query, query_pending = self._transfer_input(query, is_query=True)
             key = self.normalize_position(key, self.k_norm, positions)
             key, key_pending = self._transfer_input(key, is_query=False)
             value, value_pending = self._transfer_input(value, is_query=False)
+            if early_kv:
+                # Q has no exchange in this layout. Run its normalization and RoPE under KV communication.
+                query = self.normalize_position(query, self.q_norm, positions)
         else:
             query = self.project_query(hidden_states, positions)
             query, query_pending = self._transfer_input(query, is_query=True)

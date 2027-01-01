@@ -152,6 +152,10 @@ class DistributedDatasetConfig:
             within one source yield, with one bin per rank per micro-batch.
             The final window uses the remaining bins. Each yield still returns
             one complete optimizer step.
+        exchange_window_bytes: Group-wide remote payload byte target per exchange.
+            Zero keeps per-round routing. Positive values enable local reuse and
+            coalescing for native online whole-record batches. One indivisible
+            round may exceed the target. Use the same value on every rank.
         device_prefetch_depth: Future native NPU/CUDA micro-batches copied ahead
             on Constructors. Model peers receive each batch only at delivery.
             Defaults to one. Zero stages only on demand. Must be a non-negative
@@ -232,6 +236,7 @@ class DistributedDatasetConfig:
     pad_token_id: int | None = None
     device_prefetch_depth: int = 1
     use_data_process: bool = True
+    exchange_window_bytes: int = 0
 
     def __post_init__(self) -> None:
         """Validate topology-independent configuration boundaries."""
@@ -239,6 +244,8 @@ class DistributedDatasetConfig:
         self._validate_policy_and_flags()
         if self.pad_token_id is not None:
             _validate_pad_token_id(self.pad_token_id)
+        if self.exchange_window_bytes and (self.metadata_mode or self.repack_sequences):
+            raise ValueError("exchange_window_bytes requires online whole records.")
         if self.repack_sequences and self.metadata_mode:
             raise ValueError("repack_sequences requires online metadata (metadata_mode=False).")
         self._validate_rank_tuple(self.dataset_reader_ranks, "dataset_reader_ranks")
@@ -252,7 +259,7 @@ class DistributedDatasetConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer, but got {value!r}.")
-        for name in ("seed", "device_prefetch_depth"):
+        for name in ("seed", "device_prefetch_depth", "exchange_window_bytes"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer, but got {value!r}.")
@@ -683,7 +690,8 @@ def build_distributed_dataloader(
         metadata_fn: Derive metadata from each native Dataset output or external raw
             sample. With splitting, receives each independent sequence instead.
         metadata: Explicit indexable metadata on native Dataset Reader ranks in metadata
-            mode. Must implement __len__ and __getitem__; metadata[index] must describe
+            mode. Implement __len__ and __getitem__. Optional get_metadata_batch(indices)
+            returns one entry per index in request order, including repeats. Each entry must describe
             the corresponding deterministic, rank-independent dataset[index].
         dataloader_kwargs: Native worker options: num_workers=0, pin_memory=False,
             prefetch_factor=None, persistent_workers=False by default. Sampling,
@@ -722,6 +730,10 @@ def build_distributed_dataloader(
     Returns:
         Collective iterator yielding one constructed local batch per micro-batch.
     """
+    if not isinstance(config, DistributedDatasetConfig):
+        raise ValueError(f"config must be DistributedDatasetConfig, but got {type(config)}.")
+    if config.exchange_window_bytes and (external_step_source is not None or split_fn is not None):
+        raise ValueError("exchange_window_bytes requires a native batch_sampler without split_fn.")
     if external_step_source is not None:
         if model_batch_spec is not None:
             raise ValueError("model_batch_spec is only supported with a native batch_sampler.")
@@ -822,6 +834,7 @@ def _build_distributed_dataloader_impl(
             groups=groups,
             accumulation_steps=accumulation_steps,
             balance_window_size=config.balance_window_size,
+            exchange_window_bytes=config.exchange_window_bytes,
             device_prefetch_depth=config.device_prefetch_depth,
             use_data_process=config.use_data_process,
             device=device,

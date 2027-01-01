@@ -699,6 +699,29 @@ def _decode_received_payloads(
     return payloads
 
 
+def _payload_ranges(sizes: list[list[int]], budget: int) -> Iterator[tuple[int, int]]:
+    """Coalesce whole rounds. Every participant derives the same ranges from the reduced sizes."""
+    start = used = 0
+    for index, row in enumerate(sizes):
+        size = sum(row)
+        if used and used + size > budget:
+            yield start, index
+            start, used = index, 0
+        used += size
+    if used:
+        yield start, len(sizes)
+
+
+def _window_destinations(routes, constructors, rank):
+    """Expand complete multi-record batches in constructor order and locate the local columns."""
+    width, remainder = divmod(len(routes[0]), len(constructors))
+    if not width or remainder or any(len(row) != len(routes[0]) for row in routes):
+        raise ValueError("Online exchange requires equal, complete batches for each constructor.")
+    targets = tuple(owner for owner in constructors for _ in range(width))
+    start = constructors.index(rank) * width
+    return targets, range(start, start + width)
+
+
 class DataPlaneTransport:
     """Metadata/control collectives and variable-byte sample all-to-all.
 
@@ -849,6 +872,10 @@ class DataPlaneTransport:
         if unexpected:
             raise ValueError(f"Payload routes target ranks outside the data plane: {sorted(unexpected)}.")
         segments = tuple(_encode_payload_segment(outgoing.get(rank, ())) for rank in self._ranks)
+        return self._prepare_segments(segments)
+
+    def _prepare_segments(self, segments: tuple[bytes, ...]) -> PreparedPayloadExchange:
+        """Materialize the per-peer frames once on the configured communication device."""
         input_splits = tuple(len(segment) for segment in segments)
         send_storage = bytearray(sum(input_splits))
         cursor = 0
@@ -867,6 +894,78 @@ class DataPlaneTransport:
             send_tensor=send_tensor,
             local_segment=segments[self._local_index],
         )
+
+    def exchange_window(
+            self, routes: tuple[tuple[SampleKey, ...], ...], constructors: tuple[int, ...],
+            local: dict[SampleKey, Any], budget: int,
+    ) -> dict[SampleKey, Any]:
+        """Keep local records by reference and coalesce encoded remote records by round.
+
+        Args:
+            routes: Each round lists all occurrences in constructor order, then local sample order.
+            constructors: Logical DP index to global rank.
+            local: The caller's source occurrences for this window.
+            budget: Group-wide target for bytes per bulk collective, with whole rounds.
+
+        Returns:
+            Samples for this constructor keyed by occurrence, ready for per-round delivery.
+        """
+        if not routes:
+            return {}
+        targets, own = _window_destinations(routes, constructors, self._global_rank)
+        expected = {row[i] for row in routes for i in own}
+        received = {key: local[key] for key in expected if key.reader_rank == self._global_rank}
+        if all(key.reader_rank == rank for row in routes for key, rank in zip(row, targets)):
+            return received
+
+        frames, counts = self._window_frames(routes, targets, local)
+        for start, stop in _payload_ranges(counts, budget):
+            batch = self._exchange_frames(routes[start:stop], targets, frames, counts[start:stop], own)
+            if received.keys() & batch.keys():
+                raise ValueError("Duplicate sample occurrence in the payload window.")
+            received.update(batch)
+        if received.keys() != expected:
+            raise ValueError("Received payloads do not match the window plan.")
+        return received
+
+    def _window_frames(self, routes, targets, local):
+        """Encode only remote occurrences and share their exact sizes in round-major order."""
+        frames = {}
+        counts = []
+        for row in routes:
+            sizes = []
+            for key, target in zip(row, targets):
+                if key.reader_rank == self._global_rank and target != self._global_rank:
+                    frames[key] = _encode_payload_segment(((key, local[key]),))
+                sizes.append(len(frames.get(key, b"")))
+            counts.append(sizes)
+        # Each slot has one writer. The same size matrix gives both split vectors
+        # and the boundaries for decoding variable-size frames, without padding.
+        lengths = torch.tensor(counts, dtype=torch.int64, device=self._communication_device or "cpu")
+        dist.all_reduce(lengths, group=self._groups.control_group)
+        return frames, lengths.tolist()
+
+    def _exchange_frames(self, routes, targets, frames, counts, own):
+        """Keep wire order independent of mesh order, including ranks with zero sends or receives."""
+        outgoing = {rank: [] for rank in self._ranks}
+        incoming = {rank: [] for rank in self._ranks}
+        for row, sizes in zip(routes, counts):
+            for key, target in zip(row, targets):
+                if key in frames:
+                    outgoing[target].append(frames.pop(key))
+            for index in own:
+                if sizes[index]:
+                    incoming[row[index].reader_rank].append(sizes[index])
+        segments = tuple(b"".join(outgoing[rank]) for rank in self._ranks)
+        prepared = self._prepare_segments(segments)
+        output_splits = [sum(incoming[rank]) for rank in self._ranks]
+        received = prepared.send_tensor.new_empty(sum(output_splits))
+        dist.all_to_all_single(
+            received, prepared.send_tensor, output_split_sizes=output_splits,
+            input_split_sizes=list(prepared.input_splits), group=self._groups.payload_group,
+        )
+        frame_sizes = [size for rank in self._ranks for size in incoming[rank]]
+        return _decode_received_payloads(received.cpu().numpy().tobytes(), frame_sizes)
 
     def exchange_prepared(
             self,

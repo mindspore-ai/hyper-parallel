@@ -39,6 +39,28 @@ class CostModel(Protocol):
         """Estimate one selected sample's additive workload."""
 
 
+class PackedCausalAttentionCostModel:
+    """Causal pairs across independent documents in one intact text pack.
+
+    For equal token counts and fixed dense GQA geometry, projection work is
+    constant and the head multiplier is common to all packs. This score is
+    intended for ordering packs, not for predicting elapsed time.
+    """
+
+    def __init__(self, model_config: Any = None) -> None:
+        """Accept the optional model_config passed by the training policy factory."""
+        del model_config
+
+    def __call__(self, metadata: SampleMetadata) -> WorkloadCost:
+        """Read the scalar computed by packed_causal_text_metadata or an aligned table."""
+        tokens = metadata.pack_tokens
+        pairs = metadata.features.get("causal_pairs")
+        if (metadata.features.get("D", 0) or not isinstance(pairs, int) or isinstance(pairs, bool)
+                or not tokens <= pairs <= tokens * (tokens + 1) // 2):
+            raise ValueError("Packed causal text requires a valid integer causal_pairs feature")
+        return WorkloadCost(llm=pairs)
+
+
 class CausalAttentionCostModel:
     """Normalized causal-attention square cost for one independent text document.
 
@@ -289,4 +311,5 @@ def resolve_cost_model(cost_model: CostModel | None, model_config: Any = None) -
     return cost_model
 
 
-__all__ = ["BackboneFlopsConfig", "CostModel", "DefaultCostModel"]
+__all__ = ["BackboneFlopsConfig", "CausalAttentionCostModel", "CostModel", "DefaultCostModel",
+           "PackedCausalAttentionCostModel"]

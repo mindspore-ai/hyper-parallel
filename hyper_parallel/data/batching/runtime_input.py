@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from hyper_parallel.distributed.context_parallel.packed_layout import PackedCPLayout, build_packed_cp_layout
+
 if TYPE_CHECKING:
     from hyper_parallel.models.build_options import CompileConfig
 
@@ -296,6 +298,10 @@ class RuntimeInputAdapter(ABC):
         raise NotImplementedError
 
 
+def _positive_size(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 class PackedAttentionRuntime(RuntimeInputAdapter):
     """Share global document boundaries across attention layers without a dense mask.
 
@@ -304,18 +310,116 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     remain with TextParallelBatch; this adapter does not shard document bounds.
     """
 
+    def __init__(
+            self, *, cp_load_balance: str = "none", block_size: int | None = None,
+            zigzag_min_length: int | None = None, ulysses_cp_size: int = 1,
+    ) -> None:
+        """Configure packed input ownership for GQA with KV AllGather and/or Ulysses.
+
+        Args:
+            cp_load_balance: Keep contiguous shards or select zigzag, greedy, hybrid or adaptive.
+            block_size: Initial greedy, hybrid or adaptive block width in real rows, default 2048.
+            zigzag_min_length: Hybrid cutoff, default two blocks per logical query group.
+            ulysses_cp_size: Inner head exchange degree matching the GQA layers.
+        """
+        if cp_load_balance not in ("none", "zigzag", "greedy", "hybrid", "adaptive"):
+            raise ValueError("cp_load_balance must be none, zigzag, greedy, hybrid or adaptive")
+        if block_size is not None and (cp_load_balance not in ("greedy", "hybrid", "adaptive")
+                                       or not _positive_size(block_size)):
+            raise ValueError("block_size must be a positive integer for greedy, hybrid or adaptive")
+        if zigzag_min_length is not None and (cp_load_balance != "hybrid"
+                                              or not _positive_size(zigzag_min_length)):
+            raise ValueError("zigzag_min_length must be a positive integer for hybrid")
+        if not _positive_size(ulysses_cp_size):
+            raise ValueError("ulysses_cp_size must be a positive integer")
+        self.ulysses_cp_size = ulysses_cp_size
+        self.cp_load_balance = cp_load_balance
+        self.block_size = block_size
+        self.zigzag_min_length = zigzag_min_length
+
+    def validate_model(self, model: torch.nn.Module, parallel_context: Any) -> None:
+        """Check every decoder layer before changing token ownership.
+
+        Args:
+            model: Built decoder with one self-attention module per layer.
+            parallel_context: Physical CP rank and size used by the input sharder.
+
+        Raises:
+            ValueError: If a decoder layer cannot consume the shared layout.
+        """
+        if self.cp_load_balance == "none":
+            return
+        layers = getattr(getattr(model, "model", model), "layers", None)
+        config = getattr(model, "config", None)
+        expected = getattr(config, "num_hidden_layers", None)
+        types = getattr(config, "layer_types", None)
+        if (not layers or len(layers) != expected
+                or (types is not None and (len(types) != expected or any(t != "full_attention" for t in types)))):
+            raise ValueError("Packed CP input balancing requires a full-attention decoder stack. "
+                             "Set cp_load_balance='none' to keep contiguous inputs.")
+        for index, layer in enumerate(layers):
+            attention = getattr(layer, "self_attn", None)
+            supports = getattr(attention, "supports_packed_cp_layout", None)
+            if not callable(supports) or not supports(
+                    rank=parallel_context.cp_rank, size=parallel_context.cp_world_size, ulysses=self.ulysses_cp_size,
+            ):
+                raise ValueError(
+                    f"Decoder layer {index} cannot consume the packed CP input layout. "
+                    "Use matching full-causal CP GQA layers with zero dropout or set cp_load_balance='none'."
+                )
+
+    def build_cp_layout(
+            self, boundaries: tuple[int, ...], parallel_context: Any, device: torch.device | str,
+    ) -> PackedCPLayout:
+        """Compile one layout before the aligned input fields are sharded.
+
+        Args:
+            boundaries: Global document offsets starting at zero.
+            parallel_context: Input owner with the CP rank and degree.
+            device: Destination for the reusable KV indices.
+
+        Returns:
+            The local layout shared by the layers processing this pack.
+        """
+        return build_packed_cp_layout(
+            boundaries, parallel_context.cp_world_size, parallel_context.cp_rank, device=device,
+            mode=self.cp_load_balance, block_size=self.block_size, zigzag_min_length=self.zigzag_min_length,
+            ulysses_cp_size=self.ulysses_cp_size,
+        )
+
     def runtime_input_fields(self) -> tuple[str, ...]:
-        """Declare the two leading-zero FA length arguments."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
+        """Declare global FA boundaries and optional per-batch GQA layout."""
+        fields = ("cu_seq_lens_q", "cu_seq_lens_k")
+        return fields if self.cp_load_balance == "none" else (*fields, "packed_cp_layout")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
-        """Read boundaries once per batch and preserve their global batch-major coordinates."""
+        """Read boundaries once per batch and preserve their global batch-major coordinates.
+
+        Args:
+            batch: Prepared text fields, optionally with a shared layout.
+            context: Model input shape and parallel sizes for this batch.
+
+        Returns:
+            Global boundaries and the optional packed CP layout.
+        """
         if context.options.get("attention_mode") != "compressed":
             raise ValueError("PackedAttentionRuntime requires attention_mode='compressed'")
         shape = context.local_input_shape
         if len(shape) != 2:
             raise ValueError("Packed attention requires input_ids with shape [batch, local_sequence]")
-        boundaries = batch.get("cu_seq_lens")
+        if self.cp_load_balance != "none":
+            layout = batch.get("packed_cp_layout")
+            if not isinstance(layout, PackedCPLayout):
+                raise ValueError("Packed CP requires a layout from TextParallelBatch")
+            return {"cu_seq_lens_q": layout.cu_seq_lens, "cu_seq_lens_k": layout.cu_seq_lens,
+                    "packed_cp_layout": layout}
+        tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
+        boundaries = self._global_boundaries(batch.get("cu_seq_lens"), tokens)
+        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+
+    @staticmethod
+    def _global_boundaries(boundaries: Any, tokens: int) -> tuple[int, ...]:
+        """Check global offsets for the original contiguous layout."""
         if isinstance(boundaries, torch.Tensor):
             if boundaries.ndim != 1:
                 raise ValueError("Packed attention requires one-dimensional global cu_seq_lens")
@@ -328,10 +432,9 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
             raise ValueError("Packed attention cu_seq_lens must start with zero and contain a document")
         if any(end <= start for start, end in zip(boundaries, boundaries[1:])):
             raise ValueError("Packed attention cu_seq_lens must be strictly increasing")
-        tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
         if boundaries[-1] != tokens:
             raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        return boundaries
 
 
 class AttentionRuntime(RuntimeInputAdapter):

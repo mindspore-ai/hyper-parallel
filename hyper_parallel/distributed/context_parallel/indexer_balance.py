@@ -21,18 +21,21 @@ bank remains differentiable and is never repacked by this communication layer.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from heapq import heapify, heappop, heapreplace
 from itertools import accumulate
-from operator import attrgetter
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.distributed.context_parallel.query_balance import (
+    QueryTask as IndexerTask,
+    balanced_query_tasks,
+    hybrid_query_route_tasks,
+)
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import expand_row_indices, merge_row_ranges
 
 
@@ -73,179 +76,6 @@ def validate_indexer_hybrid_threshold(mode: str, min_length: int | None) -> None
         )
 
 
-@dataclass(frozen=True, order=True)
-class IndexerTask:
-    """A contiguous query interval in the original document coordinates."""
-
-    document: int
-    start: int
-    end: int
-
-    @property
-    def length(self) -> int:
-        """Return the number of real query rows, excluding any synthetic padding."""
-        return self.end - self.start
-
-
-def _merge_tasks(tasks: list[IndexerTask]) -> tuple[IndexerTask, ...]:
-    merged = []
-    for task in sorted(tasks, key=attrgetter("document", "start", "end")):
-        if merged and merged[-1].document == task.document and merged[-1].end == task.start:
-            merged[-1] = IndexerTask(task.document, merged[-1].start, task.end)
-        elif task.length:
-            merged.append(task)
-    return tuple(merged)
-
-
-def _work_prefix(length: int, ratio: int) -> int:
-    """Sum floor(i / ratio) for i in [1, length], using closed forms for ratios 1 and 2."""
-    if ratio == 1:
-        return length * (length + 1) // 2
-    if ratio == 2:
-        return length * length // 4
-    groups, tail = divmod(length, ratio)
-    return ratio * groups * (groups - 1) // 2 + groups * (tail + 1)
-
-
-def _task_work(task: IndexerTask, ratio: int) -> int:
-    return _work_prefix(task.end, ratio) - _work_prefix(task.start, ratio)
-
-
-def _zigzag_tasks(lengths: tuple[int, ...], size: int) -> list[list[IndexerTask]]:
-    """Assign paired document chunks and evenly distribute their leading remainders."""
-    assignments = [[] for _ in range(size)]
-    remainders = []
-    for document, length in enumerate(lengths):
-        chunk, remainder = divmod(length, 2 * size)
-        if remainder:
-            remainders.append(IndexerTask(document, 0, remainder))
-        if chunk:
-            for rank in range(size):
-                for slot in (rank, 2 * size - 1 - rank):
-                    start = remainder + slot * chunk
-                    assignments[rank].append(IndexerTask(document, start, start + chunk))
-    # All ranks already own equally many paired rows. Distribute the real
-    # remainder rows evenly without inserting tokens into any document.
-    capacity = sum(task.length for task in remainders) // size
-    rank, used = 0, 0
-    for task in remainders:
-        start = task.start
-        while start < task.end:
-            if used == capacity:
-                rank += 1
-                used = 0
-            end = min(task.end, start + capacity - used)
-            assignments[rank].append(IndexerTask(task.document, start, end))
-            used += end - start
-            start = end
-    return assignments
-
-
-def _row_groups(tasks: list[IndexerTask], width: int) -> Iterator[tuple[IndexerTask, ...]]:
-    """Partition a virtual concatenation, preserving document coordinates and row order."""
-    if width < 1:
-        raise ValueError("Indexer row group width must be positive")
-    group = []
-    space = width
-    for task in tasks:
-        start = task.start
-        while start < task.end:
-            stop = min(start + space, task.end)
-            group.append(task if stop - start == task.length else IndexerTask(task.document, start, stop))
-            space -= stop - start
-            start = stop
-            if not space:
-                yield tuple(group)
-                group = []
-                space = width
-    if group:
-        yield tuple(group)
-
-
-@lru_cache(maxsize=128)
-def _initial_tasks(lengths: tuple[int, ...], size: int, block: int,
-                   min_length: int | None, route_rank: int | None = None) -> tuple:
-    """Build the common block pool and only the pairs needed for the requested routes."""
-    assignments = [[] for _ in range(size)]
-    first, last = 0, len(lengths)
-    if route_rank is not None:
-        boundaries = (0, *accumulate(lengths))
-        local = boundaries[-1] // size
-        first = bisect_right(boundaries, route_rank * local) - 1
-        last = bisect_left(boundaries, (route_rank + 1) * local)
-    blocks, prefixes = [], []
-    for document, length in enumerate(lengths):
-        if min_length is not None and length >= max(2 * size, min_length):
-            chunk, remainder = divmod(length, 2 * size)
-            # Keep all receivers of local Q/K rows, but only our own worker's
-            # pair for documents outside this source shard.
-            for rank in (range(size) if first <= document < last else (route_rank,)):
-                for slot in (rank, 2 * size - 1 - rank):
-                    start = remainder + slot * chunk
-                    assignments[rank].append(IndexerTask(document, start, start + chunk))
-            pool_length = remainder
-        else:
-            pool_length = length
-        prefix = pool_length % block
-        if prefix:
-            prefixes.append(IndexerTask(document, 0, prefix))
-        blocks.extend((IndexerTask(document, start, start + block),) for start in range(prefix, pool_length, block))
-
-    prefixes.sort(key=attrgetter("length"), reverse=True)
-    tail = ()
-    for group in _row_groups(prefixes, block):
-        if sum(task.length for task in group) == block:
-            blocks.append(group)
-        else:
-            tail = group
-    return tuple(tuple(tasks) for tasks in assignments), tuple(blocks), tail
-
-
-def _group_work(group: tuple[IndexerTask, ...], ratio: int) -> int:
-    """Count causal pairs independently in each original document of a scheduling block."""
-    return sum(_task_work(task, ratio) for task in group)
-
-
-def _assign_blocks(lengths: tuple[int, ...], size: int, ratio: int, block: int,
-                   min_length: int | None, route_rank: int | None = None) -> list[list[IndexerTask]]:
-    """Assign whole blocks, then split only the last incomplete round evenly by real rows."""
-    initial, blocks, tail = _initial_tasks(lengths, size, block, min_length, route_rank)
-    assignments = [list(tasks) for tasks in initial]
-    if not blocks and not tail:
-        return assignments
-    # Mirrored chunks have equal total work at r1 and r2. For an odd chunk
-    # length their starts have opposite parity, cancelling the r2 rounding.
-    # Subtract this common cost before allocating the pool, even on a rank
-    # that only expanded its own pairs for some documents.
-    costs = [0] * size if ratio in (1, 2) else [_group_work(tasks, ratio) for tasks in initial]
-    quota, extra = divmod(len(blocks), size)
-    ordered = sorted(((_group_work(group, ratio), group) for group in blocks),
-                     key=lambda item: item[0], reverse=True)
-    # Reserve the highest-cost excess blocks for the last round so they can
-    # be shared. A worker leaves the heap after receiving its full block quota.
-    available = [(cost, 0, rank) for rank, cost in enumerate(costs)]
-    heapify(available)
-    for work, group in ordered[extra:]:
-        cost, used, rank = available[0]
-        assignments[rank].extend(group)
-        costs[rank] = cost + work
-        if used + 1 == quota:
-            heappop(available)
-        else:
-            heapreplace(available, (costs[rank], used + 1, rank))
-
-    # Fewer than size blocks remain. The total is divisible by size even
-    # when neither the original pool nor one worker's share divides by block.
-    rest = [task for _, group in ordered[:extra] for task in group]
-    rest.extend(tail)
-    if rest:
-        width = (extra * block + sum(task.length for task in tail)) // size
-        shares = sorted(_row_groups(rest, width), key=lambda group: _group_work(group, ratio), reverse=True)
-        for rank, share in zip(sorted(range(size), key=costs.__getitem__), shares, strict=True):
-            assignments[rank].extend(share)
-    return assignments
-
-
 def _validate_task_plan(lengths: tuple[int, ...], size: int, ratio: int, mode: str,
                         block_size: int | None) -> int | None:
     """Keep input validation identical for direct and all-worker planning."""
@@ -283,11 +113,8 @@ def indexer_task_plan(lengths: tuple[int, ...], size: int, ratio: int, mode: str
     """
     block = _validate_task_plan(lengths, size, ratio, mode, block_size)
     validate_indexer_hybrid_threshold(mode, zigzag_min_length)
-    if mode == "zigzag":
-        assignments = _zigzag_tasks(lengths, size)
-    else:
-        assignments = _assign_blocks(lengths, size, ratio, block, zigzag_min_length)
-    return tuple(_merge_tasks(tasks) for tasks in assignments)
+    return balanced_query_tasks(lengths, size, mode, block_size=block,
+                                zigzag_min_length=zigzag_min_length, ratio=ratio)
 
 
 @lru_cache(maxsize=128)
@@ -316,10 +143,9 @@ def indexer_route_tasks(lengths: tuple[int, ...], size: int, rank: int, ratio: i
     validate_indexer_hybrid_threshold(mode, zigzag_min_length)
     if max(lengths) < max(2 * size, zigzag_min_length):
         return indexer_task_plan(lengths, size, ratio, mode, block, zigzag_min_length), False
-    assignments = _assign_blocks(lengths, size, ratio, block, zigzag_min_length, rank)
     # All workers need at least the first key of a paired document, including
     # workers whose own shard contains no rows of that document.
-    return tuple(_merge_tasks(tasks) for tasks in assignments), True
+    return hybrid_query_route_tasks(lengths, size, rank, ratio, block, zigzag_min_length), True
 
 
 def _segments(tasks: tuple, lengths: tuple[int, ...], ratio: int) -> tuple:

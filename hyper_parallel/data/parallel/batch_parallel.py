@@ -19,7 +19,7 @@
 ``shard_batch_for_cp``: data-pipeline CP sharding (aligned with the THD
 contract of the 02 collater); ``_shard_seq_lens_for_cp`` recomputes
 seq_lens/seq_lens_padded per CP rank. ``CPBatchSharder`` slices
-``input_ids``/``labels`` contiguously along the sequence dimension and
+``input_ids``/``labels`` along the sequence dimension, optionally by packed ownership, and
 ``TPBatchBroadcaster`` moves the CP-local tensors and global sequence
 boundaries to the target device, broadcasting metadata and tensor fields
 to peer TP ranks (the canonical batch exists only on TP rank zero for the
@@ -39,6 +39,7 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.distributed.context_parallel.packed_layout import PackedCPLayout
 
 
 def _pad_batch_for_cp(batch: dict[str, Any], pad_len: int) -> dict[str, Any]:
@@ -276,7 +277,7 @@ def flatten_packed_batch(
 
 
 class CPBatchSharder:
-    """Select contiguous CP token intervals with optional multimodal field rules."""
+    """Select CP token intervals, optionally using a precomputed packed text layout."""
 
     def __init__(
             self,
@@ -296,11 +297,14 @@ class CPBatchSharder:
     def shard(
             self,
             canonical_batch: Mapping[str, Any] | None,
+            *,
+            layout: PackedCPLayout | None = None,
     ) -> dict[str, Any] | None:
         """Shard text tokens, positions, targets and optional masks along the sequence dim.
 
         Args:
             canonical_batch: Normalized complete batch on TP rank zero, or ``None`` elsewhere.
+            layout: Optional equal-token packed layout for text fields.
 
         Returns:
             CP-local token fields on TP rank zero; global document offsets stay unsharded.
@@ -310,9 +314,9 @@ class CPBatchSharder:
             return cp_batch
 
         if self.token_fields is not None:
-            cp_batch = self._shard_configured_fields(canonical_batch)
-            return cp_batch
-
+            if layout is not None:
+                raise ValueError("Packed CP layout is supported only for text batches")
+            return self._shard_configured_fields(canonical_batch)
 
         input_ids = canonical_batch["input_ids"]
         cp_batch = {
@@ -330,7 +334,9 @@ class CPBatchSharder:
                 cp_batch[field] = value
 
         cp_size = self.parallel_context.cp_world_size
-        if cp_size > 1:
+        if layout is not None:
+            cp_batch = self._select_packed_rows(cp_batch, layout)
+        elif cp_size > 1:
             seq_len = input_ids.shape[1]
             if seq_len % cp_size != 0:
                 raise ValueError(f"seq_len ({seq_len}) must be divisible by cp_size ({cp_size})")
@@ -343,6 +349,21 @@ class CPBatchSharder:
         if "logical_batch_size" in canonical_batch:
             cp_batch["logical_batch_size"] = canonical_batch["logical_batch_size"]
         return cp_batch
+
+    def _select_packed_rows(self, batch: dict[str, torch.Tensor], layout: PackedCPLayout) -> dict[str, torch.Tensor]:
+        """Select each field with the same permutation, transferring indices once per source device."""
+        context = self.parallel_context
+        if (layout.cp_rank, layout.cp_size) != (context.cp_rank, context.cp_world_size):
+            raise ValueError("Packed CP layout must match the batch sharding coordinate")
+        shape = (1, layout.cu_seq_lens[-1])
+        if any(value.shape != shape for value in batch.values()):
+            raise ValueError("Packed CP requires one complete record and aligned token fields")
+        if "token_valid_mask" in batch and not bool(batch["token_valid_mask"].all()):
+            raise ValueError("Packed CP requires full records without padding")
+        indices = layout.local_token_indices
+        devices = {value.device for value in batch.values()}
+        rows = {device: indices.to(device) for device in devices}
+        return {key: value.index_select(1, rows[value.device]) for key, value in batch.items()}
 
     @staticmethod
     def _extend_cu_seq_lens(cp_batch: dict[str, Any], sequence_length: int, pad_length: int) -> None:

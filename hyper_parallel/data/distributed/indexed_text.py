@@ -20,9 +20,64 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 
+from hyper_parallel.data.distributed.schema import SampleMetadata
+
 _IGNORE_INDEX = -100
+
+
+def packed_causal_text_metadata(sample: Mapping[str, Any]) -> SampleMetadata:
+    """Summarize independent causal documents in one intact, full CPU record.
+
+    Args:
+        sample: One unbatched record with input_ids and explicit cu_seq_lens.
+            Offline GPT may repeat the terminal offset to store fixed-width
+            metadata. The caller must ensure all input tokens are real.
+
+    Returns:
+        One routing item with constant-size cost features, regardless of how
+        many document fragments occur in the record.
+    """
+    ids = sample["input_ids"]
+    if len(ids.shape) != 1 or ids.shape[0] < 1:
+        raise ValueError("Packed input_ids must be a non-empty vector")
+    if "cu_seq_lens" not in sample:
+        raise ValueError("Packed causal cost requires explicit cu_seq_lens")
+    return packed_causal_metadata_from_offsets(sample["cu_seq_lens"], int(ids.shape[0]))
+
+
+def packed_causal_metadata_from_offsets(source: Any, tokens: int) -> SampleMetadata:
+    """Score a full packed record without reading token payloads.
+
+    Args:
+        source: Global document offsets, optionally repeating the final entry.
+        tokens: Number of real tokens promised by the dataset for this record.
+
+    Returns:
+        The same scalar features used by the online packed text reader.
+    """
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 1:
+        raise ValueError("Packed token count must be a positive integer")
+    if isinstance(source, torch.Tensor) and source.device.type != "cpu":
+        raise ValueError("Packed cu_seq_lens must be on CPU")
+    boundaries = torch.as_tensor(source, device="cpu")
+    if (boundaries.device.type != "cpu" or boundaries.ndim != 1 or boundaries.numel() < 2
+            or boundaries.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("Packed cu_seq_lens must be a CPU int32 or int64 vector")
+    offsets = boundaries.numpy()
+    end = int(offsets.searchsorted(tokens))
+    if offsets[0] != 0 or end == len(offsets) or not np.all(offsets[end:] == tokens):
+        raise ValueError("Packed cu_seq_lens must start at zero and end at the record length")
+    compact = offsets[:end + 1]
+    if np.any(compact[1:] <= compact[:-1]):
+        raise ValueError("Packed cu_seq_lens must strictly increase up to the terminal offset")
+    lengths = np.diff(compact.astype(np.int64, copy=False))
+    pairs = (int(lengths @ lengths) + tokens) // 2
+    return SampleMetadata(pack_tokens=tokens, features={
+        "P": tokens, "D": 0, "causal_pairs": pairs, "document_count": end,
+    })
 
 
 def _as_1d_long_tensor(value: Any, field: str) -> torch.Tensor:
@@ -179,4 +234,7 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
     }
 
 
-__all__ = ["collate_indexed_text_sequences", "pack_indexed_text_samples", "split_packed_text_sample"]
+__all__ = [
+    "collate_indexed_text_sequences", "pack_indexed_text_samples", "packed_causal_metadata_from_offsets",
+    "packed_causal_text_metadata", "split_packed_text_sample",
+]

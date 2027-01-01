@@ -23,7 +23,9 @@ import torch
 import yaml
 
 from hyper_parallel.components.modules import GatedGroupedQueryAttention, GroupedQueryAttention
-from hyper_parallel.components.modules.module_family import FamilyRequest, build_family, get_family_build_info
+from hyper_parallel.components.modules.module_family import (
+    FamilyRequest, FamilyShardingContext, build_family, get_family_build_info,
+)
 from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
     CPGroupedQueryAttentionModule,
 )
@@ -33,6 +35,10 @@ from hyper_parallel.components.modules.attention.grouped_query_attention.grouped
 from hyper_parallel.components.modules.attention.gated_grouped_query_attention.gated_grouped_query_attention import (
     GatedGroupedQueryAttentionModule,
 )
+from hyper_parallel.data.batching.runtime_input import PackedAttentionRuntime
+from hyper_parallel.distributed._builder.family_layout import _module_parallel
+from hyper_parallel.distributed.context_parallel.packed_layout import build_packed_cp_layout
+from hyper_parallel.distributed.module_binding import validate_parallel_module
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
@@ -48,10 +54,12 @@ class _SubMesh:
         self._size = size
         self._rank = rank
 
-    def size(self):
+    def size(self) -> int:
+        """Return the emulated CP size."""
         return self._size
 
-    def get_local_rank(self):
+    def get_local_rank(self) -> int:
+        """Return the emulated CP coordinate."""
         return self._rank
 
 
@@ -100,10 +108,6 @@ class TestCPGroupedQueryAttention(unittest.TestCase):
         self.assertEqual(type(module).__name__, "RingCPGroupedQueryAttentionModule")
         self.assertEqual(get_family_build_info(module).resolved.variant, "cp")
         self.assertEqual(module.parallel_module_spec().binding_kind, "cp")
-
-        from hyper_parallel.components.modules.module_family import FamilyShardingContext
-        from hyper_parallel.distributed._builder.family_layout import _module_parallel
-        from hyper_parallel.distributed.module_binding import validate_parallel_module
 
         family = get_family_build_info(module).resolved
         layout_context = FamilyShardingContext(("cp",), {"cp": 4, "tp": 1, "ep": 1, "pp": 1}, {})
@@ -191,6 +195,56 @@ class TestCPGroupedQueryAttention(unittest.TestCase):
                     build_family(FamilyRequest(factory, {"kv_cp_size": 3}),
                                  config=config, context={"cp_size": 2})
                 self.assertEqual(config.kv_cp_size, 2)
+
+    def test_packed_cp_layout_requires_all_attention_layers(self) -> None:
+        """Feature: Layout compatibility.
+        Description: Check a full stack, a mismatched mesh and a replaced layer.
+        Expectation: Reject a partial module replacement or an incompatible mesh before consuming a batch.
+        """
+        cp = SimpleNamespace(cp_rank=0, cp_world_size=2)
+        module = GroupedQueryAttention(config=self._config(), context={"cp_size": 2}, kv_cp_size=2)
+        module.bind_parallel(SimpleNamespace(cp_context=Mock(size=2, rank=0, mesh=_Mesh(2))))
+        layers = [SimpleNamespace(self_attn=module) for _ in range(2)]
+        model = SimpleNamespace(layers=layers, config=SimpleNamespace(num_hidden_layers=2))
+        runtime = PackedAttentionRuntime(cp_load_balance="hybrid")
+        runtime.validate_model(model, cp)
+        with self.assertRaisesRegex(ValueError, "layer 0"):
+            PackedAttentionRuntime(cp_load_balance="zigzag", ulysses_cp_size=2).validate_model(model, cp)
+        layers[1].self_attn = torch.nn.Identity()
+        with self.assertRaisesRegex(ValueError, "layer 1"):
+            runtime.validate_model(model, cp)
+        PackedAttentionRuntime().validate_model(model, cp)
+
+    def test_packed_cp_gather_order_and_layout_checks(self) -> None:
+        """Feature: CP GQA operand order.
+        Description: Supply rank-major K and V with a packed query layout.
+        Expectation: One local Q interval uses the document prefix in rank-major KV storage.
+        """
+        module = GroupedQueryAttention(config=self._config(), context={"cp_size": 2}, kv_cp_size=2)
+        module.bind_parallel(SimpleNamespace(cp_context=Mock(size=2, rank=0, mesh=_Mesh(2))))
+        bounds = (0, 8)
+        layout = build_packed_cp_layout(bounds, 2, 0, mode="zigzag", device="cpu")
+        hidden = torch.randn(1, 4, 16)
+        options = {"cu_seq_lens_q": bounds, "cu_seq_lens_k": bounds, "packed_cp_layout": layout}
+        prepared = module.prepare_attention_inputs(hidden, None, **options)
+        physical = torch.tensor([0, 1, 6, 7, 2, 3, 4, 5], dtype=torch.float32)
+        keys = physical.reshape(1, 8, 1, 1).expand(1, 8, 2, 4)
+        with patch.object(module.query_context, "gather_sequence", side_effect=[(keys,), (keys + 10,)]):
+            inputs = module.exchange_attention(prepared)
+        self.assertEqual(inputs.options["actual_seq_qlen"], (2, 4))
+        self.assertEqual(inputs.options["actual_seq_kvlen"], (2, 10))
+        self.assertEqual(inputs.key[0, 0, :, 0].tolist(), [0, 1, *range(8)])
+        torch.testing.assert_close(inputs.value, inputs.key + 10)
+        with self.assertRaisesRegex(ValueError, "local RoPE"):
+            module(hidden, position_embeddings=(torch.ones(1, 8, 4),) * 2, **options)
+        with self.assertRaisesRegex(ValueError, "document boundaries"):
+            module(hidden, packed_cp_layout=layout, actual_seq_len=(4, 8))
+        mismatched = build_packed_cp_layout(bounds, 2, 0, mode="hybrid", device="cpu", ulysses_cp_size=2)
+        with self.assertRaisesRegex(ValueError, "matching Ulysses"):
+            module(hidden, **dict(options, packed_cp_layout=mismatched))
+        other = build_packed_cp_layout(bounds, 2, 1, mode="zigzag", device="cpu")
+        with self.assertRaisesRegex(ValueError, "different rank"):
+            module(hidden, **dict(options, packed_cp_layout=other))
 
     def test_ring_dense_and_packed_forward_contracts(self):
         """Dense and packed inputs reach Ring with the corresponding layout and options."""
