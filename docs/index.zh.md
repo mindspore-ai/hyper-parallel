@@ -25,6 +25,7 @@
 | [算子后端选型与接入](./guide/op_select.zh.md) | YAML 配置、参考实现、后端支持矩阵与算子注册 |
 | [高性能模块 YAML 配置](./guide/optimized_modules.zh.md) | `optimized_modules` 字段、取值和缺省行为 |
 | [Activation Checkpoint / Swap](./guide/activation_checkpoint.zh.md) | checkpoint_wrapper、swap_wrapper、swap_tensor_wrapper、协同配置 |
+| [CPU 绑核与主机内存亲和性](./design/host_affinity.zh.md) | Rank 核池、范围纠偏、用户线程注册及 Swap 内存诊断 |
 | [Optimizer](./guide/optimizer.zh.md) | AdamW、Muon、ChainedOptimizer、学习率调度器 |
 | [Chunk Loss](./guide/chunk_loss.zh.md) | 大词表输出投影与交叉熵分块、Trainer 和 Qwen3-MoE 接入 |
 | [DCP 分布式检查点](./guide/high_availability/distributed_checkpoint.zh.md) | 检查点保存/加载、异步 staging、离线转换 |

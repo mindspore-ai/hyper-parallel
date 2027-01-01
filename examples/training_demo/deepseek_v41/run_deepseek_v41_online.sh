@@ -90,6 +90,7 @@ if [[ ! -s "${DATA_PATH}" ]]; then
 fi
 
 # Launch with the YAML settings; trailing Trainer arguments override its defaults.
+source scripts/torchrun_host_affinity.sh
 "${PYTHON_BIN}" -m torch.distributed.run \
     --standalone \
     --nproc_per_node="${NPROC_PER_NODE}" \

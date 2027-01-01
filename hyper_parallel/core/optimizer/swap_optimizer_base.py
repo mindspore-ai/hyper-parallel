@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequ
 # Optimizer runtime is Torch-only; the legacy checker still flags core imports.
 import torch
 
+from hyper_parallel.core.host_affinity.host_memory_allocator import allocate_host_memory, allocate_host_memory_like
 from hyper_parallel.tools.dryrun import simulation
 
 logger = logging.getLogger(__name__)
@@ -877,7 +878,7 @@ class PipelineSwapRuntime:
         afterwards, because the host view now owns the only valid values.
         """
         total_numel = sum(slot.numel for slot in dtype_slots)
-        host_buffer = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=True)
+        host_buffer = allocate_host_memory(total_numel, dtype, pin_memory=True)
         host_offset = 0
         for slot in dtype_slots:
             flat_view = host_buffer.narrow(0, host_offset, slot.numel)
@@ -937,12 +938,10 @@ class PipelineSwapRuntime:
         storage_tensor = self._storage_tensor(tensor)
         if isinstance(storage_tensor, torch.Tensor):
             source = storage_tensor.detach()
-            try:
-                cpu_tensor = torch.empty_like(source, device="cpu", pin_memory=True)
-            except RuntimeError:
-                cpu_tensor = torch.empty_like(source, device="cpu")
-            cpu_tensor.copy_(source, non_blocking=True)
-            return cpu_tensor
+            return allocate_host_memory_like(
+                source, pin_memory=True, allow_unpinned_fallback=True,
+                initialize=lambda mirror: mirror.copy_(source, non_blocking=True),
+            )
         raise ValueError(f"Expected torch.Tensor for CPU mirror, got {type(tensor)!r}.")
 
     def make_zero_cpu_tensor_like(self, tensor: Any) -> Any:
@@ -950,12 +949,9 @@ class PipelineSwapRuntime:
         storage_tensor = self._storage_tensor(tensor)
         if not isinstance(storage_tensor, torch.Tensor):
             raise ValueError(f"Expected torch.Tensor for CPU mirror, got {type(tensor)!r}.")
-        try:
-            cpu_tensor = torch.empty_like(storage_tensor, device="cpu", pin_memory=True)
-        except RuntimeError:
-            cpu_tensor = torch.empty_like(storage_tensor, device="cpu")
-        cpu_tensor.zero_()
-        return cpu_tensor
+        return allocate_host_memory_like(
+            storage_tensor, pin_memory=True, allow_unpinned_fallback=True, initialize=lambda mirror: mirror.zero_(),
+        )
 
     @staticmethod
     def make_device_tensor_like(param: Any, saved_tensor: Any) -> Any:
@@ -1655,10 +1651,9 @@ class StateSwapAdapter:
     def _make_checkpoint_cpu_tensor(self, param: Any) -> torch.Tensor:
         """Allocate one host receiver matching the optimizer broadcast contract."""
         local_param = self.runtime._storage_tensor(param)
-        try:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu", pin_memory=True)
-        except RuntimeError:
-            return torch.empty_like(local_param, dtype=torch.float32, device="cpu")
+        return allocate_host_memory_like(
+            local_param, dtype=torch.float32, pin_memory=True, allow_unpinned_fallback=True,
+        )
 
     def _publish_checkpoint_cpu_state(self) -> None:
         """Expose CPU mirrors and host receivers to the fused state broadcast.

@@ -132,7 +132,12 @@ def update_permissions(path: str) -> None:
             os.chmod(dir_fullpath, stat.S_IREAD | stat.S_IEXEC | stat.S_IWRITE)
         for filename in filenames:
             file_fullpath = os.path.join(dirpath, filename)
-            os.chmod(file_fullpath, stat.S_IREAD | stat.S_IWRITE)
+            mode = stat.S_IREAD | stat.S_IWRITE
+            # torchrun invokes PYTHON_EXEC directly, including from an installed wheel.
+            if os.path.relpath(file_fullpath, path) == os.path.join(
+                    "core", "host_affinity", "torchrun_affinity_worker.py"):
+                mode |= stat.S_IEXEC
+            os.chmod(file_fullpath, mode)
 
 
 def write_commit_id(target_lib_dir: str) -> None:

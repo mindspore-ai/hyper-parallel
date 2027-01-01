@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1776" height="888" viewBox="0 0 1776 888" role="img" aria-labelledby="title desc">
+  <title id="title">同一 NUMA 节点内的 CPU 可以分组共享 L3 缓存</title>
+  <desc id="desc">每个节点有四个 CPU 核，每核有私有 L1 数据缓存和 L2 缓存，每两个核共享一个 L3。绿色实线表示核 0 访问本地内存，橙色虚线表示经跨 Socket 互连访问远端内存。蓝色双向箭头表示 NPU 通过 DMA 访问主机内存。</desc>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; text-anchor: middle; font-size: 23px; fill: #102f4c }
+    .title { font-size: 35px; font-weight: bold }
+    .socket { font-size: 31px }
+    .label { font-size: 27px }
+    .cache { font-size: 21px }
+    .dram { font-size: 27px; fill: white }
+    .local { fill: #007661 }
+    .remote { fill: #b24b09 }
+    .link { fill: none; stroke: #7995b1; stroke-width: 3.5 }
+    .read { fill: none; stroke: #007661; stroke-width: 4.5 }
+    .far { fill: none; stroke: #d95b08; stroke-width: 4.5; stroke-dasharray: 12 7 }
+    .dma { fill: #2363bc; font-size: 26px }
+  </style>
+  <rect width="1776" height="888" fill="white"/>
+  <text x="888" y="49" class="title">同一 NUMA 节点内的 CPU 可以分组共享 L3 缓存</text>
+  <g id="numa-0" transform="translate(28 0)">
+    <rect y="91" width="812" height="686" rx="22" fill="#ebf8f4" stroke="#50b69e" stroke-width="2.5"/>
+    <text x="406" y="137" class="title local">NUMA 0 · 本地节点</text>
+    <rect x="24" y="165" width="764" height="485" rx="18" fill="white" stroke="#95b1cf" stroke-width="2"/>
+    <text x="406" y="202" class="socket">Socket 0</text>
+    <g id="l3-A" transform="translate(42 0)">
+      <rect y="227" width="356" height="266" rx="20" fill="#fbfdff" stroke="#85a9ed" stroke-width="2"/>
+      <g id="cpu-0" transform="translate(10 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269" class="local">CPU 核 0</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="read" d="M82 277V287 M82 331V342 M82 383V418"/>
+        <path class="local" d="M73 416H91L82 430Z"/>
+      </g>
+      <g id="cpu-1" transform="translate(182 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 1</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <rect x="14" y="430" width="328" height="47" rx="10" fill="#d8e5f7" stroke="#adc9f5" stroke-width="1.5"/>
+      <text x="178" y="463" class="label">共享 L3 A</text>
+    </g>
+    <g id="l3-B" transform="translate(414 0)">
+      <rect y="227" width="356" height="266" rx="20" fill="#fbfdff" stroke="#85a9ed" stroke-width="2"/>
+      <g id="cpu-2" transform="translate(10 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 2</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <g id="cpu-3" transform="translate(182 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 3</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <rect x="14" y="430" width="328" height="47" rx="10" fill="#d8e5f7" stroke="#adc9f5" stroke-width="1.5"/>
+      <text x="178" y="463" class="label">共享 L3 B</text>
+    </g>
+    <path class="link" d="M220 477V523H350V576 M592 477V523H462V576"/>
+    <rect x="95" y="576" width="622" height="50" rx="10" fill="#e9eff7" stroke="#87a5c7" stroke-width="1.8"/>
+    <text x="406" y="610" class="label">内存控制器</text>
+    <rect x="55" y="694" width="702" height="62" rx="12" class="local"/>
+    <text x="406" y="734" class="dram">DRAM 0 · 页在本地</text>
+  </g>
+  <g id="numa-1" transform="translate(936 0)">
+    <rect y="91" width="812" height="686" rx="22" fill="#fff5eb" stroke="#ea9555" stroke-width="2.5"/>
+    <text x="406" y="137" class="title remote">NUMA 1 · 远端节点</text>
+    <rect x="24" y="165" width="764" height="485" rx="18" fill="white" stroke="#95b1cf" stroke-width="2"/>
+    <text x="406" y="202" class="socket">Socket 1</text>
+    <g id="l3-C" transform="translate(42 0)">
+      <rect y="227" width="356" height="266" rx="20" fill="#fbfdff" stroke="#85a9ed" stroke-width="2"/>
+      <g id="cpu-4" transform="translate(10 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 4</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <g id="cpu-5" transform="translate(182 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 5</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <rect x="14" y="430" width="328" height="47" rx="10" fill="#d8e5f7" stroke="#adc9f5" stroke-width="1.5"/>
+      <text x="178" y="463" class="label">共享 L3 C</text>
+    </g>
+    <g id="l3-D" transform="translate(414 0)">
+      <rect y="227" width="356" height="266" rx="20" fill="#fbfdff" stroke="#85a9ed" stroke-width="2"/>
+      <g id="cpu-6" transform="translate(10 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 6</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <g id="cpu-7" transform="translate(182 0)">
+        <rect y="238" width="164" height="160" rx="13" fill="#e9eff7"/>
+        <text x="82" y="269">CPU 核 7</text>
+        <rect x="10" y="287" width="144" height="44" rx="9" fill="white"/>
+        <text x="82" y="317" class="cache">L1 数据缓存</text>
+        <rect x="10" y="342" width="144" height="41" rx="9" fill="white"/>
+        <text x="82" y="370">L2 缓存</text>
+        <path class="link" d="M82 383V430"/>
+      </g>
+      <rect x="14" y="430" width="328" height="47" rx="10" fill="#d8e5f7" stroke="#adc9f5" stroke-width="1.5"/>
+      <text x="178" y="463" class="label">共享 L3 D</text>
+    </g>
+    <path class="link" d="M220 477V523H350V576 M592 477V523H462V576"/>
+    <rect x="95" y="576" width="622" height="50" rx="10" fill="#e9eff7" stroke="#87a5c7" stroke-width="1.8"/>
+    <text x="406" y="610" class="label">内存控制器</text>
+    <rect x="55" y="694" width="702" height="62" rx="12" class="remote"/>
+    <text x="406" y="734" class="dram">DRAM 1 · 页在远端</text>
+  </g>
+  <g id="local-read">
+    <path class="read" d="M248 477V564 M434 626V678"/>
+    <path class="local" d="M239 561H257L248 576Z M424 676H444L434 694Z"/>
+  </g>
+  <g id="remote-read">
+    <text x="888" y="462" class="remote" style="font-size:18px">跨 Socket</text>
+    <text x="888" y="497" class="remote">互连</text>
+    <path class="far" d="M250 546H1286V564 M1342 626V678"/>
+    <path fill="#d95b08" d="M1277 561H1295L1286 576Z M1332 676H1352L1342 694Z"/>
+  </g>
+  <g id="npu-dma">
+    <path d="M434 770V798" stroke="#2363bc" stroke-width="4"/>
+    <path class="dma" d="M424 775H444L434 757Z M424 794H444L434 812Z"/>
+    <text x="497" y="803" class="dma">DMA</text>
+    <rect x="100" y="812" width="668" height="59" rx="12" fill="#e6efff" stroke="#447fe2" stroke-width="2"/>
+    <text x="434" y="851" class="dma">NPU 0 · 经节点 0 的 I/O 接入</text>
+  </g>
+</svg>

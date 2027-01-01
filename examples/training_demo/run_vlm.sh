@@ -73,6 +73,7 @@ export ASCEND_LAUNCH_BLOCKING=1
 export PYTHONFAULTHANDLER=1
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
 
+source scripts/torchrun_host_affinity.sh
 torchrun \
     --standalone \
     --nproc_per_node="${NPROC_PER_NODE}" \

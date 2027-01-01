@@ -23,6 +23,8 @@ import threading
 
 import torch
 
+from hyper_parallel.core.host_affinity.host_memory_allocator import allocate_host_memory
+
 logger = logging.getLogger(__name__)
 
 _BUCKET_SIZES = [2**i for i in range(10, 32)]
@@ -98,7 +100,7 @@ class PinnedMemoryPool:
                     self._total_allocated,
                     self._max_host_bytes,
                 )
-                return torch.empty(aligned, dtype=torch.uint8, pin_memory=True)[:size]
+                return allocate_host_memory(aligned, torch.uint8, pin_memory=True)[:size]
 
             self._reclaim_locked(bucket)
             if bucket in self._pending and self._pending[bucket]:
