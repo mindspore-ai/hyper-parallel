@@ -18,6 +18,7 @@ import copy
 from typing import Any, Dict, Optional
 
 from hyper_parallel.auto_parallel.sapp_nd.nd.common.arch_hooks import CWrap, check_and_apply_custom_hook
+from hyper_parallel.auto_parallel.sapp_nd.nd.common.layer_order import stated_recompute
 from hyper_parallel.auto_parallel.sapp_nd.nd.logger import logger
 import hyper_parallel.auto_parallel.sapp_nd.nd.dimensions as Dim
 import hyper_parallel.auto_parallel.sapp_nd.nd.common.hardware as Hard
@@ -254,7 +255,13 @@ class GlobalConfig:
         new_vp = self.dim_val(Dim.VPP, parallel_config)
         new_offset, new_recompute = self.adapt_config(new_pp, new_vp)
         kwargs["offset"] = new_offset
-        kwargs["full_rec"] = new_recompute
+        # The candidate's recompute, from its pipeline balancing, which gives
+        # back the run's own where no dimension states one. Restating that
+        # says nothing, and a statement for the whole model replaces the
+        # layers a train yaml narrows its full recompute to (apply_exec), so
+        # it is stated only where it narrows or widens what the config holds.
+        if stated_recompute(self.ccfg) is None or new_recompute != self.ccfg.full_rec:
+            kwargs["full_rec"] = new_recompute
         # kwargs["sel_rec"] = sel_rec
         for dim, value in parallel_config.dims_val.items():
             kwargs[dim.name.lower()] = value

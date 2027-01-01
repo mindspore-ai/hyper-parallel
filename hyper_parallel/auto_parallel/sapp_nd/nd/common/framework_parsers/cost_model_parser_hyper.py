@@ -74,8 +74,12 @@ from hyper_parallel.auto_parallel.sapp_nd.nd.balancing_adapter import front_load
 from hyper_parallel.auto_parallel.sapp_nd.nd.common.config import Config, YamlObject
 from hyper_parallel.auto_parallel.sapp_nd.nd.common.framework_parsers._cost_model_parser import _CostModelParser
 from hyper_parallel.auto_parallel.sapp_nd.nd.common.apply_exec import apply_exec
-from hyper_parallel.auto_parallel._exec_spec import ExecSpec
-from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import read_activation_checkpoint_mode
+from hyper_parallel.auto_parallel._exec_spec import ExecSpec, RecomputeRange
+from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
+    read_activation_checkpoint_mode,
+    read_recompute_layers,
+    recompute_ranges_of,
+)
 from hyper_parallel.auto_parallel._hf_model_spec import (
     is_auto_models_schema,
     resolve_hf_model_spec,
@@ -879,6 +883,12 @@ class CostModelParserHyperV2(_CostModelParser):
         ``recompute_config.select_recompute`` fields), those values take
         precedence so that Hyper YAML demo files can express per-stage
         recompute lists for side-by-side comparisons with MindFormers.
+
+        Full recompute narrowed to some of the trainer's blocks, by
+        ``activation_checkpoint.full.recompute_layer``, is priced as the
+        ranges those layers make (:meth:`_stated_recompute_ranges`), so a
+        run that recomputes a part of its layers is no longer priced as one
+        that recomputes all of them.
         """
         overrides = self._config_overrides()
         full_rec_override = self._get_cfg_attr(overrides, "full_rec", None)
@@ -908,11 +918,58 @@ class CostModelParserHyperV2(_CostModelParser):
             logger.warning("%s states selective, which the trainer runs as the module targets "
                            "activation_checkpoint.selective.recompute names: ND prices the op-level policy that "
                            "mode ran before (rec_op), so this estimate is for that policy, not for the run", where)
-        return {
+        parsed = {
             "full_recompute": full_rec_override if full_rec_override is not None else ac_mode == "full",
             "selective_recompute": sel_rec_override if sel_rec_override is not None else ac_mode == "selective",
             "selective_rule": "hyperparallel",
         }
+        ranges = self._stated_recompute_ranges(activation_checkpoint, ac_mode, stated, overridden)
+        if ranges is not None:
+            parsed["recompute"] = ranges
+        return parsed
+
+    def _stated_recompute_ranges(self, activation_checkpoint: Any, ac_mode: str, stated: Any,
+                                 overridden: bool) -> Optional[Tuple[RecomputeRange, ...]]:
+        """The ranges ``activation_checkpoint.full.recompute_layer`` states, or None where every layer runs one mode.
+
+        The trainer's full mode recomputes the blocks its selection names
+        and no others, so a selection over some of them is priced layer by
+        layer. A selection that names every layer is the whole scope, which
+        ``full_recompute`` already states, and leaves the ranges out; one
+        that names a layer the model has not is refused, as the trainer
+        refuses it.
+
+        A ``config_overrides`` recompute states the layers itself, per
+        stage, and keeps precedence over the yaml's selection.
+
+        Args:
+            activation_checkpoint: The yaml's ``activation_checkpoint``.
+            ac_mode: The mode read from it, ``hybrid`` read as ``full``.
+            stated: The mode as the yaml states it, to tell hybrid apart.
+            overridden: Whether ``config_overrides`` states the recompute.
+
+        Returns:
+            The ranges, or None where none narrows the mode.
+        """
+        if overridden or ac_mode != "full":
+            return None
+        if str(stated).strip().lower() == "hybrid":
+            # Hybrid also recomputes the modules selective.recompute names,
+            # which ND plans no targets for and prices no switches for.
+            logger.warning("activation_checkpoint.mode states hybrid: ND prices the layers "
+                           "full.recompute_layer names, and the modules selective.recompute names recompute "
+                           "besides, unpriced, so this estimate is above what the run keeps")
+        full = self._get_cfg_attr(activation_checkpoint, "full", Config({}))
+        layers = read_recompute_layers(self._get_cfg_attr(full, "recompute_layer", None),
+                                       "activation_checkpoint.full.recompute_layer")
+        if layers is None:
+            return None
+        count = int(self.ccfg.n_lay) + int(self.ccfg.n_mtp)
+        # Built before the narrowing is weighed, so that a selection naming a
+        # layer the model has not is refused as the trainer refuses it
+        # (_validate_layer_index) rather than passing for the whole scope.
+        ranges = recompute_ranges_of(layers, count)
+        return None if len(layers) == count else ranges
 
     def _init_bytes(self) -> Dict[str, Any]:
         """FP byte sizes from AutoModels or legacy dtype fields.
