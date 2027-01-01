@@ -146,6 +146,7 @@ class BatchDimSpec:
     def __init__(self, batch_dim):
         if not isinstance(batch_dim, int):
             raise TypeError(f"batch_dim must be int, but got type {type(batch_dim)}.")
+        print("test")
         self.batch_dim = batch_dim
 
     def __repr__(self):
