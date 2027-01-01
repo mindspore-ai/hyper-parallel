@@ -23,12 +23,15 @@ from importlib import import_module
 from concurrent.futures import ProcessPoolExecutor
 from decimal import Decimal
 import argparse
+import hashlib
 import gc
 import importlib.util
 import json
 import sys
 import time
 from pathlib import Path
+
+from worker_budget import dispatch, enabled
 
 SCRIPTS = Path(__file__).resolve().parent
 PARALLEL = SCRIPTS / "features/parallel/script"
@@ -38,18 +41,58 @@ if not PARALLEL.is_dir():
     OVERVIEW = SCRIPTS.parent / "功能01_每卡Step耗时统计/script"
 
 
+def _reuse_ingest(manifest, key, parts, started):
+    """Reuse ingest."""
+    try:
+        saved = json.loads(manifest.read_bytes())
+        if saved["key"] == key and saved["parts"] == [checksum(path) for path in parts]:
+            return {
+                **saved["stats"],
+                "source_cache_hit": True,
+                "trace_passes": 0,
+                "opens": 0,
+                "read_bytes": 0,
+                "scan_seconds": 0,
+                "total_seconds": time.perf_counter() - started,
+            }
+    except (ValueError, KeyError, TypeError, OSError):
+        pass
+    return None
+
+
+def _ingest_parts(out, rank, overview):
+    """Ingest parts."""
+    parts = [
+        out / "parallel/cache" / f"rank_{rank}.json",
+        out / "parallel/timeline_cache" / f"raw_rank_{rank}.json.gz",
+        out / "parallel/timeline_cache" / f"python_rank_{rank}.json.gz",
+        out / "parallel/timeline_cache" / f"distcomm_counts_rank_{rank}.json",
+    ]
+    if overview:
+        parts.append(out / "overview/cache" / f"communication_rank_{rank}.json")
+    return parts
+
+
 def prepare_rank(task):
     """Prepare cached trace records for one rank."""
-    enabled = gc.isenabled()
+    gc_enabled = gc.isenabled()
     try:
-        if enabled:
+        if gc_enabled:
             gc.disable()
         return _prepare_rank(task)
     except (OSError, ValueError) as error:
         return {"rank": task[0], "warning": f"rank {task[0]} 未建立共享索引：{error}"}
     finally:
-        if enabled:
+        if gc_enabled:
             gc.enable()
+
+
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1048576), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _prepare_rank(task):
@@ -68,6 +111,22 @@ def _prepare_rank(task):
     sources = {key: Path(value) for key, value in source.items()}
     trace = sources["trace"]
     signature = fingerprint([sources[key] for key in ("trace", "metadata", "info")])
+    started = time.perf_counter()
+    manifest = out / "ingest_v2" / f"rank_{rank}.json"
+    parts = _ingest_parts(out, rank, overview)
+    if enabled("PIPELINE"):
+        modules = [
+            Path(__file__),
+            SCRIPTS / "trace_records.py",
+            PARALLEL / "parallel_domain_split.py",
+            PARALLEL / "timeline_streams.py",
+            PARALLEL / "pp_enrichment.py",
+            OVERVIEW / "overview_communication.py",
+        ]
+        key = [signature, overview, [checksum(path) for path in modules]]
+        saved = _reuse_ingest(manifest, key, parts, started)
+        if saved is not None:
+            return saved
     index = scan_collector(Decimal(0))
     first = None
     if overview:
@@ -94,6 +153,9 @@ def _prepare_rank(task):
             )
 
     start = time.perf_counter()
+    counters = import_module("trace_records").counters
+
+    counters.clear()
     row, _ = read_rank(
         rank, sources, out / "parallel/cache" / f"rank_{rank}.json", refresh=True, observer=feed
     )
@@ -123,6 +185,18 @@ def _prepare_rank(task):
         "scan_seconds": round(scan_seconds, 3),
         "total_seconds": round(time.perf_counter() - start, 3),
     }
+    if enabled("PIPELINE"):
+        stats.update(counters)
+        try:
+            resource = import_module("resource")
+
+            stats["peak_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
+                1 if sys.platform == "darwin" else 1024
+            )
+        except ImportError:
+            pass
+        if all(path.exists() for path in parts):
+            dump_json(manifest, {"key": key, "parts": [checksum(path) for path in parts], "stats": stats})
     dump_json(out / "ingest_ranks" / f"rank_{rank}.json", stats)
     return stats
 
@@ -167,7 +241,21 @@ def main():
             rows.append(result)
             print(json.dumps({"event": "rank_ingested", **result}, ensure_ascii=False), flush=True)
 
-    if args.workers > 1:
+    if enabled("ADAPTIVE"):
+
+        def size(task):
+            return Path(task[1]["trace"]).stat().st_size
+
+        try:
+            for result in dispatch(
+                prepare_rank, tasks, args.workers, size, 2 * 1024**3 + sum(map(size, tasks))
+            ):
+                record(result)
+        except MemoryError as error:
+            print(error, file=sys.stderr)
+            return 75
+        rows.sort(key=lambda item: item["rank"])
+    elif args.workers > 1:
         with ProcessPoolExecutor(max_workers=min(args.workers, max(1, len(tasks)))) as pool:
             for row in pool.map(prepare_rank, tasks):
                 record(row)
@@ -183,6 +271,8 @@ def main():
         "ranks": rows,
         "warnings": warnings,
     }
+    if enabled("PIPELINE"):
+        report["trace_passes_per_rank"] = {str(row["rank"]): row["trace_passes"] for row in rows}
     dump_json(args.output_dir / "ingest.json", report)
     print(
         json.dumps(

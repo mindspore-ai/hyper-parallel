@@ -14,12 +14,14 @@
 # ============================================================================
 """Render the final report, caching its compressed payload separately from the UI template."""
 
+import time
 from importlib import import_module
 import argparse
 import json
 import os
 from pathlib import Path
 from workflow_support import load_json, write_json, file_state, code_key, digest, update_section
+from workflow_support import shared_report, feature_enabled
 
 
 def chat_bundle():
@@ -40,6 +42,7 @@ def timeline_section(encoded, summary, details, layers):
     """Render the interactive timeline with its embedded data."""
     script = Path(__file__).resolve().parent
     section = (script / "parallel_timeline.html").read_text(encoding="utf-8")
+    section = section.replace("__FAST_TIMELINE__", json.dumps(feature_enabled("TIMELINE")))
     for name, filename in (
         ("__COLUMN_UI__", "compact_timeline.js"),
         ("__DETAIL_UI__", "detail_panels.js"),
@@ -77,7 +80,7 @@ def rendered_layers(output, source, script):
     previous = load_json(cached) if cached.exists() else {}
     if previous.get("key") == key:
         return previous["regions"]
-    report = load_json(source)
+    report = shared_report(source) or load_json(source)
     regions = collect_layer_regions(report)
     # An archived report can still render without its raw trace. Retry attribution if it reappears.
     if regions or not any(
@@ -97,6 +100,9 @@ def payload_from_html(path):
 
 def render(output_dir, html, payload_html=None):
     """Render the feature from its saved analysis data."""
+    timings = import_module("timeline_payload").timings
+
+    timings.clear()
     out = Path(output_dir)
     source = out / "unified_report.json"
     script = Path(__file__).resolve().parent
@@ -118,7 +124,7 @@ def render(output_dir, html, payload_html=None):
     write_json(out / "presentation_summary.json", presentation)
     collect_details = import_module("operator_details").collect_details
 
-    _, details_stats = collect_details(out)
+    initial_details, details_stats = collect_details(out)
     # The detail sidecar has its own source/code cache; validate once per version.
     check_key = digest(
         {
@@ -184,7 +190,9 @@ def render(output_dir, html, payload_html=None):
                 ):
                     raise ValueError("指定HTML载荷与当前报告不属于同一输入/结果。")
             else:
-                encoded = encode_report(load_json(source), detail_data.get("compute_event_refs", {}))
+                encoded = encode_report(
+                    shared_report(source) or load_json(source), detail_data.get("compute_event_refs", {})
+                )
             temporary = cached.with_suffix(".tmp")
             temporary.write_text(encoded, encoding="utf-8")
             temporary.replace(cached)
@@ -200,17 +208,22 @@ def render(output_dir, html, payload_html=None):
         encode_details = import_module("operator_details").encode_details
 
         envelope = json.loads(encoded)
-        details = encode_details(detail_data, embedded_refs=envelope.get("detail_refs_embedded", False))
+        details = initial_details
+        if envelope.get("detail_refs_embedded", False) or not feature_enabled("PIPELINE"):
+            details = encode_details(detail_data, embedded_refs=envelope.get("detail_refs_embedded", False))
         section = timeline_section(
             encoded, encode_summary(presentation), details, rendered_layers(out, source, script)
         )
         dock = (script / "analysis_dock.html").read_text(encoding="utf-8")
+        started = time.perf_counter()
         update_section(
             html,
             start,
             end,
             "<!-- MSINSIGHT:assistant:START -->" + dock + "<!-- MSINSIGHT:assistant:END -->" + section,
         )
+        if feature_enabled("PIPELINE"):
+            write_json(out / "encoding.meta.json", dict(timings, write=time.perf_counter() - started))
         return {
             "html": str(Path(html).resolve()),
             "payload_cache_hit": hit,

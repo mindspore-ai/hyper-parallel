@@ -15,6 +15,7 @@
 # ============================================================================
 """Agent-free feature 2 workflow: input probing, bounded processing, task cache, validation and HTML."""
 
+import os
 import hashlib
 from importlib import import_module
 import argparse
@@ -441,7 +442,12 @@ def run(argv=None):
                 for file in (out / "timeline_cache").glob("raw_rank_*.json.gz"):
                     file.unlink()
             main = import_module("parallel_domain_split").main
+            enabled = import_module("worker_budget").enabled
 
+            if enabled("PIPELINE"):
+                os.environ["HYPERINSIGHT_STREAM_REVISION"] = (
+                    str(time.time_ns()) if a.refresh or a.reindex else analysis_code
+                )
             command = [
                 "--profiling",
                 probe["profiling"],

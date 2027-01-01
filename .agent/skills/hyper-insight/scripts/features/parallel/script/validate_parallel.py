@@ -160,10 +160,11 @@ def validate(output_dir, deep=False, communication_only=False):
     seen = set()
     actual_stacks = set()
     checked = 0
+    report_events = import_module("workflow_support").report_events
 
     def _validate_records():
         nonlocal checked, e, identity
-        for e in ijson.items(handle, "events.item"):
+        for e in report_events(handle):
             identity = e["event_id"]
             checked += 1
             if identity in seen:

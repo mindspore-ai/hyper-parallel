@@ -19,18 +19,30 @@ import base64
 import gzip
 import hashlib
 import json
+import time
+from collections import defaultdict
+
+timings: dict[str, float] = defaultdict(float)
 
 
 def pack(value):
+    """Compress a payload and record serialization timings."""
+    start = time.perf_counter()
     raw = json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"), allow_nan=False).encode(
         "utf-8"
     )
+    encoded = time.perf_counter()
     compressed = gzip.compress(raw, compresslevel=6, mtime=0)
-    return {
+    packed = time.perf_counter()
+    result = {
         "uncompressed_bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         "data": base64.b64encode(compressed).decode("ascii"),
     }
+    timings["serialize"] += encoded - start
+    timings["compress"] += packed - encoded
+    timings["encode"] += time.perf_counter() - packed
+    return result
 
 
 def encode_report(report, compute_refs=None):

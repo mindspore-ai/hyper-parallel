@@ -32,6 +32,29 @@ REPLAY_FORWARD = re.compile(r"(?:transformer_block|transformer_layer)\.py\(\d+\)
 ADAM = re.compile("adam", re.I)
 
 
+def _load_transfer_proof(packed, pp_report, rank, load_proof):
+    """Load transfer proof."""
+    if packed and any(
+        event["rank"] == rank
+        and re.fullmatch(r"(?:hcom|hccl)_(?:send|receive)__\d+_\d+_\d+", event["name"], re.I)
+        for event in pp_report["events"]
+    ):
+        load_proof()
+
+
+def _ensure_replay_witnesses(packed, host_replays, data, load_proof):
+    """Ensure replay witnesses."""
+    if packed and host_replays and "witnesses" not in data:
+        load_proof()
+    witnesses = data.get("witnesses", {})
+    return witnesses
+
+
+def _skip_backward_index(packed, regions):
+    """Skip backward index."""
+    return packed and not any(region["phase"] == "b" for region in regions)
+
+
 def _layer_marks(marks):
     """Layer marks."""
     layers = [
@@ -350,7 +373,7 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
 
     stream_sources = _collect_regions()
 
-    def _read_events():
+    def _read_events(regions):
         nonlocal end, event, events, start
         for event in data["events"]:
             if (
@@ -394,7 +417,18 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
         raw_path = cache / f"raw_rank_{rank}.json.gz"
         compact = cache / f"python_rank_{rank}.json.gz"
         raw = None
-        if compact.exists():
+        if _skip_backward_index(packed, regions):
+            raw_index_version = import_module("timeline_streams").RAW_INDEX_VERSION
+            trace_signature = import_module("timeline_streams").trace_signature
+
+            raw = {
+                "tracks": [],
+                "names": [],
+                "version": raw_index_version,
+                "origin": "0",
+                "fingerprint": trace_signature([Path(source["trace"])]),
+            }
+        elif compact.exists():
             signature = import_module("timeline_streams").trace_signature
 
             candidate = _read_index(compact)
@@ -403,7 +437,7 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
         if raw is None:
             raw = _read_index(raw_path)
         if raw["fingerprint"] != [
-            s for s in source["fingerprint"] if Path(s["path"]).name == "trace_view.json"
+            s for s in derived["fingerprint"] if Path(s["path"]).name == "trace_view.json"
         ]:
             raise ValueError(f"Rank {rank}: Python source index does not match current profiling")
         return raw
@@ -488,10 +522,9 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
             verified[str(matches[0]["ordinal"])].append(event)
 
     def _match_parent():
-        if (
-            derived["fingerprint"] != source["fingerprint"]
-            or derived["time_origin_us"] != pp_report["time_origin_us"]
-        ):
+        if [public_source_state(item) for item in derived["fingerprint"]] != source[
+            "fingerprint"
+        ] or derived["time_origin_us"] != pp_report["time_origin_us"]:
             raise ValueError(f"Rank {rank}: phase marker cache does not match current profiling")
 
     def _classify_checkpoint():
@@ -500,24 +533,41 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
         elif REPLAY_FORWARD.search(name):
             replays.append(row)
 
-    def _check_sources(source, rank):
-        for item in source["fingerprint"]:
-            stat = Path(item["path"]).stat()
-            if stat.st_size != item["size"] or stat.st_mtime_ns != item["mtime_ns"]:
+    def _check_sources(rank):
+        for item in derived["fingerprint"]:
+            if source_state(Path(item["path"])) != item:
                 raise ValueError(f"Rank {rank}: source changed; run the full workflow")
 
     for rank, regions in sorted(by_rank.items()):
         cache = output_dir / "timeline_cache"
-        derived = _read_index(cache / f"rank_{rank}.json.gz")
+        derived_path = import_module("timeline_streams").derived_path
+        evidence_part = import_module("timeline_streams").evidence_part
+        source_state = import_module("timeline_streams").source_state
+        read_gzip_json = import_module("timeline_streams").read_gzip_json
+        public_source_state = import_module("trace_records").public_source_state
+
+        path = derived_path(cache, rank)
+        derived = read_gzip_json(path, verify_derived=True)
         source = stream_sources[rank]
-        _check_sources(source, rank)
+        _check_sources(rank)
         _match_parent()
         data = derived["data"]
+        packed = evidence_part(path, rank, data)
+
+        def load_proof(packed=packed, data=data):
+            acyclic_gc_scope = import_module("timeline_streams").acyclic_gc_scope
+
+            with acyclic_gc_scope():
+                proof_data = json.loads(gzip.decompress(packed))
+            for field in ("associations", "witnesses"):
+                data[field] = proof_data[field]
+
+        _load_transfer_proof(packed, pp_report, rank, load_proof)
         scheduler_witnesses(pp_report, rank, data)
         windows.update(device_windows(regions, data))
         # CPU optimizer.step and asynchronous Adam device execution have different times.
         adam_by_step = defaultdict(list)
-        raw = _read_events()
+        raw = _read_events(regions)
         # Shared ingestion stores exact absolute ns; convert only display times.
         # Containment tests stay in one unchanged raw-index coordinate system.
         shift = (D(raw["origin"]) - D(pp_report["time_origin_us"])) * 1000
@@ -544,7 +594,7 @@ def collect_phase_markers(pp_report, streams, output_dir, ranks=None):
         marks, origin = _add_recorded_replays(output_dir, rank, pp_report, host_replays, backward)
         _collect_optimizer_windows(pp_report, rank, adam_by_step, marks, origin, data, markers, streams)
         verified = defaultdict(list)
-        witnesses = data["witnesses"]
+        witnesses = _ensure_replay_witnesses(packed, host_replays, data, load_proof)
         for event in data["events"] if host_replays else ():
             if event["kind"] != "compute":
                 continue
@@ -658,7 +708,7 @@ def refresh_annotations(output_dir):
 
 
 if __name__ == "__main__":
-    import argparse
+    argparse = import_module("argparse")
 
     lock_file = import_module("workflow_support").lock_file
 

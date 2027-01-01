@@ -14,6 +14,7 @@ bash run_linux.sh "/data/job/ASCEND_PROFILER_OUTPUT"
 
 ```bash
 bash run_linux.sh "/data/job" --output-dir "/data/reports/job" --workers 2
+bash run_linux.sh "/data/job" --resource-plan
 bash run_linux.sh "/data/kernel_details.csv"
 bash run_linux.sh --help
 ```

@@ -19,7 +19,7 @@ import csv
 import json
 from collections import defaultdict
 from pathlib import Path
-import ijson
+from importlib import import_module
 from operator_details import SHAPE_FIELDS, decimal, json_numbers, number_fields, step_id
 from workflow_support import load_json, write_json
 from operator_performance import collect_hardware, flops_for_record
@@ -154,7 +154,8 @@ def validate(output_dir):
             fail(f"{identity}: bandwidth differs from source")
 
     with (out / "unified_report.json").open("rb") as handle:
-        for event in ijson.items(handle, "events.item"):
+        report_events = import_module("workflow_support").report_events
+        for event in report_events(handle):
             identity = event["event_id"]
             rank = int(event["rank"])
             step = str(event["step"])

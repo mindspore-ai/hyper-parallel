@@ -149,7 +149,7 @@ python3 "$SKILL_DIR/scripts/run_analysis.py" \
 
 只生成一个功能时，选择 `--features overview`、`--features parallel` 或 `--features operator`。算子详情支持 `kernel_details*.csv`、`op_summary*.csv`、兼容的 Ascend Profiling DB 或包含这些文件的导出目录。
 
-输入支持任务目录、profiling 目录、单卡采集目录或 `ASCEND_PROFILER_OUTPUT`。首次完整分析按卡扫描原始 trace 一次，并按 CPU、可用内存和实采卡数自动选择并发，最多 8，也可用 `--workers N` 手动指定。纯页面更新可用 `--render-only`。旧输出缺少未掩盖通信的派生区间时，带 `--profiling` 重跑生成命令。生成的 HTML 可用现代浏览器离线打开。
+输入支持任务目录、profiling 目录、单卡采集目录或 `ASCEND_PROFILER_OUTPUT`。首次完整分析按卡扫描原始 trace 一次，按 CPU、内存、I/O 和实采卡数自动选择并发，`--workers N` 设置上限，`--resource-plan` 只读预检。纯页面更新可用 `--render-only`。旧输出缺少未掩盖通信的派生区间时，带 `--profiling` 重跑生成命令。单文件 HTML 可离线打开，支持 Ctrl+滚轮缩放、中键拖动平移和原有框选。开关见 [性能说明](references/performance.md)。
 
 ## 数据与复现边界
 

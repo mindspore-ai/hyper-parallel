@@ -180,7 +180,7 @@ python3 "$SKILL_DIR/scripts/assemble_report.py" \
 
 ## 首次解析性能
 
-默认不再固定为2进程：入口结合CPU亲和性、cgroup CPU/内存预算、可回收文件缓存及实采Rank数自动决定并发，最多8个。逐卡工作内存按1GiB+6倍最大trace文件大小粗估；这不是整个任务的内存保证，主进程汇总仍有额外开销。手动`--workers N`可覆盖预算，有效并发以实采卡数为上限。
+`python3 scripts/run_analysis.py --profiling /data/job --resource-plan` 只读输出逐卡预算。完整分析默认按 CPU、内存、I/O 和实采卡数自动调度，`--workers N` 设置上限。无法读取实时指标时沿用保守估算。详见 [回退与预算](performance.md)。
 
 首次完整分析（包含parallel、非communication-only、未强制refresh/reindex，且所选功能均没有analysis_manifest.json）启用`ingest_trace.py`。它用同一事件流调用两个功能原有提取规则，写入本输出目录下各功能的缓存和`ingest.json`、`ingest_ranks/`；各功能随后读本次刚生成的缓存。没有跨任务或跨输出目录的全局缓存。
 

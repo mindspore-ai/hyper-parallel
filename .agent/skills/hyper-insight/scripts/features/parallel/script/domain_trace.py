@@ -31,6 +31,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 _iter_trace = import_module("trace_records").iter_trace
+source_state = import_module("trace_records").source_state
 
 VERSION = 3
 CATEGORIES = ("TP", "CP", "EP", "DP", "PP", "Grad AR", "其他通信")
@@ -101,10 +102,7 @@ def _time(value):
 
 
 def _fingerprint(paths):
-    return [
-        {"path": str(p.resolve()), "size": p.stat().st_size, "mtime_ns": p.stat().st_mtime_ns}
-        for p in paths
-    ]
+    return [source_state(path) for path in paths]
 
 
 def _stream_rank(trace, metadata, rank, seeded=None):

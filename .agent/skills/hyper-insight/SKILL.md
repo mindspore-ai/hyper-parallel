@@ -47,7 +47,9 @@ python3 "$SKILL_DIR/scripts/run_analysis.py" \
 
 默认将全局总览、训练并行时间轴和算子详情合并为 `analysis-result/report.html`。支持任务目录、逐卡采集目录和含单个 Device_id 的平铺 `ASCEND_PROFILER_OUTPUT`。平铺导出所需的输入副本由脚本自动准备，卡号依据写入结果状态。每份输入使用独立输出目录，重复执行沿用该目录。
 
-用 `--features overview|parallel|operator` 运行单个功能。`--step 5` 限制 Step，缺省使用全部 Step。用 `--html /path/to/report.html` 指定页面位置。平铺导出旁的 `logs/` 可自动发现，另存时使用 `--log-dir /path/to/logs`。`--workers N` 可为前两个功能覆盖自动并发数。
+首次完整分析先执行 `python3 -B "$SKILL_DIR/scripts/run_analysis.py" --profiling "$INPUT" --resource-plan`，核对 Rank 数、内存余量、建议并发及限制项。预检不创建分析目录；默认自动调度，`--workers N` 指定逐卡并发上限。资源不足时保留输出目录，恢复后使用原命令续跑。
+
+用 `--features overview|parallel|operator` 运行单个功能。`--step 5` 限制 Step，缺省使用全部 Step。用 `--html /path/to/report.html` 指定页面位置。平铺导出旁的 `logs/` 可自动发现，另存时使用 `--log-dir /path/to/logs`。开关和离线回退见 [性能说明](references/performance.md)。
 
 首次完整分析按卡扫描原始 trace 一次，供全局总览和训练并行时间轴共用。只需算子详情或输入是算子 CSV、Ascend Profiling DB 时，使用 `--features operator`。只分析普通通信时用 `--features parallel --communication-only`。
 
@@ -71,6 +73,8 @@ python3 "$SKILL_DIR/scripts/run_analysis.py" \
 ```
 
 时间轴 HTML 使用无损列式压缩与共享字典，保留全部事件及原始时间文本。模板更新可用 `--render-only`。旧输出缺少未掩盖通信等派生数据时，带 `--profiling` 重跑正常入口，让脚本检测并更新缓存。 [HTML 体积和浏览器内存](references/html-performance.md)
+
+正常分析按文件身份和变更时间检查来源，另核对 profiler_metadata、profiler_info 内容摘要。派生时间轴分片随附 `.sha256`，缓存迁移时须一并保留。旧分片无摘要、摘要不符或解压失败时，正常分析使用原采集和有效索引重建对应 Rank。仅渲染不负责重建。
 
 不要默认使用`--refresh`或`--reindex`，也不要重复启动尚未结束的解析。首次解析与缓存重渲染耗时分开说明；运行进度见各功能的`progress.jsonl`。HTML离线可用，无CDN；浏览器需支持DecompressionStream。正常生成不需要Playwright。
 

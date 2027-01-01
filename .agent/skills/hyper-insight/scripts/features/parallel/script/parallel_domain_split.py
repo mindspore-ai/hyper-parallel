@@ -41,6 +41,7 @@ from parallel_domain_registry import DOMAINS as DOMAIN_ORDER
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 iter_events = import_module("trace_records").iter_trace
+source_state = import_module("trace_records").source_state
 
 FEATURE_DIR = Path(__file__).absolute().parents[1]
 ROOT = FEATURE_DIR.parent
@@ -51,6 +52,29 @@ PLACEHOLDER = "<!-- MSINSIGHT_FEATURES_END -->"
 GROUP_LANE = re.compile(r"^(?:\d+:)?Group (.+) Communication$")
 STEP_MARKER = re.compile(r"ProfilerStep#(\d+)")
 COMM_PROCESSES = {"communication", "hccl"}
+
+
+def _save_timeline(args, unified_report):
+    """Save timeline."""
+    dump_json(
+        args.output_dir / "communication_purposes.json",
+        Counter(
+            event["purpose_category"] for event in unified_report["events"] if "purpose_category" in event
+        ),
+    )
+    unified_report["analysis_options"] = {"communication_only": args.communication_only}
+    dump_json(args.output_dir / "unified_report.json", unified_report)
+    dump_json(
+        args.output_dir / "unified_summary.json",
+        {
+            "title": unified_report["title"],
+            "stats": unified_report["stats"],
+            "time_origin_us": unified_report["time_origin_us"],
+            "rank_info": unified_report["rank_info"],
+            "notes": unified_report["notes"],
+            "sources": unified_report["sources"],
+        },
+    )
 
 
 def _write_domain_summaries(args, domain_order, domain_reports, report):
@@ -164,10 +188,7 @@ def discover(profiling, allow_partial=False):
 
 
 def fingerprint(paths):
-    return [
-        {"path": str(p.resolve()), "size": p.stat().st_size, "mtime_ns": p.stat().st_mtime_ns}
-        for p in paths
-    ]
+    return [source_state(path) for path in paths]
 
 
 def read_rank(rank, source, cache_path, refresh=False, observer=None):
@@ -715,27 +736,7 @@ def main(argv=None):
         )
         _write_domain_summaries(args, domain_order, domain_reports, report)
         unified_report = build_unified_report(report, domain_reports, streams, markers)
-        dump_json(
-            args.output_dir / "communication_purposes.json",
-            Counter(
-                event["purpose_category"]
-                for event in unified_report["events"]
-                if "purpose_category" in event
-            ),
-        )
-        unified_report["analysis_options"] = {"communication_only": args.communication_only}
-        dump_json(args.output_dir / "unified_report.json", unified_report)
-        dump_json(
-            args.output_dir / "unified_summary.json",
-            {
-                "title": unified_report["title"],
-                "stats": unified_report["stats"],
-                "time_origin_us": unified_report["time_origin_us"],
-                "rank_info": unified_report["rank_info"],
-                "notes": unified_report["notes"],
-                "sources": unified_report["sources"],
-            },
-        )
+        _save_timeline(args, unified_report)
 
     def _resolve_role(group):
         role = (

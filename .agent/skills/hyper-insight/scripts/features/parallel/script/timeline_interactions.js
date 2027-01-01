@@ -485,7 +485,7 @@ function captureZoomState(previous) {
 }
 
 function applyZoomState(state) {
-    stopKeys();
+    clearKeys();
     clearPendingFlag();
     zoomAnchor = null;
     if (frame) cancelAnimationFrame(frame);

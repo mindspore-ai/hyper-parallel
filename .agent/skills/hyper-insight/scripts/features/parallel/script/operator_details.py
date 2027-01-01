@@ -30,8 +30,8 @@ import csv
 import json
 from pathlib import Path
 import re
-import ijson
 from workflow_support import load_json, write_json, file_state, digest, lock_file
+from trace_records import public_source_state
 from operator_performance import flops_for_record, collect_hardware, hardware_files
 
 VERSION = 5
@@ -90,6 +90,9 @@ def global_link(a, b, group, rank):
 
 def build_details(report, events):
     """Match timeline events to available operator records."""
+    feature_enabled = import_module("workflow_support").feature_enabled
+
+    optimize = feature_enabled("PIPELINE")
     records = []
     record_ids = {}
     refs = {}
@@ -144,9 +147,14 @@ def build_details(report, events):
         exported = decimal(row.get("FLOPs", row.get("flops")))
         if exported is not None and exported >= 0:
             detail["exported_flops"] = str(exported)
-        detail["performance"] = flops_for_record(detail)
-        signature = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if optimize:
+            signature = tuple(detail.items())
+        else:
+            detail["performance"] = flops_for_record(detail)
+            signature = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if signature not in record_ids:
+            if optimize:
+                detail["performance"] = flops_for_record(detail)
             record_ids[signature] = len(records)
             records.append(detail)
         tolerance = min(D(".001"), D(10) ** duration.as_tuple().exponent)
@@ -166,7 +174,9 @@ def build_details(report, events):
     def _read_sections():
         nonlocal sections, step
         if path.is_file():
-            sources.append({"rank": rank, "kind": "communication_matrix_json", **file_state(path)})
+            sources.append(
+                {"rank": rank, "kind": "communication_matrix_json", **public_source_state(file_state(path))}
+            )
             for step, sections in json_numbers(path).items():
                 _collect_transfers(sections)
 
@@ -179,7 +189,7 @@ def build_details(report, events):
         path = folder / "kernel_details.csv"
         index = defaultdict(list)
         if path.is_file():
-            sources.append({"rank": rank, "kind": "compute_csv", **file_state(path)})
+            sources.append({"rank": rank, "kind": "compute_csv", **public_source_state(file_state(path))})
             with path.open(encoding="utf-8-sig", newline="") as handle:
                 reader = csv.DictReader(handle)
                 for line, row in enumerate(reader, 2):
@@ -193,7 +203,9 @@ def build_details(report, events):
         kernel_index[rank] = index
         path = folder / "communication.json"
         if path.is_file():
-            sources.append({"rank": rank, "kind": "communication_json", **file_state(path)})
+            sources.append(
+                {"rank": rank, "kind": "communication_json", **public_source_state(file_state(path))}
+            )
             for step, sections in json_numbers(path).items():
                 for ops in sections.values():
                     for key, detail in ops.items():
@@ -389,7 +401,7 @@ def collect_details(output_dir):
         if source.get("metadata"):
             paths.append(Path(source["metadata"]))
     states = [file_state(path) for path in paths]
-    key = digest({"version": VERSION, "sources": states})
+    key = digest({"version": VERSION, "sources": states, "public_sources": 1})
     meta = out / "operator_details.meta.json"
     payload = out / "operator_details_payload.json"
     result = out / "operator_details.json"
@@ -402,8 +414,10 @@ def collect_details(output_dir):
                 and saved.get("payload_state") == file_state(payload)
             ):
                 return payload.read_text(encoding="utf-8"), dict(saved["stats"], cache_hit=True)
+        report_events = import_module("workflow_support").report_events
+
         with (out / "unified_report.json").open("rb") as handle:
-            data = build_details(report, ijson.items(handle, "events.item"))
+            data = build_details(report, report_events(handle))
         if states != [file_state(path) for path in paths]:
             raise ValueError("详情来源在解析期间改变，请重试")
         write_json(result, data)
@@ -423,7 +437,7 @@ def collect_details(output_dir):
 
 
 if __name__ == "__main__":
-    import argparse
+    argparse = import_module("argparse")
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)

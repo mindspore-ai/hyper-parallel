@@ -29,6 +29,7 @@ import time
 
 sys.path.append(str(Path(__file__).resolve().parents[3]))
 lock_file = import_module("report_lock").output_lock
+source_state = import_module("trace_records").source_state
 
 
 class InputProblem(ValueError):
@@ -61,11 +62,11 @@ def write_json(path, data):
 
 
 def file_state(path):
+    """Return file identity for cache validation."""
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         return {"path": str(path), "exists": False}
-    st = path.stat()
-    return {"path": str(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return source_state(path)
 
 
 def digest(value):
