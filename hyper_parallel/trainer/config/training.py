@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -54,6 +54,9 @@ class TrainingConfig:
     eval_epochs: int = 0
     logging_steps: int = 1
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
+    coalesce_grad_scaling: bool = field(default=False, kw_only=True)
+    enable_vl40_optimization: bool = field(default=False, kw_only=True)
+    """Expand the Ascend Qwen3.5 MoE VL40 preset after all recipe and CLI overrides."""
     manual_gc: bool = False
     """Suspend automatic cyclic GC during train() and collect at entry and every gc_steps updates."""
     minor_gc_steps: int = 0

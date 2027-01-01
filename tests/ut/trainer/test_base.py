@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -383,6 +383,29 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         external.prepare_optimizer_step.assert_called_once_with(max_norm=1.0, gradient_divisor=1.0)
         trainer.model_integration.after_clip.assert_called_once_with(0.5)
 
+
+    def test_coalesced_gradients_match_normalization_and_clipping(self) -> None:
+        """Compare full BF16 optimizer inputs across repeated steps with and without clipping."""
+        trainer = base_module.BaseTrainer.__new__(base_module.BaseTrainer)
+        trainer.model = torch.nn.Linear(3, 2, dtype=torch.bfloat16)
+        trainer.mesh = SimpleNamespace(dp_cp_mesh=None)
+        trainer.loss_names = ("foundation_loss",)
+        trainer.step_token_counts = {"foundation_tokens": torch.tensor(13)}
+        trainer.config = SimpleNamespace(training=SimpleNamespace(max_grad_norm=0.0))
+        trainer.model_integration = MagicMock(runtime_enabled=False)
+        trainer.fsdp_runtime_diagnostics = None
+        cache = base_module.GradClipCache()
+        for limit in (0.0, 1.0, 4.0):
+            trainer.config.training.max_grad_norm = limit
+            results = []
+            for active_cache in (None, cache):
+                trainer._grad_clip_cache = active_cache
+                grads = torch.arange(1, 9, dtype=torch.bfloat16)
+                trainer.model.weight.grad = grads[:6].view(2, 3)
+                trainer.model.bias.grad = grads[6:]
+                loss, norm = trainer.prepare_optimizer_step(39., {"foundation_loss": 39.})
+                results.append((loss, float(norm), trainer.model.weight.grad, trainer.model.bias.grad))
+            torch.testing.assert_close(*results, rtol=0, atol=0)
 
     def test_main_grad_normalizes_before_clipping(self) -> None:
         """Feature: FP32 main-gradient normalization.

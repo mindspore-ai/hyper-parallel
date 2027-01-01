@@ -25,6 +25,27 @@ from hyper_parallel.core.optimizer.adamw import AdamW
 class TestAdamW(unittest.TestCase):
     """Verify the step tensors passed to the fused AdamW operator."""
 
+    def test_adjacent_updates_and_storage_replacement(self):
+        """Compare packed and leaf AdamW after a missing gradient and storage changes."""
+        initial = torch.arange(16).float().cos().bfloat16()
+        packed, reference = [
+            [torch.nn.Parameter(tensor) for tensor in initial.clone().split(8)] for _ in range(2)
+        ]
+        fused, plain = AdamW(packed), AdamW(reference)
+        fused.coalesced_groups = (tuple(packed),)
+        for step in range(4):
+            for params, optimizer in ((packed, fused), (reference, plain)):
+                if step == 2:
+                    params[1].data = params[1].detach().clone()
+                for index, grad in enumerate((initial + step).split(8)):
+                    params[index].grad = None if step == 1 and index else grad
+                optimizer.step()
+            for left, right in zip(packed, reference, strict=True):
+                torch.testing.assert_close(left, right, rtol=0, atol=0)
+                for name in ("exp_avg", "exp_avg_sq"):
+                    torch.testing.assert_close(fused.state[left][name], plain.state[right][name], rtol=0, atol=0)
+        self.assertEqual(fused.param_groups[0]["step"], 4)
+
     def test_fused_step_uses_float32(self) -> None:
         """
         Feature: Fused AdamW step dtype.

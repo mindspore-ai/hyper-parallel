@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,14 +17,220 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
+import torch
+import torch.distributed as dist
+
+from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
 from hyper_parallel.models.qwen3_5.qwen3_5_spec import register_hf_rotary_buffers
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+
+if TYPE_CHECKING:
+    from hyper_parallel.trainer.config.parallelism import PlanOverride
+    from hyper_parallel.trainer.config.trainer import TrainerConfig
+
+
+def _validate_recipe(config: TrainerConfig) -> None:
+    model = config.model.to_dict()
+    if model["_target_"] != "hyper_parallel.models.qwen3_5.components.vision_parallel.build_hf_qwen_vlm":
+        raise ValueError("VL40 requires the Qwen3.5 MoE HF VLM recipe")
+    if config.optimizer.target.to_dict()["_target_"] != "hyper_parallel.components.optim.AdamW":
+        raise ValueError("VL40 requires HyperParallel AdamW")
+    parallel = config.accelerator
+    fsdp = config.fsdp_config
+    if (
+        parallel.tp_size,
+        parallel.cp_size,
+        parallel.pp_size,
+        parallel.ep_size,
+        fsdp.dp_shard_size,
+        fsdp.edp_shard_size,
+    ) != (1, 1, 1, 8, 8, 1):
+        raise ValueError("VL40 requires TP/CP/PP 1, EP 8, DP shard 8 and EDP shard 1")
+    training = config.training
+    if (training.backend, training.global_batch_size, training.micro_batch_size) != ("hccl", 8, 1):
+        raise ValueError("VL40 requires HCCL, global_batch_size=8 and micro_batch_size=1")
+    if fsdp.wrapper_class:
+        raise ValueError("VL40 requires automatic FSDP wrapping")
+    precision = fsdp.mix_precision
+    if (model.get("torch_dtype"), precision.param_dtype, precision.reduce_dtype) != (
+        "bfloat16",
+        "bfloat16",
+        "float32",
+    ) or config.optimizer.fp32_main_params:
+        raise ValueError("VL40 requires BF16 model and optimizer parameters with FP32 reduction")
+    if (
+        model.get("attn_implementation") != "sdpa"
+        or config.compile.enabled
+        or (config.activation_checkpoint is not None and config.activation_checkpoint.mode != "off")
+    ):
+        raise ValueError("VL40 requires SDPA with compilation and activation checkpointing disabled")
+
+
+def _enable_expert_exchange(rules: list[PlanOverride]) -> list[PlanOverride]:
+    updated = list(rules)
+    modules = set()
+    for index, rule in enumerate(rules):
+        action = rule.replace
+        if action is None or action.kind != "module" or isinstance(action.implementation, str):
+            continue
+        implementation = action.implementation
+        target = implementation.to_dict()["_target_"]
+        modules.add(target)
+        if target == "hyper_parallel.components.modules.GroupedExperts":
+            experts = implementation.replace(exchange_expert_counts=True)
+            updated[index] = replace(rule, replace=replace(action, implementation=experts))
+    if not {
+        "hyper_parallel.components.modules.GroupedExperts",
+        "hyper_parallel.components.modules.GatedDeltaNet",
+    }.issubset(modules):
+        raise ValueError("VL40 requires the GroupedExperts and GatedDeltaNet replacement rules")
+    return updated
+
+
+def _vlm_replacements() -> list[PlanOverride]:
+    # The trainer resolves model specs during its own import.
+    from hyper_parallel.trainer.config.parallelism import PlanOverride, ReplaceAction
+
+    hf = "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"
+    adapter = "hyper_parallel.models.qwen3_5.components.vision_parallel"
+    return [
+        PlanOverride(
+            match=[
+                "model.language_model.layers.*.input_layernorm",
+                "model.language_model.layers.*.post_attention_layernorm",
+                "model.language_model.layers.*.self_attn.q_norm",
+                "model.language_model.layers.*.self_attn.k_norm",
+                "model.language_model.norm",
+            ],
+            replace=ReplaceAction(kind="module", source_type=f"{hf}.Qwen3_5MoeRMSNorm", exact_type=True,
+                                  implementation=f"{adapter}.replace_offset_norm"),
+        ),
+        PlanOverride(
+            match="model.visual.blocks.*.attn",
+            replace=ReplaceAction(kind="module", source_type=f"{hf}.Qwen3_5MoeVisionAttention", exact_type=True,
+                                  implementation=f"{adapter}.replace_single_image_attention"),
+        ),
+    ]
+
+
+def apply_vl40_optimization(config: TrainerConfig) -> TrainerConfig:
+    """Enable the coordinated VL40 options on the fully resolved VLM recipe.
+
+    Args:
+        config: Trainer configuration after the last CLI override.
+
+    Returns:
+        A new configuration preserving the workload and unrelated replacement rules.
+    """
+    _validate_recipe(config)
+    rules = list(config.plan_overrides)
+    if config.training.enable_vl40_optimization:
+        rules = _enable_expert_exchange(rules)
+    for replacement in _vlm_replacements():
+        if not any(rule.to_dict() == replacement.to_dict() for rule in rules):
+            rules.append(replacement)
+    config = replace(config, plan_overrides=rules, ops={**config.ops, "rms_norm": "torch_npu"})
+    if not config.training.enable_vl40_optimization:
+        return config
+    overrides = dict(getattr(config.model, "config_overrides", None) or {})
+    overrides.update(hp_layer_fsdp=True, hp_vl40_fast_path=True)
+    optimizer = config.optimizer.target.replace(coalesce_adamw=True, scale_local_gradients_in_bf16=True)
+    return replace(
+        config,
+        model=config.model.replace(config_overrides=overrides),
+        fsdp_config=replace(config.fsdp_config, comm_fusion_modules=["root"], comm_fusion_zero_copy=True),
+        optimizer=replace(config.optimizer, target=optimizer),
+        training=replace(config.training, coalesce_grad_scaling=True, manual_gc=True, gc_steps=100),
+    )
+
+
+def _validate_layout(config: Any, mesh: Any) -> None:
+    if config.model_type != "qwen3_5_moe" or getattr(config, "hp_layer_fsdp", False) is not True:
+        raise ValueError("hp_vl40_fast_path requires the Qwen3.5 MoE VLM with hp_layer_fsdp")
+    if mesh is None or (
+        mesh.tp_size,
+        mesh.cp_size,
+        mesh.pp_size,
+        mesh.ep_size,
+        mesh.dp_shard_size,
+        mesh.edp_shard_size,
+        mesh.dp_replicate_size,
+    ) != (1, 1, 1, 8, 8, 1, 1):
+        raise ValueError("VL40 requires TP/CP/PP 1, EP8, DP shard 8, EDP shard 1 and no replication")
+    text = config.text_config
+    if (
+        text.num_hidden_layers,
+        text.hidden_size,
+        text.num_experts,
+        text.num_experts_per_tok,
+        text.moe_intermediate_size,
+        text.linear_key_head_dim,
+        text.linear_value_head_dim,
+        text.linear_num_key_heads,
+        text.linear_num_value_heads,
+        text.linear_conv_kernel_dim,
+        config.vision_config.depth,
+        config.vision_config.hidden_size,
+        config.vision_config.num_heads,
+    ) != (40, 2048, 256, 8, 512, 128, 128, 16, 32, 4, 27, 1152, 16) or text.hidden_act != "silu":
+        raise ValueError("Unsupported VL40 decoder, expert or vision geometry")
+
+
+def configure_vlm_training(model: torch.nn.Module, mesh: Any) -> None:
+    """Select native fast paths after sharding, before any optimizer or forward executes."""
+    _validate_layout(model.config, mesh)
+    device = next(model.parameters()).device
+    # The offline code generator builds a meta-only topology without process groups.
+    if device.type == "meta":
+        return
+    if not dist.is_initialized() or dist.get_world_size() != 8 or device.type != "npu":
+        raise ValueError("VL40 requires a distributed eight-NPU job")
+
+    # These components and the HF vision adapter are optional during registry discovery.
+    from hyper_parallel.components.modules.attention.gated_delta_net.gated_delta_net import (
+        GatedDeltaNetModule,
+    )
+    from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import (
+        EPGroupedExperts,
+    )
+    from hyper_parallel.models.qwen3_5.components.vision_parallel import (
+        SingleImageAttention,
+    )
+
+    decoder = model.model.language_model.layers
+    blocks = model.model.visual.blocks
+    for layer in (*decoder, *blocks):
+        state = get_hsdp_state(layer)
+        if (state is None or state.param_group is None
+                or set(map(id, state.hsdp_params)) != set(map(id, state.param_group.hsdp_params))):
+            raise ValueError("VL40 requires a fused FSDP group for each dense layer")
+        state.param_group.enable_static_layout()
+
+    tables = {}
+    for index, block in enumerate(blocks):
+        if not isinstance(block.attn, SingleImageAttention):
+            raise TypeError("Missing single-image replacement")
+        block.attn.tables = tables
+        block.attn.first_block = index == 0
+
+    layers = []
+    for layer in decoder:
+        experts = layer.mlp.experts
+        if not isinstance(experts, EPGroupedExperts):
+            raise TypeError("Missing EPGroupedExperts replacement")
+        experts.enable_backward_overlap()
+        if isinstance(getattr(layer, "linear_attn", None), GatedDeltaNetModule):
+            layers.append(layer.linear_attn)
+    if len(layers) != 30:
+        raise ValueError("Expected 30 local GatedDeltaNet layers")
+    GatedDeltaNetModule.prepare_training_graphs(layers, range(128, 1025, 128))
 
 
 def _export_text_checkpoint(
@@ -143,7 +349,28 @@ def _load_validation():
 
 def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
     """Keep patch embedding and merger in the same root precision scope as Qwen3.5."""
-    return [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+    plan = [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+    if getattr(getattr(model, "config", None), "hp_layer_fsdp", False) is not True:
+        return plan
+    nested: list[FSDPUnitSpec] = []
+    emitted_parents: set[str] = set()
+    for unit in plan:
+        if unit.role not in ("attention", "shared_experts", "router", "experts"):
+            nested.append(unit)
+            continue
+        if ".layers." not in unit.fqn:
+            nested.append(unit)
+            continue
+        if ".mlp." in unit.fqn:
+            parent_fqn = unit.fqn.rsplit(".mlp.", 1)[0]
+        else:
+            parent_fqn = unit.fqn.rsplit(".", 1)[0]
+        if parent_fqn not in emitted_parents:
+            emitted_parents.add(parent_fqn)
+            nested.append(FSDPUnitSpec(parent_fqn, "decoder_layer", unit.scope, comm_fusion=True))
+        if unit.role == "experts":
+            nested.append(unit)
+    return nested
 
 
 QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(

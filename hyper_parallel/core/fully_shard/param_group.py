@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -41,7 +41,7 @@ Each record owns its buckets and buffers until their work has completed.
 Collective rows have 512-byte tail padding in the communication dtype.
 """
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional
 
 import torch
@@ -49,7 +49,7 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import RaggedShard
-from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_factor
+from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState, apply_gradient_scaling_factor
 from hyper_parallel.core.fully_shard.hsdp_scheduler import ParamGroupCommCtx
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
@@ -109,6 +109,47 @@ class AllGatherResult:
     handle: Optional[dist.Work]
 
 
+class DenseLayerBuffer:
+    """Each dense bucket is allocated, consumed, and resharded as one unit."""
+
+    def __init__(self, x: torch.Tensor, sizes: list[int]) -> None:
+        self.sizes = tuple(sizes)
+        if x.size(1) < sum(sizes):
+            raise ValueError("Bucket capacity mismatch")
+        self.backing = torch.empty(x.numel(), device=x.device, dtype=x.dtype)
+        self.storage = self.backing.untyped_storage()
+        self.capacity = self.storage.nbytes()
+        padding = x.size(1) - sum(sizes)
+        self.split = (*sizes, padding) if padding else self.sizes
+        self.rows = tuple(
+            chunk.view(x.size(0), -1) for chunk in self.backing.split([x.size(0) * length for length in self.split])
+        )
+
+    def install(self, params: list[HSDPParamV2]) -> None:
+        """Install views only on the first gather. The stable parameters share a version counter."""
+        for p, row in zip(params, self.rows):
+            if (
+                p.uses_fsdp_extension
+                or p.hsdp_placement.dim != 0
+                or p._orig_param_is_dtensor
+                or hasattr(p, "_unsharded_param")
+                or p.unsharded_param_buffers
+                or p._orig_size.numel() > row.numel()
+                or p.shard_world_size != row.size(0)
+            ):
+                raise ValueError("Expected a new, leading-axis dense shard")
+            p.unsharded_param_buffers = [row.view(-1)]
+            value = row.as_strided(p._orig_size, p._contiguous_orig_stride)
+            p._unsharded_param = torch.nn.Parameter(value, requires_grad=p.sharded_param.requires_grad)
+
+    def unpack(self, x: torch.Tensor) -> None:
+        """HP frees the buffer on reshard. Refill before any backward can use it."""
+        if self.storage.nbytes() == 0:
+            self.storage.resize_(self.capacity)
+        with torch.autograd._unsafe_preserve_version_counter(self.backing):
+            torch.split_with_sizes_copy(x, self.split, dim=1, out=self.rows)
+
+
 @dataclass
 class AllGatherBucket:
     """Own parameters and buffers sharing one all-gather group and dtype."""
@@ -121,6 +162,10 @@ class AllGatherBucket:
     metadata: AllGatherMetadata
     all_gather_result: Optional[AllGatherResult] = None
     flat_param_buffer: Optional[torch.Tensor] = None
+    batch_copy: bool = False
+    _copy_out_cache: Optional[tuple] = None
+    static_layout: bool = False
+    layer_buffer: DenseLayerBuffer | None = None
 
     def init_flat_param_buffer(self, device: Optional[torch.device]) -> None:
         """Rebase this bucket's homogeneous shards into one persistent flat buffer.
@@ -215,6 +260,32 @@ class AllGatherBucket:
             all_gather_result.handle = None
         all_gather_output = all_gather_result.all_gather_output
         metadata = self.metadata
+        if self.static_layout:
+            rows = all_gather_output.view(self.shard_world_size, -1)
+            if self.layer_buffer is None:
+                self.layer_buffer = DenseLayerBuffer(rows, metadata.inp_split_sizes)
+                self.layer_buffer.install(self.hsdp_params)
+            self.layer_buffer.unpack(rows)
+            all_gather_result.all_gather_input = all_gather_result.all_gather_output = None
+            self.all_gather_result = None
+            return
+        if self.batch_copy and self._copy_out_cache is not None:
+            buffers, rows, counters, sizes = self._copy_out_cache
+            if len(buffers) == len(self.hsdp_params) and all(
+                len(param.unsharded_param_buffers) == 1 and param.unsharded_param_buffers[0] is buffer
+                for param, buffer in zip(self.hsdp_params, buffers)
+            ):
+                for param in self.hsdp_params:
+                    param.alloc_unsharded_param_buffers()
+                with torch.autograd._unsafe_preserve_version_counter(counters):
+                    torch.split_with_sizes_copy(
+                        all_gather_output.view(self.shard_world_size, -1), sizes, dim=1, out=rows,
+                    )
+                all_gather_result.all_gather_input = None
+                all_gather_result.all_gather_output = None
+                self.all_gather_result = None
+                return
+            self._copy_out_cache = None
         split_with_sizes_out = []
         for input_numels, input_dtypes, hsdp_param in zip(
             metadata.param_input_numels,
@@ -253,6 +324,19 @@ class AllGatherBucket:
                     # Keep the input rows contiguous for the fused copy-out kernel.
                     input_split_sizes = [*input_split_sizes, padding]
                     output_rows.append(gathered_rows.new_empty((self.shard_world_size, padding)))
+                if (self.batch_copy and self.flat_param_buffer is not None and non_inference_outputs
+                        and all(not p.uses_fsdp_extension and p.hsdp_placement.dim == 0 for p in self.hsdp_params)
+                        and all(len(n) == 1 for n in metadata.param_input_numels)):
+                    counters = tuple(non_inference_outputs)
+                    try:
+                        with torch.autograd._unsafe_preserve_version_counter(counters):
+                            pass
+                    except (AssertionError, TypeError, AttributeError):
+                        self.batch_copy = False
+                    else:
+                        self._copy_out_cache = (
+                            tuple(split_with_sizes_out), tuple(output_rows), counters, tuple(input_split_sizes),
+                        )
                 torch.split_with_sizes_copy(
                     gathered_rows,
                     input_split_sizes,
@@ -584,6 +668,11 @@ class HSDPParamGroup:
         self.device = device
         self.hsdp_params = hsdp_params
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
+        self.coalesce_grad_casts = False
+        self.static_layout = False
+        self._bindings = []
+        self._reduce_template = None
+        self._grad_splits = None
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
         self.requires_all_reduce = True
@@ -592,6 +681,35 @@ class HSDPParamGroup:
         self.reduce_scatter_buckets: list[ReduceScatterBucket] = []
         self.all_reduce_buckets: list[AllReduceBucket] = []
         self.reduce_partial_outputs: dict[tuple, torch.Tensor] = {}
+
+    def enable_static_layout(self) -> None:
+        """Share storage across a fixed group of dense, zero-copy leading-axis shards."""
+        if not self.enable_zero_copy or self.all_gather_buckets or not self.hsdp_params:
+            raise ValueError("Static layout requires a new zero-copy FSDP group")
+        self.static_layout = True
+
+    def _cache_bindings(self) -> None:
+        # The optimizer can reorder the shards before the first gather.
+        for param in self.hsdp_params:
+            info = param._module_info
+            if (
+                info.shared_modules or param._parameter_hook_migrator._orig_param_hooks
+                or getattr(info.module.__setattr__, "__func__", None) is not torch.nn.Module.__setattr__
+                or info.module._parameters[info.param_name] is not param._unsharded_param
+            ):
+                raise ValueError("Static FSDP layout requires unshared parameters without hooks")
+            self._bindings.append((
+                param, info.module._parameters, info.param_name, param._unsharded_param, param.sharded_param,
+            ))
+
+    def reshard_static_layout(self) -> None:
+        """Release the single dense buffer once all its parameter slots hold local shards."""
+        for param, table, key, full, local in self._bindings:
+            if table[key] is not full:
+                raise RuntimeError("Parameter replaced during compute")
+            table[key] = local
+            param.sharded_state = ShardedState.SHARDED
+        self.all_gather_buckets[0].layer_buffer.storage.resize_(0)
 
     @staticmethod
     def _make_gather_bucket(params: list[HSDPParamV2], dtype: torch.dtype, sizes: list[int]) -> AllGatherBucket:
@@ -629,6 +747,15 @@ class HSDPParamGroup:
             for key, params in dense.items()
         }
         self.all_gather_buckets = list(buckets.values())
+        if self.static_layout:
+            if (not self.coalesce_grad_casts or len(plan) != 1 or len(buckets) != 1
+                    or self.all_gather_buckets[0].hsdp_params != self.hsdp_params
+                    or self.all_gather_buckets[0].dtype != torch.bfloat16):
+                raise ValueError("Static FSDP layout requires one coalesced BF16 bucket")
+            self.all_gather_buckets[0].static_layout = True
+        if self.coalesce_grad_casts:
+            for bucket in self.all_gather_buckets:
+                bucket.batch_copy = True
         self._gather_plan = []
         if len(plan) > len(buckets):
             self._gather_plan = [buckets[item] if isinstance(item, tuple) else item for item in plan]
@@ -668,6 +795,17 @@ class HSDPParamGroup:
     @torch.no_grad()
     def foreach_all_gather(self, async_op: bool = False) -> None:
         """Initialize ordered buckets and launch their all-gathers."""
+        if self._bindings:
+            bucket = self.all_gather_buckets[0]
+            if bucket.all_gather_result is not None:
+                return
+            if not bucket.is_flat_buffer_valid():
+                raise RuntimeError("FSDP shard storage changed")
+            src = bucket.flat_param_buffer.to(bucket.dtype)
+            dst = torch.empty(src.numel() * bucket.shard_world_size, dtype=src.dtype, device=src.device)
+            work = dist.all_gather_into_tensor(dst, src, group=bucket.shard_group, async_op=async_op)
+            bucket.all_gather_result = AllGatherResult(src, dst, work)
+            return
         # A prefetched gather already owns the hook metadata and communication buffers.
         if any(bucket.all_gather_result is not None for bucket in self.all_gather_buckets):
             return
@@ -723,8 +861,17 @@ class HSDPParamGroup:
         """Wait all fused all-gathers and install stable unsharded parameters."""
         for all_gather_bucket in self.all_gather_buckets:
             all_gather_bucket.copy_out()
+        if self._bindings:
+            for param, table, key, full, local in self._bindings:
+                if table[key] is not local or local.requires_grad != full.requires_grad:
+                    raise RuntimeError("Unexpected parameter binding")
+                table[key] = full
+                param.sharded_state = ShardedState.UNSHARDED
+            return
         for hsdp_param in self.hsdp_params:
             hsdp_param.wait_for_unshard()
+        if self.static_layout:
+            self._cache_bindings()
 
     def _build_reduce_scatter_buckets(
         self,
@@ -736,6 +883,14 @@ class HSDPParamGroup:
         it does not allocate buffers, pack gradients, apply scaling, clear
         source gradients, or launch collectives.
         """
+        if self._reduce_template is not None:
+            operation, template = self._reduce_template
+            if reduce_scatter_reduce_op != operation:
+                raise RuntimeError("Static FSDP reduction operation changed")
+            grads = [p._unsharded_param.grad for p in self.hsdp_params]
+            if all(g is not None and g.dtype == torch.bfloat16 and p.unsharded_accumulated_grad is None
+                   and p.sharded_param.requires_grad for g, p in zip(grads, self.hsdp_params)):
+                return [replace(template, unsharded_grads=grads)]
         params_by_bucket = {}
         grads_by_bucket = {}
         bucket_groups = {}
@@ -798,6 +953,20 @@ class HSDPParamGroup:
                     source_group=source_group,
                 )
             )
+        if self.static_layout and self._reduce_template is None:
+            if len(reduce_scatter_buckets) != 1:
+                raise ValueError("Static FSDP layout requires a single gradient bucket")
+            first = reduce_scatter_buckets[0]
+            if (first.hsdp_params != self.hsdp_params or first.dtype != torch.float32
+                    or first.source_group is not None or any(
+                        p.offload_to_cpu or p.apply_grad_on_fp32_main_grad or p.orig_dtype != torch.bfloat16
+                        for p in self.hsdp_params)):
+                raise ValueError("Expected dense BF16 parameters with FP32 reduction")
+            # Cache metadata only, never autograd tensors or in-flight collectives.
+            self._reduce_template = reduce_scatter_reduce_op, replace(first, unsharded_grads=[])
+            lengths = list(first.layout.param_numels)
+            tail = first.layout.total_numel - sum(lengths)
+            self._grad_splits = lengths + ([tail] if tail else [])
         return reduce_scatter_buckets
 
     @staticmethod
@@ -1026,11 +1195,27 @@ class HSDPParamGroup:
         if self.all_reduce_buckets:
             self.comm_ctx.all_reduce_param_group = self
 
-    @staticmethod
-    def _apply_final_reduce_scatter_bucket(bucket: ReduceScatterBucket) -> None:
+    def _apply_final_reduce_scatter_bucket(self, bucket: ReduceScatterBucket) -> None:
         """Apply final FSDP gradients and finish any copies to the host."""
         # Take ownership of the output before releasing the bucket. Each gradient below is a view of it.
         output = bucket.move_reducescatter_output()
+        if (self._grad_splits is not None and bucket.layout is self._reduce_template[1].layout
+                and all(p.sharded_param.grad is None for p in bucket.hsdp_params)):
+            views = output.bfloat16().split(self._grad_splits)
+            for param, view in zip(bucket.hsdp_params, views):
+                if param.source_shard_info is None:
+                    param.publish_shard_view(view)
+                else:
+                    param.reduce_scatter_comm_ctx.reduce_scatter_output = view
+            return
+        if (self.coalesce_grad_casts
+                and output.dtype == torch.float32
+                and all(p.get_source_replicate_process_group() is None
+                        and not p.apply_grad_on_fp32_main_grad
+                        and not p.offload_to_cpu
+                        and p.orig_dtype == torch.bfloat16
+                        for p in bucket.hsdp_params)):
+            output = output.bfloat16()
         need_synchronize = False
         for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
             grad_view = output.narrow(0, offset, numel)

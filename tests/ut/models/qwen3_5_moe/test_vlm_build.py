@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,6 +17,8 @@
 import shutil
 import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
@@ -28,6 +30,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 
 from hyper_parallel.data.parallel import DataLoaderParallelContext
+from hyper_parallel.models import qwen3_5_moe
 from hyper_parallel.models._transformers.model_builder import _to_empty_preserving_nonpersistent_buffers
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.qwen3_5.components import chunk_loss, vision_parallel
@@ -39,6 +42,10 @@ from hyper_parallel.models.qwen3_5.data.batch import (
     tail_alignment,
 )
 from hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec import QWEN3_5_MOE_SPEC
+from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
+from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
+from hyper_parallel.trainer.config.parser import parse_training_args
+from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
 IMAGE_TOKEN_ID = 4
 VISION_START_TOKEN_ID = 5
@@ -90,6 +97,55 @@ def _tiny_vlm_config() -> Qwen3_5MoeConfig:
 
 class Qwen35MoeVlmBuildTest(unittest.TestCase):
     """The build adapter must survive the vision rotary materialization contract."""
+
+    @torch.random.fork_rng(devices=[])
+    def test_vlm_optimization_recipe(self) -> None:
+        """Exercise the recipe and compare text and image training for its CPU-compatible replacements."""
+        recipe = str(Path(qwen3_5_moe.__file__).parent / "recipe" / "qwen3_5_moe_vlm.yaml")
+        args = [recipe, "--training.global_batch_size=8", "--fsdp_config.dp_shard_size=8", "--accelerator.ep_size=8"]
+        default = parse_training_args(args)
+        args.append("--training.enable_vl40_optimization=true")
+        enabled = parse_training_args(args)
+        with self.assertRaises(ConfigResolutionError):
+            parse_training_args([*args, "--accelerator.ep_size=1"])
+        self.assertFalse(default.training.enable_vl40_optimization)
+        self.assertEqual(enabled.training.seed, default.training.seed)
+        for field in ("dataset", "dataloader", "accelerator"):
+            self.assertEqual(enabled.to_dict()[field], default.to_dict()[field])
+
+        torch.manual_seed(0)
+        config = _tiny_vlm_config()
+        config._attn_implementation = "sdpa"
+        reference = Qwen3_5MoeForConditionalGeneration(config)
+        model = deepcopy(reference)
+        model.config.update(enabled.model.config_overrides)
+        units = QWEN3_5_MOE_SPEC.fsdp_plan(model)
+        parents = [u.fqn for u in units if u.role == "decoder_layer"]
+        self.assertEqual(len(parents), len(model.model.language_model.layers))
+        self.assertEqual([u.fqn for u in units if u.role == "experts"], [f"{p}.mlp.experts" for p in parents])
+
+        original = [rule.match for rule in default.plan_overrides]
+        rules = [rule for rule in enabled.plan_overrides if rule.match not in original]
+        self.assertTrue(rules)
+        plan = compile_module_replacements(model, entries_to_module_replacements(rules))
+        apply_module_replacements(model, plan)
+        image = {
+            "pixel_values": torch.randn(4, 3 * 16 * 16),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            "mm_token_type_ids": torch.tensor([[0, 0, 1, 0, 0, 0]]),
+        }
+        multimodal = [1, VISION_START_TOKEN_ID, IMAGE_TOKEN_ID, VISION_END_TOKEN_ID, 10, 11]
+        for tokens, inputs in (([1, 10, 11], {}), (multimodal, image)):
+            ids = torch.tensor([tokens])
+            losses = []
+            for net in (reference, model):
+                net.zero_grad(set_to_none=True)
+                loss = net(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids, **inputs).loss
+                loss.backward()
+                losses.append(loss.detach())
+            torch.testing.assert_close(*losses)
+            torch.testing.assert_close({k: p.grad for k, p in model.named_parameters()},
+                                       {k: p.grad for k, p in reference.named_parameters()})
 
     def test_meta_rotary_buffers_match_initialized_model(self) -> None:
         """Full meta loading must restore exact non-persistent RoPE frequencies."""

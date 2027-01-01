@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -59,6 +60,80 @@ class GatedDeltaNetRMSNorm(nn.Module):
         return (hidden_states * F.silu(gate.float())).to(dtype)
 
 
+def _recurrent(layer, mixed, beta, decay, gate, conv, a_log, dt_bias, scale):
+    """No parameter references survive a capture. All mutable data enter through graph inputs."""
+    op = SimpleNamespace(weight=conv, bias=None, dilation=(1,))
+    mixed = run_causal_short_conv(mixed, op)
+    args = layer.prepare_core_inputs(mixed, beta, decay, a_log=a_log, dt_bias=dt_bias)
+    y = layer.run_local_core(args, None)
+    norm = SimpleNamespace(variance_epsilon=layer.norm.variance_epsilon, weight=scale)
+    h = GatedDeltaNetRMSNorm.forward(norm, y.reshape(-1, layer.head_v_dim), gate.reshape(-1, layer.head_v_dim))
+    return h.view(*mixed.shape[:2], layer.value_dim)
+
+
+def _core(layer, h, qkv, z, b, a, conv, a_log, dt_bias, scale, out):
+    mixed = F.linear(h, qkv)
+    gate = F.linear(h, z).view(1, -1, layer.num_v_heads, layer.head_v_dim)
+    beta, decay = F.linear(h, b), F.linear(h, a)
+    y = _recurrent(layer, mixed, beta, decay, gate, conv, a_log, dt_bias, scale)
+    return F.linear(y, out)
+
+
+class _TrainingGraphs:
+    """A pair of graphs with a private pool per shape and no persistent FSDP weight addresses."""
+
+    def __init__(self, layer, xs, stream):
+        self.xs = tuple(t.detach().contiguous().clone().requires_grad_() for t in xs)
+        self.dy = torch.ones_like(xs[0])
+        self.fwd, self.bwd = torch.npu.NPUGraph(), torch.npu.NPUGraph()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream), torch.enable_grad():
+            y = _core(layer, *self.xs)
+            ref = torch.autograd.grad(y, self.xs, self.dy)
+            stream.synchronize()
+            self.fwd.capture_begin()
+            try:
+                self.y = _core(layer, *self.xs)
+            finally:
+                self.fwd.capture_end()
+            self.bwd.capture_begin()
+            try:
+                self.dx = torch.autograd.grad(self.y, self.xs, self.dy)
+            finally:
+                self.bwd.capture_end()
+            self.fwd.replay()
+            self.bwd.replay()
+            for a, b in zip((self.y, *self.dx), (y, *ref)):
+                torch.testing.assert_close(a.detach(), b.detach(), atol=0, rtol=0)
+            stream.synchronize()
+
+    def run(self, xs):
+        for dst, src in zip(self.xs, xs, strict=True):
+            if dst.shape != src.shape or dst.dtype != src.dtype:
+                raise RuntimeError("GDN graph input changed")
+            dst.copy_(src)
+        self.fwd.replay()
+
+
+class _ReplayTrainingGraphs(torch.autograd.Function):
+    """Clone outputs before the next layer uses the graph's static buffers."""
+
+    @staticmethod
+    def forward(ctx, graph, *xs):
+        ctx.graph = graph
+        ctx.save_for_backward(*xs)
+        graph.run(xs)
+        return graph.y.detach().clone()
+
+    @staticmethod
+    def backward(ctx, dy):
+        graph = ctx.graph
+        graph.run(ctx.saved_tensors)
+        graph.dy.copy_(dy)
+        graph.bwd.replay()
+        return (None, *(t.detach().clone() for t in graph.dx))
+
+
 class GatedDeltaNetModule(nn.Module):
     """Local GDN projections, convolution, GVA, gates, recurrence and output."""
 
@@ -70,6 +145,7 @@ class GatedDeltaNetModule(nn.Module):
             raise ValueError("GDN requires exactly one of config or module")
         self.config = config if module is None else getattr(module, "config", None)
         self.chunk_size, self.input_layout = chunk_size, input_layout
+        self._training_graphs: dict[int, _TrainingGraphs] = {}
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         if module is None:
             self._initialize_parameters(config)
@@ -81,6 +157,48 @@ class GatedDeltaNetModule(nn.Module):
         self._configure_qkv_layout(module)
         if self.activation not in ("silu", "swish"):
             raise NotImplementedError("GDN family implements SiLU/Swish convolution")
+
+    @staticmethod
+    def prepare_training_graphs(layers: list[GatedDeltaNetModule], lengths: range) -> None:
+        """Share forward and recomputing backward graphs across matching dense NPU layers.
+
+        Args:
+            layers: Sequential GDN layers of one model on the current device.
+            lengths: Single-sample sequence lengths to capture. Other inputs use the eager pipeline.
+        """
+        if not layers:
+            raise ValueError("GDN graph capture requires at least one layer")
+        first = layers[0]
+        for layer in layers:
+            if (layer.conv1d.bias is not None or hasattr(layer, "out_proj_input")
+                    or layer._graph_signature() != first._graph_signature()):
+                raise ValueError("GDN training graphs require matching bias-free local layers")
+        stream = torch.npu.Stream()
+        graphs = {}
+
+        def data(*shape):
+            n = torch.Size(shape).numel()
+            values = torch.arange(n, device="npu", dtype=torch.int32) % 257 - 128
+            return (values.float() / 512).bfloat16().view(shape)
+
+        # Use global dimensions. The live parameters can still be sharded during capture.
+        hidden, heads, width = first.hidden_size, first.num_v_heads, first.value_dim
+        for tokens in lengths:
+            fixtures = (
+                data(1, tokens, hidden), data(first.conv_dim, hidden), data(width, hidden),
+                data(heads, hidden), data(heads, hidden), data(first.conv_dim, 1, first.conv_kernel_size),
+                data(heads), data(heads), data(first.head_v_dim), data(hidden, width),
+            )
+            graphs[tokens] = _TrainingGraphs(first, fixtures, stream)
+            del fixtures
+        for layer in layers:
+            layer._training_graphs = graphs
+
+    def _graph_signature(self) -> tuple:
+        return (
+            self.hidden_size, self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim,
+            self.conv_kernel_size, self.chunk_size, self.norm.variance_epsilon, self.input_layout,
+        )
 
     def __deepcopy__(self, memo: dict) -> nn.Module:
         """Retain pre-binding model-copy behavior without copying process groups."""
@@ -285,6 +403,14 @@ class GatedDeltaNetModule(nn.Module):
             if attention_mask.ndim != 2 or tuple(attention_mask.shape) != tuple(hidden_states.shape[:2]):
                 raise ValueError("GDN expects a local two-dimensional padding mask")
             hidden_states = hidden_states * attention_mask[:, :, None].to(hidden_states.dtype)
+        if self._training_graphs and self.training and torch.is_grad_enabled():
+            graph = self._training_graphs.get(hidden_states.size(1))
+            if graph is not None and info is None and not is_flat_input and hidden_states.size(0) == 1:
+                return _ReplayTrainingGraphs.apply(
+                    graph, hidden_states, self.in_proj_qkv.weight, self.in_proj_z.weight,
+                    self.in_proj_b.weight, self.in_proj_a.weight, self.conv1d.weight,
+                    self.A_log, self.dt_bias, self.norm.weight, self.out_proj.weight,
+                )
         operands, gate = self.project_inputs(hidden_states)
         del hidden_states
         output = self.execute_attention_pipeline(operands, info)

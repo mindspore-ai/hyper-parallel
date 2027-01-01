@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -334,7 +334,11 @@ class HSDPStateV2:
                 reduced_grad = hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output
             if reduced_grad is None:
                 continue
-            need_synchronize = hsdp_param.apply_reduced_grad(reduced_grad) or need_synchronize
+            if (self.param_group is not None and self.param_group.static_layout and all_reduce_output is None
+                    and reduced_grad.dtype == hsdp_param.orig_dtype and hsdp_param.sharded_param.grad is None):
+                hsdp_param.publish_shard_view(reduced_grad)
+            else:
+                need_synchronize = hsdp_param.apply_reduced_grad(reduced_grad) or need_synchronize
             if all_reduce_output is not None:
                 hsdp_param.clear_all_reduce_output()
             else:
@@ -659,8 +663,11 @@ class HSDPStateV2:
         )
         if self.is_shard:
             return
-        for param in self.hsdp_params:
-            param.to_sharded()
+        if self.param_group is not None and self.param_group.static_layout:
+            self.param_group.reshard_static_layout()
+        else:
+            for param in self.hsdp_params:
+                param.to_sharded()
         self.is_shard = True
 
     def set_all_gather_phase(self, phase: str, reshard_after_forward: bool) -> None:

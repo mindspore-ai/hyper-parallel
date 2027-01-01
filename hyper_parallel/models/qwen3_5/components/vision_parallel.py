@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 # ============================================================================
 """Model-owned forward installation for Qwen dense and MoE VLM CP."""
 
+from collections.abc import Mapping
 from functools import partial, wraps
 from typing import Any
 
@@ -22,11 +23,13 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional
 
+from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderFeature
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward
 from hyper_parallel.models.qwen3_5.components.encoder_parallel import QwenVisionBridge
 from hyper_parallel.models.qwen3_5.data.batch import QwenVLMCPInputs
+from hyper_parallel.models.replacement import module_replacement
 
 
 def placeholder_vision_anchor(model: Any) -> torch.Tensor | None:
@@ -288,4 +291,100 @@ def build_hf_qwen_vlm(pretrained_model_name_or_path: str, *, distributed_setup: 
         raise ValueError("build_qwen_vlm requires a Qwen dense or MoE multimodal model")
     cp_enabled = distributed_setup is not None and distributed_setup.mesh_context.cp_size > 1
     install_qwen_vlm_cp_forward(model, cp_enabled=cp_enabled, mixed_batches=True)
+    if getattr(model.config, "hp_vl40_fast_path", False) is True:
+        # Keep the MoE adapter optional for dense HF builds.
+        from hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec import (
+            configure_vlm_training,
+        )
+
+        configure_vlm_training(model, getattr(distributed_setup, "mesh_context", None))
     return model
+
+
+@module_replacement
+def replace_offset_norm(*, module: nn.Module, module_fqn: str, context: Mapping[str, Any]) -> nn.Module:
+    """Keep HF's zero-centered initialization when replacing a meta-device RMSNorm."""
+    norm = OffsetRMSNormModule(module=module, module_fqn=module_fqn, context=context)
+    norm._hp_reset_after_materialization = True
+    return norm
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    left, right = x.chunk(2, dim=-1)
+    return torch.cat((-right, left), dim=-1)
+
+
+class _SpatialRoPE(torch.autograd.Function):
+    """Apply the original FP32 spatial RoPE to both heads. The position tables are constant."""
+
+    @staticmethod
+    def forward(ctx, qkv, cos, sin):
+        if cos.requires_grad or sin.requires_grad:
+            raise ValueError("Expected fixed spatial embeddings")
+        ctx.save_for_backward(cos, sin)
+        qk = qkv[:, :2].float()
+        y = (qk * cos + _rotate_half(qk) * sin).to(qkv.dtype)
+        return y[:, 0], y[:, 1], qkv[:, 2]
+
+    @staticmethod
+    def backward(ctx, dq, dk, dv):
+        cos, sin = ctx.saved_tensors
+        g = torch.stack((dq, dk), 1).float()
+        dx = (g * cos - _rotate_half(g * sin)).to(dv.dtype)
+        return torch.cat((dx, dv.unsqueeze(1)), 1), None, None
+
+
+def _attend(q, k, v, scale):
+    """The sole sequence occupies the whole unpadded patch axis."""
+    args = [x.transpose(0, 1).unsqueeze(0) for x in (q, k, v)]
+    y = functional.scaled_dot_product_attention(*args, attn_mask=None, is_causal=False, scale=scale, dropout_p=0.0)
+    return y.transpose(1, 2).contiguous().view(q.shape[0], -1)
+
+
+class SingleImageAttention(nn.Module):
+    """Unmasked spatial SDPA for one real or placeholder image, preserving the HF projections."""
+
+    def __init__(self, source: nn.Module) -> None:
+        super().__init__()
+        if source.config._attn_implementation != "sdpa" or source.attention_dropout:
+            raise ValueError("Single-image attention requires SDPA without dropout")
+        self.qkv, self.proj = source.qkv, source.proj
+        self.num_heads, self.head_dim = source.num_heads, source.head_dim
+        self.scaling = source.scaling
+        self.tables = {}
+        self.first_block = True
+        self.train(source.training)
+
+    def forward(
+        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        max_seqlen: int | None = None, **kwargs: Any,
+    ) -> torch.Tensor:
+        """Validate coverage once per tower invocation and reuse its constant spatial tables."""
+        del max_seqlen
+        n = hidden_states.size(0)
+        if position_embeddings is None:
+            raise ValueError("Single-image attention requires spatial position embeddings")
+        cos, sin = position_embeddings
+        if kwargs.get("attention_mask") is not None or cu_seqlens.numel() != 2:
+            raise ValueError("Expected one unmasked image per rank")
+        if self.first_block:
+            if cu_seqlens.tolist() != [0, n] or cos.shape != (n, self.head_dim) or sin.shape != cos.shape:
+                raise ValueError("Unexpected sequence coverage")
+            if cos.requires_grad or sin.requires_grad:
+                raise ValueError("Expected fixed spatial tables")
+            self.tables.update(
+                edges=cu_seqlens, count=n, cos=cos[:, None, None].float(), sin=sin[:, None, None].float(),
+            )
+        elif cu_seqlens is not self.tables.get("edges") or n != self.tables["count"]:
+            raise RuntimeError("Image metadata changed during the vision tower")
+        qkv = self.qkv(hidden_states).view(n, 3, self.num_heads, self.head_dim)
+        q, k, value = _SpatialRoPE.apply(qkv, self.tables["cos"], self.tables["sin"])
+        return self.proj(_attend(q, k, value, self.scaling))
+
+
+@module_replacement
+def replace_single_image_attention(*, module: nn.Module, module_fqn: str, context: Mapping[str, Any]) -> nn.Module:
+    """Bind the one-image attention implementation at model construction."""
+    del module_fqn, context
+    return SingleImageAttention(module)

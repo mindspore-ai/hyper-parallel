@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -159,7 +159,21 @@ def _load_training_config(
         raise ConfigResolutionError(config_path, f"invalid YAML: {exc}") from exc
 
     config = resolve_config(raw)
-    return _apply_typed_overrides(config, cli_overrides)
+    config = _apply_typed_overrides(config, cli_overrides)
+    model_options = getattr(config.model, "config_overrides", None)
+    if config.training.enable_vl40_optimization or (
+        isinstance(model_options, dict) and model_options.get("hp_vl40_fast_path") is True
+    ):
+        # Resolve the optional adapter only after all overrides, outside trainer initialization.
+        from hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec import (
+            apply_vl40_optimization,
+        )
+
+        try:
+            return apply_vl40_optimization(config)
+        except ValueError as exc:
+            raise ConfigResolutionError("training.enable_vl40_optimization", str(exc)) from exc
+    return config
 
 
 def parse_training_args(argv: Sequence[str] | None = None) -> TrainerConfig:

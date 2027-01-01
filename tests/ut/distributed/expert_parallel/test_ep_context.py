@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -35,6 +35,20 @@ def _mesh(size: int, rank: int = 0) -> MagicMock:
 
 class TestEPContext(unittest.TestCase):
     """Verify slot metadata and the second EP permutation on CPU."""
+
+    def test_count_exchange_round_trip(self) -> None:
+        """Two simulated peers route tokens through different expert scales and return their gradients."""
+        context = EPContext(_mesh(2), num_experts=4, exchange_expert_counts=True)
+        hidden = torch.tensor([[10.], [20.], [30.]], requires_grad=True)
+        counts = torch.tensor([[1, 1, 0], [1, 0, 0]])
+        with patch("hyper_parallel.distributed.expert_parallel.ep_context.ep_exchange_counts", return_value=counts), \
+                patch.object(context, "_exchange", side_effect=lambda tensor, *args, **kwargs: tensor):
+            rows, hist, _, send, recv, inverse = context.dispatch(hidden, torch.tensor([0, 1, 2]))
+            scales = torch.repeat_interleave(torch.tensor([2., 3.]), hist)
+            output = context.combine(rows * scales[:, None], send, recv, inverse)
+        output.sum().backward()
+        torch.testing.assert_close(output, torch.tensor([[20.], [60.], [60.]]))
+        torch.testing.assert_close(hidden.grad, torch.tensor([[2.], [3.], [2.]]))
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

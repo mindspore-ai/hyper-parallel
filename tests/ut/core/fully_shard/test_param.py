@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -33,6 +33,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
+from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup
 from hyper_parallel.core.fully_shard.hsdp_utils import ParamModuleInfo, ShardedState
 from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo, HSDPMeshInfo, MixedPrecisionPolicy, SourceShardMetaInfo
 from hyper_parallel.core.fully_shard.hsdp_param import (
@@ -203,6 +204,49 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         self.assertFalse(hsdp_param._sharded_param_data.requires_grad)
         self.assertTrue(hsdp_param.sharded_param._local_tensor.requires_grad)
         self.assertTrue(hsdp_param.sharded_param._local_tensor.is_leaf)
+
+    def test_dense_group_reshard_and_backward(self):
+        """Repeat a two-rank gather, reshard and backward with real weight and bias shards."""
+        layer = torch.nn.Linear(3, 4, dtype=torch.bfloat16)
+        torch.nn.init.ones_(layer.weight)
+        mesh = object.__new__(FSDPMeshInfo)
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0):
+            mesh.mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp",), _init_backend=False)
+        mesh.shard_mesh_dim, mesh.replicate_mesh_dim = 0, None
+        mesh.shard_mesh_rank, mesh.shard_mesh_size = 0, 2
+        mesh.shard_process_group = MagicMock(**{"size.return_value": 2, "rank.return_value": 0})
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        params = [HSDPParamV2(p, ParamModuleInfo(layer, name, [], []), mesh, mp_policy=policy,
+                              device=torch.device("cpu")) for name, p in list(layer.named_parameters())]
+        for param in params:
+            param.init_dtype_attrs(policy)
+        group = HSDPParamGroup(params, device=torch.device("cpu"))
+        group.coalesce_grad_casts = True
+        group.enable_static_layout()
+
+        def gather(output, tensor, **kwargs):
+            output.copy_(tensor.repeat(2))
+
+        def scatter(output, **kwargs):
+            output.copy_(kwargs["input"].chunk(2)[0] * 2)
+
+        with patch("torch.distributed.all_gather_into_tensor", gather), \
+                patch("torch.distributed.reduce_scatter_tensor", scatter):
+            for step in (1, 2):
+                layer.zero_grad(set_to_none=True)
+                group.unshard()
+                group.wait_for_unshard()
+                x = torch.tensor([[1., 2., 3.]], dtype=torch.bfloat16, requires_grad=True)
+                loss = layer(x).sum() * step
+                group.reshard_static_layout()
+                group.unshard()
+                group.wait_for_unshard()
+                loss.backward()
+                group.reshard_static_layout()
+                group.launch_reduce_scatter(torch.distributed.ReduceOp.AVG).finish_reduce_scatter()
+                torch.testing.assert_close(x.grad, torch.full_like(x, 4 * step))
+                torch.testing.assert_close(layer.weight.grad.to_local(), x.detach().expand(2, -1) * step)
+                torch.testing.assert_close(layer.bias.grad.to_local(), torch.full((2,), step, dtype=torch.bfloat16))
 
     def test_reset_materialized_local_tensor_swaps_dtensor_storage(self):
         """Materialization should align both DTensor storage references without replacing the Parameter."""
@@ -473,6 +517,9 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         )
 
         hsdp_param.shard()
+        hsdp_param._parameter_hook_migrator.check_local_hooks = True
+        hook = MagicMock(side_effect=lambda grad: grad)
+        module.weight.register_hook(hook)
         self.assertGreater(sharded_buffer.untyped_storage().nbytes(), 0)
         with torch.no_grad():
             torch.nn.init.normal_(module.weight, mean=3, std=0)
@@ -481,6 +528,8 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         self.assertIs(module.weight, unsharded)
         self.assertIs(hsdp_param.unsharded_param_buffers[0], sharded_buffer)
         torch.testing.assert_close(module.weight, torch.full((2, 2), 3, dtype=torch.bfloat16))
+        module.weight.sum().backward()
+        hook.assert_called_once()
 
     def test_single_shard_unsharded_param_keeps_inplace_version_checks(self):
         """A write through either shared alias remains visible to autograd."""
