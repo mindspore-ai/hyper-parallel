@@ -61,6 +61,21 @@ uv build --wheel --python .venv-uv/bin/python
 其运行环境须满足 ELF 记录的 glibc、框架 ABI 及 SDK 约束。
 若用仅含 Python 源码的 wheel 运行 Indexed Dataset，首次导入前需安装 `pybind11>=2.12.0` 并准备 C++ 工具链。
 
+### 可选的 Ascend C 预编译
+
+昇腾 950 上的 DTensor 全局随机初始化默认在首次使用时编译 Philox 扩展。
+若训练节点没有编译工具，可在与目标环境匹配的构建机上预编译并打包扩展。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+bash build.sh --with-ascendc
+```
+
+两种构建方式使用同一份 CANN 补丁和缓存，都需要 `patch`、`bisheng` 和 C++20 编译器。
+已验证环境为 CANN 9.2.0、PyTorch 2.15 和 torch_npu 2.15。目标环境应加载相同版本的 CANN，
+并使用与构建时一致的 PyTorch、torch_npu 和 C++ ABI。wheel 不打包这些运行时依赖。
+详见[全局随机初始化接口](api/api_reference.zh.md#manual_seed)。
+
 ## 3. 按需使用 HyperMulticore
 
 MegaMoE、MegaGate 和 MegaMHC 替换使用独立安装的

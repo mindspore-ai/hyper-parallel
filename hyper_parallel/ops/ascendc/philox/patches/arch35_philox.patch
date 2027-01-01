@@ -1,0 +1,19 @@
+--- a/random_common/arch35/random_kernel_base.h
++++ b/random_common/arch35/random_kernel_base.h
+@@ -639 +639,2 @@
+-template <typename T, typename TransformFunc, uint32_t ThreadNum = DEFAULT_SIMT_THREAD_NUM, uint32_t UNROLL = 4>
++template <typename T, typename TransformFunc, uint32_t ThreadNum = DEFAULT_SIMT_THREAD_NUM, uint32_t UNROLL = 4,
++          bool Sharded = false>
+@@ -656 +657,8 @@
+-            FlashCounter(linearIndex, loopIdx, counterTmp);
++            uint64_t thread = linearIndex;
++            uint64_t round = loopIdx;
++            uint32_t lane = 0;
++            if constexpr (Sharded) {
++                static_assert(UNROLL == 1, "Map one local element per call");
++                transform.Map(linearIndex + loopIdx * totalThreads, thread, round, lane);
++            }
++            FlashCounter(thread, round, counterTmp);
+@@ -663 +671 @@
+-                    transform(outputGm, li, results, iStep, SIMT_STEP / UNROLL);
++                    transform(outputGm, li, results, lane + iStep, Sharded ? 1 : SIMT_STEP / UNROLL);

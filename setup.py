@@ -179,7 +179,7 @@ class BuildPy(build_py):
     """Build py files."""
 
     def run(self) -> None:
-        """Build Python sources and copy the explicitly prepared indexed helper."""
+        """Build Python sources and copy explicitly staged native components."""
         if self.editable_mode:
             return
         shutil.rmtree(self.build_lib, ignore_errors=True)
@@ -198,6 +198,9 @@ class BuildPy(build_py):
                     os.path.join(target_lib_dir, "data", "offline"),
                     dirs_exist_ok=True,
                 )
+                ascendc = os.path.join(native_payload, "ops", "ascendc")
+                if os.path.isdir(ascendc):
+                    shutil.copytree(ascendc, os.path.join(target_lib_dir, "ops", "ascendc"), dirs_exist_ok=True)
                 logger.info("Copied optional native payload from %s", native_payload)
         else:
             logger.info("No native payload selected; assembling a core-only wheel.")
@@ -263,6 +266,9 @@ if __name__ == '__main__':
         include_package_data=True,
         package_data={
             'hyper_parallel.components.ops': ['py.typed'],
+            'hyper_parallel.ops.ascendc': [
+                '*/op_host/*.cpp', '*/op_kernel/*.asc', '*/*.h', '*/patches/*.patch', '*/cann.lock.json',
+            ],
             'hyper_parallel.core.shard.ops': ['yaml/*.yaml'],
             'hyper_parallel.components.functional._triton.gated_delta_net': ['GDN_LICENSE'],
             'hyper_parallel.components.functional._triton.kimi_delta_attention': ['KDA_README.md'],

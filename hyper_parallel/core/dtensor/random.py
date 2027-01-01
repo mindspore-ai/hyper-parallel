@@ -172,6 +172,7 @@ class OffsetBasedRNGTracker(_RNGStateTracker):
         run_state_sync: bool = True,
     ):
         super().__init__(_resolve_device())
+        self.global_rng = False
         rng_state = self._get_device_state()
         if run_state_sync:
             # synchronize RNG state using rank 0's current one
@@ -458,8 +459,8 @@ def _resolve_device() -> torch.device:
     return _utils.device(device_handle.current_device())
 
 
-def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:
-    """Set the seed for generating random numbers on the calling rank (PyTorch DTensor parity).
+def manual_seed(seed: int, device_mesh: DeviceMesh, *, global_rng: bool = False) -> None:
+    """Set the seed for generating random numbers on the calling rank.
 
     Ensures the global RNG used by DTensor random ops is initialized consistently. Lazily
     creates the :class:`OffsetBasedRNGTracker` used by shard dispatch with
@@ -468,6 +469,10 @@ def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:
     Args:
         seed: Desired RNG seed (must be agreed across ranks in the mesh for SPMD).
         device_mesh: Mesh that must include the current process rank.
+        global_rng: Opt into single-device bitwise semantics for supported eager
+            Ascend 950 random operations. This process-wide tracker setting lasts
+            until the next manual_seed call. All ranks must initialize parameters
+            in the same order. The default preserves offset-based behavior.
 
     Raises:
         RuntimeError: If the current rank is not part of ``device_mesh`` (undefined DTensor
@@ -475,8 +480,12 @@ def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:
 
     Warning:
         Does not validate that ``seed`` matches across ranks; callers must ensure SPMD
-        consistency. Pipeline parallel: use one seed per pipeline stage group as in PyTorch.
+        consistency. Use one seed per pipeline stage group.
     """
+    if not isinstance(global_rng, bool):
+        raise TypeError("global_rng must be a bool")
+    if global_rng and device_mesh.device_type != "npu":
+        raise ValueError("global_rng requires an NPU device mesh")
     if not is_rng_supported_mesh(device_mesh):
         warnings.warn(
             "DTensor manual_seed() may not have complete support "
@@ -499,6 +508,7 @@ def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:
         )
 
     torch.manual_seed(seed)
+    _OP_DISPATCHER._rng_tracker.global_rng = global_rng
 
 
 def local_shard_size_and_offset(
