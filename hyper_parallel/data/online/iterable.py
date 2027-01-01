@@ -22,7 +22,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from torch.utils.data import IterableDataset
+from torch.utils.data import IterableDataset, get_worker_info
 
 from hyper_parallel.data.constants import ONLINE_BLEND_STRATEGIES
 from hyper_parallel.data.online.source import OnlineDataPath, _OnlineSourceBuilder
@@ -185,6 +185,28 @@ class IterableTransformDataset(IterableDataset):
         if callable(epoch_setter):
             epoch_setter(epoch)
 
+    def merge_workers(self, count: int, snapshot: Mapping[str, Any] | None) -> Any:
+        """Restore ordered worker streams as one physical iterator over explicit file shards."""
+        source = self.source_dataset
+        files = getattr(source, "worker_files", ())
+        if len(files) < count or count < 2:
+            raise ValueError("Worker migration requires unshuffled, evenly DP-sharded input files")
+        lanes = []
+        for index in range(count):
+            builder = _OnlineIterableSourceBuilder(list(files[index::count]), source.worker_config,
+                                                   DataLoaderParallelContext())
+            lanes.append(IterableTransformDataset(builder.build_source(), self.transform))
+        merged = _WorkerStreams(lanes)
+        if snapshot is not None:
+            workers = snapshot["_worker_snapshots"]
+            for index, lane in enumerate(lanes):
+                worker = workers[f"worker_{index}"]
+                if worker["fetcher_state"]["fetcher_ended"] or worker["worker_id"] != index:
+                    raise ValueError("Worker migration requires active ordered workers")
+                lane.load_state_dict(worker["dataset_state"])
+            merged.next_worker = (snapshot["_last_yielded_worker_id"] + 1) % count
+        return merged
+
     def _transform_sample(self, raw_sample: Any) -> list[Any]:
         """Transform one RawSample and enforce the zero/one/many contract."""
         transformed_samples = self.transform(raw_sample)
@@ -192,6 +214,48 @@ class IterableTransformDataset(IterableDataset):
             raise TypeError("Online Iterable sample transform must return a list")
 
         return transformed_samples
+
+
+class _WorkerStreams(IterableDataset):
+    """Preserve the delivery order of a previous set of workers across subsequent saves."""
+
+    def __init__(self, lanes: list[IterableTransformDataset]) -> None:
+        self.lanes = lanes
+        self.next_worker = 0
+        self.done = set()
+
+    def __iter__(self) -> Any:
+        iterators = [iter(lane) for lane in self.lanes]
+        while len(self.done) < len(iterators):
+            index = self.next_worker
+            self.next_worker = (index + 1) % len(iterators)
+            if index in self.done:
+                continue
+            try:
+                item = next(iterators[index])
+            except StopIteration:
+                self.done.add(index)
+                continue
+            yield item
+
+    def state_dict(self) -> dict[str, Any]:
+        """Record each logical shard independently."""
+        return {"lanes": [lane.state_dict() for lane in self.lanes], "next_worker": self.next_worker,
+                "done": tuple(sorted(self.done))}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Resume after the most recently delivered sample."""
+        self.next_worker = state["next_worker"]
+        self.done = set(state["done"])
+        for lane, saved in zip(self.lanes, state["lanes"], strict=True):
+            lane.load_state_dict(saved)
+
+    def set_epoch(self, epoch: int) -> None:
+        """Restart all shards together."""
+        self.done.clear()
+        self.next_worker = 0
+        for lane in self.lanes:
+            lane.set_epoch(epoch)
 
 
 class _LocalWeightedIterableDataset(IterableDataset):
@@ -209,6 +273,7 @@ class _LocalWeightedIterableDataset(IterableDataset):
         """Store the rank-local sources and weighted selection policy."""
         self.source_datasets = tuple(source_datasets)
         self.weights = tuple(weights)
+        self.paths = ()
         self.random_seed = random_seed
         self.stopping_strategy = stopping_strategy
         self.vary_by_epoch = vary_by_epoch
@@ -301,10 +366,14 @@ class _LocalWeightedIterableDataset(IterableDataset):
             "exhausted_once": self._exhausted_once,
             "sources": source_states,
         }
+        if any(isinstance(source, _ReplayShuffle) for source in self.source_datasets):
+            dataset_state["blend"] = (self.weights, self.stopping_strategy, self.paths)
         return dataset_state
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore source cursors and the local weighted-selection cursor."""
+        if "blend" in state_dict and state_dict["blend"] != (self.weights, self.stopping_strategy, self.paths):
+            raise ValueError("Incompatible local shuffle blend")
         source_states = state_dict["sources"]
         if len(source_states) != len(self.source_datasets):
             raise ValueError("Online source count does not match the saved local blend state")
@@ -340,6 +409,121 @@ class _LocalWeightedIterableDataset(IterableDataset):
         self._exhausted_once = None
 
 
+def _worker_coordinate() -> tuple[int, int]:
+    """Identify the worker that owns a local shuffled prefix."""
+    worker = get_worker_info()
+    return (worker.id, worker.num_workers) if worker else (0, 1)
+
+
+class _ReplayShuffle(IterableDataset):
+    """Restore a deterministic shuffled stream by replaying its emitted prefix."""
+
+    def __init__(self, source: Any, seed: int, size: int) -> None:
+        self.source = source
+        self.seed = seed
+        self.size = size
+        self.epoch = 0
+        self.emitted = 0
+        self._pending = 0
+
+    def __iter__(self) -> Any:
+        """Rebuild pending shuffle entries before exposing the next record."""
+        iterator = iter(self.source)
+        self.emitted = self._pending
+        self._pending = 0
+        for _ in range(self.emitted):
+            try:
+                next(iterator)
+            except StopIteration as error:
+                raise ValueError("Saved shuffle prefix exceeds the source length") from error
+        for record in iterator:
+            self.emitted += 1
+            yield record
+
+    def set_epoch(self, epoch: int) -> None:
+        """Start a deterministic new pass."""
+        self.source.set_epoch(epoch)
+        self.epoch = epoch
+        self.emitted = self._pending = 0
+
+    def state_dict(self) -> dict[str, Any]:
+        """Count raw deliveries before filtering and one-to-many transforms."""
+        return {"worker": _worker_coordinate(), "shuffle_prefix": self.emitted,
+                "epoch": self.epoch, "seed": self.seed, "buffer_size": self.size}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Reject native cursors that cannot reconstruct the pending buffer."""
+        prefix = state.get("shuffle_prefix")
+        if ((prefix and state.get("worker", (0, 1)) != _worker_coordinate())
+                or not isinstance(prefix, int) or prefix < 0 or state.get("seed") != self.seed
+                or state.get("buffer_size") != self.size):
+            raise ValueError("Incompatible shuffle replay checkpoint")
+        self.set_epoch(state["epoch"])
+        self.emitted = self._pending = prefix
+
+
+class _SnapshotShuffle(_ReplayShuffle):
+    """Save an unshuffled input cursor and the exact pending records, including the drain phase."""
+
+    def __init__(self, source: Any, seed: int, size: int) -> None:
+        super().__init__(source, seed, size)
+        self.initial = deepcopy(source.state_dict())
+        self.rng = random.Random(seed)
+        self.buffer = []
+        self.draining = False
+        self.restored = False
+
+    def set_epoch(self, epoch: int) -> None:
+        """Clear the saved cursor when starting another pass."""
+        self.source.load_state_dict(self.initial)
+        super().set_epoch(epoch)
+        self.rng.seed(self.seed + epoch)
+        self.buffer = []
+        self.draining = False
+        self.restored = False
+
+    def __iter__(self) -> Any:
+        """Replace a uniformly chosen record until EOF, then drain without replacement."""
+        if get_worker_info() is not None:
+            raise ValueError("shuffle_snapshot requires num_workers=0")
+        if not self.restored and (self.draining or self.buffer):
+            self.set_epoch(self.epoch)
+        self.restored = False
+        if not self.draining:
+            for record in self.source:
+                if len(self.buffer) < self.size:
+                    self.buffer.append(record)
+                    continue
+                index = self.rng.randrange(self.size)
+                result, self.buffer[index] = self.buffer[index], record
+                yield result
+            self.draining = True
+        while self.buffer:
+            index = self.rng.randrange(len(self.buffer))
+            self.buffer[index], self.buffer[-1] = self.buffer[-1], self.buffer[index]
+            yield self.buffer.pop()
+
+    def state_dict(self) -> dict[str, Any]:
+        """Keep pending samples independent of later in-place replacements."""
+        return {"shuffle_snapshot": 1, "worker": _worker_coordinate(), "epoch": self.epoch,
+                "seed": self.seed, "buffer_size": self.size, "rng": self.rng.getstate(),
+                "pending": deepcopy(self.buffer), "draining": self.draining,
+                "cursor": deepcopy(self.source.state_dict())}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Reject unrelated cursors before advancing the input."""
+        if (state.get("shuffle_snapshot") != 1 or state.get("seed") != self.seed
+                or state.get("buffer_size") != self.size or len(state["pending"]) > self.size
+                or state["worker"] != _worker_coordinate()):
+            raise ValueError("Incompatible shuffle snapshot")
+        self.set_epoch(state["epoch"])
+        self.source.load_state_dict(deepcopy(state["cursor"]))
+        self.rng.setstate(state["rng"])
+        self.buffer = deepcopy(state["pending"])
+        self.draining = state["draining"]
+        self.restored = True
+
+
 class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
     """Build the rank-local or globally interleaved streaming source graph."""
 
@@ -360,6 +544,14 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
     ) -> Any:
         """Load Iterable sources and apply their shard, shuffle, and blend policy."""
         source_loaders, weights = self._create_source_loaders()
+        replay = self.data_config.get("shuffle_replay", False)
+        snapshot = self.data_config.get("shuffle_snapshot", False)
+        if replay and snapshot:
+            raise ValueError("Choose only one shuffle recovery mode")
+        if replay or snapshot:
+            if (not self._shuffle_enabled
+                    or self.data_config.get("blend_strategy", "local_weighted") != "local_weighted"):
+                raise ValueError("Shuffle recovery requires shuffled local sources")
         source_datasets = []
         for source_loader in source_loaders:
             source_dataset = source_loader.load(streaming=True, sample_filter=sample_filter)
@@ -368,7 +560,16 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
             source_datasets.append(source_dataset)
 
         if len(source_datasets) == 1:
-            iterable_dataset = self._prepare_local_source(source_datasets[0])
+            raw = source_datasets[0]
+            iterable_dataset = self._prepare_local_source(raw)
+            context = self.dataloader_context
+            if (not self._shuffle_enabled and self._split_by_data_parallel
+                    and isinstance(self.data_path, (list, tuple))
+                    and len(self.data_path) == getattr(raw, "num_shards", 0)
+                    and all(str(path).endswith(".jsonl") for path in self.data_path)
+                    and len(self.data_path) % context.dp_world_size == 0 and sample_filter is None):
+                iterable_dataset.worker_files = tuple(self.data_path[context.dp_rank::context.dp_world_size])
+                iterable_dataset.worker_config = self.data_config
             return iterable_dataset
 
         blend_strategy = str(self.data_config.get("blend_strategy", "local_weighted"))
@@ -391,6 +592,7 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
                 stopping_strategy=self._stopping_strategy,
                 vary_by_epoch=self._shuffle_enabled,
             )
+            iterable_dataset.paths = tuple(loader.data_path for loader in source_loaders)
             return iterable_dataset
 
         shuffled_sources = []
@@ -420,7 +622,15 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
         """Apply per-source DP sharding before local buffer shuffle."""
         if self._split_by_data_parallel:
             source_dataset = split_iterable_dataset_by_dp(source_dataset, self.dataloader_context)
+        if self.data_config.get("shuffle_snapshot", False):
+            size = int(self.data_config.get("shuffle_buffer_size", 10_000))
+            if size <= 0:
+                raise ValueError("Online shuffle_buffer_size must be positive")
+            return _SnapshotShuffle(source_dataset, self._random_seed, size)
         local_dataset = self._shuffle(source_dataset)
+        if self.data_config.get("shuffle_replay", False):
+            size = int(self.data_config.get("shuffle_buffer_size", 10_000))
+            return _ReplayShuffle(local_dataset, self._random_seed, size)
         return local_dataset
 
     def _shuffle(self, source_dataset: Any) -> Any:
