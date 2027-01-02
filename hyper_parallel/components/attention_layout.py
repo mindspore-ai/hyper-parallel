@@ -120,3 +120,29 @@ def resolve_packed_sequence_lengths(
                 "the final key/value sequence length must equal the key/value token count"
             )
     return query_lengths, key_lengths
+
+
+class ContiguousOutputGradient(torch.autograd.Function):
+    """Release projection-layout gradients before allocating native attention workspace."""
+
+    @staticmethod
+    def forward(ctx: Any, output: torch.Tensor) -> torch.Tensor:
+        """Preserve the output storage and numerical value.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            output: Packed output to restore to original query order.
+        """
+        del ctx
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor]:
+        """Normalize the gradient in its own node so its source can be released early.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            gradient: Incoming gradient in the consumer's layout.
+        """
+        del ctx
+        return (gradient.contiguous(),)

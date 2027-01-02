@@ -324,6 +324,18 @@ class SparseAttentionInputs:
     query_residual: torch.Tensor | None = None
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
     selected: torch.Tensor | None = None
+    staged_hidden: torch.Tensor | None = None
+    main_dispatch: Any = None
+
+
+def _sparse_indexer_loss(student: tuple, teacher: tuple, topk: torch.Tensor, metadata: tuple) -> torch.Tensor:
+    """Share the training KL policy between the ordinary forward and the staged backward."""
+    query, key, query_rope, key_rope, maximum, total = teacher
+    query_ends, key_ends, scale, coefficient = metadata
+    return dsa_indexer_kl_packed(
+        *student, query, key, topk, maximum, total, query_rope, key_rope,
+        query_ends, key_ends, scale, coefficient,
+    )
 
 
 def _deepseek_v32_dense_attention(
@@ -665,6 +677,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         main_kv_comm: str = "all_gather", index_k_comm: str = "all_gather",
         indexer_load_balance: str = "none", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None, exclude_indexer_recompute: bool = False,
+        cp_staged_overlap: bool = False,
     ) -> None:
         """Construct native sparse attention parameters, convert a source, or promote a local member.
 
@@ -685,6 +698,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             indexer_load_balance: Sparse selection allocation: none, zigzag, greedy or hybrid.
             indexer_balance_block_size: Greedy/hybrid block length, default 2048.
             indexer_zigzag_min_length: Hybrid long-document threshold.
+            cp_staged_overlap: Stage sparse CP projections and overlap both inverse exchanges in backward.
             exclude_indexer_recompute: Reuse sparse TopK IDs or dense student statistics during HP checkpoint replay.
         """
         super().__init__()
@@ -700,6 +714,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         self._tp_group = None
         self.kv_cp_size, self.kv_cp_strategy = kv_cp_size, kv_cp_strategy
         self.cp_comm_overlap = cp_comm_overlap
+        self.cp_staged_overlap = cp_staged_overlap
         if not isinstance(exclude_indexer_recompute, bool):
             raise ValueError("exclude_indexer_recompute must be a bool")
         self.exclude_indexer_recompute = exclude_indexer_recompute
@@ -712,6 +727,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             main_kv_comm=main_kv_comm, index_k_comm=index_k_comm,
         )
         self.main_kv_comm, self.index_k_comm = main_kv_comm, index_k_comm
+        self._validate_staged_overlap()
         self.indexer_load_balance = indexer_load_balance
         self.indexer_balance_block_size = plan_config.block_size
         self.indexer_zigzag_min_length = indexer_zigzag_min_length
@@ -721,6 +737,14 @@ class DeepseekSparseAttentionModule(nn.Module):
             self._initialize_layers(config, module, layer_idx)
         if module is not None:
             self.train(module.training)
+
+    def _validate_staged_overlap(self) -> None:
+        """The staged inverse operates on the same two prefix routes as the forward."""
+        if not isinstance(self.cp_staged_overlap, bool):
+            raise ValueError("cp_staged_overlap must be a bool")
+        if self.cp_staged_overlap and (not self.cp_comm_overlap or self.main_kv_comm != "all_to_all_v"
+                                       or self.index_k_comm != "all_to_all_v"):
+            raise ValueError("cp_staged_overlap requires cp_comm_overlap and AllToAllV for both banks")
 
     def reset_parameters(self) -> None:
         """Initialize native/meta parameters without resetting converted source weights."""
@@ -809,33 +833,58 @@ class DeepseekSparseAttentionModule(nn.Module):
         if kwargs.pop("output_attentions", False):
             raise NotImplementedError("DeepseekSparseAttention does not expose attention weights")
 
+    def _absorption_weight(self, heads: int) -> torch.Tensor:
+        """Return the same key slice for autograd and the optional joint backward."""
+        weight = self.kv_b_proj.weight.view(heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
+        return weight[:, :self.qk_nope_head_dim]
+
+    def _absorb_query(self, query: torch.Tensor) -> torch.Tensor:
+        """Absorb the main key up-projection independently of the two KV transfers."""
+        batch, length, heads = query.shape[:3]
+        return _absorb_query_projection(
+            query, self._absorption_weight(heads), num_heads=heads, batch_size=batch, seq_length=length,
+            input_dim=self.qk_nope_head_dim, output_dim=self.kv_lora_rank,
+        )
+
     def _project_attention_states(
         self, hidden_states: torch.Tensor, *, use_dense: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Project local states inside the attention/block FSDP boundary."""
-        batch_size, seq_length = hidden_states.shape[:-1]
+        latents = self._project_latents(hidden_states)
+        return self._project_main(*latents, use_dense=use_dense, defer_absorption=False)
+
+    def _project_latents(self, hidden_states: torch.Tensor) -> tuple:
+        """Expose qr as soon as the shared low-rank projection and norm finish."""
         q_latent, latent_kv, key_rope = torch.split(
             self.linear_qkv(hidden_states),
             (self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim), dim=-1,
         )
-        q_resid = self.q_a_layernorm(q_latent)
+        return self.q_a_layernorm(q_latent), latent_kv, key_rope
+
+    def _project_main(self, q_resid: torch.Tensor, latent_kv: torch.Tensor, key_rope: torch.Tensor,
+                      *, use_dense: bool, defer_absorption: bool) -> tuple:
+        """Complete main Q and KV without depending on remote Index K or worker inputs."""
+        batch_size, seq_length = q_resid.shape[:-1]
         projected = self.q_b_proj(q_resid)
         heads = projected.shape[-1] // self.qk_head_dim
         query, query_rope = projected.view(
             batch_size, seq_length, heads, self.qk_head_dim,
         ).split((self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1)
-        if not use_dense:
-            weight = self.kv_b_proj.weight.view(
-                heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank,
-            )
-            query = _absorb_query_projection(
-                query, weight[:, :self.qk_nope_head_dim], num_heads=heads,
-                batch_size=batch_size, seq_length=seq_length,
-                input_dim=self.qk_nope_head_dim, output_dim=self.kv_lora_rank,
-            )
+        if not use_dense and not defer_absorption:
+            query = self._absorb_query(query)
         latent_kv = self.kv_a_layernorm(latent_kv).view(batch_size, seq_length, 1, self.kv_lora_rank)
         key_rope = key_rope.view(batch_size, seq_length, 1, self.qk_rope_head_dim)
         return q_resid, (query, latent_kv, query_rope, key_rope)
+
+    def _project_index_key(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project Index K directly from detached hidden states."""
+        return self.indexer.k_norm(self.indexer.wk(hidden_states.detach())).unsqueeze(2)
+
+    def _project_index_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Avoid intermediate low-precision rounding at the TopK boundary."""
+        merge_weight = self.indexer.weights_proj(hidden_states.detach())
+        weight_scale = (self.num_index_heads * self.index_head_dim)**-0.5
+        return (merge_weight.float() * weight_scale).to(merge_weight.dtype)
 
     def _project_index_states(
         self,
@@ -851,11 +900,8 @@ class DeepseekSparseAttentionModule(nn.Module):
             index_query = self.indexer.wq_b(q_resid.detach()).view(
                 batch_size, seq_length, self.num_index_heads, self.index_head_dim
             )
-        index_key = self.indexer.k_norm(self.indexer.wk(hidden_states.detach())).unsqueeze(2)
-        merge_weight = self.indexer.weights_proj(hidden_states.detach())
-        # Avoid intermediate low-precision rounding at the TopK boundary.
-        weight_scale = (self.num_index_heads * self.index_head_dim)**-0.5
-        merge_weight = (merge_weight.float() * weight_scale).to(merge_weight.dtype)
+        index_key = self._project_index_key(hidden_states)
+        merge_weight = self._project_index_weights(hidden_states)
         if defer_query:
             index_key = _apply_index_query_rope(
                 index_key, position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
@@ -889,14 +935,12 @@ class DeepseekSparseAttentionModule(nn.Module):
             tensor.reshape(-1, tensor.shape[2], tensor.shape[3])
             for tensor in attention_states
         )
-        query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, maximum, total = self.prepare_teacher(
+        teacher = self.prepare_teacher(
             query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, *softmax_stats,
             dense=False,
         )
-        aux_loss = dsa_indexer_kl_packed(
-            *index_states, query_tnd, key_tnd,
-            topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
-            actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
+        aux_loss = _sparse_indexer_loss(
+            index_states, teacher, topk_indices, (actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient),
         )
         return aux_loss_auto_scale(attn_output, aux_loss)
 
@@ -1078,6 +1122,10 @@ class DeepseekSparseAttentionModule(nn.Module):
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),
             aux_loss_coefficient=aux_loss_coefficient,
         )
+        return self._restore_values(output)
+
+    def _restore_values(self, output: torch.Tensor) -> torch.Tensor:
+        """Apply the same value projection to ordinary and staged sparse attention."""
         heads = output.shape[2]
         weight = self.kv_b_proj.weight.view(
             heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank,
@@ -1114,11 +1162,18 @@ class DeepseekSparseAttentionModule(nn.Module):
             hidden_states, position_embeddings, metadata, use_dense=use_dense,
         ))
         index_states, topk, state = self._select_indices(inputs, index_state)
-        output = self.run_attention(
-            index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
-            use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
-            host_lengths=inputs.metadata.host_lengths,
-        )
+        if inputs.main_dispatch is not None:
+            output, aux = inputs.main_dispatch.attention(
+                inputs.attention_states, tuple(t.flatten(0, 1) for t in index_states), topk,
+                inputs.metadata.sequence_lengths, (*inputs.metadata.host_lengths, self.scaling, coefficient),
+            )
+            output = self._restore_values(aux_loss_auto_scale(output, aux))
+        else:
+            output = self.run_attention(
+                index_states, inputs.attention_states, inputs.metadata.sequence_lengths,
+                use_dense=inputs.use_dense, topk=topk, aux_loss_coefficient=coefficient,
+                host_lengths=inputs.metadata.host_lengths,
+            )
         output = self.project_output(output)
         if state is not None:
             return output, None, state

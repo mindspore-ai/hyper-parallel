@@ -92,6 +92,7 @@ swiglu    standard     native
 |  | `packed_causal_topk` | V3.2 packed 文档内索引 | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 稀疏 MLA 与统计量 | `cann`, `native` | `native` | `native` |
+|  | `absorbed_grad` | V3.2 分阶段 CP 调度使用的稀疏 MLA 反向 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | 带 parameter sink 的稀疏 MLA | `omni`, `native` | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | V4.1 压缩 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | V3.2 packed 稀疏 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |

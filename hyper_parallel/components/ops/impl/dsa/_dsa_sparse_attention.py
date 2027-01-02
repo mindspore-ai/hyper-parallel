@@ -23,6 +23,8 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from hyper_parallel.components.attention_layout import ContiguousOutputGradient
+
 
 def _load_sparse_attention_grad():
     """Defer the optional NPU dependency until sparse-attention backward."""
@@ -206,32 +208,6 @@ def _cann_sparse_attention(
     )
 
 
-class _ContiguousOutputGradient(torch.autograd.Function):
-    """Release projection-layout gradients before allocating native attention workspace."""
-
-    @staticmethod
-    def forward(ctx: Any, output: torch.Tensor) -> torch.Tensor:
-        """Preserve the output storage and numerical value.
-
-        Args:
-            ctx: Autograd context retaining the explicit gradient bridge.
-            output: Packed output to restore to original query order.
-        """
-        del ctx
-        return output
-
-    @staticmethod
-    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor]:
-        """Normalize the gradient in its own node so its source can be released early.
-
-        Args:
-            ctx: Autograd context retaining the explicit gradient bridge.
-            gradient: Incoming gradient in the consumer's layout.
-        """
-        del ctx
-        return (gradient.contiguous(),)
-
-
 def dsa_sparse_attention(
     query_nope: torch.Tensor,
     compressed_kv: torch.Tensor,
@@ -287,6 +263,6 @@ def dsa_sparse_attention(
     if pad_output and query_rope.size(-1) > 0:
         output = F.pad(output, [0, query_rope.size(-1)])
     if not pad_output:
-        output = _ContiguousOutputGradient.apply(output)
+        output = ContiguousOutputGradient.apply(output)
     output = rearrange(output, "(b s) n d -> b s n d", b=query_nope.shape[0])
     return output, softmax_max, softmax_sum

@@ -179,17 +179,44 @@ class SequenceDispatchGradient:
         return self.route.local_length + sum(self.route.output_splits)
 
 
-def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: Any) -> torch.Tensor:
-    """Reverse a demand route and merge owner gradients at the configured precision."""
+@dataclass
+class PendingOwnerGradient:
+    """Keep both transport buffers alive until the original owner can sum its gradients."""
+
+    local: torch.Tensor
+    route: SequenceDispatchRoute
+    send: torch.Tensor | None = None
+    received: torch.Tensor | None = None
+    handle: Any = None
+
+    def wait(self) -> torch.Tensor:
+        """Finish the transfer and accumulate in the same order as the direct backward."""
+        if self.handle is None:
+            return self.local
+        self.handle.wait()
+        cursor = 0
+        for offset, count in self.route.owner_ranges():
+            if count:
+                self.local.narrow(0, offset, count).add_(self.received.narrow(0, cursor, count))
+                cursor += count
+        self.local = self.local.to(self.send.dtype)
+        self.handle = self.send = self.received = None
+        return self.local
+
+
+def launch_owner_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: Any) -> PendingOwnerGradient:
+    """Start the restricted return of a compact owner gradient.
+
+    Args:
+        grad: Sequence-first KL gradient with no selection-only rows.
+        route: Original owner's differentiable prefix route.
+        group: Existing CP process group.
+    """
     first, last = route.local_output_start, route.local_output_start + route.local_length
     if not route.needs_exchange:
-        return grad[first:last].clone(memory_format=torch.contiguous_format)
+        return PendingOwnerGradient(grad[first:last].clone(memory_format=torch.contiguous_format), route)
     send = torch.cat((grad[:first], grad[last:]), dim=0)
     received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
-    handle = dist.all_to_all_single(
-        received, send, output_split_sizes=list(route.input_splits),
-        input_split_sizes=list(route.output_splits), group=group, async_op=True,
-    )
     accumulation_dtype = (torch.float32 if route.accumulate_fp32 and grad.dtype in (torch.float16, torch.bfloat16)
                           else grad.dtype)
     # Explicit clone protects same-dtype gradients on NPU; widening already allocates.
@@ -197,13 +224,16 @@ def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: 
     local = (local_grad.clone(memory_format=torch.contiguous_format)
              if accumulation_dtype == local_grad.dtype
              else local_grad.to(dtype=accumulation_dtype, memory_format=torch.contiguous_format))
-    handle.wait()
-    cursor = 0
-    for offset, count in route.owner_ranges():
-        if count:
-            local.narrow(0, offset, count).add_(received.narrow(0, cursor, count))
-            cursor += count
-    return local.to(grad.dtype)
+    handle = dist.all_to_all_single(
+        received, send, output_split_sizes=list(route.input_splits),
+        input_split_sizes=list(route.output_splits), group=group, async_op=True,
+    )
+    return PendingOwnerGradient(local, route, send, received, handle)
+
+
+def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: Any) -> torch.Tensor:
+    """Reverse a demand route and immediately consume the owner gradient."""
+    return launch_owner_gradient(grad, route, group).wait()
 
 
 class _SequenceDispatchWait(torch.autograd.Function):

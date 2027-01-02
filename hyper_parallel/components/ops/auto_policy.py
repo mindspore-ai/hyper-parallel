@@ -21,7 +21,7 @@ from .impl.block_attention_residuals import BLOCK_ATTENTION_RESIDUALS
 from .impl.causal_conv1d import CAUSAL_CONV1D
 from .impl.dsa.indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa.indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
-from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
+from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_GRAD, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
 from .impl.gated_residual import GATED_RESIDUAL
 from .impl.gdn import GDN
 from .impl.block_sparse_attention import BLOCK_SPARSE_ATTENTION
@@ -77,7 +77,7 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         (MOE_TOKEN_PERMUTE, "torch_npu"), (MOE_TOKEN_UNPERMUTE, "torch_npu"),
         (DSA_COMPRESSED_BANKS, "cann"), (DSA_INDEXER, "cann"), (DSA_INDEXER_KL, "cann"),
         (DSA_PACKED_INDEXER, "cann"), (DSA_ABSORBED, "cann"), (DSA_ABSORBED_SINK, "omni"),
-        (DSA_PACKED_KL, "cann"), (DSA_DENSE_KL, "cann"),
+        (DSA_ABSORBED_GRAD, "cann"), (DSA_PACKED_KL, "cann"), (DSA_DENSE_KL, "cann"),
     ):
         registry.set_auto_order(spec, device="npu", candidates=(fused, "native"))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))
