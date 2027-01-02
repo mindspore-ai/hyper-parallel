@@ -38,15 +38,7 @@ def _load_sharding_rules():
 
 
 def _load_encoder_parallel_spec():
-    """Declare the planner-isolated modality subtrees (lazy provider).
-
-    The planner consumes only ``isolated_subtrees`` — the omni modality
-    periphery (audio tower / vision tower / talker codec stack / waveform
-    decoder) gets an explicit whole-subtree all-Replicate spec instead of
-    template derivation, so every trainable parameter carries an explicit
-    layout (F4b). The encoder-parallel *runtime* is not implemented for
-    this family; enabling the trainer feature fails fast.
-    """
+    """Load the visual sharding and execution contract on demand."""
 
     from hyper_parallel.models.qwen3_omni.sharding import (  # pylint: disable=C0415
         get_qwen3_omni_encoder_parallel_spec,
@@ -54,7 +46,15 @@ def _load_encoder_parallel_spec():
     return get_qwen3_omni_encoder_parallel_spec()
 
 
+def _bind_lego(model):
+    """Load the stage factory only when LEGO is enabled."""
+    from hyper_parallel.models.qwen3_omni.lego_adapter import bind_lego  # pylint: disable=import-outside-toplevel
+
+    return bind_lego(model)
+
+
 MODEL_SPEC = ModelAdapterSpec(
+    lego=_bind_lego,
     fsdp_plan=shared_first_fsdp_plan,
     architecture="Qwen3OmniMoeForConditionalGeneration",
     model_type="qwen3_omni_moe",

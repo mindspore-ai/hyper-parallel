@@ -566,9 +566,9 @@ class BaseTrainer(Stateful, ABC):
         model_parts = getattr(self.model, "parts", None)
         self.model_parts = list(model_parts) if model_parts is not None else [self.model]
         self.hsdp_model_parts = [
-            model_part
-            for model_part in self.model_parts
-            if isinstance(model_part, HSDPModule)
+            root for part in self.model_parts
+            for root in getattr(part, "_hp_fsdp_roots", (part,))
+            if isinstance(root, HSDPModule)
         ]
         self.model_integration = model_integration_runtime.build_model_integration_session(
             self.model,
@@ -923,15 +923,16 @@ class BaseTrainer(Stateful, ABC):
 
     def _configure_backward_loss_scale(self) -> float:
         """Move the manager's uniform gradient average to the eager backward scalar."""
+        roots = getattr(self.model, "_hp_fsdp_roots", (self.model,))
         if (self.loss_fn is None or self.mesh.pp_size != 1 or self.config.compile.enabled
-                or not isinstance(self.model, HSDPModule)):
+                or not all(isinstance(root, HSDPModule) for root in roots)):
             return 1.0
         mesh = self.mesh
         replicas = mesh.dp_size * mesh.cp_size * (1 if mesh.loss_parallel else mesh.tp_size)
         external = get_model_external_state(self.model)
         if replicas <= 1 or (external is not None and getattr(external, "loss_replica_divisor", None) != replicas):
             return 1.0
-        units = [module for module in self.model.modules() if isinstance(module, HSDPModule)]
+        units = [module for root in roots for module in root.modules() if isinstance(module, HSDPModule)]
         # A hand-wrapped unit or a custom reduction setting vetoes the entire migration.
         if any(getattr(unit, "_hp_fsdp_loss_divisor", None) != replicas for unit in units):
             return 1.0
@@ -1296,6 +1297,11 @@ class BaseTrainer(Stateful, ABC):
             self,
             micro_batch: dict[str, torch.Tensor],
             loss_inputs: Optional[dict[str, torch.Tensor]] = None,
+            *,
+            input_transform: Optional[Callable[[dict], dict]] = None,
+            model_forward: Optional[Callable] = None,
+            allow_no_grad_loss: bool = False,
+            preforwarded: bool = False,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run forward and backward computation for one micro batch.
 
@@ -1303,6 +1309,10 @@ class BaseTrainer(Stateful, ABC):
         moe_monitor.abort_router_step() if they abandon the optimizer step.
 
         Args:
+            allow_no_grad_loss: A frozen microbatch may contribute only loss metrics.
+            input_transform: Optional eager feature injection after recording the original inputs.
+            model_forward: Optional execution root for the prepared model inputs.
+            preforwarded: Inputs and labels already moved to the target device by a window executor.
             micro_batch: Inputs forwarded to the model.
             loss_inputs: Loss-only labels and masks from the get-batch runtime. If
                 omitted, the legacy single-dictionary path is preserved.
@@ -1323,7 +1333,7 @@ class BaseTrainer(Stateful, ABC):
         factor = getattr(self, "_forward_loss_factor", 1.0)
         with offload_context, micro_step_context, aux_loss_scale_context(scale=factor):
             micro_batch, labels = self._prepare_micro_batch(
-                micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
+                micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None, preforwarded=preforwarded
             )
 
             if self.graph_compiler is not None:
@@ -1347,7 +1357,10 @@ class BaseTrainer(Stateful, ABC):
                     else self.model_fwd_context
                 )
                 with model_fwd_context:
-                    outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
+                    if input_transform is not None:
+                        micro_batch = input_transform(micro_batch)
+                    forward = self.model if model_forward is None else model_forward
+                    outputs: ModelOutput = forward(**micro_batch, use_cache=False)
 
                 # with use_parallel_state("base"):
                 loss, loss_dict = self.postforward(
@@ -1364,10 +1377,12 @@ class BaseTrainer(Stateful, ABC):
                 if self.config.training.empty_cache_before_backward:
                     empty_cache()
 
-                # Keep the reported numerator unchanged and scale only the backward graph.
-                backward_loss = loss if factor == 1.0 else loss * factor
-                with self.model_bwd_context:
-                    backward_loss.backward()
+                # A text-only microbatch has no backward path when only media towers train.
+                if not allow_no_grad_loss or loss.requires_grad:
+                    # Keep the reported numerator unchanged and scale only the backward graph.
+                    backward_loss = loss if factor == 1.0 else loss * factor
+                    with self.model_bwd_context:
+                        backward_loss.backward()
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.

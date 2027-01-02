@@ -14,6 +14,8 @@
 # ============================================================================
 """Lazy registration and training contracts for the shared text and multimodal decoder."""
 
+from functools import partial
+
 import torch
 from torch import nn
 
@@ -26,6 +28,7 @@ from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapp
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
@@ -154,6 +157,7 @@ MODEL_SPEC = ModelAdapterSpec(
     model_type="qwen4_exp",
     fsdp_plan=shared_first_fsdp_plan,
     native_parallel=native_parallel,
+    lego=partial(bind_routed_vision, module_paths=("model.visual",)),
     encoder_parallel=_encoder_parallel,
     sharding=_sharding,
     materialization=_materialization,

@@ -1,0 +1,118 @@
+# qwen3_vl_moe on 8 ranks. DP 4 x CP 1 x TP 2, 2 microbatches per optimizer update.
+# Use a cropped checkpoint with multiple media per sample. The two encoder workers own complete items.
+model:
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_pretrained
+  torch_dtype: bfloat16
+  attn_implementation: eager
+  local_files_only: true
+  validate_placement: false
+  force_hf: true
+  pretrained_model_name_or_path: ./inputs/qwen3_vl_moe
+
+model_init_dtype: bfloat16
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  epochs: 1
+  max_steps: 16
+  eval_iters: 0
+  global_batch_size: 8
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+  logging_steps: 1
+
+accelerator:
+  tp_size: 2
+  cp_size: 1
+  ep_size: 2
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 1
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 2
+
+fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  dp_shard_size: 4
+  edp_shard_size: 4
+  enable_offload: false
+  reshard_after_forward: true
+  reshard_after_backward: true
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: 'off'
+
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  data_path: ./inputs/pairs.jsonl
+  data_config:
+    max_seq_len: 2048
+    repeat: true
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/qwen3_vl_moe
+    local_files_only: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: false
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.0
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr_warmup_steps: 0
+    min_lr: 0.0
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/qwen3_vl_moe/lego
+
+loss_fn: null
+
+# Keep fused gate/up weights intact on each expert owner.
+plan_overrides:
+- match: model.language_model.layers.*.mlp.forward
+  when: ep
+  replace:
+    kind: method
+    implementation: hyper_parallel.models.qwen3_vl_moe.adapter.distributed.expert_parallel.qwen3_vl_moe_ep_compute_fn

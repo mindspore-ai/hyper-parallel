@@ -543,6 +543,7 @@ class DistributedSetup:
     pipeline_chunk_index: int = 0
     loss_reads_head_weight: bool = False
     ep_config: Any = None
+    staged_execution: bool = False
 
     @classmethod
     def from_config(
@@ -561,6 +562,7 @@ class DistributedSetup:
         return cls(
             mesh_context=mesh_context,
             strategy_config=config.fsdp_config if strategy_enabled else None,
+            staged_execution=getattr(getattr(config, "lego", None), "schedule", "monolithic") != "monolithic",
             loss_reads_head_weight=getattr(
                 getattr(getattr(config, "loss_fn", None), "callable", None), "reads_lm_head_weight", False
             ) is True,

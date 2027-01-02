@@ -27,11 +27,11 @@ from torch.nn import functional
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from hyper_parallel import HSDPModule
-from hyper_parallel.distributed.context_parallel.collectives import ulysses_head_to_seq, ulysses_seq_to_head
 from hyper_parallel.distributed.encoder_parallel.attention import current_encoder_attention_context
 from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderLocalInputs, EncoderParallelAdapterSpec, EncoderSegment, EncoderWorkItem,
 )
+from hyper_parallel.distributed.encoder_parallel.vision_exchange import segmented_vision_attention
 from hyper_parallel.models.qwen3_5.components.chunk_loss import _chunk_loss_forward
 from hyper_parallel.models.qwen3_5.data.batch import validate_row_boundaries
 from hyper_parallel.models.replacement import module_replacement
@@ -83,23 +83,17 @@ class QwenEncoderAttention(nn.Module):
             return (tensor.float() * cosine + torch.cat((-right, left), dim=-1) * sine).to(tensor.dtype)
 
         query, key = rotate(query), rotate(key)
-        outputs = []
-        for segment in context.segments:
-            start, length = segment.packed_offset, segment.local_padded_length
-            parts = [tensor[start:start + length] for tensor in (query, key, value)]
-            if context.cp_mesh.size() > 1:
-                parts = [ulysses_seq_to_head(tensor, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-                         for tensor in parts]
-            valid = parts[0].shape[0] if segment.is_dummy else segment.item.sequence_length
-            mask = torch.arange(parts[0].shape[0], device=hidden_states.device) < valid
-            result = functional.scaled_dot_product_attention(  # pylint: disable=not-callable
-                *(tensor.transpose(0, 1).unsqueeze(0) for tensor in parts),
+
+        def attend(q, k, v, *, key_length):
+            mask = torch.arange(q.shape[0], device=hidden_states.device) < key_length
+            result = functional.scaled_dot_product_attention(
+                *(tensor.transpose(0, 1).unsqueeze(0) for tensor in (q, k, v)),
                 attn_mask=mask.reshape(1, 1, 1, -1), dropout_p=0.0, is_causal=False, scale=self.scaling,
-            ).squeeze(0).transpose(0, 1).contiguous()
-            if context.cp_mesh.size() > 1:
-                result = ulysses_head_to_seq(result, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            outputs.append(result.reshape(length, -1))
-        return self.proj(torch.cat(outputs, dim=0))
+            )
+            return result.squeeze(0).transpose(0, 1)
+
+        rows = segmented_vision_attention(query, key, value, context, attend)
+        return self.proj(rows.flatten(1))
 
 
 @module_replacement

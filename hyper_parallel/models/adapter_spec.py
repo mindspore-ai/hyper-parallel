@@ -1,4 +1,4 @@
-# Copyright 2025-2026 Huawei Technologies Co., Ltd
+# Copyright 2025-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -41,6 +41,8 @@ class ModelAdapterSpec:
     """Architecture identity + adapter providers for one model family.
 
     Attributes:
+        lego: Optional factory binding a multimodal stage graph to the built model.
+        lego_decoder_params: Full names of decoder-only parameters on ancestors shared with encoder stages.
         architecture: HF ``config.architectures[0]`` (e.g.
             ``"Qwen3MoeForCausalLM"``); native (non-HF) models register
             their own model class name here.
@@ -129,3 +131,5 @@ class ModelAdapterSpec:
     stock_model_patches: Optional[Callable[[], None]] = None
     initialization_context: Optional[Callable[[Any], ContextManager[None]]] = None
     activation_checkpoint_excluded_containers: Optional[Callable[[Any], tuple[Any, ...]]] = None
+    lego: Optional[Callable[..., Any]] = None
+    lego_decoder_params: tuple[str, ...] = ()

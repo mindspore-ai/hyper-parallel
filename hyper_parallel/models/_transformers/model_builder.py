@@ -49,6 +49,7 @@ from hyper_parallel.models._transformers.checkpoint_loader import (
 )
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.models.pipeline import partition_model
+from hyper_parallel.models.stage_roots import wrap_stage_roots
 from hyper_parallel.models.materialization import (
     MaterializationContext,
     fp32_rebuildable_buffer_ids,
@@ -757,6 +758,7 @@ def _apply_fsdp2_with_external(
     fsdp2_manager: Optional[FSDP2Manager],
     source_shard_info: Any,
     external: Optional[Any],
+    staged_execution: bool = False,
 ) -> nn.Module:
     """Wrap FSDP2 around the model, excluding external-state parameters."""
     ignored_params = set(external.parameters.values()) if external is not None else None
@@ -764,6 +766,10 @@ def _apply_fsdp2_with_external(
     low_precision = getattr(model, "_hp_module_build_context", {}).get("low_precision")
     if fsdp2_manager is not None and getattr(low_precision, "enabled", False):
         placement_factory = build_quantized_shard_placement
+    if staged_execution and fsdp2_manager is not None and wrap_stage_roots(
+        model, fsdp2_manager, source_shard_info, ignored_params, placement_factory,
+    ):
+        return model
     # Step 10: both dual modes use FSDP2. In validate mode the parameters stay
     # as DTensors, and FSDP derives their source layouts directly.
     model = _apply_fsdp2(
@@ -925,7 +931,10 @@ def apply_model_infrastructure(
         )
     preserve_identity = is_meta_device and not load_base_model and fsdp2_manager is not None
     with _preserve_initialization_identity(model) if preserve_identity else nullcontext():
-        model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
+        model = _apply_fsdp2_with_external(
+            model, fsdp2_manager, source_shard_info, external,
+            getattr(distributed_setup, "staged_execution", False) is True,
+        )
         model = _materialize_and_load_model(
             model, is_meta_device=is_meta_device, device=device,
             load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
@@ -986,7 +995,8 @@ def _dtensor_layouts(model: nn.Module) -> Dict[int, tuple[Any, tuple[Any, ...]]]
 def _refresh_hsdp_precision_state(model: nn.Module) -> None:
     """Refresh FSDP storage and dtype metadata after model conversion."""
     visited_states = set()
-    for module in model.modules():
+    roots = getattr(model, "_hp_fsdp_roots", (model,))
+    for module in (child for root in roots for child in root.modules()):
         hsdp_state = get_hsdp_state(module)
         if hsdp_state is None or id(hsdp_state) in visited_states:
             continue

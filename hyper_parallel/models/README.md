@@ -6,6 +6,8 @@ HyperParallel model training provides YAML-driven text and multimodal trainers. 
 
 ## Entry Points
 
+- Use the [FSDP guide by model type](fsdp_configuration.md) to choose sharding, wrapping, prefetch and fusion for text, MoE, vision, audio and video generation models.
+- Follow the [multimodal integration guide](multimodal_integration.md) to configure LEGO and Encoder Parallel for vision and audio models.
 - See the [Installation Guide](../../docs/installation.md) for installation requirements, source build options, and CANN and communication environment configuration.
 - See the [Project Quick Start](../../README.md#-quick-start) for training launch instructions.
 
@@ -19,7 +21,7 @@ The current main Trainer path uses the following configuration sections in [`Tra
 |---------------------|---------|-----------------------|
 | `model` / `peft` | Model construction entry point, pretrained weights, dtype, attention implementation, and PEFT | — |
 | `training` | Training steps, batches, random seed, gradient clipping, logging, and evaluation intervals | — |
-| `accelerator` / `fsdp_config` | Parallel topology and FSDP/HSDP parameter sharding | — |
+| `accelerator` / `fsdp_config` | Parallel topology and FSDP/HSDP parameter sharding | [FSDP by model type](fsdp_configuration.md) |
 | `mixed_precision` | Trainer mixed-precision switches | — |
 | `plan_overrides` | Replace model components or override parallel plans using module matching rules | — |
 | `activation_checkpoint` | Activation recompute and swap | [Activation Checkpoint](../../docs/guide/activation_checkpoint.md) |

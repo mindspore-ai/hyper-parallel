@@ -38,7 +38,7 @@ from transformers.vision_utils import (
 
 from hyper_parallel.components.ops import vision_attention
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
-from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
+from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
     current_encoder_attention_context,
@@ -51,6 +51,7 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderSegment,
     EncoderWorkItem,
 )
+from hyper_parallel.distributed.encoder_parallel.vision_exchange import exchange_vision_qkv, segmented_vision_attention
 from hyper_parallel.models.replacement import module_replacement
 
 from .image_metadata import derive_image_token_starts
@@ -522,25 +523,14 @@ class Qwen4ExpEncoderParallelAttention(Qwen4ExpVisionAttention):
         )
         if context.packed_sequence_lengths is not None:
             return self._packed_forward(query, key, value, context)
-        outputs = []
-        for segment in context.segments:
-            start = segment.packed_offset
-            stop = start + segment.local_padded_length
-            q = ulysses_seq_to_head(query[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            k = ulysses_seq_to_head(key[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            v = ulysses_seq_to_head(value[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            global_length = segment.local_padded_length * context.cp_mesh.size()
-            key_length = global_length if segment.is_dummy else segment.item.sequence_length
-            attended = _segmented_attention(q, k, v, key_length=key_length)
-            outputs.append(ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh))
-        return self.proj(torch.cat(outputs, dim=0).reshape(count, -1))
+        rows = segmented_vision_attention(query, key, value, context, _segmented_attention)
+        return self.proj(rows.reshape(count, -1))
 
     def _packed_forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                         context: EncoderAttentionContext) -> torch.Tensor:
         """Exchange each packed tensor once and isolate attention within each image."""
         mesh = context.cp_mesh
-        q, k, v = (ulysses_seq_to_head(tensor, seq_dim=0, head_dim=1, cp_mesh=mesh)
-                   for tensor in (query, key, value))
+        q, k, v = exchange_vision_qkv(query, key, value, context)
         outputs = []
         start = 0
         for length in context.packed_sequence_lengths:

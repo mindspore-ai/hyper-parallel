@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
@@ -170,6 +172,7 @@ QWEN3_5_MOE_SPEC = ModelAdapterSpec(
     model_type="qwen3_5_moe",
     initialization_context=hf_initialization_context,
     loss=_load_loss,
+    lego=partial(bind_routed_vision, module_paths=("model.visual",)),
     encoder_parallel=_load_encoder_parallel,
     sharding_rules=_load_sharding_rules,
     fsdp_plan=_vlm_fsdp_plan,

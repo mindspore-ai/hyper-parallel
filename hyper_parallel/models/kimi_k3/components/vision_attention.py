@@ -21,8 +21,9 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
-from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
+from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq
 from hyper_parallel.distributed.encoder_parallel.attention import current_encoder_attention_context
+from hyper_parallel.distributed.encoder_parallel.vision_exchange import exchange_vision_qkv, segmented_vision_attention
 
 
 class KimiK3VisionAttention(nn.Module):
@@ -55,31 +56,23 @@ class KimiK3VisionAttention(nn.Module):
             raise NotImplementedError("K3 vision requires encoder_parallel.overlap=false")
         mesh = context.cp_mesh
 
-        def attend(start: int, size: int, lengths: tuple[int, ...]) -> torch.Tensor:
-            """Trim padding for attention and restore it before the inverse exchange."""
-            parts = tuple(x.narrow(0, start, size) for x in (q, k, v))
-            if mesh.size() > 1:
-                packed = torch.stack(parts)
-                parts = ulysses_seq_to_head(packed, seq_dim=1, head_dim=2, cp_mesh=mesh).unbind(0)
+        def attend(query, key, value, *, key_length):
+            lengths = context.packed_sequence_lengths or (key_length,)
             valid = sum(lengths)
             offsets = torch.tensor((0, *lengths), dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
-            result = kernel(*(x[:valid] for x in parts), offsets)
-            result = result.reshape(valid, *parts[0].shape[1:])
-            padding = parts[0].size(0) - valid
+            result = kernel(query[:valid], key[:valid], value[:valid], offsets).reshape(valid, *query.shape[1:])
+            padding = query.size(0) - valid
             if padding:
                 result = torch.cat((result, result.new_zeros((padding, *result.shape[1:]))))
-            if mesh.size() > 1:
-                result = ulysses_head_to_seq(result.contiguous(), seq_dim=0, head_dim=1, cp_mesh=mesh)
-            return result.reshape(size, -1)
+            return result
 
         if context.packed_sequence_lengths is not None:
-            return attend(0, q.size(0), context.packed_sequence_lengths)
-        outputs = []
-        for segment in context.segments:
-            length = segment.local_padded_length
-            valid = length * mesh.size() if segment.is_dummy else segment.item.sequence_length
-            outputs.append(attend(segment.packed_offset, length, (valid,)))
-        return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
+            parts = exchange_vision_qkv(q, k, v, context)
+            attended = attend(*parts, key_length=sum(context.packed_sequence_lengths))
+            result = ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=mesh)
+        else:
+            result = segmented_vision_attention(q, k, v, context, attend)
+        return result.reshape(q.size(0), -1)
 
 
 def kimi_k3_vision_attention(*, module_fqn: str) -> KimiK3VisionAttention:

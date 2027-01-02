@@ -138,7 +138,7 @@ def transformer_fsdp_plan(
     heads = [unit for unit in terminals if unit.role == "head"]
     encoder, decoder, draft = [], [], []
     for name, role, scope in layers:
-        unit = FSDPUnitSpec(paths[name], role, scope, comm_fusion=_is_vision(scope))
+        unit = FSDPUnitSpec(paths[name], role, scope, comm_fusion=role == "encoder_block")
         if role == "encoder_block":
             encoder.append(unit)
         elif scope.endswith("stages"):

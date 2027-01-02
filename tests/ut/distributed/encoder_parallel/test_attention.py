@@ -15,7 +15,7 @@
 """Attention fallback, padding isolation, and exact-map auditing."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -26,6 +26,7 @@ from hyper_parallel.distributed.encoder_parallel.attention import (
     encoder_attention_checkpoint_contexts,
 )
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment, EncoderWorkItem
+from hyper_parallel.distributed.encoder_parallel import vision_exchange
 from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     deepseek_v41_vision_attention,
     DeepseekV41VisionAttention,
@@ -67,11 +68,7 @@ class TestEncoderAttention(unittest.TestCase):
         actual.sum().backward()
         self.assertTrue(torch.allclose(expected_grad, target.grad))
 
-    @patch("hyper_parallel.models.deepseek_v41.components.vision_attention.ulysses_seq_to_head",
-           side_effect=lambda tensor, **kwargs: tensor)
-    @patch("hyper_parallel.models.deepseek_v41.components.vision_attention.ulysses_head_to_seq",
-           side_effect=lambda tensor, **kwargs: tensor)
-    def test_segments_do_not_cross_attend(self, unused_head_to_seq, unused_seq_to_head):
+    def test_segments_do_not_cross_attend(self):
         """Feature: segmented Encoder-CP attention.
 
         Description: Attend two packed images through the active candidate.
@@ -100,6 +97,51 @@ class TestEncoderAttention(unittest.TestCase):
         context.assert_exactly_once()
         self.assertIsNone(current_encoder_attention_context())
         self.assertTrue(torch.allclose(expected, actual, atol=1e-6))
+
+    def test_exchange_supports_different_query_and_key_head_counts(self):
+        """Grouped queries keep their own head axis instead of padding K and V to match."""
+        mesh = Mock()
+        mesh.size.return_value = 2
+        context = EncoderAttentionContext((), mesh, {}, frozenset())
+        inputs = [torch.randn(3, heads, 8) for heads in (4, 2, 2)]
+        with patch.object(vision_exchange, "ulysses_seq_to_head", side_effect=lambda x, **_: x) as exchange:
+            outputs = vision_exchange.exchange_vision_qkv(*inputs, context)
+        self.assertEqual(exchange.call_count, 3)
+        for part, original in zip(outputs, inputs):
+            self.assertIs(part, original)
+
+    def test_rank_major_exchange_preserves_boundaries_and_gradients(self):
+        """Two unequal images share the QKV exchange but never share attention rows."""
+        mesh = Mock()
+        mesh.size.return_value = 2
+        first = EncoderWorkItem(0, 0, 3, 1, 0, 3, 0, 3, {})
+        second = EncoderWorkItem(1, 0, 2, 1, 3, 2, 3, 5, {})
+        segments = (EncoderSegment(first, 0, 2, 2, 0), EncoderSegment(second, 0, 1, 1, 2))
+        context = EncoderAttentionContext(segments, mesh, {}, frozenset())
+        inputs = [torch.randn(3, 2, 4, requires_grad=True) for _ in range(3)]
+        peer = [torch.randn_like(x, requires_grad=True) for x in inputs]
+
+        def exchange(local, **_):
+            return torch.cat((local, torch.stack(peer)), dim=1)[:, :, :1].contiguous()
+
+        def attend(q, k, v, *, key_length):
+            return q * k[:key_length].sum(0) + v[:key_length].mean(0)
+
+        expected = []
+        for start, stop, valid in ((0, 2, 3), (2, 3, 2)):
+            image = [torch.cat((x[start:stop, :1], y[start:stop, :1])) for x, y in zip(inputs, peer)]
+            expected.append(attend(*image, key_length=valid))
+        reference = torch.cat([x.view(2, -1, 1, 4) for x in expected], dim=1).flatten(0, 1)
+        with patch.object(vision_exchange, "ulysses_seq_to_head", side_effect=exchange) as gather, \
+                patch.object(vision_exchange, "ulysses_head_to_seq", side_effect=lambda x, **_: x) as scatter:
+            output = vision_exchange.segmented_vision_attention(*inputs, context, attend)
+        gather.assert_called_once()
+        scatter.assert_called_once()
+        torch.testing.assert_close(output, reference)
+        gradients = torch.autograd.grad(output.square().sum(), inputs + peer)
+        expected_gradients = torch.autograd.grad(reference.square().sum(), inputs + peer)
+        for actual, expected_grad in zip(gradients, expected_gradients):
+            torch.testing.assert_close(actual, expected_grad)
 
     def test_audit_rejects_duplicate_call(self):
         """Feature: exact visual attention execution audit.

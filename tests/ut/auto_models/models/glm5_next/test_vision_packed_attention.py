@@ -253,7 +253,7 @@ class TestPackedAttentionBoundaries(unittest.TestCase):
         rows = _ROWS_PER_IMAGE
         hidden = torch.zeros(rows, self.config.hidden_size)
         context = SimpleNamespace(cp_mesh=None, packed_sequence_lengths=(rows, rows))
-        with mock.patch.object(encoder_parallel, "ulysses_seq_to_head", lambda tensor, **_: tensor):
+        with mock.patch.object(encoder_parallel, "exchange_vision_qkv", return_value=(hidden, hidden, hidden)):
             with self.assertRaisesRegex(ValueError, "packed attention plan exceeds the local shard"):
                 self.module._packed_forward(hidden, hidden, hidden, context, rows)
 

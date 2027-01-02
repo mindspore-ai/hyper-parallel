@@ -178,7 +178,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                     "encoder_parallel",
                     "<factory> EncoderParallelConfig(enabled=False, encoder_cp_size=1, "
                     "packed_attention=False, projector_mode='leader', overlap=False, "
-                    "balance_cost='attention')",
+                    "balance_cost='attention', vision=None, audio=None)",
                 ),
                 ("vp_size", "1"),
                 (

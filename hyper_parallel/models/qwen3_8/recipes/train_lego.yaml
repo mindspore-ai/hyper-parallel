@@ -1,0 +1,140 @@
+# qwen3_8 on 8 ranks. DP 4 x CP 2 x TP 1, 2 microbatches per optimizer update.
+# Use the Qwen3.5-compatible HF image-text architecture. Keep one conversation per row.
+model:
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_hf_qwen_vlm
+  pretrained_model_name_or_path: ./inputs/qwen3_8
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  force_hf: true
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  epochs: 1
+  max_steps: 16
+  train_samples: null
+  global_batch_size: 8
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: true
+  logging_steps: 1
+
+accelerator:
+  tp_size: 1
+  cp_size: 2
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 2
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 2
+
+fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  dp_shard_size: 8
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: bfloat16
+    cast_forward_inputs: false
+  replicate_params: []
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  comm_fusion: false
+
+plan_overrides:
+- match: model.visual.blocks.*.attn
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.qwen3_5.components.encoder_parallel.replace_vision_attention
+- match: model.language_model.layers.*.linear_attn
+  replace:
+    kind: module
+    source_type: transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5GatedDeltaNet
+    exact_type: true
+    implementation:
+      _target_: hyper_parallel.components.modules.GatedDeltaNet
+      ulysses_degree: null
+- match: model.language_model.layers.*.self_attn.forward
+  when: cp
+  replace:
+    kind: method
+    implementation: hyper_parallel.distributed.context_parallel.wrappers.sdpa_hf_ulysses_cp_wrapper
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: 'off'
+
+dataset:
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.data.omni.omni_transform.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/qwen3_8
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_path: ./inputs/messages.jsonl
+  data_config:
+    max_seq_len: 8192
+    repeat: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.omni_transform.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: false
+  get_batch:
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenHFVLMParallelBatch
+    sequence_alignment: 128
+  sampler_type: cyclic
+
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+  chunk_size: 1024
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.95
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 1.0e-05
+    lr_warmup_steps: 0
+    min_lr: 1.0e-06
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/qwen3_8/lego
+
+ops:
+  gdn: auto
+  causal_conv1d: auto

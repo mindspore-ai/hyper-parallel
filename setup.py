@@ -257,7 +257,10 @@ if __name__ == '__main__':
         long_description_content_type="text/markdown",
         test_suite="tests",
         packages=find_packages(exclude=["*tests*"]) + find_namespace_packages(
-            include=["examples.torch.module_family", "examples.torch.module_family.*", "examples.predict"],
+            include=[
+                "hyper_parallel.lego", "examples.torch.module_family", "examples.torch.module_family.*",
+                "examples.predict",
+            ],
         ),
         platforms=[get_platform()],
         include_package_data=True,

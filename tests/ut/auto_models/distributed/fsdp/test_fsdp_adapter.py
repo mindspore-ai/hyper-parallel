@@ -134,11 +134,11 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
                     self.assertEqual(policy.enable_comm_fusion, enabled)
                     self.assertEqual(policy.comm_fusion_zero_copy, enabled if zero_copy is None else zero_copy)
 
-    def test_vit_plan_fuses_only_vision_and_explicit_selections(self):
-        """Feature: ViT communication fusion in multimodal FSDP plans.
+    def test_plan_fuses_encoders_and_explicit_selections(self):
+        """Feature: Encoder communication fusion in multimodal FSDP plans.
 
         Description: Wrap a mixed vision, audio and text tree with global fusion disabled.
-        Expectation: All ViT units fuse, and the recipe may add a text unit independently.
+        Expectation: All ViT units and audio layers fuse, and the recipe may add a text unit independently.
         """
         for selectors in ([], ["fqn:layers.0"]):
             with self.subTest(selectors=selectors):
@@ -157,9 +157,10 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
                               return_value=torch.device("cpu")):
                     mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
                     FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
-                for unit in (model.visual.patch_embed, *model.visual.blocks, model.visual.merger):
+                for unit in (model.visual.patch_embed, *model.visual.blocks, model.visual.merger,
+                             *model.audio_tower.layers):
                     self.assertTrue(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
-                for unit in (model, model.audio_tower.layers[0], model.layers[1]):
+                for unit in (model, model.layers[1]):
                     self.assertFalse(unit.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion)
                 self.assertEqual(model.layers[0].hsdp_scheduler.comm_fusion_policy.enable_comm_fusion, bool(selectors))
 

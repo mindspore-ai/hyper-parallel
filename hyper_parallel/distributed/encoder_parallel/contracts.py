@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Model-neutral contracts for visual encoder parallel execution."""
+"""Model-neutral contracts for multimodal encoder parallel execution."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from typing import Any, Callable, Mapping
 
 import torch
 from torch import nn
+
+from hyper_parallel.distributed.encoder_parallel.audio import AudioLayout
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,19 @@ class EncoderLocalInputs:
 
 
 @dataclass(frozen=True)
+class RoutedVision:
+    """LEGO decoder inputs after projection and communication have already run."""
+
+    records: list[EncoderFeature]
+    anchor: torch.Tensor
+
+    @property
+    def patches(self) -> torch.Tensor:
+        """Native insertion wrappers only need a non-None placeholder."""
+        return self.anchor.reshape(1)[:0]
+
+
+@dataclass(frozen=True)
 class EncoderParallelAdapterSpec:
     """Model-owned visual boundaries and a runtime bridge factory.
 
@@ -78,6 +93,10 @@ class EncoderParallelAdapterSpec:
     ``balance_cost=encoder_flops`` requires ``estimate_work_cost(items, encoder_cp_size)``
     returning a positive finite cost per image ID.
     Default execution does not require these extensions.
+    Integrated towers use encode_vision and restore_features in place of encode_local
+    and project. Each transported row is a complete spatial merge group.
+    Whole-media towers provide encode_group to preserve complete inputs.
+    Optional bind_audio declares the audio encoder output lengths and independent windows.
     The runtime uses these operations without inspecting model-specific state.
     Module replacement is selected separately by recipe ``replace_module``.
     """
@@ -90,3 +109,5 @@ class EncoderParallelAdapterSpec:
     supports_pipeline: bool = False
     # Each physical stage can bind its local MPipe replica and route decoder-local rows.
     supports_mpipe: bool = False
+    integrated_projection: bool = False
+    bind_audio: Callable[[nn.Module], AudioLayout] | None = None

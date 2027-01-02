@@ -1,0 +1,111 @@
+# qwen3_omni on 8 ranks. DP 4 x CP 1 x TP 2, 4 microbatches per optimizer update.
+# Split images across TP peers. Use clip DP for short audio. For long clips try audio.encoder_cp_size=2.
+model:
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForMultimodalLM.from_pretrained
+  pretrained_model_name_or_path: ./inputs/qwen3_omni
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  local_files_only: true
+  enable_audio_output: false
+  ignore_mismatched_sizes: true
+  validate_placement: false
+
+model_init_dtype: bfloat16
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  epochs: 1
+  max_steps: 16
+  eval_iters: 0
+  global_batch_size: 16
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+  logging_steps: 1
+
+accelerator:
+  tp_size: 2
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 2
+    audio:
+      enabled: true
+      encoder_cp_size: 1
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 2
+    audio: 4
+
+# The model plan fuses vision and audio blocks. The independent audio root also fuses its remaining parameters.
+fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  dp_shard_size: 4
+  enable_offload: false
+  reshard_after_forward: true
+  reshard_after_backward: true
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: full
+
+dataset:
+  training_mode: sft
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_path: ./inputs/omni.jsonl
+  data_config:
+    max_seq_len: 1024
+    repeat: true
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/qwen3_omni
+  data_transform:
+    _target_: hyper_parallel.models.qwen3_omni.data.transform_fn.build_qwen3_omni_transform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.build_dataloader.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.models.qwen3_omni.data.collate_fn.build_qwen3_omni_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.0
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr_warmup_steps: 0
+    min_lr: 0.0
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/qwen3_omni/lego

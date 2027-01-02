@@ -34,7 +34,7 @@ from hyper_parallel.distributed.context_parallel.ulysses_overlap import (
     finish_qkv_inputs,
     launch_input_a2a,
 )
-from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
+from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
     current_encoder_attention_context,
@@ -46,6 +46,7 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderSegment,
     EncoderWorkItem,
 )
+from hyper_parallel.distributed.encoder_parallel.vision_exchange import exchange_vision_qkv, segmented_vision_attention
 
 
 def _vision_cos_sin(
@@ -533,15 +534,6 @@ class DeepseekV41VisionBridge:
         return tuple(result)
 
 
-def _exchange_encoder_qkv(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-                          context: EncoderAttentionContext) -> tuple[torch.Tensor, ...]:
-    """Exchange three equal-shaped inputs together while retaining contiguous TND views."""
-    if context.cp_mesh.size() == 1:
-        return query, key, value
-    packed = torch.stack((query, key, value), dim=0)
-    return ulysses_seq_to_head(packed, seq_dim=1, head_dim=2, cp_mesh=context.cp_mesh).unbind(0)
-
-
 class _EncoderQKVLinear(nn.Linear):
     """Keep split projections inside the original FSDP-managed module boundary."""
 
@@ -618,18 +610,10 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
             key_heads=key.shape[1], value_heads=value.shape[1],
         )
         if context.packed_sequence_lengths is not None:
-            q, k, v = _exchange_encoder_qkv(query, key, value, context)
+            q, k, v = exchange_vision_qkv(query, key, value, context)
             return self._packed_output(q, k, v, context, count)
-        outputs = []
-        for segment in context.segments:
-            start = segment.packed_offset
-            stop = start + segment.local_padded_length
-            q, k, v = _exchange_encoder_qkv(query[start:stop], key[start:stop], value[start:stop], context)
-            global_length = segment.local_padded_length * context.cp_mesh.size()
-            key_length = global_length if segment.is_dummy else segment.item.sequence_length
-            attended = _vision_attention(q, k, v, key_length=key_length)
-            outputs.append(ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh))
-        return self.wo(torch.cat(outputs, dim=0).reshape(count, -1))
+        rows = segmented_vision_attention(query, key, value, context, _vision_attention)
+        return self.wo(rows.reshape(count, -1))
 
     def _packed_output(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                        context: EncoderAttentionContext, count: int) -> torch.Tensor:

@@ -15,6 +15,7 @@
 """Regression tests for streaming VLM gradient-accumulation inputs."""
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,6 +23,9 @@ import weakref
 
 import torch
 
+from hyper_parallel.lego.lego_config import LegoConfig
+from hyper_parallel.lego.lego_runtime import LegoRuntime
+from hyper_parallel.lego.lego_stage import LegoAdapter, LegoStage
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.trainer.callbacks.logging_callback import LoggingCallback
@@ -128,6 +132,88 @@ class TestVLMTrainer(unittest.TestCase):
         message = log.call_args.args[1]
         self.assertIn("training/router_aux_loss=2", message.split(), f"expected terminal AUX=2, got={message}")
         self.assertIn("training/draft_quality=2.5", message.split())
+
+    def _lego_trainer(self):
+        trainer = self._make_trainer(2)
+        base = trainer.base
+        base.global_rank = 0
+        base.model_integration.record_batch = Mock()
+        base.graph_compiler = None
+        base.config = SimpleNamespace(training=SimpleNamespace(empty_cache_before_backward=False))
+        base.preforward = Mock(side_effect=dict)
+        base.train_dataloader = ()
+        base.model_fwd_context = nullcontext()
+        base.model_bwd_context = nullcontext()
+        base.loss_fn = None
+        base.get_batch = next
+        base.postforward = lambda output, *args, **kwargs: (output, {"foundation_loss": output.detach()})
+        return trainer
+
+    def test_frozen_decoder_with_text_only_microbatch(self):
+        """
+        Feature: Frozen decoder in a mixed LEGO window
+        Description: Train a media-only parameter with one text-only microbatch.
+        Expectation: All losses count, only media contributes gradients and an empty update fails.
+        """
+        trainer = self._lego_trainer()
+        encoder = torch.nn.Parameter(torch.tensor(2.0))
+        batches = [({"input_ids": torch.tensor([[i, 1, 2]])}, {"labels": torch.tensor([[0, i, 1]])})
+                   for i in (0, 1)]
+
+        def encode(group, _inputs):
+            return [{"feature": encoder * 3} if batch["input_ids"][0, 0] else {} for batch in group]
+
+        adapter = LegoAdapter((LegoStage("vision", encode),), lambda _, features: features["vision"])
+        trainer.lego_runtime = LegoRuntime(adapter, LegoConfig("interleaved_1f1b", {"vision": 2}))
+        trainer.base.model = lambda use_cache, feature=None: torch.tensor(1.) if feature is None else feature
+        # The text-only loss is detached. Only the media gradient receives the FSDP factor.
+        trainer.base._forward_loss_factor = 0.25
+        metrics = trainer.train_step(iter(batches))
+        self.assertEqual(metrics["loss"], 7.)
+        self.assertEqual(encoder.grad.item(), 0.75)
+        trainer.base.step_optimizers_and_schedulers.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "No differentiable loss"):
+            trainer.train_step(iter([batches[0]] * 2))
+        trainer.base.step_optimizers_and_schedulers.assert_called_once()
+
+    def test_lego_update_boundary(self):
+        """
+        Feature: LEGO Trainer update boundary
+        Description: Run a valid window followed by one with missing gradients.
+        Expectation: Only the complete window advances the optimizer and global step.
+        """
+        trainer = self._lego_trainer()
+        base = trainer.base
+        encoder = torch.nn.Parameter(torch.tensor(2.0))
+        decoder = torch.nn.Parameter(torch.tensor(3.0))
+        batches = [({"input_ids": torch.tensor([[i, 1, 2]])}, {"labels": torch.tensor([[0, i, 1]])})
+                   for i in (1, 2)]
+
+        def encode(group, _):
+            self.assertEqual(base.preforward.call_count, 4)
+            self.assertIsNot(group[0], batches[0][0])
+            return [{"feature": encoder * batch["input_ids"][0, 0]} for batch in group]
+
+        adapter = LegoAdapter((LegoStage("custom", encode),), lambda batch, f: dict(f["custom"]))
+        trainer.lego_runtime = LegoRuntime(adapter, LegoConfig("grouped_encoder", {"custom": 2}))
+        base.model = lambda feature, use_cache: feature * decoder
+        metrics = trainer.train_step(iter(batches))
+        self.assertEqual(metrics["loss"], 18.0)
+        self.assertEqual(base.step_token_counts["foundation_tokens"].item(), 4)
+        self.assertEqual(base.model_integration.record_batch.call_count, 2)
+        diagnostics = [args[0] for args, _ in base.begin_fsdp_runtime_diagnostics.call_args_list]
+        self.assertEqual(diagnostics, [0, 1, 2, 3])
+        self.assertEqual(encoder.grad.item(), 9.0)
+        self.assertEqual(decoder.grad.item(), 6.0)
+        base.step_optimizers_and_schedulers.assert_called_once()
+        self.assertEqual(base.state.global_step, 1)
+        self.assertEqual(base.preforward.call_count, 4)
+        base.preforward.reset_mock()
+        base.model = lambda feature, use_cache: decoder * 1
+        with self.assertRaisesRegex(RuntimeError, "Missing gradient"):
+            trainer.train_step(iter(batches))
+        base.step_optimizers_and_schedulers.assert_called_once()
+        self.assertEqual(base.state.global_step, 1)
 
     def test_graph_pipeline_step_routes_to_pipeline_entry(self) -> None:
         """Graph PP VLM steps must use the graph pipeline entry, not eager.
