@@ -162,7 +162,7 @@ class PackedDsaKlFn(Protocol):
         query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
         softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
         query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
-        scale: float, loss_coeff: float,
+        scale: float, loss_coeff: float, *, query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return a token-mean KL loss with gradients on the three student inputs only.
 
@@ -181,6 +181,7 @@ class PackedDsaKlFn(Protocol):
             key_ends: Cumulative packed key document ends.
             scale: Teacher query-key score multiplier.
             loss_coeff: Multiplier for the token-mean loss.
+            query_mask: Optional boolean [T] mask excluding rows from the sum before normalization.
 
         Returns:
             Scalar FP32 KL loss with gradients on x, index_key and merge_weight only.
@@ -205,7 +206,7 @@ class DenseDsaKlFn(Protocol):
         maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
         query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
         *, scale: float, loss_coeff: float,
-        student_lse: Callable | None = None,
+        student_lse: Callable | None = None, query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return the token-mean KL and differentiate the indexer inputs only.
 
@@ -223,6 +224,7 @@ class DenseDsaKlFn(Protocol):
             key_ends: Cumulative packed key document ends.
             scale: Teacher query-key score multiplier.
             loss_coeff: Multiplier for the token-mean loss.
+            query_mask: Optional boolean [T] mask excluding rows from the sum before normalization.
             student_lse: Optional checkpoint-aware statistics provider for fused dense KL.
 
         Returns:
@@ -231,6 +233,14 @@ class DenseDsaKlFn(Protocol):
 
 
 DSA_DENSE_KL = OpSpec[DenseDsaKlFn](config_key='dsa_indexer_kl', variant='packed_dense_teacher')
+
+
+def _validate_query_mask(x: torch.Tensor, query_mask: torch.Tensor | None) -> None:
+    """Validate the local TND query axis before dispatch."""
+    if query_mask is not None and (
+        query_mask.dtype != torch.bool or query_mask.shape != (x.shape[0],) or query_mask.device != x.device
+    ):
+        raise ValueError("query_mask must be a boolean vector matching the local Indexer queries")
 
 
 def dsa_indexer_kl_packed(
@@ -248,6 +258,7 @@ def dsa_indexer_kl_packed(
     key_ends: torch.Tensor | tuple[int, ...],
     scale: float,
     loss_coeff: float,
+    *, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return a token-mean KL loss with gradients on the three student inputs only.
 
@@ -266,6 +277,8 @@ def dsa_indexer_kl_packed(
         key_ends: Cumulative packed key document ends.
         scale: Teacher query-key score multiplier.
         loss_coeff: Multiplier for the token-mean loss.
+        query_mask: Optional boolean [T] mask excluding rows from the sum. The divisor remains T
+            so a caller can normalize across context-parallel ranks.
 
     Returns:
         Scalar FP32 KL loss with gradients on x, index_key and merge_weight only.
@@ -282,6 +295,7 @@ def dsa_indexer_kl_packed(
         gradients use the original softmax probabilities.
     """
     operation = _select_for_call(DSA_PACKED_KL, device=x.device)
+    _validate_query_mask(x, query_mask)
     return operation(
         x,
         index_key,
@@ -296,7 +310,7 @@ def dsa_indexer_kl_packed(
         query_ends,
         key_ends,
         scale,
-        loss_coeff,
+        loss_coeff, query_mask=query_mask,
     )
 
 
@@ -315,7 +329,7 @@ def dsa_indexer_kl_dense(
     *,
     scale: float,
     loss_coeff: float,
-    student_lse: Callable | None = None,
+    student_lse: Callable | None = None, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the token-mean KL and differentiate the indexer inputs only.
 
@@ -333,6 +347,8 @@ def dsa_indexer_kl_dense(
         key_ends: Cumulative packed key document ends.
         scale: Teacher query-key score multiplier.
         loss_coeff: Multiplier for the token-mean loss.
+        query_mask: Optional boolean [T] mask excluding rows from the sum. The divisor remains T
+            so a caller can normalize across context-parallel ranks.
         student_lse: Optional checkpoint-aware student statistics provider for fused dense KL.
 
     Returns:
@@ -350,6 +366,7 @@ def dsa_indexer_kl_dense(
         gradients use the original softmax probabilities.
     """
     operation = _select_for_call(DSA_DENSE_KL, device=x.device)
+    _validate_query_mask(x, query_mask)
     return operation(
         x,
         index_key,
@@ -363,8 +380,18 @@ def dsa_indexer_kl_dense(
         query_ends,
         key_ends,
         scale=scale,
-        loss_coeff=loss_coeff, student_lse=student_lse,
+        loss_coeff=loss_coeff, student_lse=student_lse, query_mask=query_mask,
     )
+
+
+def _query_kl_sum(
+    target: torch.Tensor, scores: torch.Tensor, query_mask: torch.Tensor | None, start: int,
+) -> torch.Tensor:
+    """Sum dense or sparse KL over this chunk, excluding masked queries from the teacher mass."""
+    if query_mask is not None:
+        valid = query_mask.narrow(0, start, target.shape[0])
+        target = target.flatten(1).masked_fill(~valid[:, None], 0.0).view_as(target)
+    return (target * (target.clamp_min(1.0e-30).log() - scores.log_softmax(-1))).sum()
 
 
 def _native_dense_kl(
@@ -372,7 +399,7 @@ def _native_dense_kl(
     maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
     *, scale: float, loss_coeff: float,
-    student_lse: Callable | None = None,
+    student_lse: Callable | None = None, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute packed dense-teacher KL while differentiating only student inputs."""
     del maximum, total, student_lse
@@ -395,7 +422,7 @@ def _native_dense_kl(
                 student = (x[start:end].float() @ index_key[ks:ke, 0].T).relu()
                 student = (student * weights[start:end].float().unsqueeze(-1)).sum(dim=1)
                 student = student.masked_fill(~valid, -1.0e9)
-                loss = loss + (target * (target.clamp_min(1.0e-30).log() - student.log_softmax(-1))).sum()
+                loss = loss + _query_kl_sum(target, student, query_mask, start)
     return loss * (loss_coeff / x.shape[0])
 
 
@@ -404,9 +431,16 @@ def _cann_dense_kl(
     maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
     *, scale: float, loss_coeff: float,
-    student_lse: Callable | None = None,
+    student_lse: Callable | None = None, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the CANN dense KL scalar and its precomputed student gradients."""
+    if query_mask is not None:
+        # Zero the teacher mass before reduction. Masking the student weights also
+        # prevents invalid rows from contributing to the fused key gradient.
+        invalid = ~query_mask
+        weights = weights.masked_fill(invalid[:, None], 0)
+        maximum = maximum.masked_fill(invalid[None, :, None], torch.inf)
+        total = total.masked_fill(invalid[None, :, None], 1)
     if student_lse is None:
         indexer_stats = dsa_dense_indexer_lse(x, index_key, weights, query_lengths=query_ends, key_lengths=key_ends)
     else:
@@ -430,7 +464,7 @@ def _native_packed_kl(
     query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
     softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
-    scale: float, loss_coeff: float,
+    scale: float, loss_coeff: float, *, query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute sparse-teacher KL over selected document-local keys."""
     del softmax_max, softmax_sum
@@ -455,14 +489,40 @@ def _native_packed_kl(
                 student = selected_packed_scores(x[start:end], selected).relu()
                 weights = merge_weight[start:end].unflatten(-1, (selected.shape[1], -1)).float()
                 student = (student * weights.unsqueeze(-1)).sum(dim=2).masked_fill(~valid, -1.0e9)
-                loss = loss + (target * (target.clamp_min(1.0e-30).log() - student.log_softmax(-1))).sum()
+                loss = loss + _query_kl_sum(target, student, query_mask, start)
     return loss * (loss_coeff / x.shape[0])
 
 
 def _load_cann_packed_kl() -> PackedDsaKlFn:
     extension = require_package("torch_npu")
     require_symbol(extension, "npu_sparse_lightning_indexer_grad_kl_loss")
-    return fused_packed_kl
+    return _cann_packed_kl
+
+
+def _cann_packed_kl(
+    x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
+    query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
+    softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+    scale: float, loss_coeff: float, *, query_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pass the masked teacher statistics to the fused sparse KL kernel once."""
+    if query_mask is not None:
+        # Sparse CANN floors zero teacher probabilities. Match uniform teacher and
+        # student distributions on invalid rows, preserving all selected keys.
+        invalid = ~query_mask
+        merge_weight = merge_weight.masked_fill(invalid[:, None], 0)
+        query = query.masked_fill(invalid[:, None, None], 0)
+        query_rope = query_rope.masked_fill(invalid[:, None, None], 0)
+        counts = (topk_indices >= 0).sum(-1, dtype=softmax_sum.dtype).T.unsqueeze(-1)
+        softmax_max = softmax_max.masked_fill(invalid[None, :, None], 0)
+        softmax_sum = torch.where(invalid[None, :, None], counts.clamp_min(1), softmax_sum)
+    loss = fused_packed_kl(
+        x, index_key, merge_weight, query, key, topk_indices, softmax_max, softmax_sum, query_rope, key_rope,
+        query_ends, key_ends, scale, loss_coeff,
+    )
+    # Uniform KL can round away from zero for non-power-of-two key counts.
+    return loss if query_mask is None else loss.masked_fill(~query_mask.any(), 0)
 
 
 def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> torch.Tensor | None:

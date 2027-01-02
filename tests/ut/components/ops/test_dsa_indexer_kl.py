@@ -80,6 +80,36 @@ class TestDsaIndexerKlPrecision(unittest.TestCase):
                 for grad, factor in zip(gradients, (2, 3, 5)):
                     torch.testing.assert_close(grad, torch.full_like(grad, factor * 0.7))
 
+    def test_cann_masks_queries_before_reduction(self) -> None:
+        """Exclude invalid queries from the fused loss and gradients without changing the shared key bank."""
+        for case in precision_cases("dsa_indexer_kl", torch.float32):
+            if case.name != "masked_queries":
+                continue
+            sparse = case.variant == "packed_sparse_teacher"
+            operation = implementation._cann_packed_kl if sparse else implementation._cann_dense_kl
+            kernel = "fused_packed_kl" if sparse else "dsa_dense_indexer_kl_loss"
+            mask = case.kwargs["query_mask"]
+            with self.subTest(variant=case.variant), patch.object(
+                implementation, "dsa_dense_indexer_lse", return_value=(),
+            ), patch.object(implementation, kernel) as fused:
+                operation(*case.args, **case.kwargs)
+                fused.assert_called_once()
+                args = fused.call_args.args
+                self.assertIs(args[1], case.args[1])
+                torch.testing.assert_close(args[2], case.args[2] * mask[:, None])
+                start = 6 if sparse else 5
+                maximum, total = args[start:start + 2]
+                for actual, original in zip((maximum, total), case.args[start:start + 2]):
+                    torch.testing.assert_close(actual[:, mask], original[:, mask])
+                mass = (-maximum[:, ~mask]).exp() / total[:, ~mask]
+                if sparse:
+                    for query in (args[3], args[8]):
+                        self.assertEqual(query[~mask].count_nonzero().item(), 0)
+                    counts = (args[5][~mask] >= 0).sum(-1).T.unsqueeze(-1)
+                    torch.testing.assert_close(mass * counts, torch.ones_like(mass))
+                else:
+                    torch.testing.assert_close(mass, torch.zeros_like(mass))
+
     def test_cann_precision_check_preserves_output_metadata(self) -> None:
         """Run the complete forward and VJP comparison with a simulated CANN kernel on CPU."""
         for case in precision_cases("dsa_indexer_kl", torch.bfloat16, hardware=True):

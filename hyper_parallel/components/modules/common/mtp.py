@@ -28,11 +28,12 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.common.mtp_sequence import MTPSequence
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, build_family, register_module_family,
 )
@@ -43,7 +44,9 @@ from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
-__all__ = ["MTPLayer", "MTPProjection", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
+__all__ = [
+    "MTPLayer", "MTPLayerOutput", "MTPProjection", "MultiTokenPrediction", "MTPOutput", "build_mtp",
+]
 
 
 def mtp_projection_sharding(*, module: nn.Module, module_fqn: str, member: Any,
@@ -115,6 +118,10 @@ class _MTPRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.eps = eps
 
+    def reset_parameters(self) -> None:
+        """Restore the unit scale when HP materializes a meta-device model."""
+        nn.init.ones_(self.weight)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Normalize in FP32 and preserve the reference multiplication order."""
         input_dtype = hidden_states.dtype
@@ -123,12 +130,32 @@ class _MTPRMSNorm(nn.Module):
         return self.weight * states.to(input_dtype)
 
 
+class MTPLayerOutput(NamedTuple):
+    """Explicit output for a decoder that passes state to the next logical prediction."""
+
+    hidden_states: torch.Tensor
+    state: Any
+
+
+def _unpack_prediction(
+    output: torch.Tensor | MTPLayerOutput, *, shrinking: bool = False,
+) -> tuple[torch.Tensor, Any]:
+    """Normalize the two decoder contracts without treating arbitrary tuples as state."""
+    if isinstance(output, MTPLayerOutput):
+        if shrinking:
+            raise ValueError("Stateful MTP requires fixed-length per-depth inputs")
+        return output.hidden_states, output.state
+    if isinstance(output, torch.Tensor):
+        return output, None
+    raise TypeError("MTP decoders must return a Tensor or MTPLayerOutput")
+
+
 class MTPLayer(nn.Module):
     """Fuse a future embedding with the previous depth's hidden state.
 
     Args:
         hidden_size: Width of both inputs and the decoder output.
-        decoder: Model-owned causal Transformer block returning a Tensor.
+        decoder: Model-owned causal Transformer block returning a Tensor or MTPLayerOutput.
         rms_norm_eps: Epsilon for the default DeepSeek-style RMSNorms.
         norm_factory: Optional factory accepting hidden_size. It must return a
             fresh module for each of enorm, hnorm and post_norm.
@@ -156,102 +183,167 @@ class MTPLayer(nn.Module):
         self.post_norm = factory(hidden_size)
 
     def forward(self, hidden_states: torch.Tensor, inputs_embeds: torch.Tensor,
-                **decoder_kwargs: Any) -> torch.Tensor:
-        """Return [B, S, H] states; kwargs must describe this depth's sequence."""
+                **decoder_kwargs: Any) -> torch.Tensor | MTPLayerOutput:
+        """Normalize the decoder output and pass through explicit decoder state.
+
+        Args:
+            hidden_states: Hidden states from the backbone or previous prediction step.
+            inputs_embeds: Embeddings of the aligned future tokens.
+            **decoder_kwargs: Per-step metadata and optional state for the decoder.
+        """
         if hidden_states.shape != inputs_embeds.shape:
             raise ValueError("MTP hidden_states and inputs_embeds must have identical shapes")
         projection_input = torch.cat((self.enorm(inputs_embeds), self.hnorm(hidden_states)), dim=-1)
-        return self.post_norm(self.mtp_block(self.eh_proj(projection_input), **decoder_kwargs))
+        output = self.mtp_block(self.eh_proj(projection_input), **decoder_kwargs)
+        hidden_states, state = _unpack_prediction(output)
+        normalized = self.post_norm(hidden_states)
+        return MTPLayerOutput(normalized, state) if isinstance(output, MTPLayerOutput) else normalized
 
 
 @dataclass
 class MTPOutput:
-    """Depth k (one-based) has S-k positions; logits are empty if head is None."""
+    """Per-depth features and optional logits."""
 
     hidden_states: tuple[torch.Tensor, ...]
     logits: tuple[torch.Tensor, ...]
 
 
+def _physical_layers(depth: int, tied: bool) -> int:
+    """Validate the layer count before invoking a model factory."""
+    if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+        raise ValueError("mtp_num_layers must be a nonnegative integer")
+    if not isinstance(tied, bool):
+        raise ValueError("mtp_share_parameters must be a boolean")
+    return 1 if tied and depth else depth
+
+
 class MultiTokenPrediction(nn.Module):
-    """Run independent MTP depths sequentially with ground-truth future tokens.
+    """Run logical MTP depths sequentially with ground-truth future tokens.
 
     Args:
-        layers: Independent layers with forward(hidden_states, inputs_embeds,
-            **decoder_kwargs) -> Tensor. Normally MTPLayer instances;
-            adapters may supply another layer with the same contract.
-
-    Note:
-        This loop consumes complete, unsharded rows. It does not implement CP halo
-        exchange, packed-document boundaries, generation/KV caching or automatic
-        Trainer integration. Those belong to the model adapter. A distributed
-        adapter may also call individual layers with already-aligned inputs.
+        layers: Layers taking hidden states, future embeddings and decoder kwargs.
+            Stateful decoders return MTPLayerOutput and accept mtp_state and mtp_step.
+        mtp_num_layers: Logical depth, defaulting to the number of registered layers.
+        mtp_share_parameters: Execute a single registered layer at every depth.
+        state_starts: Logical steps starting independent state groups. An empty
+            tuple keeps the tensor-only calling convention. Use (0,) for one group.
     """
 
-    def __init__(self, layers: Sequence[nn.Module]) -> None:
+    def __init__(self, layers: Sequence[nn.Module], *, mtp_num_layers: int | None = None,
+                 mtp_share_parameters: bool = False, state_starts: tuple[int, ...] = ()) -> None:
         """Register the prediction layers without copying external shared weights."""
         super().__init__()
         if not layers:
             raise ValueError("MTP requires at least one prediction layer")
+        self.mtp_num_layers = len(layers) if mtp_num_layers is None else mtp_num_layers
+        self.mtp_share_parameters = mtp_share_parameters
+        if len(layers) != _physical_layers(self.mtp_num_layers, mtp_share_parameters):
+            raise ValueError("MTP layer count does not match mtp_num_layers and mtp_share_parameters")
+        self.layer_indices = (0,) * self.mtp_num_layers if mtp_share_parameters else tuple(range(self.mtp_num_layers))
+        self.state_starts = tuple(state_starts)
+        if self.state_starts and (
+            self.state_starts[0] != 0
+            or any(not isinstance(i, int) or isinstance(i, bool) or i >= self.mtp_num_layers for i in self.state_starts)
+            or any(a >= b for a, b in zip(self.state_starts, self.state_starts[1:]))
+        ):
+            raise ValueError("state_starts must be increasing logical steps beginning at zero")
         self.layers = nn.ModuleList(layers)
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor, *,
+    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor | Sequence[torch.Tensor] | MTPSequence, *,
                 embedding: nn.Module, head: nn.Module | None = None,
                 decoder_kwargs: Sequence[Mapping[str, Any]] | None = None) -> MTPOutput:
         """Predict future tokens without detaching the main-model computation.
 
         Args:
-            hidden_states: Main trunk output BEFORE its final norm, [B, S, H].
-            input_ids: Ground-truth tokens [B, S], not next-token labels.
-            embedding: Main model's embedding, reused without registering a copy.
-            head: Main model's output projection, or None for external chunk loss.
-            decoder_kwargs: One mapping per depth. For depth k the caller must
-                provide attention masks/positions for S-k query positions. None
-                is suitable only for decoders that construct causal metadata.
+            hidden_states: Main trunk output before its final norm, [B, S, H].
+            input_ids: Prepared MTPSequence, aligned token IDs per depth, or one
+                [B, S] tensor for the original shrinking loop.
+            embedding: Shared token embedding.
+            head: Shared output projection. Omit for external chunk loss.
+            decoder_kwargs: Per-depth decoder metadata matching each query layout.
 
         Returns:
-            Per-depth states and optional logits. At depth k, position i fuses
-            the prior state at i with token i+k, and predicts token i+k+1.
+            Per-depth hidden states and optional logits. Fixed-length decoders may
+            replace the current group state at any prediction step.
         """
-        if hidden_states.ndim != 3 or input_ids.ndim != 2 or hidden_states.shape[:2] != input_ids.shape:
-            raise ValueError("MTP expects aligned hidden_states [B, S, H] and input_ids [B, S]")
-        if input_ids.shape[0] == 0 or input_ids.shape[1] <= len(self.layers):
-            raise ValueError("MTP needs a nonempty batch and sequence length greater than its depth")
-        if decoder_kwargs is not None and len(decoder_kwargs) != len(self.layers):
-            raise ValueError("decoder_kwargs must contain one mapping per MTP depth")
+        if isinstance(input_ids, MTPSequence):
+            if decoder_kwargs is not None:
+                raise ValueError("MTPSequence already supplies decoder_kwargs")
+            input_ids, decoder_kwargs = input_ids.input_ids, input_ids.decoder_kwargs
+        self._validate_inputs(hidden_states, input_ids, decoder_kwargs)
+        shrinking = isinstance(input_ids, torch.Tensor)
+        if shrinking and self.state_starts:
+            raise ValueError("Stateful MTP requires fixed-length per-depth inputs")
+
         states, logits = [], []
-        for index, layer in enumerate(self.layers):
-            kwargs = {} if decoder_kwargs is None else decoder_kwargs[index]
-            future_embeddings = embedding(input_ids[:, index + 1:])
-            hidden_states = layer(hidden_states[:, :-1], future_embeddings, **kwargs)
+        state = None
+        for step, layer_id in enumerate(self.layer_indices):
+            layer = self.layers[layer_id]
+            future_ids = input_ids[:, step + 1:] if shrinking else input_ids[step]
+            if shrinking:
+                hidden_states = hidden_states[:, :-1]
+
+            # Drop the previous group before entering the next checkpoint boundary.
+            if step in self.state_starts:
+                state = None
+            kwargs = {} if decoder_kwargs is None else dict(decoder_kwargs[step])
+            if self.state_starts:
+                kwargs.update(mtp_step=step, mtp_state=state)
+            hidden_states, state = _unpack_prediction(
+                layer(hidden_states, embedding(future_ids), **kwargs), shrinking=shrinking,
+            )
+            if state is not None and not self.state_starts:
+                raise ValueError("Set state_starts when building a stateful MTP decoder")
             states.append(hidden_states)
             if head is not None:
                 logits.append(head(hidden_states))
         return MTPOutput(tuple(states), tuple(logits))
 
+    def _validate_inputs(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | Sequence[torch.Tensor],
+        decoder_kwargs: Sequence[Mapping[str, Any]] | None,
+    ) -> None:
+        """Validate token layouts before running any decoder."""
+        if isinstance(input_ids, torch.Tensor):
+            tokens = (input_ids,)
+        elif isinstance(input_ids, Sequence) and len(input_ids) == self.mtp_num_layers:
+            tokens = input_ids
+        else:
+            raise ValueError("MTP requires one input tensor per depth")
+        if hidden_states.ndim != 3 or any(
+            not isinstance(ids, torch.Tensor) or ids.shape != hidden_states.shape[:2] for ids in tokens
+        ):
+            raise ValueError("MTP expects aligned hidden_states [B, S, H] and input_ids [B, S]")
+        if hidden_states.numel() == 0:
+            raise ValueError("MTP needs nonempty hidden states")
+        if isinstance(input_ids, torch.Tensor) and input_ids.shape[1] <= self.mtp_num_layers:
+            raise ValueError("MTP needs a sequence length greater than its depth for shrinking inputs")
+        if decoder_kwargs is not None:
+            self._validate_decoder_kwargs(decoder_kwargs)
+
+    def _validate_decoder_kwargs(self, decoder_kwargs: Sequence[Mapping[str, Any]]) -> None:
+        if len(decoder_kwargs) != self.mtp_num_layers or any(not isinstance(k, Mapping) for k in decoder_kwargs):
+            raise ValueError("decoder_kwargs must contain one mapping per MTP depth")
+        if any("mtp_state" in kwargs or "mtp_step" in kwargs for kwargs in decoder_kwargs):
+            raise ValueError("MultiTokenPrediction owns mtp_state and mtp_step")
+
 
 def build_mtp(
     mtp_num_layers: int | None = None, *, layer_factory: Callable[[int], nn.Module],
+    mtp_share_parameters: bool = False, state_starts: tuple[int, ...] = (),
 ) -> MultiTokenPrediction | None:
-    """Build the configured MTP depths, or return None when disabled.
+    """Build the configured prediction layers without registering the embedding or head.
 
     Args:
-        mtp_num_layers: Megatron-style depth count. None or zero disables MTP;
-            a positive integer creates that many independent prediction layers.
-        layer_factory: Model-owned factory called with each zero-based depth.
-            It must return a fresh MTP layer, including its causal decoder.
-
-    Returns:
-        Registered MTP stack, or None without invoking the factory when disabled.
-
-    Note:
-        Model builders pass their YAML mtp_num_layers value here, attach the
-        returned module, and include its output in forward/loss when enabled.
-        This factory does not attach MTP to arbitrary models automatically.
+        mtp_num_layers: Logical prediction count. None or zero disables MTP.
+        layer_factory: Model factory called once for each physical layer index.
+        mtp_share_parameters: Register one layer for all logical predictions.
+        state_starts: First logical step of each state group, or empty for stateless decoders.
     """
-    if mtp_num_layers is None:
+    count = _physical_layers(0 if mtp_num_layers is None else mtp_num_layers, mtp_share_parameters)
+    if not count:
         return None
-    if isinstance(mtp_num_layers, bool) or not isinstance(mtp_num_layers, int) or mtp_num_layers < 0:
-        raise ValueError("mtp_num_layers must be None or a nonnegative integer")
-    if mtp_num_layers == 0:
-        return None
-    return MultiTokenPrediction([layer_factory(depth) for depth in range(mtp_num_layers)])
+    return MultiTokenPrediction(
+        [layer_factory(i) for i in range(count)], mtp_num_layers=mtp_num_layers,
+        mtp_share_parameters=mtp_share_parameters, state_starts=state_starts,
+    )

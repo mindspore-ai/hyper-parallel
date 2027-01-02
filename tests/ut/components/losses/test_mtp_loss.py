@@ -71,6 +71,21 @@ class TestMultiTokenPredictionLoss(unittest.TestCase):
         expected = -self.logits[0][0, 0].log_softmax(-1)[2] * 0.3 / 2
         torch.testing.assert_close(loss, expected)
 
+    def test_aligned_targets_keep_padded_logit_rows_out_of_loss(self) -> None:
+        """
+        Feature: Fixed-length MTP loss
+        Description: Compare padded logits and aligned targets with trimmed logits.
+        Expectation: Both losses match and ignored rows have zero gradient.
+        """
+        logits = [F.pad(value.detach(), (0, 0, 0, depth)).requires_grad_()
+                  for depth, value in enumerate(self.logits, start=1)]
+        targets = [F.pad(self.targets[:, depth:], (0, depth), value=-100) for depth in (1, 2)]
+        actual = compute_mtp_loss(logits, self.targets, per_depth_targets=targets, normalization="valid_tokens")
+        expected = compute_mtp_loss(self.logits, self.targets, normalization="valid_tokens")
+        torch.testing.assert_close(actual, expected)
+        for gradient, target in zip(torch.autograd.grad(actual, logits), targets):
+            self.assertTrue(torch.all(gradient[target == -100] == 0))
+
     def test_weight_zero_and_linear_scaling(self) -> None:
         """The coefficient controls both the scalar loss and gradients."""
         base = compute_mtp_loss(self.logits, self.targets, loss_factor=1.)
