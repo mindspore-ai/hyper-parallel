@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.attention.gated_multi_latent_attention import (
         GatedMultiLatentAttention, GatedMultiLatentAttentionModule,
     )
+    from hyper_parallel.components.modules.common.deferred_mtp_embedding import DeferredMTPEmbedding
     from hyper_parallel.components.modules.common.mtp import (
         MTPLayer, MultiTokenPrediction, MTPOutput, build_mtp,
     )
@@ -97,6 +98,7 @@ _EXPORT_TO_MODULE = {
     "RMSNorm": "common.rms_norm",
     "OffsetRMSNormModule": "common.rms_norm",
     "OffsetRMSNorm": "common.rms_norm",
+    "DeferredMTPEmbedding": "common.deferred_mtp_embedding",
     "build_mtp": "common.mtp",
     "MTPLayer": "common.mtp",
     "MultiTokenPrediction": "common.mtp",
