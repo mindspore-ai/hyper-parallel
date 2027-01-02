@@ -23,7 +23,7 @@ from hyper_parallel.components.quantization.functional.base_linear_func import (
 )
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import mxfp8_matmul
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
-from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
+from hyper_parallel.components.quantization.tensor import QuantizedTensor, QuantizedTensorStorage
 
 
 class MXFP8LinearStrategy(LinearStrategy):
@@ -56,15 +56,19 @@ class MXFP8LinearStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
-        """Reuse the persistent MXFP8 weight prepared by the optimizer.
+        """Select a persistent MXFP8 weight or quantize a floating weight dynamically.
 
         Args:
-            weight: Persistent MXFP8 computation weight.
+            weight: Persistent MXFP8 or floating computation weight.
             rowwise: Require the row-wise representation.
             colwise: Require the column-wise representation.
         """
-
-        return self.quantizer.quantize_weight(
+        quantize_fn = (
+            self.quantizer.quantize_weight
+            if isinstance(weight, QuantizedTensor)
+            else self.quantizer.quantize
+        )
+        return quantize_fn(
             weight,
             rowwise=rowwise,
             colwise=colwise,
