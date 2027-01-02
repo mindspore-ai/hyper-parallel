@@ -277,10 +277,17 @@ class _GDNStateFunction(torch.autograd.Function):
         grad_output = grad_output.contiguous()
         reception = exchange.receive(query, False)
         weights, updates = ops.local.recompute_w_u_fwd(k=key, v=value, beta=beta, A=matrix, g=gate, **metadata)
-        hidden, values, _ = ops.local.chunk_gated_delta_rule_fwd_h(
-            k=key, w=weights, u=updates, g=gate, initial_state=initial,
-            output_final_state=False, chunk_size=64, **metadata)
-        del updates, initial
+
+        def rebuild_local_states():
+            return ops.local.chunk_gated_delta_rule_fwd_h(
+                k=key, w=weights, u=updates, g=gate, initial_state=initial,
+                output_final_state=False, chunk_size=64, **metadata)[:2]
+
+        # Only the local backward needs h and v_new. The gradient summary needs W and local dV.
+        overlap = exchange.can_overlap_gather
+        if not overlap:
+            hidden, values = rebuild_local_states()
+            del updates, initial
         dv_local = ops.local.chunk_bwd_dv_local(q=query, k=key, g=gate, do=grad_output,
                                                scale=key.shape[-1] ** -0.5, chunk_size=64, **metadata)
         maps = None
@@ -297,7 +304,14 @@ class _GDNStateFunction(torch.autograd.Function):
                 ops.summary_bwd(q=query, k=key, w=weights, do=grad_output, dv=dv_local, g=gate,
                                 dhm=maps[sample], scale=key.shape[-1] ** -0.5,
                                 cu_seqlens=ctx.head[sample:sample + 2], compute_transition=compute_transition)
-        terminal, send_handle, send_payloads = exchange.exchange(ops, maps, reception, False, ctx.suffix)
+        if overlap:
+            gathered, (hidden, values) = exchange.executor.gather_with_work(maps, rebuild_local_states)
+            del updates, initial
+            terminal = exchange.merge_gathered(ops, gathered, ctx.suffix, False)
+            del gathered
+            send_handle = send_payloads = None
+        else:
+            terminal, send_handle, send_payloads = exchange.exchange(ops, maps, reception, False, ctx.suffix)
         del maps, reception
         if exchange.info is not None:
             terminal = exchange.info.last_state(terminal)
