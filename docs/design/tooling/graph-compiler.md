@@ -491,7 +491,7 @@ revision that defines the behavior.
 [Prefetch tracking #1248]: https://github.com/mindspore-ai/hyper-parallel/issues/1248
 [Overlap tracking #1116]: https://github.com/mindspore-ai/hyper-parallel/issues/1116
 [Backend validation]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/passes/inductor_pass.py#L229
-[DVM device test]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/tests/torch/compile/_test_dvm_graph.py
+[DVM device test]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/tests/st/compile/_test_dvm_graph.py
 [Gradient accumulation]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L1160
 [Optimizer layouts]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/compiler.py#L204
 [Muon integration #1630]: https://github.com/mindspore-ai/hyper-parallel/issues/1630
@@ -503,4 +503,4 @@ revision that defines the behavior.
 [Reduced expert-training recipe]: https://github.com/mindspore-ai/hyper-parallel/blob/2bb61d755a47be7b08a994e7e0568760f6507743/hyper_parallel/compile/examples/dsv41_graph/README.md
 [Prefetch validation PR #1197]: https://github.com/mindspore-ai/hyper-parallel/pull/1197
 [Compiler unit tests]: https://github.com/mindspore-ai/hyper-parallel/tree/2bb61d755a47be7b08a994e7e0568760f6507743/tests/ut/compile
-[Ascend compiler system tests]: https://github.com/mindspore-ai/hyper-parallel/tree/2bb61d755a47be7b08a994e7e0568760f6507743/tests/torch/compile
+[Ascend compiler system tests]: https://github.com/mindspore-ai/hyper-parallel/tree/2bb61d755a47be7b08a994e7e0568760f6507743/tests/st/compile

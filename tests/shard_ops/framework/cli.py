@@ -16,8 +16,8 @@
 
 Pytest-style (file path, with optional ::case_name)::
 
-    python -m tests.shard_ops.framework tests/torch/.../case_sort.py
-    python -m tests.shard_ops.framework tests/torch/.../case_sort.py::sort_2d_dp_last_dim
+    python -m tests.shard_ops.framework tests/st/.../case_sort.py
+    python -m tests.shard_ops.framework tests/st/.../case_sort.py::sort_2d_dp_last_dim
 
 Flag-style::
 
@@ -39,8 +39,8 @@ from tests.shard_ops.framework.utils import match_filter
 
 _FW_CFG: Dict[str, dict] = {
     "torch": {
-        "cases_pkg": "tests.torch.shard.ops.cases",
-        "platform_pkg": ["tests.torch.shard.ops.framework"],
+        "cases_pkg": "tests.st.shard.ops.cases",
+        "platform_pkg": ["tests.st.shard.ops.framework"],
         "device_type": "cpu",
     },
 }
@@ -68,7 +68,7 @@ def _parse_target(target: Optional[str]) -> dict:
 
 
 def _module_from_path(file_path: str) -> str:
-    """Convert ``tests/torch/shard/ops/cases/case_sort.py`` → module name."""
+    """Convert ``tests/st/shard/ops/cases/case_sort.py`` → module name."""
     clean = file_path.replace("\\", "/").rstrip("/")
     if clean.endswith(".py"):
         clean = clean[:-3]

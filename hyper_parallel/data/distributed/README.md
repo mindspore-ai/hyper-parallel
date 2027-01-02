@@ -761,8 +761,8 @@ Native-sampler regression coverage:
   python -m pytest -q \
   tests/ut/distributed_data/test_batch_sampler.py \
   tests/ut/distributed_data/test_sequence_repacking.py \
-  tests/torch/distributed_data/test_batch_sampler_gloo.py \
-  tests/torch/distributed_data/test_dynamic_packing_gloo.py
+  tests/st/distributed_data/test_batch_sampler_gloo.py \
+  tests/st/distributed_data/test_dynamic_packing_gloo.py
 ```
 
 ### Native HP image-text Dataset (VLMTrainer)
@@ -844,7 +844,7 @@ an image-conditioned toy loss using HP token normalization:
 python -m pytest -q \
   tests/ut/data/omni/test_metadata.py \
   tests/ut/data/vlm/test_collator.py \
-  tests/torch/distributed_data/test_batch_sampler_gloo.py
+  tests/st/distributed_data/test_batch_sampler_gloo.py
 ```
 
 ### Native sampling and external step producers

@@ -41,13 +41,13 @@ hyper_parallel/components/checkpoint @xiaoyuxing-010818
 /hyper_parallel/core/activation_memory/ @DavidFFFan
 /tests/ut/compile/ @kisnwangg @yu-chen-code
 
-/tests/torch/ @yangzhenzhang02
-/tests/torch/activation_memory/ @DavidFFFan
-/tests/torch/distributed_checkpoint/ @xiaoyuxing-010818
-/tests/torch/fully_shard/ @mxysfive
-/tests/torch/pipeline_parallel/ @lichentrue
-/tests/torch/process_group/ @changzherui
-/tests/torch/shard/ @yangzhenzhang02
+/tests/st/ @yangzhenzhang02
+/tests/st/activation_memory/ @DavidFFFan
+/tests/st/distributed_checkpoint/ @xiaoyuxing-010818
+/tests/st/fully_shard/ @mxysfive
+/tests/st/pipeline_parallel/ @lichentrue
+/tests/st/process_group/ @changzherui
+/tests/st/shard/ @yangzhenzhang02
 
 
 # The maintainers of other code directories.
@@ -60,7 +60,7 @@ hyper_parallel/components/checkpoint @xiaoyuxing-010818
 /uv.lock @liuchongming74
 /setup.py @liuchongming74
 
-/tests/torch/multicore/ @davidhe91
+/tests/st/multicore/ @davidhe91
 
 # Qwen3 adapters.
 /hyper_parallel/models/qwen3/ @yangzhenzhang02 @suteng @yaoyifanx @kisnwangg
@@ -71,4 +71,4 @@ hyper_parallel/components/checkpoint @xiaoyuxing-010818
 /hyper_parallel/components/optim/ @yaoyifanx @zhouyaqiang37
 /tests/ut/components/quantization/ @liuchongming74 @zhouyaqiang37
 /tests/ut/components/modules/ @liuchongming74 @zhouyaqiang37
-/tests/torch/expert_parallel/ @yangzhenzhang02 @zhouyaqiang37
+/tests/st/expert_parallel/ @yangzhenzhang02 @zhouyaqiang37

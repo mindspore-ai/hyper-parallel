@@ -17,14 +17,14 @@ discovers and runs them). Do not treat "unittest" and "pytest" as competing
 frameworks — one is the case style, the other is the runner.
 
 Do **not** add `@arg_mark` to UT. That decorator (and the platform/level/card
-markers it applies) is for system tests (`tests/torch/`) only.
+markers it applies) is for system tests (`tests/st/`) only.
 
 Layout:
 
 | Component | Description                                                                                                         | Location Pattern                        |
 | --------- |---------------------------------------------------------------------------------------------------------------------|-----------------------------------------|
 | **Unit Tests** | Conducting independent testing of functions and modules using only the CPU                                          | `tests/ut/<module>/<feature>/test_*.py` |
-| **Integration Tests** | Test interactions between components and modules that require actual distributed communication and GPU/NPU hardware | `tests/torch/<module>/test_*.py`        |
+| **Integration Tests** | Test interactions between components and modules that require actual distributed communication and GPU/NPU hardware | `tests/st/<module>/test_*.py`        |
 
 **Key Principles:**
 

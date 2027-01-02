@@ -250,7 +250,7 @@ from HyperParallel's `infer.generate`.
 
 ```bash
 python -m pytest -q tests/ut/infer tests/ut/predict
-python -m pytest -q tests/torch/predict/test_predict_e2e.py
+python -m pytest -q tests/st/predict/test_predict_e2e.py
 ```
 
 System tests use real two-layer randomly initialized FP32 models and synthetic data. They do not establish

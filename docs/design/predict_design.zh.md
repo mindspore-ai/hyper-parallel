@@ -458,7 +458,7 @@ CPU 单元回归、CPU E2E、NPU E2E 日志分别记录 6、5、5 条 warning。
 ```bash
 python -m pytest -q tests/ut/infer tests/ut/predict
 python -m pytest -q tests/ut/auto_models/_transformers
-python -m pytest -q tests/torch/predict/test_predict_e2e.py
+python -m pytest -q tests/st/predict/test_predict_e2e.py
 ```
 
 最后一条包含需要真实设备与匹配后端的系统测试。CPU 通过不能替代 NPU 验收。
@@ -479,13 +479,13 @@ NPU 环境另使用 torch_npu 2.9.1。
 CPU 环境的回归命令：
 
 ```bash
-python -m pytest -q tests/ut/predict tests/ut/infer tests/torch/predict/test_predict_e2e.py -p no:cacheprovider
+python -m pytest -q tests/ut/predict tests/ut/infer tests/st/predict/test_predict_e2e.py -p no:cacheprovider
 ```
 
 在匹配的 NPU 环境中选择两张空闲卡后执行：
 
 ```bash
-python -m pytest -q tests/torch/predict/test_predict_e2e.py -p no:cacheprovider
+python -m pytest -q tests/st/predict/test_predict_e2e.py -p no:cacheprovider
 ```
 
 在独立环境安装构建的 wheel 后，将测试文件复制到源码检出目录之外，在该目录分别执行以下两条命令，

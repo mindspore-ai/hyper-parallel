@@ -14,8 +14,8 @@
 # ============================================================================
 """Cross-platform shared utilities exclusively for shard ops ST.
 
-Scope discipline: this package serves only ``tests/torch/shard/ops/``. It
+Scope discipline: this package serves only ``tests/st/shard/ops/``. It
 must not import ``torch`` directly — platform-specific code lives under
-``tests/<plat>/shard/ops/framework/`` and registers itself with the shared
+``tests/st/shard/ops/framework/`` and registers itself with the shared
 backend registry at import time.
 """

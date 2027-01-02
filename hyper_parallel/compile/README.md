@@ -427,11 +427,11 @@ The YAML settings `compile.dvm: true` and `compile.aclgraph_mode: static` or
 
 CPU contracts live in [test_aclgraph_pass.py](../../tests/ut/compile/test_aclgraph_pass.py).
 Native replay, state updates, and two-card FSDP/shape-recapture checks live in
-[test_aclgraph.py](../../tests/torch/compile/test_aclgraph.py).
+[test_aclgraph.py](../../tests/st/compile/test_aclgraph.py).
 Activate a matching CANN compiler/runtime environment before running:
 
 ```bash
-TASK_QUEUE_ENABLE=1 python -m pytest tests/torch/compile/test_aclgraph.py -q
+TASK_QUEUE_ENABLE=1 python -m pytest tests/st/compile/test_aclgraph.py -q
 ```
 
 **FsdpOverlapPass** (independent FSDP graph controls):
@@ -798,7 +798,7 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   `dp_shard_size=4`, `ep_size=2` and `edp_shard_size=2` give each stage
   four ranks. The regression tests cover GPipe and 1F1B with a single
   expert copy, two EDP shards or two EDP replicas. Run them with
-  `pytest -q tests/torch/compile/test_ragged_graph_ep.py -k pipeline`.
+  `pytest -q tests/st/compile/test_ragged_graph_ep.py -k pipeline`.
   CP is supported: `MeshContext.build_meshs` folds the CP axis into
   the dense `fsdp_shard` and the expert data-parallel domain, and the expert
   gradient normalization divides by `dp_size * cp_size` exactly like eager.

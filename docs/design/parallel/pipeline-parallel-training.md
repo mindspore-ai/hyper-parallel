@@ -166,5 +166,5 @@ differs from the integration recipe. Use the PR revisions for the adapter and re
 The reference tests reuse the same weights and compare loss and stage-owned gradients against the unsplit model.
 End-to-end acceptance remains open for the native balanced loader, the next optimizer step after DCP restore, and
 throughput and peak-memory comparisons for MPipe at matched cuts and image workloads.
-[Distributed validation worker](https://github.com/mindspore-ai/hyper-parallel/blob/5cad4c37bb1bd43669af1592a358b3e525879614/tests/torch/pipeline_parallel/trainer_pipeline_worker.py),
+[Distributed validation worker](https://github.com/mindspore-ai/hyper-parallel/blob/5cad4c37bb1bd43669af1592a358b3e525879614/tests/st/pipeline_parallel/trainer_pipeline_worker.py),
 [MPipe RFC acceptance criteria](https://github.com/mindspore-ai/hyper-parallel/issues/1164).

@@ -11,7 +11,7 @@
 | 目录 | 说明 | 是否需要分布式环境 |
 |------|------|-------------------|
 | `tests/ut/` | 单元测试 | 不需要 |
-| `tests/torch/` | PyTorch 分布式系统测试 | 需要（torchrun） |
+| `tests/st/` | PyTorch 分布式系统测试 | 需要（torchrun） |
 
 ## 运行测试
 
@@ -32,12 +32,12 @@ python -m pytest -vs tests/ut/
 (
   export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
   export HYPER_PARALLEL_TEST_DEVICE_TYPE=cpu
-  cd tests/torch/shard
+  cd tests/st/shard
   python -m pytest -vs test_base_dtensor_init.py::test_base_dtensor_init_group1_gloo
 )
 ```
 
-该启动器按当前工作目录解析工作进程文件名，因此需进入 `tests/torch/shard` 执行。
+该启动器按当前工作目录解析工作进程文件名，因此需进入 `tests/st/shard` 执行。
 将仓库根目录加入 `PYTHONPATH` 是为子进程提供 `tests.common` 等测试辅助模块，不能替代项目的 editable 安装。
 需显式选择 `cpu`，因为 `_gloo` 测试名及平台标记不会选择后端。子 Shell 退出后会恢复原目录和环境。
 

@@ -110,4 +110,4 @@ Production Kubernetes and physical-node recovery, VLM multi-device scenarios, ad
 
 - [Configuration](../../../hyper_parallel/high_availability/config.py), [validation](../../../hyper_parallel/high_availability/validation.py), [session](../../../hyper_parallel/high_availability/recovery_session.py) and [group registry](../../../hyper_parallel/high_availability/group_registry.py).
 - [Replica topology](../../../hyper_parallel/high_availability/replica_topology.py), [training state](../../../hyper_parallel/high_availability/recovery_state.py), [model recovery](../../../hyper_parallel/high_availability/model_recovery.py) and [transport](../../../hyper_parallel/high_availability/replica_transport.py).
-- [Current process recovery guide](../../guide/high_availability/process_recovery.md) and [system-test entry point](../../../tests/torch/high_availability/test_process_recovery.py).
+- [Current process recovery guide](../../guide/high_availability/process_recovery.md) and [system-test entry point](../../../tests/st/high_availability/test_process_recovery.py).

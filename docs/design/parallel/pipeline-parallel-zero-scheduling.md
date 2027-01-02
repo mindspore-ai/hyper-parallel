@@ -151,8 +151,8 @@ recompute, and OverlapBF, and for PP4/HSDP(1,2) with 1F1B or GPipe. It also call
 regressions and steady-state timing and peak allocated and reserved memory on Ascend and NVIDIA. The complete device
 trace and performance matrix remains open.
 [Stage tests](../../../tests/ut/core/pipeline_parallel/test_fsdp_stage.py),
-[composition tests](../../../tests/torch/pipeline_parallel/test_pp_composite.py),
-[TP composition tests](../../../tests/torch/pipeline_parallel/test_pp_fsdp_tp_composite.py).
+[composition tests](../../../tests/st/pipeline_parallel/test_pp_composite.py),
+[TP composition tests](../../../tests/st/pipeline_parallel/test_pp_fsdp_tp_composite.py).
 
 A standalone HSDP reproduction at `5cde7c54` used Python 3.12.14 and Torch 2.12.0+cpu with four CPU/Gloo ranks, a
 row-major 2×2 mesh, FP32 main gradients, and SUM. The parameter `early` participated only in microbatch 0. That

@@ -527,7 +527,7 @@ def _push_pr_branch(pr_branch: str) -> None:
 
 _GATE_LABELS = {
     "ut": "UT (pytest, default scope=changed)",
-    "st": "ST (pytest tests/{torch}/st, default scope=skip)",
+    "st": "ST (pytest tests/st, default scope=skip)",
 }
 
 _GATE_DEFAULTS = {"ut": "changed", "st": "skip"}
@@ -740,8 +740,7 @@ def _diff_test_files(diff_range: Optional[str], kind: str) -> List[str]:
     """Return changed test files of given ``kind`` (``'ut'`` | ``'st'``).
 
     Filters:
-      * Only files under ``tests/`` whose path contains the ``kind`` segment
-        (e.g. ``tests/ut/core/.../test_x.py`` for ``'ut'``).
+      * Only files under the selected suite root (``tests/ut/`` or ``tests/st/``).
       * Only files named ``test_*.py`` — excludes ``conftest.py``,
         ``__init__.py``, fixtures, helpers, etc.
       * Deleted files are excluded via ``--diff-filter=ACMR`` (Added /
@@ -771,11 +770,9 @@ def _diff_test_files(diff_range: Optional[str], kind: str) -> List[str]:
     files: List[str] = []
     for raw in names:
         line = raw.strip()
-        if not line or not line.startswith("tests/"):
+        if not line.startswith(f"tests/{kind}/"):
             continue
         path = Path(line)
-        if kind not in path.parts:
-            continue
         if not (path.name.startswith("test_") and path.name.endswith(".py")):
             continue
         files.append(line)
@@ -831,13 +828,13 @@ def _run_pr_st_gate(scope: str, diff_range: Optional[str]) -> None:
     """
     if scope == "full":
         # Distributed ST lives in the per-suite pytest launchers under
-        # tests/torch (tests/ut holds the unit tests and is gated separately).
-        targets = [d for d in ("tests/torch",)
+        # tests/st (tests/ut holds the unit tests and is gated separately).
+        targets = [d for d in ("tests/st",)
                    if (REPO_ROOT / d).is_dir()]
         if not targets:
             raise AutoGitError(
                 "ST gate (full): no ST test directories found "
-                "(looked for tests/torch).\n"
+                "(looked for tests/st).\n"
                 "Re-run with --st skip if this repo has no ST suite."
             )
         print(f"Running ST gate (full) on: {', '.join(targets)}")

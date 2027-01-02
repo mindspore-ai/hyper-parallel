@@ -16,10 +16,10 @@ Paths below are relative to the framework repository, including in the isolated 
 | Profile | Implementation | Existing regression evidence |
 |---------|----------------|------------------------------|
 | `dtensor` | `hyper_parallel/core/dtensor/`, `hyper_parallel/core/utils/` | `tests/ut/core/test_dtensor.py`, `tests/ut/core/test_device_mesh.py`, `tests/ut/core/test_tensor_redistribution.py`, `tests/ut/core/utils/test_shape_utils.py` |
-| `fsdp` | `hyper_parallel/core/fully_shard/` | `tests/ut/core/fully_shard/`, `tests/torch/fully_shard/` |
-| `pipeline` | `hyper_parallel/core/pipeline_parallel/` | `tests/ut/core/pipeline_parallel/`, `tests/torch/pipeline_parallel/` |
+| `fsdp` | `hyper_parallel/core/fully_shard/` | `tests/ut/core/fully_shard/`, `tests/st/fully_shard/` |
+| `pipeline` | `hyper_parallel/core/pipeline_parallel/` | `tests/ut/core/pipeline_parallel/`, `tests/st/pipeline_parallel/` |
 | `activation` | `hyper_parallel/core/activation_memory/` (swap and checkpoint APIs) | `tests/ut/core/activation_memory/`, `tests/ut/auto_models/distributed/test_activation_checkpoint.py` |
-| `tensor-parallel` | `hyper_parallel/core/tensor_parallel/`, `hyper_parallel/core/shard/` | `tests/ut/core/shard/`, `tests/torch/tensor_parallel/` |
+| `tensor-parallel` | `hyper_parallel/core/tensor_parallel/`, `hyper_parallel/core/shard/` | `tests/ut/core/shard/`, `tests/st/tensor_parallel/` |
 | `checkpoint` | `hyper_parallel/core/distributed_checkpoint/` | `tests/ut/core/distributed_checkpoint/` |
 
 Start with shard geometry or state transitions before expanding to a larger coupled subsystem.

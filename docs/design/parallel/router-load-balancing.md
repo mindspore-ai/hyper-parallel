@@ -106,7 +106,7 @@ PR #1067 reported **137 targeted CPU tests and 86 subtests** passing. Its two-pr
 test passed on both ranks, covering cross-rank sums, an empty rank, and sharded bias updates.
 The nonzero-bias regression checked that auxiliary values and gradients match the raw-score
 reference while the actual dispatch loads reflect the bias.
-[PR validation](https://github.com/mindspore-ai/hyper-parallel/pull/1067) · [Router regression](../../../tests/ut/auto_models/models/deepseek_v41/test_deepseek_v41_router_balance.py) · [Cross-rank test](../../../tests/torch/expert_parallel/test_router_aux_loss.py)
+[PR validation](https://github.com/mindspore-ai/hyper-parallel/pull/1067) · [Router regression](../../../tests/ut/auto_models/models/deepseek_v41/test_deepseek_v41_router_balance.py) · [Cross-rank test](../../../tests/st/expert_parallel/test_router_aux_loss.py)
 
 The RFC leaves full CP×TP×EP×FSDP training, NPU grouped GEMM, and joint-graph auxiliary gradients
 for hardware acceptance. That acceptance includes checking the separate FSDP16 + EP16

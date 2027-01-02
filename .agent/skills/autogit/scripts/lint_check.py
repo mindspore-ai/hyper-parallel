@@ -803,18 +803,10 @@ def _derive_test_paths(src_path: str) -> List[str]:
     sub_parts = parts[hp_idx + 1:]  # e.g. ["core", "foo", "api.py"]
     # Skip internal layers like "core"
     module_parts = [p for p in sub_parts[:-1] if p not in ("core",)]
-    module_path = "/".join(module_parts) if module_parts else ""
+    test_dir = "/".join(["tests/st", *module_parts])
     test_name = f"test_{filename}"
     impl_name = f"_test_{filename}"
-    candidates = []
-    for framework in ("torch",):
-        if module_path:
-            candidates.append(f"tests/{framework}/{module_path}/{test_name}")
-            candidates.append(f"tests/{framework}/{module_path}/{impl_name}")
-        else:
-            candidates.append(f"tests/{framework}/{test_name}")
-            candidates.append(f"tests/{framework}/{impl_name}")
-    return candidates
+    return [f"{test_dir}/{test_name}", f"{test_dir}/{impl_name}"]
 
 
 def _check_single_file_coverage(

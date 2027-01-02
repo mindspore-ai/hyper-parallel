@@ -233,7 +233,7 @@ Run the self-contained two-rank Ascend smoke test from the repository root
 after installing HyperParallel and the training and test dependencies.
 
 ```bash
-python -m pytest -vs tests/torch/compile/test_deepseek_v41_graph_training.py::test_deepseek_v41_vlm_graph_training
+python -m pytest -vs tests/st/compile/test_deepseek_v41_graph_training.py::test_deepseek_v41_vlm_graph_training
 ```
 
 The worker generates local images, a tokenizer and a small random model.

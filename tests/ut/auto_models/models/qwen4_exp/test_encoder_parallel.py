@@ -16,7 +16,7 @@
 
 Covers the auto-test task matrix T0 (registration/structure), T1 (parse and
 training gates) on CPU, and T2 (single-card numerics) plus T4.1 on NPU.
-Multi-card cases live in ``tests/torch/encoder_parallel/``.
+Multi-card cases live in ``tests/st/encoder_parallel/``.
 
 Vision identity: the tower is upstream ``Qwen4ExpVisionModel``
 (``transformers.models.qwen4_exp``). It has no ``post_layernorm`` and no

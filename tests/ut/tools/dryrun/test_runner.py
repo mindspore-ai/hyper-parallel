@@ -301,7 +301,7 @@ class TestDryRunConfiguration(unittest.TestCase):
         self.assertEqual(example_cfg.training.epochs, 1)
         self.assertEqual(example_cfg.training.max_steps, 2)
 
-        st_recipe = Path(__file__).resolve().parents[3] / "torch/tools/dryrun_sync_recipe.yaml"
+        st_recipe = Path(__file__).resolve().parents[3] / "st/tools/dryrun_sync_recipe.yaml"
         if not st_recipe.exists():
             return
         st_template = st_recipe.read_text(encoding="utf-8")
@@ -669,9 +669,9 @@ class TestDryRunExecution(unittest.TestCase):
 
     def test_trace_peak_bytes_includes_pre_window_resident_segments(self):
         """trace_peak_bytes adds pre-existing resident bytes inferred from segments."""
-        st_file = Path(__file__).resolve().parents[3] / "torch/tools/dryrun_sync_common.py"
+        st_file = Path(__file__).resolve().parents[3] / "st/tools/dryrun_sync_common.py"
         if not st_file.exists():
-            self.skipTest("tests/torch/tools/dryrun_sync_common.py is unavailable in UT-only bundle")
+            self.skipTest("tests/st/tools/dryrun_sync_common.py is unavailable in UT-only bundle")
         spec = importlib.util.spec_from_file_location("dryrun_sync_common", st_file)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
