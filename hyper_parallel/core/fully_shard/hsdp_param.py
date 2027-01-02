@@ -991,20 +991,16 @@ class HSDPParamV2:
         """
         module_info = self._module_info
         new_param = getattr(module_info.module, module_info.param_name)
-        if new_param is self.sharded_param:
-            return new_param
-        # Ensure object identity is preserved after parameter conversion.
-        if torch.__future__.get_swap_module_params_on_conversion():
+        if new_param is not self.sharded_param and torch.__future__.get_swap_module_params_on_conversion():
             raise AssertionError(
                 f"Expects swap_tensors to preserve object but got {new_param} "
                 f"instead of {self.sharded_param}"
             )
         if isinstance(new_param, DTensor):
             self.sharded_param = new_param
-            if not getattr(self.sharded_param, "_hsdp_param_initialized", None):
-                # reset _hsdp_param_initialized flag.
-                self.sharded_param._hsdp_replica_mesh_dim = self._spmd_replicate_mesh_dim
-                self.sharded_param._hsdp_param_initialized = True
+            # Tensor swaps can drop Python attributes while preserving Parameter identity.
+            self.sharded_param._hsdp_replica_mesh_dim = self._spmd_replicate_mesh_dim
+            self.sharded_param._hsdp_param_initialized = True
         # If new_param is a plain Tensor, keep the existing 'self.sharded_param' ref;
         # only its _local_tensor / _sharded_param_data are refreshed below.
         return new_param
