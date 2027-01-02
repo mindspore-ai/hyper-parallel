@@ -12,18 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3-Omni planner policies: parameter-role overrides and isolated subtrees.
-
-Also carries the family's ``EncoderParallelAdapterSpec`` provider: the planner
-reads only ``isolated_subtrees`` from that spec (whole-subtree all-Replicate
-specs instead of template derivation); the encoder-parallel *runtime* is not
-implemented for this family, so its bridge fails fast if the trainer feature
-is enabled.
-"""
-
-from torch import nn
+"""Sharding rules and the integrated encoder parallel provider for Qwen3-Omni."""
 
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
+from hyper_parallel.models.qwen3_omni.encoder_parallel import OmniVisionBridge, bind_audio
 
 
 def build_parameter_sharding_rules() -> list[tuple[list[str], object]]:
@@ -71,36 +63,18 @@ def build_isolated_subtrees() -> tuple[str, ...]:
     )
 
 
-class _UnsupportedOmniBridge:
-    """Runtime bridge placeholder: the omni encoder-parallel runtime is
-    intentionally unimplemented; enabling the feature must fail fast."""
-
-    def __getattr__(self, name):
-        raise NotImplementedError(
-            "encoder parallel execution is not implemented for the "
-            "qwen3_omni family; the spec is used for planner-side "
-            "isolated_subtrees only"
-        )
-
-
-def _unsupported_bind(_model: nn.Module):
-    """Return the fail-fast bridge (contract signature, no implementation)."""
-    return _UnsupportedOmniBridge()
-
-
-class _PlaceholderAttention(nn.Module):
-    """``replacement_attention_type`` contract placeholder (never built:
-    module replacement is driven by recipe ``replace_module`` separately
-    from this spec, and the family ships no encoder-parallel replacement)."""
-
-
 def get_qwen3_omni_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
-    """Declare the planner-isolated modality subtrees for Qwen3-Omni."""
+    """Use native attention with spatial groups projected inside the tower."""
+    from hyper_parallel.models.qwen3_omni.qwen3_omni_modeling import (  # pylint: disable=import-outside-toplevel
+        Qwen3OmniMoeVisionAttention,
+    )
     return EncoderParallelAdapterSpec(
         isolated_subtrees=build_isolated_subtrees(),
         attention_pattern="thinker.visual.blocks.*.attn",
-        replacement_attention_type=_PlaceholderAttention,
-        bind=_unsupported_bind,
+        replacement_attention_type=Qwen3OmniMoeVisionAttention,
+        bind=OmniVisionBridge,
+        bind_audio=bind_audio,
+        integrated_projection=True,
     )
 
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Per-batch visual encoder planning and packed execution."""
+"""Per-batch multimodal dispatch and visual encoder planning."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from torch import nn
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.core.dtensor._utils import differentiable_variable_all_gather
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+from hyper_parallel.distributed.encoder_parallel.audio import AudioParallel
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
     activate_encoder_attention,
@@ -39,6 +40,7 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
     EncoderParallelAdapterSpec,
     EncoderSegment,
     EncoderWorkItem,
+    RoutedVision,
 )
 from hyper_parallel.distributed.encoder_parallel.exchange import (
     FeatureExchangeMode,
@@ -46,6 +48,7 @@ from hyper_parallel.distributed.encoder_parallel.exchange import (
     select_feature_exchange,
     unpack_records,
 )
+from hyper_parallel.distributed.encoder_parallel.integrated_vision import encode_local_group
 from hyper_parallel.distributed.encoder_parallel.mesh import derive_reshaped_submesh
 from hyper_parallel.distributed.encoder_parallel.planning import (
     DecoderSequenceLayout,
@@ -167,7 +170,7 @@ class EncoderParallelPlan:
             gathered.append(full if segment.is_dummy else full[:segment.item.sequence_length])
         return tuple(gathered)
 
-    def _encode_local(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs) -> torch.Tensor:
+    def encode_local_shard(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs) -> torch.Tensor:
         """Run one local ViT pass with its matching sequence plan."""
         bridge = self.runtime.bridge
         context = EncoderAttentionContext(
@@ -186,11 +189,10 @@ class EncoderParallelPlan:
         context.assert_exactly_once()
         return hidden
 
-    def _execute_local(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs
-                       ) -> tuple[tuple[EncoderFeature, ...], torch.Tensor, torch.Tensor]:
-        """Run the local ViT pass and build routed feature records."""
+    def _project_on_leader(self, hidden: torch.Tensor
+                           ) -> tuple[tuple[EncoderFeature, ...], torch.Tensor, torch.Tensor]:
+        """Gather encoded shards and project on the CP leader."""
         bridge = self.runtime.bridge
-        hidden = self._encode_local(image_inputs)
         full_features = self._gather_features(hidden)
         records = []
         anchors = [feature.sum() * 0.0 for feature in full_features]
@@ -217,13 +219,12 @@ class EncoderParallelPlan:
         anchor = torch.stack(anchors).sum() if anchors else prototype.sum() * 0.0
         return tuple(records), prototype, anchor
 
-    def _execute_sharded_projector(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs
+    def _execute_sharded_projector(self, hidden: torch.Tensor
                                    ) -> tuple[list[EncoderFeature], torch.Tensor]:
         """Project independently owned spatial blocks, then route only needed rows."""
         if self.projector_plan is None or self.decoder_layouts is None:
             raise RuntimeError("sharded projector requires a complete input and output plan")
         runtime = self.runtime
-        hidden = self._encode_local(image_inputs)
         blocks = self.projector_plan.dispatch_blocks(hidden, runtime.encoder_cp_mesh)
         projected, anchor = project_spatial_blocks(self.projector_plan, blocks, hidden, runtime.bridge)
         records, route_anchor = route_projected_rows(
@@ -233,7 +234,30 @@ class EncoderParallelPlan:
         )
         return records, anchor + route_anchor
 
-    def encode_and_route(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs
+    def route_projected(self, local_rows: torch.Tensor) -> tuple[list[EncoderFeature], torch.Tensor]:
+        """Restore projected rows on every rank that splices before decoder sharding.
+
+        Args:
+            local_rows: One row per local merge group, including padding.
+        """
+        runtime = self.runtime
+        gathered = self._gather_features(local_rows)
+        items = self.buckets[runtime.encoder_dp_rank]
+        records = list(zip(items, gathered)) if runtime.encoder_cp_rank == 0 else []
+        # Even a nonleader must participate in both collective backwards.
+        # Empty reductions preserve a zero gradient edge without overflowing in FP16.
+        anchor = sum(feature[:0].sum() for feature in gathered)
+        mode = (FeatureExchangeMode.LOCAL if runtime.parent_mesh.size() == 1
+                else FeatureExchangeMode.TP_VARIABLE_ALL_GATHER)
+        rows, received = route_features(
+            mode=mode,
+            producer_records=records, prototype=local_rows, parent_rank=runtime.parent_rank,
+            destinations=self.destinations, buckets=self.buckets, encoder_cp_size=runtime.config.encoder_cp_size,
+            exchange_mesh=runtime.parent_mesh,
+        )
+        return list(unpack_records(rows, received)), anchor + rows[:0].sum()
+
+    def encode_and_route(self, image_inputs: Mapping[str, Any] | EncoderLocalInputs | RoutedVision
                          ) -> tuple[list[EncoderFeature], torch.Tensor | None]:
         """Run packed ViT and route aligned features to this decoder owner.
 
@@ -245,9 +269,17 @@ class EncoderParallelPlan:
         """
         if not self.active:
             return [], None
+        if isinstance(image_inputs, RoutedVision):
+            return image_inputs.records, image_inputs.anchor
+        if self.runtime.spec.integrated_projection:
+            return encode_local_group([self], [image_inputs])[0]
+        return self.project_and_route(self.encode_local_shard(image_inputs))
+
+    def project_and_route(self, hidden: torch.Tensor) -> tuple[list[EncoderFeature], torch.Tensor]:
+        """Project one microbatch's slice of a possibly shared local ViT forward."""
         if self.runtime.config.projector_mode != "leader":
-            return self._execute_sharded_projector(image_inputs)
-        records, prototype, local_anchor = self._execute_local(image_inputs)
+            return self._execute_sharded_projector(hidden)
+        records, prototype, local_anchor = self._project_on_leader(hidden)
         mode = self.runtime.feature_exchange_mode
         exchange_mesh = self.runtime.tp_mesh if mode in (
             FeatureExchangeMode.TP_VARIABLE_ALL_GATHER, FeatureExchangeMode.TP_VARIABLE_A2A
@@ -289,26 +321,31 @@ class EncoderParallelRuntime:
         elif mesh_context.pp_size > 1 and (not spec.supports_pipeline or mesh_context.pp_rank != 0):
             raise NotImplementedError("Encoder execution requires a supported input stage")
         self.config = config
+        self.vision_enabled = config.vision_enabled
         self.mesh_context = mesh_context
         self.model = model
         self.spec = spec
         self.bridge = spec.bind(model)
-        required = []
-        if config.projector_mode != "leader":
-            required.extend(("projector_patch_count", "projector_input_indices", "project_blocks", "feature_interval"))
-        if config.balance_cost == "encoder_flops":
-            required.append("estimate_work_cost")
-        missing = [name for name in required if not hasattr(self.bridge, name)]
-        if missing:
-            raise ValueError(f"encoder bridge does not support requested execution options: missing={missing}")
+        self._validate_bridge(config)
         validate_encoder_execution_options(
-            {**execution_options, "loss_parallel": mesh_context.loss_parallel, "overlap": config.overlap}, self.bridge,
+            {
+                **execution_options,
+                "decoder_cp_size": mesh_context.cp_size,
+                "sequence_parallel": mesh_context.sequence_parallel,
+                "loss_parallel": mesh_context.loss_parallel,
+                "overlap": config.overlap,
+            },
+            self.bridge,
         )
         parent_size = mesh_context.cp_size * mesh_context.tp_size
-        validate_ulysses_head_divisibility(encoder_cp_size=config.encoder_cp_size,
-                                           head_counts=self.bridge.head_counts,
-                                           attention_pattern=spec.attention_pattern, model=model)
-        self.expected = validate_attention_replacement(model, spec)
+        if spec.integrated_projection:
+            # Native layers exchange K/V without sharding attention heads.
+            self.expected = frozenset()
+        else:
+            validate_ulysses_head_divisibility(encoder_cp_size=config.encoder_cp_size,
+                                               head_counts=self.bridge.head_counts,
+                                               attention_pattern=spec.attention_pattern, model=model)
+            self.expected = validate_attention_replacement(model, spec)
         self.parent_rank = mesh_context.cp_rank * mesh_context.tp_size + mesh_context.tp_rank
         self.encoder_cp_rank = self.parent_rank % config.encoder_cp_size
         self.encoder_dp_rank = self.parent_rank // config.encoder_cp_size
@@ -317,7 +354,35 @@ class EncoderParallelRuntime:
             mesh_context, config.encoder_cp_size,
         )
         self.tp_mesh = mesh_context.device_mesh["tp"]
+        self.audio = None
+        if config.audio is not None and config.audio.enabled and spec.bind_audio is None:
+            raise ValueError("This model does not provide an audio encoder")
+        enable_audio = config.audio.enabled if config.audio is not None else config.vision is None
+        if spec.bind_audio is not None and enable_audio:
+            if mesh_context.cp_size != 1:
+                raise ValueError("Audio transport currently requires replicated decoder CP inputs")
+            audio_cp = config.audio.encoder_cp_size if config.audio else 1
+            self.audio = AudioParallel(spec.bind_audio(model), audio_cp, self.parent_mesh)
         self.feature_exchange_mode = select_feature_exchange(mesh_context)
+
+    def _validate_bridge(self, config):
+        required = []
+        if self.spec.integrated_projection:
+            if config.overlap or config.projector_mode != "leader":
+                raise ValueError("Integrated towers require overlap=false and projector_mode=leader")
+            if getattr(self.bridge, "whole_media", False):
+                if config.encoder_cp_size != 1:
+                    raise ValueError("Whole-media Encoder DP requires vision.encoder_cp_size=1")
+                required.extend(("encode_group", "restore_features"))
+            else:
+                required.extend(("encode_vision", "restore_features"))
+        if config.projector_mode != "leader":
+            required.extend(("projector_patch_count", "projector_input_indices", "project_blocks", "feature_interval"))
+        if config.balance_cost == "encoder_flops":
+            required.append("estimate_work_cost")
+        missing = [name for name in required if not hasattr(self.bridge, name)]
+        if missing:
+            raise ValueError(f"encoder bridge does not support requested execution options: missing={missing}")
 
     def preflight_batch(self, batch: Mapping[str, Any]
                         ) -> tuple[tuple[EncoderWorkItem, ...], DecoderSequenceLayout]:
@@ -330,7 +395,7 @@ class EncoderParallelRuntime:
             mesh_context=self.mesh_context, cp_local_length=int(batch["input_ids"].shape[1])
         )
         present = [batch.get(name) is not None for name in self.bridge.input_fields]
-        if any(present) and not all(present):
+        if any(present) and not all(present) and not getattr(self.bridge, "independent_inputs", False):
             missing = [name for name in self.bridge.input_fields if batch.get(name) is None]
             raise ValueError(f"incomplete image metadata bundle: missing={missing}")
         return tuple(self.bridge.parse_images(batch)), layout
@@ -370,10 +435,11 @@ class EncoderParallelRuntime:
                                                      cp_rank=rank // self.mesh_context.tp_size,
                                                      tp_rank=rank % self.mesh_context.tp_size)
                    for rank in range(self.mesh_context.cp_size * self.mesh_context.tp_size)}
-        destinations = build_destinations(items, layouts)
+        destinations = ({item.item_id: tuple(layouts) for item in items} if self.spec.integrated_projection
+                        else build_destinations(items, layouts))
         segments = build_segments(buckets[self.encoder_dp_rank], self.encoder_cp_rank,
                                   self.config.encoder_cp_size, packed=self.config.packed_attention)
-        k_fsdp_max = self._projector_call_count(buckets, marker.device)
+        k_fsdp_max = 1 if self.spec.integrated_projection else self._projector_call_count(buckets, marker.device)
         projector_plan = build_projector_plan(
             buckets[self.encoder_dp_rank], self.encoder_cp_rank, self.config.encoder_cp_size,
             packed=self.config.packed_attention, bridge=self.bridge,

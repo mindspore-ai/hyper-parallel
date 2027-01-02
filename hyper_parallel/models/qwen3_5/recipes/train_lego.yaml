@@ -1,0 +1,124 @@
+# qwen3_5 on 8 ranks. DP 4 x CP 2 x TP 1, 4 microbatches per optimizer update.
+# Use an image-text checkpoint. Each visual attention layer exchanges sequence shards by head.
+model:
+  _target_: hyper_parallel.models.qwen3_5.components.vision_parallel.build_qwen_vlm
+  pretrained_model_name_or_path: ./inputs/qwen3_5
+  torch_dtype: float32
+  attn_implementation: sdpa
+  force_hf: false
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  epochs: 1
+  max_steps: 16
+  train_samples: null
+  global_batch_size: 16
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 20261215
+  enable_full_determinism: true
+  logging_steps: 1
+
+accelerator:
+  tp_size: 1
+  cp_size: 2
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 2
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 4
+
+fsdp_config:
+  dp_shard_size: 8
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+  replicate_params: []
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  comm_fusion: false
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: 'off'
+
+dataset:
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.data.omni.omni_transform.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/qwen3_5
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_path: ./inputs/messages.jsonl
+  data_config:
+    max_seq_len: 8192
+    repeat: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.omni_transform.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: false
+  get_batch:
+    _target_: hyper_parallel.models.qwen3_5.data.batch.QwenVLMParallelBatch
+    sequence_alignment: 128
+  sampler_type: cyclic
+
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+  chunk_size: 1024
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.95
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 1.0e-05
+    lr_warmup_steps: 0
+    min_lr: 1.0e-06
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/qwen3_5/lego
+
+model_init_dtype: float32
+
+plan_overrides:
+- match: model.visual.blocks.*.attn
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.qwen3_5.components.encoder_parallel.replace_vision_attention

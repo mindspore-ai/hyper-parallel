@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from importlib import import_module
 from typing import Any
 
@@ -29,6 +30,7 @@ from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shar
 from hyper_parallel.distributed.encoder_parallel.attention import encoder_attention_checkpoint_contexts
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_custom_model
@@ -194,6 +196,7 @@ MODEL_SPEC = ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="Glm5NextForConditionalGeneration",
     model_type="glm5_next",
+    lego=partial(bind_routed_vision, module_paths=("model.visual",)),
     encoder_parallel=_encoder_parallel,
     sharding=model_sharding,
     activation_checkpointing=configure_activation_checkpointing,

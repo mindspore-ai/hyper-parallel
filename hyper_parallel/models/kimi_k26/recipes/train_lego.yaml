@@ -1,0 +1,137 @@
+# kimi_k26 on 512 ranks. DP 256 x CP 1 x TP 2, 2 microbatches per optimizer update.
+# Full model, frozen vision, native loss (chunk loss requires TP1). Do not launch on eight ranks.
+model:
+  _target_: hyper_parallel.models.kimi_k26.adapter.validation.cropped_model.build_cropped_kimi_vlm
+  pretrained_model_name_or_path: ./inputs/kimi_k26
+  config_path: ./inputs/kimi_k26
+  num_hidden_layers: 61
+  n_routed_experts: 384
+  trust_remote_code: false
+  local_files_only: true
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  validate_placement: false
+  freeze_patterns:
+  - model.vision_tower*
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  epochs: 1
+  max_steps: 16
+  train_samples: null
+  eval_iters: 0
+  global_batch_size: 512
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+  logging_steps: 1
+
+accelerator:
+  tp_size: 2
+  cp_size: 1
+  ep_size: 128
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 1
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 2
+
+fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  dp_shard_size: 128
+  edp_shard_size: 4
+  enable_offload: false
+  replicate_params: []
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  comm_fusion: false
+
+# Encoder Parallel owns the replicated vision tower and projector TP layouts.
+# Keep only decoder replacements here to avoid two owners for the same weights.
+plan_overrides:
+- match:
+  - model.language_model.*.input_layernorm
+  - model.language_model.*.post_attention_layernorm
+  - model.language_model.*.self_attn.q_a_layernorm
+  - model.language_model.*.self_attn.kv_a_layernorm
+  - model.language_model.norm
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.components.modules.RMSNorm
+- match: model.language_model.layers.[123456789]*.mlp.experts
+  replace:
+    kind: module
+    implementation: hyper_parallel.components.modules.GroupedExperts
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: 'off'
+
+dataset:
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.data.omni.omni_transform.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/kimi_k26
+    trust_remote_code: false
+    local_files_only: true
+  data_transform:
+    _target_: hyper_parallel.models.kimi_k26.adapter.data.transform_fn.build_kimi_omni_transform
+    image_max_pixels: 262144
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_path: ./kimi_k26_demo_data/data.json
+  data_config:
+    max_seq_len: 2048
+    filter_trainable: false
+    repeat: true
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr_warmup_steps: 1
+    min_lr: 0.0
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/kimi_k26/lego
+
+loss_fn: null

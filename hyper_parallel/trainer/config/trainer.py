@@ -21,6 +21,7 @@ class name, fields and defaults are unchanged.
 from dataclasses import dataclass, field, fields
 from typing import Any, List, Literal, Optional
 
+from hyper_parallel.lego.lego_config import LegoConfig
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.models.pipeline import PipelineConfig
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
@@ -97,6 +98,7 @@ class TrainerConfig:
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    lego: Optional[LegoConfig] = None
 
     def _validate_auto_offload(self) -> None:
         """Validate offload combinations with compilation, PP, and activation swapping."""
@@ -213,6 +215,9 @@ class TrainerConfig:
 
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
+        if self.lego is not None and self.lego.schedule != "monolithic":
+            if self.compile.enabled or self.accelerator.pp_size != 1:
+                raise ValueError("Staged LEGO execution requires eager mode and pp_size=1")
         builtin_registry.validate_selections(self.ops)
         self._validate_dry_run()
         if (

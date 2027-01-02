@@ -1,0 +1,141 @@
+# glm5_next on 8 ranks. DP 4 x CP 2 x TP 1, 2 microbatches per optimizer update.
+# Use the documented GLM crop with an image processor and image_token_id 154854. Keep MTP enabled.
+model:
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_config
+  config:
+    _target_: transformers.AutoConfig.from_pretrained
+    pretrained_model_name_or_path: ./inputs/glm5_next
+    local_files_only: true
+    text_config:
+      mtp_weight: 0.1
+      indexer_loss_coeff: 0.01
+      mhc_backend: cann
+      kpool_layout: absorbed
+      use_cache: false
+    architectures:
+    - Glm5NextForConditionalGeneration
+  torch_dtype: float32
+  attn_implementation: eager
+
+training:
+  manual_gc: true
+  gc_steps: 100
+  eval_iters: 0
+  global_batch_size: 8
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  epochs: 1
+  max_steps: 16
+  logging_steps: 1
+
+accelerator:
+  cp_size: 2
+  ep_size: 2
+  tp_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    vision:
+      enabled: true
+      encoder_cp_size: 2
+
+lego:
+  schedule: interleaved_1f1b
+  group_size:
+    vision: 2
+
+fsdp_config:
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  dp_shard_size: 8
+  edp_shard_size: 4
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+    custom_params:
+      model.visual.*:
+        param_dtype: float32
+      model.language_model.layers.*.*_hc.*:
+        param_dtype: float32
+      model.language_model.layers.*.self_attn.forget_gate.A_log:
+        param_dtype: float32
+      model.language_model.layers.*.self_attn.forget_gate.dt_bias:
+        param_dtype: float32
+
+activation_checkpoint:
+  mode: full
+
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  data_path: ./inputs/messages.jsonl
+  data_config:
+    max_seq_len: 2048
+    repeat: true
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: ./inputs/glm5_next
+    local_files_only: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: true
+  get_batch:
+    _target_: hyper_parallel.models.glm5_next.components.batch.Glm5NextOmniBatch
+    image_token_id: 154854
+    mtp: true
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-05
+    lr_warmup_steps: 0
+    min_lr: 0.0
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/glm5_next/lego
+
+model_init_dtype: float32
+
+ops:
+  kda: auto
+  causal_conv1d: auto
+  mhc_post: cann
+  pooled_indexer: cann
+  block_sparse_mla: cann
+  pooled_indexer_kl: cann
+  rope: native
+  rms_norm: native
+
+loss_fn: null
+
+plan_overrides:
+- match: model.visual.blocks.*.attn
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.glm5_next.components.encoder_parallel.replace_vision_attention

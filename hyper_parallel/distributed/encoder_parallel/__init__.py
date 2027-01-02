@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Visual Encoder-DP and Encoder-CP planning and runtime APIs."""
+"""Multimodal Encoder-DP and Encoder-CP planning and runtime APIs."""
 
-from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
+from hyper_parallel.distributed.encoder_parallel.audio import AudioLayout
+from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig, ModalityParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import build_encoder_parallel_runtime
 
-__all__ = ["EncoderParallelConfig", "build_encoder_parallel_runtime"]
+__all__ = ["AudioLayout", "EncoderParallelConfig", "ModalityParallelConfig", "build_encoder_parallel_runtime"]

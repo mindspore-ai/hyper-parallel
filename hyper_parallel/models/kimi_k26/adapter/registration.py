@@ -21,6 +21,7 @@ checkpoint reports ``kimi_k25`` / ``KimiK25ForConditionalGeneration``, and
 """
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.whole_media import bind_whole_media, kimi_media_spec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.registry import register_model_adapter
 
@@ -68,6 +69,8 @@ def _load_codegen():
 
 
 KIMI_K26_ADAPTER_SPEC = ModelAdapterSpec(
+    lego=bind_whole_media,
+    encoder_parallel=kimi_media_spec,
     fsdp_plan=transformer_fsdp_plan,
     architecture="KimiK25ForConditionalGeneration",
     model_type="kimi_k26",

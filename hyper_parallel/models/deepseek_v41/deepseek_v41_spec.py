@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -37,6 +37,7 @@ from hyper_parallel.distributed.expert_parallel.experts import (
     bind_local_expert_forward, ep_routed_forward, require_attrs,
 )
 from hyper_parallel.distributed.recipe_spec import local_compute
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import vision_first_fsdp_plan
 from hyper_parallel.models.deepseek_v41.checkpoint_mapping import register_deepseek_v41_checkpoint_mapping
@@ -356,6 +357,9 @@ MODEL_SPEC = ModelAdapterSpec(
     sharding_rules=build_parameter_sharding_rules,
     activation_checkpoint_excluded_containers=get_activation_checkpoint_excluded_containers,
     activation_checkpointing=configure_deepseek_v41_activation_checkpointing,
+    lego=partial(bind_routed_vision, module_paths=("model.vision", "model.aligner")),
+    # The decoder inserts these markers after the visual features have been routed.
+    lego_decoder_params=("model.image_start", "model.image_end", "model.image_newline"),
     encoder_parallel=_load_encoder_parallel_spec,
     pipeline_parallel=_load_pipeline,
     microbatch_sum_metrics=("dspark_supervised_tokens",),

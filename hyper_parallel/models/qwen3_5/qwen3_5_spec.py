@@ -22,11 +22,13 @@ pipeline calls directly and are imported eagerly.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import torch
 
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
@@ -107,6 +109,7 @@ MODEL_SPEC = ModelAdapterSpec(
     initialization_context=hf_initialization_context,
     materialization=register_hf_rotary_buffers,
     loss=load_chunk_loss,
+    lego=partial(bind_routed_vision, module_paths=("model.visual",)),
     encoder_parallel=load_encoder_parallel,
     context_parallel=load_context_parallel,
     sharding_rules=build_parameter_sharding_rules,

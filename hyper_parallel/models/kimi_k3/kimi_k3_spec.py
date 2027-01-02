@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from torch import Tensor, nn
@@ -26,6 +27,7 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import Huggin
 from hyper_parallel.components.checkpoint.load_groups import build_load_targets, resolve_checkpoint_index
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
+from hyper_parallel.lego.routed_vision import bind_routed_vision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.models.kimi_k3.components.encoder_parallel import get_kimi_k3_encoder_parallel_spec
@@ -107,6 +109,7 @@ MODEL_SPEC = ModelAdapterSpec(
     architecture="KimiK3ForConditionalGeneration",
     model_type="kimi_k3",
     pipeline_parallel=get_pipeline_spec,
+    lego=partial(bind_routed_vision, module_paths=("vision_tower", "mm_projector")),
     encoder_parallel=get_kimi_k3_encoder_parallel_spec,
     checkpoint_export=export_checkpoint,
     fsdp_plan=_fsdp_plan,

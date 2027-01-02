@@ -93,7 +93,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
-from transformers.utils.generic import OutputRecorder, TransformersKwargs, check_model_inputs
+from transformers.utils.generic import TransformersKwargs, merge_with_config_defaults
+from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+    Qwen3OmniMoeThinkerTextRotaryEmbedding as HFThinkerRotaryEmbedding,
+)
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
     Qwen3OmniMoeCode2WavConfig,
@@ -105,6 +109,10 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerConfig,
     Qwen3OmniMoeVisionEncoderConfig,
 )
+
+from hyper_parallel.distributed.encoder_parallel.audio import encode_audio_group
+from hyper_parallel.distributed.encoder_parallel.integrated_vision import VisionPartition, encode_vision_group
+from hyper_parallel.models.qwen3_omni.encoder_parallel import decoder_fields, decoder_vision_inputs
 
 
 @auto_docstring
@@ -723,12 +731,12 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
     def set_input_embeddings(self, value: nn.Module):
         self.conv1 = value
 
-    def _prepare_attention_mask(self, inputs_tensor: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        # Flash Attention 2 doesn't need a 4D mask and relies on `cu_seqlens/max_seqlen`
-        # NOTE: the created attention masl only approximates the ragged FA2 attention by
-        # allowing bidirectional attention within `cu_seqlens` blocks, and not attending between
-        # blocks. Though it will not be a 100% match for FA2's `varlen` path
-        if self.config._attn_implementation == "flash_attention_2":
+    def _prepare_attention_mask(
+        self, inputs_tensor: torch.Tensor, cu_seqlens: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        # Flash Attention 2 consumes the packed boundaries directly. Eager and
+        # SDPA need an explicit block mask when clips or windows share a batch.
+        if self.config._attn_implementation == "flash_attention_2" or cu_seqlens.numel() <= 2:
             return None
 
         seq_length = inputs_tensor.shape[0]
@@ -738,8 +746,9 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
             device=inputs_tensor.device,
             dtype=inputs_tensor.dtype,
         )
-        for i in range(1, len(cu_seqlens)):
-            attention_mask[..., cu_seqlens[i - 1] : cu_seqlens[i], cu_seqlens[i - 1] : cu_seqlens[i]] = 0
+        boundaries = cu_seqlens.tolist()
+        for start, end in zip(boundaries, boundaries[1:]):
+            attention_mask[..., start:end, start:end] = 0
         return attention_mask
 
     @auto_docstring
@@ -767,7 +776,9 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
         chunk_lengths[tail_chunk_index] = feature_lens % (self.n_window * 2)
         chunk_lengths[chunk_lengths == 0] = self.n_window * 2
 
-        chunk_list = input_features.T.split(chunk_lengths.tolist(), dim=0)
+        chunk_sizes = chunk_lengths.tolist()
+        needs_padding = len(set(chunk_sizes)) > 1
+        chunk_list = input_features.T.split(chunk_sizes, dim=0)
         padded_feature = nn.utils.rnn.pad_sequence(chunk_list, batch_first=True).transpose(1, 2)
         feature_lens_after_cnn = _get_feat_extract_output_lengths(chunk_lengths)
         padded_mask_after_cnn = nn.utils.rnn.pad_sequence(
@@ -777,11 +788,17 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
         padded_feature = padded_feature.unsqueeze(1)
         # Split to chunk to avoid OOM during convolution
         padded_embeds = []
-        for chunk in padded_feature.split(self.conv_chunksize, dim=0):
-            padded_embed = F.gelu(self.conv2d1(chunk))
-            padded_embed = F.gelu(self.conv2d2(padded_embed))
-            padded_embed = F.gelu(self.conv2d3(padded_embed))
-            padded_embeds.append(padded_embed)
+        length_groups = chunk_lengths.to(padded_feature.device).split(self.conv_chunksize)
+        for chunk, lengths in zip(padded_feature.split(self.conv_chunksize), length_groups):
+            # A padded convolution can produce nonzero values just beyond a
+            # clip. Clear them before the next kernel reads across that edge.
+            for conv in (self.conv2d1, self.conv2d2):
+                chunk = F.gelu(conv(chunk))
+                if needs_padding:
+                    lengths = (lengths + 1) // 2
+                    padding = torch.arange(chunk.size(-1), device=chunk.device) >= lengths[:, None]
+                    chunk = chunk.masked_fill(padding[:, None, None, :], 0)
+            padded_embeds.append(F.gelu(self.conv2d3(chunk)))
         padded_embed = torch.cat(padded_embeds, dim=0)
         b, c, f, t = padded_embed.size()
         padded_embed = self.conv_out(padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f))
@@ -802,10 +819,12 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
                 cu_chunk_lens += [remainder]
         cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(-1, dtype=torch.int32)
 
+        attention_mask = self._prepare_attention_mask(hidden_states, cu_seqlens)
         for encoder_layer in self.layers:
             layer_outputs = encoder_layer(
                 hidden_states,
                 cu_seqlens,
+                attention_mask=attention_mask,
             )
 
             hidden_states = layer_outputs[0]
@@ -913,6 +932,11 @@ class Qwen3OmniMoeVisionAttention(nn.Module):
         )
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+
+        partition = kwargs.pop("partition", None)
+        if partition is not None:
+            output = partition.attention(query_states, key_states, value_states, kwargs["vision_mask"])
+            return self.proj(output)
 
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         key_states = key_states.transpose(0, 1).unsqueeze(0)
@@ -1234,9 +1258,15 @@ class Qwen3OmniMoeVisionEncoder(Qwen3OmniMoePreTrainedModel):
         hidden_states = self.patch_embed(hidden_states)
 
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        hidden_states = hidden_states + pos_embeds
-
         rotary_pos_emb = self.rot_pos_emb(grid_thw)
+        partition = kwargs.get("partition")
+        if partition is not None:
+            pos_embeds = pos_embeds[partition.local_indices]
+            rotary_pos_emb = rotary_pos_emb[partition.local_indices]
+            frame_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
+            frames = torch.arange(len(frame_lengths), device=grid_thw.device)
+            kwargs["vision_mask"] = partition.attention_mask(frames.repeat_interleave(frame_lengths))
+        hidden_states = hidden_states + pos_embeds
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
@@ -1278,25 +1308,25 @@ class Qwen3OmniMoeVisionEncoder(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeThinkerTextRotaryEmbedding(nn.Module):
+    compute_default_rope_parameters = staticmethod(HFThinkerRotaryEmbedding.compute_default_rope_parameters)
+
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
     def __init__(self, config: Qwen3OmniMoeTextConfig, device=None):
         super().__init__()
-        if hasattr(config, "rope_scaling") and config.rope_scaling is not None:
-            self.rope_type = config.rope_scaling.get("rope_type", "default")
-        else:
-            self.rope_type = "default"
+        self.rope_type = config.rope_parameters["rope_type"]
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
 
         self.config = config
-        self.rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
+        self.rope_init_fn = (self.compute_default_rope_parameters
+                             if self.rope_type == "default" else ROPE_INIT_FUNCTIONS[self.rope_type])
 
         inv_freq, self.attention_scaling = self.rope_init_fn(self.config, device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.original_inv_freq = self.inv_freq
 
-        self.mrope_section = config.rope_scaling.get("mrope_section", [24, 20, 20])
+        self.mrope_section = config.rope_parameters.get("mrope_section", [24, 20, 20])
 
     def apply_interleaved_mrope(self, freqs, mrope_section):
         """Apply interleaved MRoPE to 3D rotary embeddings.
@@ -1688,7 +1718,8 @@ class Qwen3OmniMoeThinkerTextModel(Qwen3OmniMoePreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    @check_model_inputs
+    @merge_with_config_defaults
+    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -1742,9 +1773,8 @@ class Qwen3OmniMoeThinkerTextModel(Qwen3OmniMoePreTrainedModel):
 
         attention_mask = create_causal_mask(
             config=self.config,
-            input_embeds=inputs_embeds,
+            inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            cache_position=cache_position,
             past_key_values=past_key_values,
             position_ids=text_position_ids,
         )
@@ -1898,7 +1928,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 ):
     config: Qwen3OmniMoeThinkerConfig
     base_model_prefix = "thinker"
-    _tied_weights_keys = ["model.embed_tokens.weight", "lm_head.weight"]
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _no_split_modules = [
         "Qwen3OmniMoeAudioEncoderLayer",
         "Qwen3OmniMoeThinkerTextDecoderLayer",
@@ -1916,7 +1946,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.vocab_size = config.text_config.vocab_size
         self.model = Qwen3OmniMoeThinkerTextModel._from_config(config.text_config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
-        self.pad_token_id = self.config.pad_token_id if self.config.pad_token_id is not None else -1
+        self.pad_token_id = config.text_config.pad_token_id if config.text_config.pad_token_id is not None else -1
         self.spatial_merge_size = config.vision_config.spatial_merge_size
         self.rope_deltas = None
         self.num_experts = config.text_config.num_experts
@@ -1945,7 +1975,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         video_embeds = self.visual(pixel_values_videos, grid_thw=video_grid_thw)
         return video_embeds
 
-    def get_image_features(self, pixel_values: torch.FloatTensor, image_grid_thw: Optional[torch.LongTensor] = None):
+    def get_image_features(
+        self, pixel_values: torch.FloatTensor, image_grid_thw: Optional[torch.LongTensor] = None,
+        partition: Optional[VisionPartition] = None,
+    ):
         """
         Encodes images into continuous embeddings that can be forwarded to the language model.
 
@@ -1956,7 +1989,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 The temporal, height and width of feature shape of each image in LLM.
         """
         pixel_values = pixel_values.type(self.visual.dtype)
-        image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
+        image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw, partition=partition)
         return image_embeds
 
     def get_audio_features(
@@ -1985,7 +2018,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             # transpose to the tower's channel-first (128, T_total).
             audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
             input_features = input_features.permute(0, 2, 1)[feature_attention_mask.bool()].permute(1, 0)
-        elif input_features.dim() == 2 and input_features.shape[-1] == 128:
+        elif input_features.dim() == 2 and input_features.shape[-1] == self.audio_tower.num_mel_bins:
             # Packed layout (T_total, 128) from the VLM collator: transpose
             # to the tower's channel-first (128, T_total).
             input_features = input_features.t()
@@ -2138,18 +2171,29 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         visual_embeds_multiscale = None
         visual_pos_masks = None
         # 2. Merge text , audios , image and video
-        if input_features is not None:
-            audio_features = self.get_audio_features(
+        lego_features = kwargs.pop("lego_features", None)
+        vision_anchor = kwargs.pop("vision_anchor", None)
+        if vision_anchor is not None:
+            inputs_embeds = inputs_embeds + vision_anchor
+        if lego_features and "audio_empty" in lego_features:
+            inputs_embeds = inputs_embeds + lego_features["audio_empty"].sum()
+        if input_features is not None or (lego_features and "audio" in lego_features):
+            audio_features = lego_features["audio"] if lego_features and "audio" in lego_features else self.get_audio_features(
                 input_features,
                 feature_attention_mask=feature_attention_mask,
                 audio_feature_lengths=audio_feature_lengths,
             )
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
             _, _, audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
+            if lego_features is not None and audio_mask.sum() != audio_features.numel():
+                raise ValueError("Scheduled audio features do not match audio placeholders")
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
 
-        if pixel_values is not None:
-            image_embeds, image_embeds_multiscale = self.get_image_features(pixel_values, image_grid_thw)
+        if pixel_values is not None or (lego_features and "image" in lego_features):
+            image_embeds, image_embeds_multiscale = (
+                lego_features["image"] if lego_features and "image" in lego_features
+                else self.get_image_features(pixel_values, image_grid_thw)
+            )
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
@@ -2159,8 +2203,11 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             visual_pos_masks = image_mask
             visual_embeds_multiscale = image_embeds_multiscale
 
-        if pixel_values_videos is not None:
-            video_embeds, video_embeds_multiscale = self.get_video_features(pixel_values_videos, video_grid_thw)
+        if pixel_values_videos is not None or (lego_features and "video" in lego_features):
+            video_embeds, video_embeds_multiscale = (
+                lego_features["video"] if lego_features and "video" in lego_features
+                else self.get_video_features(pixel_values_videos, video_grid_thw)
+            )
 
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask, _ = self.get_placeholder_mask(
@@ -2189,8 +2236,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         if feature_attention_mask is not None:
             audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
-        else:
+        elif lego_features is None:
             audio_feature_lengths = None
+        elif audio_feature_lengths is not None:
+            audio_feature_lengths = torch.as_tensor(audio_feature_lengths, device=inputs_embeds.device)
 
         if attention_mask is not None and position_ids is None:
             if (
@@ -2556,7 +2605,8 @@ class Qwen3OmniMoeTalkerCodePredictorModel(Qwen3OmniMoePreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    @check_model_inputs
+    @merge_with_config_defaults
+    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -2928,7 +2978,8 @@ class Qwen3OmniMoeTalkerModel(Qwen3OmniMoePreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    @check_model_inputs
+    @merge_with_config_defaults
+    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -3618,7 +3669,8 @@ class Qwen3OmniMoeCode2WavTransformerModel(Qwen3OmniMoePreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    @check_model_inputs
+    @merge_with_config_defaults
+    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -3907,6 +3959,27 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, Generati
         itself; the fixed ``get_audio_features`` re-packs for the tower
         (same sample order).
         """
+        # Enter through the wrapped root so its parameter hooks see encoder calls.
+        if "vision_batches" in kwargs:
+            return encode_vision_group(kwargs["vision_batches"])
+        lego_encoder = kwargs.pop("lego_encoder", None)
+        if lego_encoder == "vision":
+            return self.thinker.get_image_features(**kwargs)
+        if lego_encoder == "audio":
+            return self.thinker.get_audio_features(**kwargs)
+        if "encoder_audio" in kwargs:
+            kwargs["lego_features"] = encode_audio_group(
+                [kwargs], lambda frames, lengths: self.thinker.get_audio_features(
+                    input_features=frames, audio_feature_lengths=lengths,
+                ),
+            )[0]
+            kwargs.pop("encoder_audio")
+        if "encoder_parallel_plan" in kwargs:
+            vision = encode_vision_group([kwargs])[0]
+            kwargs = decoder_fields(kwargs)
+            kwargs.setdefault("lego_features", {}).update(decoder_vision_inputs(vision))
+            if "empty" in vision:
+                kwargs["vision_anchor"] = vision["empty"].sum()
         # Thinker takes **kwargs; drop fields the omni stack never consumes
         # so they do not propagate into text/vision submodules.
         kwargs.pop("mm_token_type_ids", None)

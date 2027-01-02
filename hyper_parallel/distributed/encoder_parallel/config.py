@@ -12,12 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""User configuration for the visual encoder parallel runtime."""
+"""User configuration for the multimodal encoder parallel runtime."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from typing import Any, Mapping
+
+
+@dataclass(frozen=True)
+class ModalityParallelConfig:
+    """One encoder's share of the decoder CP × TP domain."""
+
+    enabled: bool = True
+    encoder_cp_size: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        if (not isinstance(self.encoder_cp_size, int) or isinstance(self.encoder_cp_size, bool)
+                or self.encoder_cp_size < 1):
+            raise ValueError("encoder_cp_size must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -39,8 +54,27 @@ class EncoderParallelConfig:
     projector_mode: str = "leader"
     overlap: bool = False
     balance_cost: str = "attention"
+    vision: ModalityParallelConfig | None = None
+    audio: ModalityParallelConfig | None = None
+
+    @property
+    def vision_enabled(self) -> bool:
+        """An explicit per-tower configuration selects only the named towers."""
+        return self.vision.enabled if self.vision is not None else self.enabled and self.audio is None
 
     def __post_init__(self) -> None:
+        for name in ("vision", "audio"):
+            value = getattr(self, name)
+            if isinstance(value, Mapping):
+                if set(value) - {"enabled", "encoder_cp_size"}:
+                    raise ValueError(f"Unknown {name} encoder options")
+                value = ModalityParallelConfig(**value)
+                object.__setattr__(self, name, value)
+            if value is not None and not isinstance(value, ModalityParallelConfig):
+                raise ValueError(f"{name} must be a mapping or ModalityParallelConfig")
+        if self.vision is not None or self.audio is not None:
+            object.__setattr__(self, "enabled", any(m.enabled for m in (self.vision, self.audio) if m))
+            object.__setattr__(self, "encoder_cp_size", self.vision.encoder_cp_size if self.vision_enabled else 1)
         if not isinstance(self.enabled, bool):
             raise ValueError("enabled must be a boolean")
         if not isinstance(self.packed_attention, bool):

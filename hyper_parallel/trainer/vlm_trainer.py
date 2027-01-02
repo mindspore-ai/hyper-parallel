@@ -17,6 +17,7 @@
 __all__ = ["VLMTrainer"]
 
 from collections import defaultdict
+from contextlib import nullcontext
 from itertools import count, repeat
 from typing import Any, Dict, Iterator, Optional
 
@@ -29,6 +30,8 @@ from hyper_parallel.data.omni import OmniDataTransform
 from hyper_parallel.data.omni.metadata import vlm_sample_metadata
 from hyper_parallel.distributed.encoder_parallel import build_encoder_parallel_runtime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
+from hyper_parallel.lego.lego_runtime import LegoRuntime
+from hyper_parallel.lego.lego_stage import StageInputs
 from hyper_parallel.models.registry import resolve_model_adapter
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -53,6 +56,7 @@ class VLMTrainer:
     """Compose the VLM training runtime from explicit BaseTrainer stages."""
 
     base: BaseTrainer
+    lego_runtime: Optional[LegoRuntime] = None
 
     @recovery_constructor
     def __init__(self, config: TrainerConfig) -> None:
@@ -93,6 +97,11 @@ class VLMTrainer:
         self.base._build_training_context()
         self.base._build_graph_compiler()
         self.base._init_callbacks()
+        if config.lego is not None and config.lego.schedule != "monolithic":
+            self.lego_runtime = LegoRuntime.from_model(self.base.model, config.lego)
+            if config.accelerator.encoder_parallel.enabled and not self.lego_runtime.adapter.supports_encoder_parallel:
+                raise ValueError("This LEGO adapter does not support Encoder Parallel input transport")
+            self.lego_runtime.plan(self.base.num_micro_batches)
 
     def _build_model_assets(self) -> None:
         """Build and publish the processor consumed by the Omni transform."""
@@ -292,6 +301,49 @@ class VLMTrainer:
 
         return loss, loss_dict
 
+    def _lego_window(self, data_iterator: Any, window_size: int) -> tuple[float, dict[str, float]]:
+        """Keep the original Trainer loss, diagnostics and update ownership."""
+        runtime = self.lego_runtime
+        batches = []
+        for _ in range(window_size):
+            model_inputs, loss_inputs = self.base.get_batch(data_iterator)
+            batches.append((self.base.preforward(model_inputs), self.base.preforward(loss_inputs)))
+        totals = defaultdict(float)
+        has_trainable_loss = False
+
+        def _decoder_step(index: int, features: StageInputs) -> float:
+            nonlocal has_trainable_loss
+            inputs, targets = batches[index]
+            self.base.current_token_counts = count_loss_token(targets)
+            self.on_micro_step_begin({**inputs, **targets})
+            loss, metrics = self.base.forward_backward_step(
+                inputs, targets, preforwarded=True, allow_no_grad_loss=True,
+                input_transform=lambda prepared: runtime.adapter.build_decoder_inputs(prepared, features),
+                model_forward=runtime.adapter.decoder_forward,
+            )
+            has_trainable_loss = has_trainable_loss or loss.requires_grad
+            self.on_micro_step_end(metrics)
+            for name, value in metrics.items():
+                totals[name] += value.item()
+            return loss.item()
+
+        operation_numbers = count()
+
+        def _op_context(_op):
+            # Encoder groups and decoder microbatches have different reduction boundaries.
+            self.base.model_reshard(0, 1)
+            self.base.configure_fsdp_gradient_sync(0, 1)
+            self.base.begin_fsdp_runtime_diagnostics(next(operation_numbers))
+            return nullcontext()
+
+        losses = runtime.run_window(
+            [inputs for inputs, _ in batches], _decoder_step,
+            step=self.base.state.global_step + 1, rank=self.base.global_rank, op_context=_op_context,
+        )
+        if not has_trainable_loss:
+            raise RuntimeError("No differentiable loss in the LEGO window. Check frozen modules and input modalities.")
+        return sum(losses), totals
+
     @recovery_train_step
     @guard_router_step
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
@@ -314,7 +366,9 @@ class VLMTrainer:
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
-        if (
+        if self.lego_runtime is not None:
+            total_loss, total_loss_dict = self._lego_window(data_iterator, num_micro_steps)
+        elif (
             getattr(self.base.model, "_hp_pipeline_partition", None) is not None
             or self.base.graph_pipeline_enabled
         ):

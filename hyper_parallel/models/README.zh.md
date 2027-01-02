@@ -6,6 +6,8 @@ HyperParallel 模型训练提供由 YAML 配置驱动的文本与多模态 Train
 
 ## 使用入口
 
+- 训练文本、MoE、图文、音频或视频生成模型时，参考[按模型类型配置 FSDP](fsdp_configuration.zh.md)，选择参数分片、包装单元、预取和通信融合策略。
+- 接入图文或图文音频模型时，参考[多模态模型接入指南](multimodal_integration.zh.md)，配置 LEGO 和 Encoder Parallel。
 - 安装要求、源码构建参数、CANN 与通信环境配置见 [安装指南](../../docs/installation.zh.md)。
 - 训练启动方式见 [项目快速开始](../../README.zh.md#-快速开始)。
 - 接入新的 HF 或自定义模型时，按 [模型接入验证指南](../../docs/guide/trainer/model_integration_validation.zh.md)完成精度与恢复验收。
@@ -18,7 +20,7 @@ HyperParallel 模型训练提供由 YAML 配置驱动的文本与多模态 Train
 |---|---|---|
 | `model` / `peft` | 配置模型构建入口、预训练权重、数据类型、注意力实现和 PEFT | — |
 | `training` | 配置训练步数、batch、随机种子、梯度裁剪及日志和评估周期 | — |
-| `accelerator` / `fsdp_config` | 配置并行拓扑和 FSDP/HSDP 参数分片 | — |
+| `accelerator` / `fsdp_config` | 配置并行拓扑和 FSDP/HSDP 参数分片 | [按模型类型配置 FSDP](fsdp_configuration.zh.md) |
 | `mixed_precision` | 配置 Trainer 混合精度开关 | — |
 | `plan_overrides` | 按模块匹配规则替换模型组件或覆盖并行计划 | — |
 | `activation_checkpoint` | 配置激活重计算与换入换出 | [Activation Checkpoint](../../docs/guide/activation_checkpoint.zh.md) |

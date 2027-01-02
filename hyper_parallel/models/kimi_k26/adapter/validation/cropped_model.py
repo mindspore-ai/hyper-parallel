@@ -147,9 +147,9 @@ def build_cropped_kimi_vlm(
 
     Note:
         The demo drives the model with an offline content-list dataset (see
-        ``prepare_kimi_vlm_data.py``). When running with ``tp_size > 1``, the
-        template-less vision leaves additionally need explicit parameter specs
-        (``plan_overrides`` YAML entries) to satisfy FSDP owner coverage.
+        ``prepare_kimi_vlm_data.py``). With Encoder Parallel, the planner
+        replicates the vision tower and projector on the TP mesh. Leave their
+        parameter layouts out of ``plan_overrides`` to keep one owner per weight.
     """
     _validate_cropped_geometry(num_hidden_layers, n_routed_experts)
     del trust_remote_code  # processor-level flag consumed by the VLM trainer

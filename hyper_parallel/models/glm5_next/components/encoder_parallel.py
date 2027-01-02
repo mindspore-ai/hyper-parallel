@@ -23,9 +23,10 @@ from torch.nn import functional
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionAttention
 
 from hyper_parallel.components.ops import rope, vision_attention
-from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
+from hyper_parallel.distributed.context_parallel import ulysses_head_to_seq
 from hyper_parallel.distributed.encoder_parallel.attention import current_encoder_attention_context
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
+from hyper_parallel.distributed.encoder_parallel.vision_exchange import exchange_vision_qkv, segmented_vision_attention
 from hyper_parallel.models.glm5_next.components.vision_parallel import bind_vision_tower
 from hyper_parallel.models.replacement import module_replacement
 
@@ -97,18 +98,8 @@ class Glm5NextEncoderParallelAttention(Glm5NextVisionAttention):
         )
         if context.packed_sequence_lengths is not None:
             return self._packed_forward(query, key, value, context, count)
-        outputs = []
-        for segment in context.segments:
-            start = segment.packed_offset
-            stop = start + segment.local_padded_length
-            q = ulysses_seq_to_head(query[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            k = ulysses_seq_to_head(key[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            v = ulysses_seq_to_head(value[start:stop], seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-            global_length = segment.local_padded_length * context.cp_mesh.size()
-            key_length = global_length if segment.is_dummy else segment.item.sequence_length
-            attended = _segmented_attention(q, k, v, key_length=key_length)
-            outputs.append(ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh))
-        return self.proj(torch.cat(outputs, dim=0).reshape(count, -1))
+        rows = segmented_vision_attention(query, key, value, context, _segmented_attention)
+        return self.proj(rows.reshape(count, -1))
 
     def _packed_forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                         context: Any, count: int) -> torch.Tensor:
@@ -127,9 +118,7 @@ class Glm5NextEncoderParallelAttention(Glm5NextVisionAttention):
             context: Active attention context carrying the image lengths.
             count: Number of local packed rows, including the tail padding.
         """
-        q = ulysses_seq_to_head(query, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-        k = ulysses_seq_to_head(key, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
-        v = ulysses_seq_to_head(value, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh)
+        q, k, v = exchange_vision_qkv(query, key, value, context)
         lengths = context.packed_sequence_lengths
         # Planned lengths larger than the local shard used to be clamped away, which
         # silently shrank the last image's attention window and only showed up as a
