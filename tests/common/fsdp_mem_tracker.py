@@ -141,9 +141,17 @@ class MemTrackerWrapper(nn.Module):
         assert not self._pending
         state = self.module.hsdp_scheduler.hsdp_state
         if self.comm_fusion:
-            # Per-parameter context stays empty until the next group's wait.
-            assert state.param_group.reduce_scatter_buckets
-            for bucket in state.param_group.reduce_scatter_buckets:
+            # Fused buckets belong to the pending submission until the next wait.
+            ctx = state.scheduler_ctx
+            reductions = [
+                reduction
+                for entry, groups in zip(ctx.pre_reduce_scatter_params, ctx.pre_all_reduce_groups, strict=True)
+                if entry is state.pending_rs_entry
+                for reduction in groups
+                if isinstance(reduction, param_group.FusedGradientReduction) and reduction.group is state.param_group
+            ]
+            assert len(reductions) == 1 and reductions[0].shard_buckets
+            for bucket in reductions[0].shard_buckets:
                 if bucket.uses_collective:
                     storage = bucket.reduce_scatter_input.untyped_storage()
                     self._packed_storages[StorageWeakRef(storage)] = storage.nbytes()

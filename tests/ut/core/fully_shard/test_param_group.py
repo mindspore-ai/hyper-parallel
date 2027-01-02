@@ -14,7 +14,6 @@
 # ==========================================================================
 """Unit tests for Torch HSDP fused communication buckets."""
 # pylint: disable=protected-access
-import os
 import unittest
 from functools import partial
 from itertools import product
@@ -30,9 +29,9 @@ from hyper_parallel.core.dtensor.placement_types import RaggedShard, Shard
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo, HSDPMeshInfo
 from hyper_parallel.core.fully_shard.param_group import (
-    AllGatherMetadata,
     AllGatherResult,
     AllReduceParamGroup,
+    FusedGradientReduction,
     HSDPParamGroup,
     all_gather_copy_in,
     get_all_gather_metadata,
@@ -178,8 +177,15 @@ class TestParamGroupHelpers(unittest.TestCase):
                 output = torch.empty(2, dtype=torch.float32)
                 bucket = SimpleNamespace(hsdp_params=[param], uses_collective=True,
                                          reduce_scatter_input=packed, reduce_scatter_output=output)
-                state = SimpleNamespace(hsdp_params=[param],
-                                        param_group=SimpleNamespace(reduce_scatter_buckets=[bucket]))
+                group = SimpleNamespace(reduce_scatter_buckets=[])
+                reduction = FusedGradientReduction(group, [bucket], [], requires_all_reduce=False)
+                # Fused submissions have equal empty entries. Only the pending one owns this bucket.
+                pending = []
+                other = FusedGradientReduction(group, [], [], requires_all_reduce=False)
+                ctx = SimpleNamespace(pre_reduce_scatter_params=[[], pending],
+                                      pre_all_reduce_groups=[[other], [reduction]])
+                state = SimpleNamespace(hsdp_params=[param], param_group=group,
+                                        scheduler_ctx=ctx, pending_rs_entry=pending)
                 module = torch.nn.Module()
                 module.hsdp_scheduler = SimpleNamespace(hsdp_state=state)
                 tracker = MemTrackerWrapper(module, comm_fusion=True)
@@ -353,7 +359,7 @@ class TestAllGatherBuckets(unittest.TestCase):
         first.uses_fsdp_extension = second.uses_fsdp_extension = True
         group = HSDPParamGroup([first, dense, second], device=torch.device("cpu"), enable_zero_copy=True)
 
-        def collect(output, local, **unused):
+        def collect(output, local, **_unused):
             rows = output.view(2, -1)
             rows[0].copy_(local)
             rows[1].copy_(local + 10)
@@ -384,7 +390,7 @@ class TestAllGatherBuckets(unittest.TestCase):
         first.uses_fsdp_extension = second.uses_fsdp_extension = True
         group = HSDPParamGroup([first, dense, second], device=torch.device("cpu"), enable_zero_copy=True)
 
-        def collect(output, local, **unused):
+        def collect(output, local, **_unused):
             self.assertEqual(local.numel() * local.element_size(), 512)
             rows = output.view(2, -1)
             rows[0].copy_(local)
@@ -1277,7 +1283,7 @@ class TestReduceBuckets(unittest.TestCase):
             output.copy_(reduce_scatter_input.view(2, -1).sum(dim=0))
             return MagicMock()
 
-        def all_reduce(output, **unused):
+        def all_reduce(output, **_unused):
             output.mul_(2)
             return MagicMock()
 
