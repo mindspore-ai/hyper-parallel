@@ -68,6 +68,7 @@ def _mask_padding_gradient(module: nn.Embedding) -> None:
     """Apply padding semantics on global IDs outside the planner's local embedding call."""
     padding = module.padding_idx
     module.padding_idx = None
+    module._hp_padding_idx = padding  # pylint: disable=protected-access
 
     def mask_gradient(embedding: nn.Module, args: tuple[Tensor, ...], output: Tensor) -> Tensor:
         """Detach only embeddings whose global token ID matches the padding ID.
@@ -91,8 +92,6 @@ def _collect_tp_parameters(model: nn.Module, context: FamilyShardingContext, own
     if config.vocab_size % context.axis_sizes["tp"]:
         raise ValueError("GLM vocabulary size must be divisible by TP")
     for name, module in model.named_modules():
-        if name.endswith(".embed_tokens") and module.padding_idx is not None:
-            _mask_padding_gradient(module)
         if _uses_standard_tp(name, module):
             owned.update(id(parameter) for parameter in module.parameters())
 
@@ -115,6 +114,9 @@ def model_sharding(*, model: nn.Module, context: FamilyShardingContext) -> dict[
         _validate_expert_ownership(model, boundaries, ep)
     owned = {id(parameter) for boundary in boundaries
              if boundary.info.resolved.sharding is not None for parameter in boundary.module.parameters()}
+    for name, module in model.named_modules():
+        if name.endswith(".embed_tokens") and isinstance(module, nn.Embedding) and module.padding_idx is not None:
+            _mask_padding_gradient(module)
     if context.axis_sizes.get("tp", 1) > 1:
         _collect_tp_parameters(model, context, owned)
     params = {name: {} for name, parameter in model.named_parameters() if id(parameter) not in owned}
