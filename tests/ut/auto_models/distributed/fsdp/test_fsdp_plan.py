@@ -22,6 +22,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from hyper_parallel.components.losses import ChunkedCausalLMLoss
+from hyper_parallel.components.modules import MTPLayer, build_mtp
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec, prefetch_links
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
@@ -87,6 +88,59 @@ def test_checkpoint_paths_roles_and_explicit_boundaries():
     assert links[plan[3].fqn][0] == ("layers.1.self_attn",)
     assert links["lm_head"][1][0] == "layers.2.mlp.experts"
     assert all(pair == ((), ()) for pair in prefetch_links(plan, 0, 0).values())
+
+
+def test_mtp_depths_preserve_trunk_prefetch_and_expert_order():
+    """Feature: Multi-depth MTP with checkpointing.
+    Description: Plan shared-first expert execution alongside a language stack.
+    Expectation: The prediction branch preserves the original trunk plan and prefetch links.
+    """
+    model = _model()
+    trunk = shared_first_fsdp_plan(model)
+    model.predictor = build_mtp(2, layer_factory=lambda _: MTPLayer(4, _layer()))
+    model.predictor.layers[0] = checkpoint_wrapper(model.predictor.layers[0])
+    plan = shared_first_fsdp_plan(model)
+    assert plan[:len(trunk)] == trunk
+    depth_units = plan[len(trunk):]
+    assert {unit.scope for unit in depth_units} == {"predictor.layers"}
+    assert [unit.role for unit in depth_units] == [
+        "engram_embed", "engram_wkv", "attention", "shared_experts", "router", "experts",
+    ] * 2
+    assert all(model.get_submodule(unit.fqn) is not None for unit in depth_units)
+    links = prefetch_links(plan, 1, 1)
+    assert {unit.fqn: links[unit.fqn] for unit in trunk} == prefetch_links(trunk, 1, 1)
+
+
+def test_single_mtp_depth_and_tied_vocab_ownership():
+    """Feature: Single-depth prediction with tied vocabulary.
+    Description: Resolve FSDP owners on a model with a separate prediction branch.
+    Expectation: The root retains shared tables and fusion parameters.
+    """
+    model = _model()
+    model.lm_head.weight = model.embed_tokens.weight
+    model.predictor = MTPLayer(4, _layer(False))
+    manager = FSDP2Manager(FSDP2Config(), SimpleNamespace())
+    units = manager._find_wrap_modules(model)
+    branch = [unit for unit in units if unit.spec.scope == "predictor"]
+    assert [unit.fqn for unit in branch] == ["predictor.mtp_block.self_attn", "predictor.mtp_block.mlp"]
+    owners = manager._resolve_parameter_owners(model, units)
+    assert owners[model.embed_tokens.weight] is model
+    assert owners[model.predictor.eh_proj.weight] is model
+    assert owners[model.predictor.mtp_block.mlp.weight] is model.predictor.mtp_block.mlp
+
+
+def test_adapter_supplied_mtp_layers_and_appended_depth():
+    """Feature: Model-supplied prediction depths.
+    Description: Plan custom callable depths and an appended public layer together.
+    Expectation: Both branches keep their own scopes and execution order.
+    """
+    model = _model()
+    model.layers.append(MTPLayer(4, _layer(False)))
+    model.draft = build_mtp(1, layer_factory=lambda _: _layer(False))
+    plan = transformer_fsdp_plan(model)
+    assert [unit.scope for unit in plan[-4:]] == ["layers.3", "layers.3", "draft.layers", "draft.layers"]
+    assert [unit.role for unit in plan[-4:]] == ["attention", "dense_mlp"] * 2
+    assert all(unit.scope == "layers" for unit in plan[:-4])
 
 
 def test_tied_and_functional_weights_remain_on_root():
@@ -196,14 +250,18 @@ def test_qwen3_moe_48_layer_a5_schedule():
 
 
 def test_chunk_loss_policy_known_before_loss_binding():
-    """Verify the plan at wrapping time, before Trainer binds the loss adapter."""
+    """Feature: Functional output weights.
+    Description: Inspect the FSDP plan before Trainer binds the chunked loss or runs MTP.
+    Expectation: The root retains the output weights when the loss reads them directly.
+    """
     config = SimpleNamespace(fsdp_config=FSDP2Config(), optimizer=SimpleNamespace(fp32_main_params=False),
                              loss_fn=SimpleNamespace(callable=ChunkedCausalLMLoss))
     setup = DistributedSetup.from_config(config, MeshContext(), strategy_enabled=True)
     assert setup.loss_reads_head_weight
     model = _model()
 
-    def check_plan(module, *_args):
+    def check_plan(module: nn.Module, *_args: object) -> nn.Module:
+        """Inspect the plan before the loss reads the shared output weights."""
         assert "head" not in {u.role for u in transformer_fsdp_plan(module)}
         return module
 

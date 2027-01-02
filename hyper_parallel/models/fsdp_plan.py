@@ -20,6 +20,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from hyper_parallel.components import modules as hp_modules
 from hyper_parallel.distributed.fsdp_plan import FSDPUnitSpec
 
 
@@ -104,11 +105,40 @@ def _is_vision(path: str) -> bool:
     return not _VISION.isdisjoint(path.split("."))
 
 
-def _stack_units(modules, shared_first):
+def _mtp_scopes(modules):
+    """Keep optional depths separate even when a prediction layer is appended to the trunk."""
+    scopes = {}
+    for path, module in modules.items():
+        if isinstance(module, hp_modules.MultiTokenPrediction):
+            stack = f"{path}.layers" if path else "layers"
+            for index, _ in module.layers.named_children():
+                scopes[f"{stack}.{index}"] = stack
+        elif isinstance(module, hp_modules.MTPLayer):
+            scopes.setdefault(path, path)
+    return scopes
+
+
+def _mtp_units(paths, modules, scopes, shared_first):
+    """Use the model's attention and MoE boundaries within each prediction depth."""
+    for path, scope in scopes.items():
+        block = path
+        if isinstance(modules[path], hp_modules.MTPLayer):
+            block = f"{path}.mtp_block" if path else "mtp_block"
+        for name, role in _layer_units(modules, block, shared_first):
+            if role == "block":
+                # The opaque decoder may be parameterless. Wrap the callable depth instead.
+                if path:
+                    name = path
+                elif next(modules[block].parameters(), None) is None:
+                    name = "eh_proj"
+            yield FSDPUnitSpec(paths[name], role, scope)
+
+
+def _stack_units(modules, shared_first, mtp_scopes):
     """Yield wrapping units with their stack scope, keeping encoder blocks intact."""
     for path in modules:
         match = _LAYER.fullmatch(path)
-        if not match:
+        if not match or path in mtp_scopes:
             continue
         stack = match["stack"]
         if not _ENCODERS.isdisjoint(stack.split(".")):
@@ -128,9 +158,16 @@ def _terminal_scope(name, stacks):
 def transformer_fsdp_plan(
     model: Any, *, shared_first: bool = False, vision_first: bool = False,
 ) -> list[FSDPUnitSpec]:
-    """Build a complete plan from the final, possibly checkpointed, module tree."""
+    """Build a complete plan with separate prefetch scopes for optional prediction branches.
+
+    Args:
+        model: Final model tree, including any checkpoint wrappers.
+        shared_first: Schedule shared experts before the router and routed experts.
+        vision_first: Schedule the encoder before language embeddings.
+    """
     paths, modules = _module_paths(model)
-    layers = list(_stack_units(modules, shared_first))
+    mtp_scopes = _mtp_scopes(modules)
+    layers = list(_stack_units(modules, shared_first, mtp_scopes))
     stacks = {scope for _, role, scope in layers if role != "encoder_block" and not scope.endswith("stages")}
     terminals = [FSDPUnitSpec(paths[n], role, _terminal_scope(n, stacks))
                  for n, role in _terminal_units(model, modules)]
@@ -158,7 +195,7 @@ def transformer_fsdp_plan(
         elif name in ("hyper_connection_mixer", "model.hyper_connection_mixer"):
             decoder.append(FSDPUnitSpec(paths[name], "mixer", _terminal_scope(name, stacks)))
     start = encoder + embeddings if vision_first else embeddings + encoder
-    return start + decoder + heads + draft
+    return start + decoder + heads + draft + list(_mtp_units(paths, modules, mtp_scopes, shared_first))
 
 
 def shared_first_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:

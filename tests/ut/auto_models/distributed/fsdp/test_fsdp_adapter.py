@@ -27,6 +27,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from hyper_parallel.components.modules import MTPLayer, build_mtp
 from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache, init_device_mesh
@@ -35,6 +36,7 @@ from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.model_builder import _refresh_hsdp_precision_state
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
 from hyper_parallel.trainer.config.parser import parse_training_args
 
 
@@ -107,6 +109,27 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
         """Isolate mesh metadata between tests."""
         clear_device_mesh_cache()
         self.addCleanup(clear_device_mesh_cache)
+
+    def test_mtp_prefetch_with_transformer_plan(self) -> None:
+        """Feature: MTP wrapping with the common transformer plan.
+        Description: Install FSDP wrappers on a simulated CPU mesh.
+        Expectation: The trunk and prediction depths prefetch only within their respective queues.
+        """
+        model = _DecoderModel()
+        model.predictor = build_mtp(2, layer_factory=lambda _: MTPLayer(4, nn.Identity()))
+        model._hp_model_adapter_spec = SimpleNamespace(fsdp_plan=transformer_fsdp_plan)
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            manager = FSDP2Manager(FSDP2Config(), MeshContext(fsdp_non_moe_mesh=mesh))
+            manager.parallelize(model)
+        first, second = model.predictor.layers
+        self.assertFalse(hasattr(model.predictor.layers, "hsdp_scheduler"))
+        self.assertEqual(model.layers[0].hsdp_scheduler.forward_prefetch_cells, [model.layers[1]])
+        self.assertEqual(model.layers[1].hsdp_scheduler.forward_prefetch_cells, [])
+        self.assertEqual(first.hsdp_scheduler.forward_prefetch_cells, [second])
+        self.assertEqual(second.hsdp_scheduler.backward_prefetch_cells, [first])
 
     def test_selective_fusion_preserves_units_and_resolves_zero_copy_per_unit(self):
         """Feature: Selective FSDP communication fusion.
