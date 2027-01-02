@@ -79,6 +79,29 @@ torchrun --standalone --nproc-per-node=4 scripts/train_lm.py hyper_parallel/mode
 
 默认启用 FSDP4、CP2、EP2 和全层重算。序列长度 2304，全局批量 4，每卡微批量 1。
 
+### 在 A5 上启用 MegaKDA、MegaMoE 和 MegaMHC
+
+安装包含 [MegaKDA 支持](https://github.com/mindspore-ai/hyper-multicore/pull/111) 和
+[MegaMHC 零行修复](https://github.com/mindspore-ai/hyper-multicore/pull/163) 的 Hyper-Multicore。
+在四卡配方中合并以下配置，保留其余字段。三个算子可独立启用，默认配方不变。
+
+```yaml
+model:
+  config:
+    text_config:
+      mhc_backend: mega
+      use_grouped_experts: true
+      use_megamoe: true
+ops:
+  kda: mega
+  causal_conv1d: ascendc
+  mhc_post: native
+```
+
+- MegaKDA 处理本地或 Pure Ulysses 交换后的序列。保持 `kda_cp` 未设置，Q、K、V 的头数须一致。
+- MegaMoE 通过 EP 分组专家执行，示例使用 EP2，路由的 top-k 取自 `num_experts_per_tok`。
+- MegaMHC 要求 4 个残差流和 20 次 Sinkhorn 迭代。它融合注意力残差更新与 FFN 系数计算，保留 GLM 当前层的加权输入和 RMSNorm。`mhc_post` 控制 FFN 后的残差更新。
+
 ### KDA 上下文并行
 
 默认使用 Pure Ulysses。要在 CP2 下使用 State CP，在配方现有的 `model.config.text_config` 下添加以下配置。
