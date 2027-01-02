@@ -114,6 +114,38 @@ With ratio splits or presplit paths configured, the Dataset builder returns `(tr
 `max_seq_len` also limits each packed sequence; B packed sequences form one micro-batch.
 For long samples, explicitly implement truncation and synchronized image patch/grid handling in the model-specific transform, or clean the data beforehand.
 
+### Stream training records
+
+Keep the processor, transform, collator, packing loader and get-batch configuration above.
+Replace the following fields under `dataset` to read training files without a Mapping index.
+
+```yaml
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_iterable_dataset
+  data_path: /data/train/*.jsonl
+  data_config:
+    max_seq_len: 512
+    shuffle: false
+```
+
+Inspect one candidate with `next(iter(dataset))`. A deferred transform returns planning metadata here.
+The packing loader calls `postencode_sample` on selected candidates and `encode_batch` after collation.
+
+- Use a single training stream or weighted `data_config.sources`. Omit ratio splits and train/valid/test path maps.
+  DP sharding runs in the source. Only ranks that own a DataLoader read the stream.
+  With `blend_strategy: local_weighted` and `stopping_strategy: all_exhausted`, a shorter source can repeat.
+  A restored source finishes its current pass, then starts subsequent passes at its first record.
+- Local JSONL files are read line by line, so text and media blocks can have different layouts.
+  Use `/data/train/**/*.jsonl` to include the root and nested directories.
+  Local paths and `file://` URIs resolve media relative to their own files, even alongside remote URLs.
+  Set `data_config.cache_dir` to a writable directory for dataset metadata and locks.
+  Local JSONL, JSON, Parquet and Arrow records retain their file paths for resolving relative media references.
+  For a Hub source, supply accessible URLs, absolute paths or embedded media.
+- Save the loader state on each rank to retain both the stream cursor and pending candidates.
+  Keep DP size, worker count, source order and transform settings fixed for replay. Use `shuffle: false`
+  for deterministic comparisons. With buffer shuffling enabled, restoring the cursor alone cannot guarantee
+  the same sample order. Elastic DP resume and `save_by_idx: true` require an indexed source.
+
 ### Fix the Input Length After Packing
 
 Set `dataset.data_config.max_seq_len` once as the per-sequence packing limit S.
@@ -198,7 +230,7 @@ Keep the Dataset, packing, and parallel batch entry points unchanged, replacing 
    masks, or image mappings must be constructed after TP/CP transport, configure an adapter in `dataloader.get_batch.runtime_input_adapter`.
    Ordinary processor fields do not need this hook.
 
-`build_online_omni_mapping_dataset()` verifies that the transform is an `OmniDataTransform`; a class implementing only
+Both Online Omni builders require an `OmniDataTransform`. A class implementing only
 `__call__(record)` is not a direct replacement. See the model-specific implementation in
 [`DeepseekV41OmniTransform`](../../../hyper_parallel/models/deepseek_v41/adapter/data/transform_fn.py)
 for reference.

@@ -62,7 +62,7 @@ For DeepSeek-V4.1 Online VLM sample contracts, image expansion, label masks, and
 | Online Mapping Text | Supported | `build_online_text_mapping_dataset` |
 | Online Iterable Text | Supported | `build_online_iterable_dataset` |
 | Online Mapping Omni | Supported | `build_online_omni_mapping_dataset` |
-| Online Iterable Omni | No top-level Dataset entry point yet | Reuse the `online` Iterable source interface |
+| Online Iterable Omni | Supported | `build_online_omni_iterable_dataset` |
 | Offline Omni metadata | Transform lifecycle reserved | Dataset/provider not yet implemented |
 | Omni TP/CP get-batch | Implemented; multi-device training validation pending | `OmniParallelBatch` supports only PP=1 |
 
@@ -237,18 +237,18 @@ If the processor lacks `chat_template`, reuse `processor.tokenizer.chat_template
 `AutoProcessorTransform` handles `apply_chat_template`; model adapters implement model-specific labels, media metadata, and batch
 contracts.
 
-Local JSONL, JSON, Parquet, and Arrow Mapping records retain their source file's absolute path. Transforms resolve
+Local JSONL, JSON, Parquet, and Arrow Mapping and Iterable records retain their source file's absolute path. Transforms resolve
 recognized relative media paths against that file's directory, including after multi-file composition, filtering, and
 splitting. Remote URLs, data URLs, and absolute media paths remain unchanged. Supply absolute media paths when invoking
 a transform directly or using a source without provenance metadata.
 
 ## 6. Omni packing
 
-Current Online Mapping Omni flow:
+Online Omni supports both Mapping and Iterable sources. Both follow the same packing flow.
 
 ```text
-build_online_mapping_source
-  -> _OmniMappingDataset
+build_online_mapping_source  -> _OmniMappingDataset   ─┐
+build_online_iterable_source -> _OmniIterableDataset  ─┘
   -> transform strategy prepares candidate
   -> OmniPackingLoader
        -> PackingCandidateBuffer
@@ -411,8 +411,8 @@ when verifying exact batch-by-batch replay.
 
 Currently, HF Iterable buffer shuffle does not checkpoint the full HF shuffle buffer; restoring may lose records that
 have not been yielded. Saving the candidate pool does not fix this. `shuffle: false` supports an unshuffled restore
-scenario; shuffled restore remains an open issue. With `datasets 4.0.0`, cyclic/repeat restore across source passes also
-has an epoch-cursor compatibility issue.
+scenario. When a stream records its epoch, the Iterable adapter restores it before loading the cursor.
+With `sampler_type: cyclic` the stream epoch advances at EOF. With `single` it stays at zero even when the loader repeats.
 
 ## 10. Configuration Examples
 
@@ -426,7 +426,7 @@ Minimal templates contain required settings only. Online and Offline both requir
 
 | YAML setting | Online raw data | Offline Indexed data |
 | --- | --- | --- |
-| `dataset._target_` | Text Mapping/Iterable or Omni Mapping builder | `build_indexed_text_dataset` |
+| `dataset._target_` | Text or Omni Mapping/Iterable builder | `build_indexed_text_dataset` |
 | `dataset.data_path` | Files, directories, globs, path lists, or Hub ID; mutually exclusive with `data_config.sources` | Shared `.bin/.idx` prefix without extensions |
 | Length limit | Required `dataset.data_config.max_seq_len` | `dataset.data_config.max_seq_len` |
 | Training limit | Required pair `training.epochs` and `training.max_steps` | One of `training.train_iters` or `training.train_samples` |

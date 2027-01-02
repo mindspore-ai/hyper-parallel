@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import glob
-import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -32,6 +31,7 @@ from hyper_parallel.data.online.source import (
     OnlineDataPath,
     OnlinePathSpec,
     _OnlineSourceBuilder,
+    _parse_jsonl_record,
 )
 
 logger = get_dataset_logger(__name__)
@@ -186,7 +186,7 @@ class _JsonlMappingSource:
         file_handle = self._get_file_handle(data_file)
         file_handle.seek(byte_offset)
         raw_record = file_handle.readline()
-        source_record = self._parse_record(raw_record, data_file)
+        source_record = _parse_jsonl_record(raw_record, data_file)
         source_record[ONLINE_SOURCE_PATH_KEY] = data_file
         return source_record
 
@@ -236,7 +236,7 @@ class _JsonlMappingSource:
                 if not raw_record.strip():
                     continue
                 if sample_filter is not None:
-                    source_record = self._parse_record(raw_record, data_file)
+                    source_record = _parse_jsonl_record(raw_record, data_file)
                     if not sample_filter(source_record):
                         continue
                 self._record_locations.append((data_file, byte_offset))
@@ -273,19 +273,6 @@ class _JsonlMappingSource:
         self._file_stack.close()
         self._file_stack = ExitStack()
         self._file_handles = {}
-
-    @staticmethod
-    def _parse_record(raw_record: bytes, data_file: str) -> dict[str, Any]:
-        """Decode one JSON object while preserving heterogeneous nested values."""
-        try:
-            source_record = json.loads(raw_record)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"Invalid JSONL record in {data_file}") from error
-
-        if not isinstance(source_record, dict):
-            raise ValueError(f"Online JSONL records must be objects: {data_file}")
-
-        return source_record
 
 
 class _OnlineBlendedMappingDataset:

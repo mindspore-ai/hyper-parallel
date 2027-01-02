@@ -22,7 +22,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from torch.utils.data import IterableDataset
+from torch.utils.data import IterableDataset, get_worker_info
 
 from hyper_parallel.data.constants import ONLINE_BLEND_STRATEGIES
 from hyper_parallel.data.online.source import OnlineDataPath, _OnlineSourceBuilder
@@ -41,6 +41,7 @@ def build_online_iterable_source(
     data_path: OnlineDataPath | None = None,
     dataloader_context: DataLoaderParallelContext | None = None,
     sample_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+    include_source_path: bool = False,
 ) -> Any:
     """Build a locally shuffled and optionally DP-sharded Online stream.
 
@@ -50,6 +51,7 @@ def build_online_iterable_source(
             instead for multiple sources.
         dataloader_context: Optional DataLoader ownership and DP policy.
         sample_filter: Optional raw-sample predicate applied before shuffling.
+        include_source_path: Attach local file paths for source-relative media references.
 
     Returns:
         One Iterable Dataset on each DataLoader-owning rank.
@@ -62,7 +64,9 @@ def build_online_iterable_source(
 
     def dataset_factory() -> Any:
         """Build the configured single-source or multi-source stream."""
-        iterable_dataset = dataset_builder.build_source(sample_filter=sample_filter)
+        iterable_dataset = dataset_builder.build_source(
+            sample_filter=sample_filter, include_source_path=include_source_path,
+        )
         return iterable_dataset
 
     iterable_source = build_dataset_for_dataloader(
@@ -165,12 +169,22 @@ class IterableTransformDataset(IterableDataset):
         return transform_state
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
-        """Restore checkpoint state through the upstream stream interface."""
+        """Restore the source pass before its cursor.
+
+        Args:
+            state_dict: Checkpoint with the upstream stream state.
+        """
         state_loader = getattr(self.source_dataset, "load_state_dict", None)
         if not callable(state_loader):
             raise ValueError("Online iterable source does not support load_state_dict")
 
-        state_loader(state_dict["source_dataset"])
+        source_state = state_dict["source_dataset"]
+        # Direct stream restores have no parent loader to set the pass. Workers must only read it.
+        saved_epoch = source_state.get("epoch") if isinstance(source_state, Mapping) else None
+        epoch_setter = getattr(self.source_dataset, "set_epoch", None)
+        if saved_epoch is not None and callable(epoch_setter) and get_worker_info() is None:
+            epoch_setter(int(saved_epoch))
+        state_loader(source_state)
         self._source_was_restored = True
 
     def set_epoch(self, epoch: int) -> None:
@@ -216,6 +230,8 @@ class _LocalWeightedIterableDataset(IterableDataset):
         self._random_state = None
         self._active_indices = None
         self._exhausted_once = None
+        self._pending_source_states: dict[int, Any] = {}
+        self._source_start_states = deepcopy(self._source_states()) if stopping_strategy == "all_exhausted" else ()
 
     def __iter__(self) -> Any:
         """Yield samples according to the configured local source weights."""
@@ -248,6 +264,7 @@ class _LocalWeightedIterableDataset(IterableDataset):
                 active_weights.append(self.weights[active_index])
 
             source_index = random_generator.choices(active_indices, weights=active_weights, k=1)[0]
+            self._pending_source_states.pop(source_index, None)
             try:
                 source_sample = next(source_iterators[source_index])
             except StopIteration:
@@ -265,6 +282,8 @@ class _LocalWeightedIterableDataset(IterableDataset):
                     self._clear_iteration_state()
                     return
 
+                # A restored offset belongs to one pass. Rewind only the exhausted source, preserving the draws.
+                self._restore_source(source_index, self._source_start_states[source_index])
                 source_iterators[source_index] = iter(self.source_datasets[source_index])
                 self._save_iteration_state(random_generator, active_indices, exhausted_once)
                 continue
@@ -283,39 +302,53 @@ class _LocalWeightedIterableDataset(IterableDataset):
             if callable(epoch_setter):
                 epoch_setter(epoch)
 
+    def _source_states(self) -> list[Any]:
+        """Snapshot each source, including a restored cursor awaiting its first draw."""
+        source_states = []
+        for index, source_dataset in enumerate(self.source_datasets):
+            if index in self._pending_source_states:
+                source_states.append(deepcopy(self._pending_source_states[index]))
+                continue
+            state_builder = getattr(source_dataset, "state_dict", None)
+            source_states.append(state_builder() if callable(state_builder) else None)
+        return source_states
+
+    def _restore_source(self, index: int, state: Any) -> None:
+        """Load one source cursor without changing the weighted sampler."""
+        if state is None:
+            return
+        state_loader = getattr(self.source_datasets[index], "load_state_dict", None)
+        if not callable(state_loader):
+            raise ValueError("Online iterable source does not support load_state_dict")
+        state_loader(deepcopy(state))
+        # Some streams expose the previous cursor until next() runs, even after load_state_dict().
+        self._pending_source_states[index] = state
+
     def state_dict(self) -> dict[str, Any]:
         """Save source cursors and the local weighted-selection cursor."""
-        source_states = []
-        for source_dataset in self.source_datasets:
-            state_builder = getattr(source_dataset, "state_dict", None)
-            source_state = None
-            if callable(state_builder):
-                source_state = state_builder()
-            source_states.append(source_state)
-
         source_epoch = getattr(self.source_datasets[0], "epoch", self.epoch)
         dataset_state = {
             "epoch": int(source_epoch),
             "random_state": self._random_state,
             "active_indices": self._active_indices,
             "exhausted_once": self._exhausted_once,
-            "sources": source_states,
+            "sources": self._source_states(),
         }
         return dataset_state
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
-        """Restore source cursors and the local weighted-selection cursor."""
+        """Restore source cursors and the local weighted-selection cursor.
+
+        Args:
+            state_dict: Rank-local source positions and weighted selection state.
+        """
         source_states = state_dict["sources"]
         if len(source_states) != len(self.source_datasets):
             raise ValueError("Online source count does not match the saved local blend state")
 
-        for source_dataset, source_state in zip(self.source_datasets, source_states):
-            if source_state is None:
-                continue
-            state_loader = getattr(source_dataset, "load_state_dict", None)
-            if not callable(state_loader):
-                raise ValueError("Online iterable source does not support load_state_dict")
-            state_loader(source_state)
+        self._pending_source_states.clear()
+        for index, source_state in enumerate(source_states):
+            self._restore_source(index, source_state)
 
         self.epoch = int(state_dict["epoch"])
         self._random_state = state_dict["random_state"]
@@ -357,12 +390,15 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
         self,
         *,
         sample_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+        include_source_path: bool = False,
     ) -> Any:
         """Load Iterable sources and apply their shard, shuffle, and blend policy."""
         source_loaders, weights = self._create_source_loaders()
         source_datasets = []
         for source_loader in source_loaders:
-            source_dataset = source_loader.load(streaming=True, sample_filter=sample_filter)
+            source_dataset = source_loader.load(
+                streaming=True, sample_filter=sample_filter, include_source_path=include_source_path,
+            )
             if isinstance(source_dataset, tuple):
                 raise ValueError("Online Iterable Dataset requires one train source per entry")
             source_datasets.append(source_dataset)

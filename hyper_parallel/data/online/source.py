@@ -17,9 +17,13 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
-from collections.abc import Callable, Mapping, Sequence
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TypeAlias
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from hyper_parallel.data.constants import (
     ONLINE_FILE_FORMATS, ONLINE_SOURCE_PATH_KEY, ONLINE_SPLIT_NAMES, ONLINE_STOPPING_STRATEGIES,
@@ -27,6 +31,59 @@ from hyper_parallel.data.constants import (
 
 OnlinePathSpec: TypeAlias = str | Sequence[str]
 OnlineDataPath: TypeAlias = OnlinePathSpec | Mapping[str, OnlinePathSpec]
+
+
+def _parse_jsonl_record(raw_record: bytes, data_file: str) -> dict[str, Any]:
+    """Decode one JSON object while preserving heterogeneous nested values."""
+    try:
+        source_record = json.loads(raw_record)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Invalid JSONL record in {data_file}") from error
+
+    if not isinstance(source_record, dict):
+        raise ValueError(f"Online JSONL records must be objects: {data_file}")
+
+    return source_record
+
+
+def _stream_jsonl_files(files: list[str]) -> Iterator[dict[str, Any]]:
+    """Read heterogeneous conversations one record at a time from the assigned shards."""
+    for path in files:
+        with open(path, "rb") as records:
+            for line in records:
+                if line.strip():
+                    sample = _parse_jsonl_record(line, path)
+                    sample[ONLINE_SOURCE_PATH_KEY] = path
+                    yield sample
+
+
+def _source_path_column(_sample: Mapping[str, Any], path: str) -> dict[str, str]:
+    """Attach the local media root lazily without requesting the stream length."""
+    return {ONLINE_SOURCE_PATH_KEY: path}
+
+
+def _resolve_stream_files(data_files: Sequence[str]) -> list[str]:
+    """Expand local patterns in order, leaving remote URLs to the streaming backend."""
+    paths = []
+    for pattern in data_files:
+        if pattern.lower().startswith("file://"):
+            uri = urlsplit(pattern)
+            if uri.netloc.lower() not in ("", "localhost"):
+                raise ValueError("Online file URIs require a local host")
+            if not glob.has_magic(uri.path):
+                paths.append(os.path.abspath(url2pathname(uri.path)))
+                continue
+            # Only raw wildcards are patterns. Decode consecutive escapes together for UTF-8 paths.
+            pattern = re.sub(r"(?:%[0-9a-fA-F]{2})+", lambda part: glob.escape(unquote(part[0])), uri.path)
+        elif "://" in pattern:
+            paths.append(pattern)
+            continue
+        elif os.path.isfile(pattern):
+            paths.append(os.path.abspath(pattern))
+            continue
+        matches = sorted(set(glob.glob(pattern, recursive=True))) or [pattern]
+        paths.extend(os.path.abspath(path) for path in matches)
+    return paths
 
 
 class _OnlineSourceBuilder:
@@ -151,9 +208,16 @@ class _OnlineLeafSourceLoader:
         self,
         *,
         streaming: bool,
+        include_source_path: bool = False,
         sample_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> Any:
-        """Load, restore configured splits, and filter one leaf source."""
+        """Load, restore configured splits, and filter one leaf source.
+
+        Args:
+            streaming: Read records lazily without a mapping index.
+            include_source_path: Preserve local media paths on streaming sources.
+            sample_filter: Optional raw-record predicate.
+        """
         try:
             # datasets remains optional for Indexed-only installations.
             from datasets import load_dataset  # pylint: disable=C0415
@@ -172,8 +236,11 @@ class _OnlineLeafSourceLoader:
                     selected_splits.append(split_expression)
             selected_split = selected_splits
 
-        if load_dataset_path in ("json", "parquet", "arrow") and "data_files" in load_options and not streaming:
+        local_files = load_dataset_path in ("json", "parquet", "arrow") and "data_files" in load_options
+        if local_files and not streaming:
             loaded_dataset = self._load_local_files(load_dataset_path, load_options["data_files"], selected_split)
+        elif local_files and include_source_path and split_expressions is None:
+            loaded_dataset = self._stream_local_files(load_dataset_path, load_options["data_files"])
         else:
             loaded_dataset = load_dataset(
                 load_dataset_path,
@@ -189,6 +256,15 @@ class _OnlineLeafSourceLoader:
             filtered_splits = self._split_filtered_dataset(filtered_dataset, split_percentages)
             return filtered_splits
 
+        return self._restore_and_filter_splits(loaded_dataset, split_expressions, sample_filter)
+
+    @staticmethod
+    def _restore_and_filter_splits(
+        loaded_dataset: Any,
+        split_expressions: Sequence[str | None] | None,
+        sample_filter: Callable[[Mapping[str, Any]], bool] | None,
+    ) -> Any:
+        """Restore empty split slots before applying the raw-record predicate to each active source."""
         dataset_result = loaded_dataset
         if split_expressions is not None:
             # Example: ("train", None, "test") keeps the empty valid slot.
@@ -219,6 +295,34 @@ class _OnlineLeafSourceLoader:
 
         filtered_dataset = dataset_result.filter(sample_filter)
         return filtered_dataset
+
+    def _stream_local_files(self, file_format: str, data_files: Sequence[str]) -> Any:
+        """Preserve per-file media roots before filtering, sharding and shuffling."""
+        # The online backend is optional for indexed-only installations.
+        from datasets import concatenate_datasets, load_dataset  # pylint: disable=C0415
+
+        cache_dir = self.data_config.get("cache_dir")
+        paths = _resolve_stream_files(data_files)
+        if all("://" in path for path in paths):
+            return load_dataset(file_format, data_files=paths, split="train", streaming=True, cache_dir=cache_dir)
+
+        if all("://" not in path and path.lower().endswith(".jsonl") for path in paths):
+            # The streaming factory's underlying reader also accepts a per-source cache directory.
+            from datasets.io.generator import GeneratorDatasetInputStream  # pylint: disable=C0415
+
+            return GeneratorDatasetInputStream(
+                generator=_stream_jsonl_files, gen_kwargs={"files": paths}, streaming=True, cache_dir=cache_dir,
+            ).read()
+
+        streams = []
+        for path in paths:
+            # Local globs have already been expanded. The reader also interprets inputs as patterns.
+            data_file = path if "://" in path else glob.escape(path)
+            source = load_dataset(file_format, data_files=data_file, split="train", streaming=True, cache_dir=cache_dir)
+            if "://" not in path:
+                source = source.map(_source_path_column, fn_kwargs={"path": path})
+            streams.append(source)
+        return streams[0] if len(streams) == 1 else concatenate_datasets(streams)
 
     def _load_local_files(self, file_format: str, data_files: Any, selected_split: str | list[str]) -> Any:
         """Preserve per-file media roots through filtering and split selection."""
