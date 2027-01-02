@@ -59,6 +59,7 @@ swiglu    standard     native
 
 | `ops` 配置键（family） | variant | 用途 | Ascend NPU `auto` 候选 | CUDA GPU `auto` 候选 | CPU `auto` 候选 |
 |------|------|------|------|------|------|
+| `chunked_cross_entropy` | `standard` | 投影与分块交叉熵求和 | `native` | `native` | `native` |
 | `rms_norm` | `standard` | 常规 RMSNorm | `torch_npu` | `native` | `native` |
 |  | `fp32_affine` | FP32 归一化与仿射缩放 | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard` | 拼接 Gate/Up 输入的 SwiGLU | `torch_npu` | `native` | `native` |
@@ -98,6 +99,62 @@ swiglu    standard     native
 |  | `packed_dense_teacher` | V3.2 packed dense warm-up teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 
 `moe_token_permute` 和 `moe_token_unpermute` 是两个独立算子族，均使用 `standard` variant，可分别配置后端。原 `ops.moe_token_reorder` 配置需拆为这两个键；原公共接口 `moe_token_reorder` / `moe_token_restore` 分别改为 `moe_token_permute` / `moe_token_unpermute`。两者共享槽位映射契约，可以混用 native 与 torch_npu 后端。
+
+## 训练时启用 Cut Cross Entropy（CCE）
+
+`chunked_cross_entropy` 的 `auto` 保留原生序列分块。Ascend 910B 可显式选择 `ascendc`。每个 rank 的训练环境需安装 [ascendc_cce 扩展](../../extensions/ascendc_cce/README.md)。初始化 CANN 环境后，在仓库根目录运行 `python -m pip install --no-build-isolation --no-deps ./extensions/ascendc_cce`。使用 BF16 隐状态和输出权重，标签为对齐的 int64。直接调用扩展时传入完整词表权重。使用[词表并行](chunk_loss.zh.md)时，Trainer 在 LM head 内将 FSDP 收集后的本地词表权重传给算子，并在 TP 组内合并统计量。原生后端使用 `chunk_size` 切分投影，序列并行时两种后端都用它限制通信窗口。融合后端自行切分投影。
+
+已用 `ChunkedCausalLMLoss` 的训练任务只需将下列选择合并到原有 `ops` 中。新任务可参照下面的配置指定损失类。
+
+```yaml
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+ops:
+  chunked_cross_entropy: ascendc
+```
+
+默认在反向重算投影，不保留 logits。内核根据输入形状和设备容量选择分块、遍历和搬运方式。需要减少重算时，可以添加一个与 `ops` 同级的可选字段。
+
+```yaml
+cce:
+  cache: 256MiB
+```
+
+- `recompute` 是默认值。省略整个 `cce` 段效果相同。
+- 正整数加 `B`、`MiB` 或 `GiB` 限制**一次前向**保留的 BF16 投影。按补齐后的整段保存，最多半个词表，不足一段则重算。两次调用同时存活时，示例中每卡最多保留 512 MiB 投影。该值不限制总训练峰值。
+- `full` 保存全部补齐后的 BF16 投影。请先确认有足够显存。无需求导时会跳过缓存。
+
+如需保存全部 logits，请显式使用 `full`。即使字节预算足够大，预算模式仍只保存最多半个词表。
+
+```yaml
+ops:
+  chunked_cross_entropy: ascendc
+cce:
+  cache: full
+```
+
+默认分块且没有忽略标签时，每次调用全缓存占用 `2 × B × ceil(S / 256) × 256 × ceil(V / 128) × 128` 字节。以单条本地序列 S=4096、V=163840 为例，前向保留 1.25 GiB，反向读取同一份投影。词表并行时按本地词表宽度和收集后的序列长度估算缓存。启用序列并行后，框架用 ReduceScatter 合并隐状态梯度。FSDP 的梯度规约精度影响跨卡通信及其显存峰值，不改变 CCE 的分块、缓存类型或本地累加精度。
+
+建议从 `recompute` 开始。用本地 token 数和实际输出权重 `[V, H]` 估算缓存收益。若缓存覆盖词表比例为 `f`，可跳过约 `f` 的反向重投影。四次矩阵乘等成本时，输出头前后向的矩阵计算量约减少 `f / 4`，实际耗时还受数据搬运影响。以默认分块、无忽略标签、单样本、H=7168、V=163840 为例，256 MiB 预算在序列长 4096 时能保存 30720 列，覆盖 18.75%。长度增至 16384 时只能保存 5120 列，覆盖 3.125%。此时全缓存每张图需要 5 GiB。评估峰值时还要计入梯度和临时工作区。
+
+**FSDP 下如何选预算**
+
+投影在 `cce_grad` 执行时仍然存活。正常反向完成这个节点后，autograd 会释放该图保存的投影引用。`retain_graph=True`、其他未反向的微批以及外部引用会延长占用。分配器保留和异步流复用还会影响设备显示的空闲显存。
+
+先在 `recompute` 下预热，逐卡测量完整训练步和 CCE 反向各自的峰值。单图时，如果最高点出现在释放投影之后的梯度归约或优化器更新，两者峰值之差可用于估算初始预算。为其他并发分配和显存碎片留出余量。多图时还要扣除归约期间仍然存活的投影。按实际归约精度、重分片策略和最大并发微批数复测每张卡，检查峰值和耗时。
+
+从实验版迁移时，删除调度开关。原有 `store_logits: true` 改为 `cache: full`。限额模式将 `cache_bytes` 整除 `max_live_graphs` 并带上单位，例如每卡 512 MiB 且同时保留两张图改为 `cache: 256MiB`。商为零时删除 `cce` 段。旧字段会触发配置错误。
+
+直接调用时，`projection_cache` 临时覆盖缓存策略。若同一卡上至多同时保留两次调用的计算图，以下配置为每次调用分配至多 256 MiB 的投影缓存。按调度给出并存调用数，激活重算也应在同一上下文中。预算不包含工作区、参数、梯度、分配器舍入或通信缓冲。全量保存可用 `projection_cache(store_logits=True)`，不能与正预算组合。
+
+```python
+from hyper_parallel.components.ops import chunked_cross_entropy, ops, projection_cache
+
+ops.set_backends({**ops.get_backends(), "chunked_cross_entropy": "ascendc"})
+with projection_cache(cache_bytes=512 * 2**20, max_live_graphs=2):
+    loss_sum = chunked_cross_entropy(hidden_states, aligned_targets, lm_head_weight)
+    loss_sum.backward()
+```
 
 ## 算子配置迁移
 

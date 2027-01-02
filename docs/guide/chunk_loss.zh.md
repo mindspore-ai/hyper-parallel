@@ -155,21 +155,47 @@ Chunk Loss 路径按以下顺序执行：
 训练路径要求 `use_cache=false`、`return_dict=true` 和 `logits_to_keep=0`。LM Head 当前必须是无
 bias 的 `torch.nn.Linear`。adapter 的绑定是幂等的，未收到 Chunk Loss 参数时会回退原 forward。
 
-## 7. FSDP、CP、EP 与当前限制
+## 7. 词表并行与 FSDP
 
-第一版支持 TP=1、PP=1、loss parallel 关闭时的普通 DP/FSDP、CP 和 EP 组合。以下边界会在首个
-forward 之前 fail fast：
+在生产模式下，输出头权重沿词表维连续分片，即 `Shard(0)`。当 `tp_size` 大于 1 时打开
+`loss_parallel`，单卡 TP 时关闭。序列并行可以独立选择。
 
-- TP>1：词表或 hidden 维分片需要分布式 softmax/交叉熵，不能直接把本地 shard 当完整权重；
-- PP>1：最后 stage 的 loss 输入、token 归一化与 stage 输出协议尚未接入；
-- loss parallel：会和当前完整词表 Chunk Loss 重复定义 logits/softmax 布局。
+```yaml
+accelerator:
+  tp_size: 2
+  loss_parallel: true
+  sequence_parallel: true
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+ops:
+  chunked_cross_entropy: native
+```
 
-FSDP root forward 覆盖 Qwen decoder 和 LM Head；Chunk Loss 在该 forward 返回前使用 unshard 后
-的 `lm_head.weight`。它产生的 `dWeight` 仍作为该 Parameter 的梯度交给既有 FSDP
-reduce-scatter/reshard，不复制参数，也不绕开 FSDP 的梯度管理。
+eager 实现按 chunk 计算本卡词表分片的 logits。使用 Ascend C 时，安装
+[CCE 扩展](../../extensions/ascendc_cce/README.md)，并将 `ops.chunked_cross_entropy` 改为
+`ascendc`。默认在反向重算。可通过顶层 `cce: {cache: 64MiB}` 设置每卡每次调用的
+BF16 投影缓存预算，也可用 `full` 保留本卡的全部投影。
 
-当前还不支持带 bias、LoRA/DoRA/QLoRA 或自定义投影语义的 LM Head，也不承诺
-`torch.compile(fullgraph=true)` 下的图捕获。
+CP 切分后，同一 TP 组的各卡应拿到相同的全局类别 ID 和掩码。即使本卡没有任何目标类别，
+也要参与分布式 softmax。各卡先以 MAX 合并逐行最大值，再用一次 SUM 合并重缩放的指数和
+与目标分数。eager 每个 chunk 合并一次，Ascend C 每次输出头调用合并一次。FSDP 只在
+数据并行组内还原本卡的词表权重并归约参数梯度。
+
+开启序列并行时，S 需能被 TP 数整除。损失函数通过分块 AllGather 收集 X，
+通过分块 ReduceScatter 返回 dX。存在忽略标签时，先按监督位置打包，通信窗口补齐到
+各序列分片中最大的有效行数，反向恢复原位置。对于 `ascendc`，如果整个 batch
+的所有监督位置都在同一个序列分片上，该卡只广播有效的 X 行，并接收这些行的
+FP32 dX 归约结果，无需补齐其他分片。每张卡仍计算自己词表分片的 dW。
+关闭序列并行时，Trainer 将本卡对
+dX 的贡献交给解码器原有的 TP 反向归约合并。
+
+直接调用 `chunked_cross_entropy` 时可传入
+`vocab_parallel=VocabParallel.from_mesh(tp_mesh, global_vocab, sequence_parallel)`，
+输入本地张量和组内一致的全局标签。对于复制输入，直接调用默认返回完整 dX。
+Trainer 会根据输出头的输入布局自动设置归约方式。
+
+当前要求无偏置的线性输出头，暂不支持沿隐藏维切分输出头、自定义投影语义及整图编译。
+流水线并行需要由模型定义分段协议，并在最后一段计算损失。
 
 ## 8. 调优
 

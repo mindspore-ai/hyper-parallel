@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Memory-efficient chunked output projection and cross-entropy.
-
-The full ``[batch, sequence, vocabulary]`` logits tensor is never
-materialized. Output projection, FP32 cross-entropy, and first-order
-gradients are evaluated one local sequence chunk at a time.
-"""
+"""Trainer integration for summed, optionally vocabulary-sharded linear cross-entropy."""
 
 from __future__ import annotations
 
@@ -29,223 +24,17 @@ __all__ = [
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
-# This loss is a PyTorch Trainer component and differentiates through
-# torch.func; there is no platform-neutral autograd equivalent. PyTorch's
-# Function metaclass supplies its public variadic dispatch contract.
-# pylint: disable=not-callable,abstract-method,arguments-differ
 import torch
 from torch import nn
-from torch.autograd.function import once_differentiable
 from torch.nn import functional
 from transformers.utils import ModelOutput
 
-
-def _linear_cross_entropy_chunk(
-    hidden_chunk: torch.Tensor,
-    weight: torch.Tensor,
-    target_chunk: torch.Tensor,
-    ignore_index: int,
-) -> torch.Tensor:
-    """Return the FP32 summed cross-entropy for one sequence chunk."""
-    logits = functional.linear(
-        hidden_chunk.reshape(-1, hidden_chunk.size(-1)),
-        weight,
-    ).float()
-    return functional.cross_entropy(
-        logits,
-        target_chunk.reshape(-1),
-        ignore_index=ignore_index,
-        reduction="sum",
-    )
-
-
-def _use_transposed_accumulator(buffer: torch.Tensor, grad: torch.Tensor) -> bool:
-    """Match a column-major gradient without changing subclass or distributed layouts."""
-    if buffer.__class__ is not torch.Tensor or grad.__class__ is not torch.Tensor:
-        return False
-    if buffer.ndim != 2 or buffer.shape != grad.shape or buffer.dtype != grad.dtype:
-        return False
-    return buffer.is_contiguous() and not grad.is_contiguous() and grad.t().is_contiguous()
-
-
-class _PrecomputedChunkLoss(torch.autograd.Function):
-    """Precompute per-chunk gradients and replay them in outer backward."""
-
-    @staticmethod
-
-    def forward(
-        ctx: Any,
-        hidden_states: torch.Tensor,
-        head_weight: torch.Tensor,
-        targets: torch.Tensor,
-        chunk_size: int,
-        ignore_index: int,
-    ) -> torch.Tensor:
-        """Compute the loss sum and retain accumulated first-order gradients.
-
-        Args:
-            ctx: Autograd context used to retain the two gradients.
-            hidden_states: Local hidden states in batch, sequence, hidden order.
-            head_weight: Output projection weight in vocabulary, hidden order.
-            targets: Token labels aligned with the local sequence.
-            chunk_size: Maximum number of sequence positions per chunk.
-            ignore_index: Label excluded from the loss.
-
-        Returns:
-            The scalar FP32 loss summed over all chunks.
-        """
-        grad_hidden = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros_like(head_weight)
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
-
-        grad_and_value = torch.func.grad_and_value(
-            _linear_cross_entropy_chunk,
-            argnums=(0, 1),
-        )
-        hidden_chunks = torch.split(hidden_states, chunk_size, dim=1)
-        target_chunks = torch.split(targets, chunk_size, dim=1)
-        grad_hidden_chunks = torch.split(grad_hidden, chunk_size, dim=1)
-        transposed = False
-        chunks = zip(hidden_chunks, target_chunks, grad_hidden_chunks, strict=True)
-        for index, (hidden_chunk, target_chunk, grad_hidden_chunk) in enumerate(chunks):
-            (chunk_grad_hidden, chunk_grad_weight), chunk_loss = grad_and_value(
-                hidden_chunk,
-                head_weight,
-                target_chunk,
-                ignore_index,
-            )
-            grad_hidden_chunk.copy_(chunk_grad_hidden)
-            if index == 0 and len(hidden_chunks) > 1:
-                transposed = _use_transposed_accumulator(grad_weight, chunk_grad_weight)
-                if transposed:
-                    # The buffer is still zero. Accumulate in storage order and transpose back only once.
-                    grad_weight = grad_weight.view(grad_weight.shape[1], grad_weight.shape[0])
-            grad_weight.add_(chunk_grad_weight.t() if transposed else chunk_grad_weight)
-            loss_sum.add_(chunk_loss)
-            del chunk_grad_hidden, chunk_grad_weight, chunk_loss
-
-        if transposed:
-            grad_weight = grad_weight.t().contiguous()
-        ctx.save_for_backward(grad_hidden, grad_weight)
-        return loss_sum
-
-    @staticmethod
-    @once_differentiable
-
-    def backward(ctx: Any, grad_loss_sum: torch.Tensor | None) -> tuple:
-        """Replay private gradients with the Trainer's upstream scale."""
-        if grad_loss_sum is None:
-            return None, None, None, None, None
-        grad_hidden, grad_weight = ctx.saved_tensors
-        return (
-            grad_hidden * grad_loss_sum,
-            grad_weight * grad_loss_sum,
-            None,
-            None,
-            None,
-        )
-
-
-def _validate_chunk_options(chunk_size: int, ignore_index: int) -> None:
-    """Validate scalar chunk-loss options."""
-    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
-        raise TypeError(
-            f"chunk_size must be an integer, got {type(chunk_size).__name__}"
-        )
-    if chunk_size <= 0:
-        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-    if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
-        raise TypeError(
-            f"ignore_index must be an integer, got {type(ignore_index).__name__}"
-        )
-
-
-def _validate_chunk_shapes(
-    hidden_states: torch.Tensor,
-    targets: torch.Tensor,
-    head_weight: torch.Tensor,
-) -> None:
-    """Validate tensor ranks and logical dimensions."""
-    if hidden_states.dim() != 3:
-        raise ValueError(
-            "hidden_states must have shape [batch, sequence, hidden], "
-            f"got {tuple(hidden_states.shape)}"
-        )
-    if targets.dim() != 2 or hidden_states.shape[:2] != targets.shape:
-        raise ValueError(
-            "targets must match hidden_states batch/sequence dimensions, "
-            f"got hidden={tuple(hidden_states.shape)} and targets={tuple(targets.shape)}"
-        )
-    if hidden_states.size(1) == 0 or hidden_states.size(2) == 0:
-        raise ValueError(
-            "hidden_states sequence and hidden dimensions must be non-empty"
-        )
-    if head_weight.dim() != 2 or head_weight.size(1) != hidden_states.size(2):
-        raise ValueError(
-            "head_weight must have shape [vocabulary, hidden] matching "
-            f"hidden_states, got hidden={tuple(hidden_states.shape)} and "
-            f"weight={tuple(head_weight.shape)}"
-        )
-    if head_weight.size(0) == 0:
-        raise ValueError("head_weight vocabulary dimension must be non-empty")
-
-
-def _validate_chunk_dtypes_and_device(
-    hidden_states: torch.Tensor,
-    targets: torch.Tensor,
-    head_weight: torch.Tensor,
-) -> None:
-    """Validate tensor dtypes and device ownership."""
-    if not torch.is_floating_point(hidden_states) or not torch.is_floating_point(
-        head_weight
-    ):
-        raise TypeError("hidden_states and head_weight must be floating-point tensors")
-    if targets.dtype != torch.long:
-        raise TypeError(f"targets must have dtype torch.long, got {targets.dtype}")
-    if hidden_states.dtype != head_weight.dtype:
-        raise TypeError(
-            "hidden_states and head_weight must have the same dtype, "
-            f"got {hidden_states.dtype} and {head_weight.dtype}"
-        )
-    if not hidden_states.device == targets.device == head_weight.device:
-        raise ValueError(
-            "hidden_states, targets, and head_weight must be on the same device, "
-            f"got {hidden_states.device}, {targets.device}, and {head_weight.device}"
-        )
-
-
-def chunked_cross_entropy(
-    hidden_states: torch.Tensor,
-    targets: torch.Tensor,
-    head_weight: torch.Tensor,
-    chunk_size: int = 1024,
-    ignore_index: int = -100,
-) -> torch.Tensor:
-    """Compute summed linear cross-entropy without full-sequence logits.
-
-    Args:
-        hidden_states: Local hidden states in ``[B, S, H]`` layout.
-        targets: Integer targets aligned with ``hidden_states`` in ``[B, S]``.
-        head_weight: Full-vocabulary output weight in ``[V, H]`` layout.
-        chunk_size: Maximum local sequence length evaluated per chunk.
-        ignore_index: Target value excluded from the summed loss.
-
-    Returns:
-        A scalar FP32 loss sum connected to ``hidden_states`` and
-        ``head_weight``.
-    """
-    _validate_chunk_options(chunk_size, ignore_index)
-    _validate_chunk_shapes(hidden_states, targets, head_weight)
-    _validate_chunk_dtypes_and_device(hidden_states, targets, head_weight)
-    return _PrecomputedChunkLoss.apply(
-        hidden_states,
-        head_weight,
-        targets,
-        chunk_size,
-        ignore_index,
-    )
+from hyper_parallel.components.ops import VocabParallel, chunked_cross_entropy
+from hyper_parallel.components.ops.chunk_loss import validate_chunk_options
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 
 
 def _get_output_value(model_output: Any, name: str) -> Any:
@@ -268,6 +57,52 @@ class ChunkedCausalLMOutput(ModelOutput):
     hidden_states: Any | None = None
     attentions: Any | None = None
     router_logits: Any | None = None
+
+
+def _parallel_projection(
+    layout: VocabParallel, head: nn.Linear, input: torch.Tensor, *, targets: torch.Tensor,
+    loss_mask: torch.Tensor | None = None, chunk_size: int = 1024, ignore_index: int = -100,
+) -> ChunkedCausalLMOutput:
+    """Run after the head's FSDP pre-hook, before any logits redistribution."""
+    if loss_mask is not None:
+        if loss_mask.shape != targets.shape:
+            raise ValueError("loss_mask and targets must have identical shapes")
+        targets = targets.masked_fill(~loss_mask.bool(), ignore_index)
+    loss = chunked_cross_entropy(input, targets, head.weight, chunk_size, ignore_index, vocab_parallel=layout)
+    return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=targets.ne(ignore_index).sum())
+
+
+def chunked_head_loss(
+    hidden: torch.Tensor, targets: torch.Tensor, head: nn.Linear, *, chunk_size: int, ignore_index: int
+) -> torch.Tensor:
+    """Call a TP head through its module hooks, preserving the legacy full-weight adapter path.
+
+    Args:
+        hidden: Hidden states passed to the language modeling head.
+        targets: Aligned global vocabulary labels.
+        head: Output projection with optional vocabulary sharding.
+        chunk_size: Maximum projection or sequence exchange window.
+        ignore_index: Label excluded from the summed objective.
+    """
+    if getattr(head, "_hp_vocab_loss", None) is not None:
+        return head(hidden, targets=targets, chunk_size=chunk_size, ignore_index=ignore_index).loss_sum
+    return chunked_cross_entropy(hidden, targets, head.weight, chunk_size=chunk_size, ignore_index=ignore_index)
+
+
+def _bind_vocab_head(model: nn.Module, context: Any) -> None:
+    head = getattr(model, "lm_head", None)
+    placement = getattr(head, "_hp_vocab_input", None)
+    if not isinstance(head, nn.Linear) or head.bias is not None or placement not in (Replicate(), Shard(1)):
+        raise NotImplementedError("TP chunked loss requires a production Shard(0) bias-free LM head")
+    mesh = context.device_mesh["tp"]
+    if mesh.size() != context.tp_size:
+        raise ValueError("Output head mesh size does not match TP size")
+    # With a replicated input, the decoder's row-parallel exit already sums dX
+    # in backward. Match an ordinary column-parallel projection at this boundary.
+    layout = VocabParallel.from_mesh(
+        mesh, head.out_features, placement == Shard(1), partial_hidden_grad=placement == Replicate(),
+    )
+    head._hp_vocab_loss = partial(_parallel_projection, layout)
 
 
 class ChunkedCausalLMLoss(nn.Module):
@@ -293,7 +128,7 @@ class ChunkedCausalLMLoss(nn.Module):
                 and shifts their mask with them; explicit shift_labels always take precedence.
         """
         super().__init__()
-        _validate_chunk_options(chunk_size, ignore_index)
+        validate_chunk_options(chunk_size, ignore_index)
         if not isinstance(labels_are_shifted, bool):
             raise TypeError("labels_are_shifted must be a bool")
         self.chunk_size = chunk_size
@@ -302,7 +137,6 @@ class ChunkedCausalLMLoss(nn.Module):
         self._model_is_bound = False
 
     @staticmethod
-
     def _parallel_size(distributed_setup: Any, name: str) -> int:
         """Read one topology size from the shared mesh context."""
         mesh = getattr(distributed_setup, "mesh_context", None)
@@ -325,10 +159,10 @@ class ChunkedCausalLMLoss(nn.Module):
         pp_size = self._parallel_size(distributed_setup, "pp_size")
         loss_parallel = bool(getattr(getattr(distributed_setup, "mesh_context", None), "loss_parallel", False))
         partition = getattr(model, "_hp_pipeline_partition", None)
-        if tp_size != 1 or (pp_size != 1 and partition is None) or loss_parallel:
+        if (tp_size > 1) != loss_parallel or (pp_size != 1 and partition is None):
             raise NotImplementedError(
-                "ChunkedCausalLMLoss requires tp_size=1, pp_size=1 or a model-owned pipeline partition, "
-                f"and loss_parallel=false; got tp_size={tp_size}, "
+                "ChunkedCausalLMLoss requires loss_parallel=true exactly when tp_size>1 "
+                f"and a model-owned partition for PP. Got tp_size={tp_size}, "
                 f"pp_size={pp_size}, loss_parallel={loss_parallel}"
             )
         return partition
@@ -349,6 +183,8 @@ class ChunkedCausalLMLoss(nn.Module):
         partition = self._validate_distributed_contract(model, distributed_setup)
         if partition is not None and not partition.is_last:
             return
+        if self._parallel_size(distributed_setup, "tp_size") > 1:
+            _bind_vocab_head(model, distributed_setup.mesh_context)
         if getattr(model, "supports_chunked_loss", False):
             head = getattr(model, "lm_head", None)
             if not getattr(head, "supports_chunked_cross_entropy", False):

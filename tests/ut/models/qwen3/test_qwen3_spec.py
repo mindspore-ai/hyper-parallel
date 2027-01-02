@@ -27,6 +27,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 
 from hyper_parallel import init_empty_weights
+from hyper_parallel.components.losses import ChunkedCausalLMLoss
 from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
     CPGroupedQueryAttentionModule,
 )
@@ -56,6 +57,65 @@ def _tiny_config(*, num_hidden_layers=1, **kwargs) -> Qwen3Config:
 
 class TestQwen3ModelingSurface(unittest.TestCase):
     """Check Qwen3 checkpoint loading, attention selection and positional embeddings."""
+
+    def test_chunked_head_matches_masked_logits(self) -> None:
+        """Feature: Qwen3 chunked LM head.
+        Description: Compare both tied and untied model gradients with regular masked cross-entropy.
+        Expectation: The objective and every trainable gradient agree with the reference.
+        """
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            for tied in (False, True):
+                with self.subTest(tied=tied):
+                    model = Qwen3ForCausalLM(_tiny_config(tie_word_embeddings=tied)).eval()
+                    loss = ChunkedCausalLMLoss(chunk_size=3)
+                    loss.bind_model(model)
+                    tokens = torch.randint(0, 64, (2, 8))
+                    inputs, targets = tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous()
+                    mask = torch.zeros_like(targets, dtype=torch.bool)
+                    mask[0, 2:5] = True
+                    mask[1, -2:] = True
+                    logits = model(input_ids=inputs).logits
+                    ref = torch.nn.functional.cross_entropy(logits[mask], targets[mask], reduction="sum")
+                    params = tuple(model.parameters())
+                    expected = torch.autograd.grad(ref, params)
+                    fields = loss.prepare_model_inputs(
+                        {"input_ids": inputs}, {"shift_labels": targets, "loss_mask": mask}
+                    )
+                    result = model(**fields)
+                    self.assertIsNone(result.logits)
+                    self.assertEqual(result.valid_token_count.item(), 5)
+                    torch.testing.assert_close(result.loss_sum, ref)
+                    actual = torch.autograd.grad(result.loss_sum, params)
+                    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+                    torch.testing.assert_close(model(input_ids=inputs, logits_to_keep=1).logits, logits[:, -1:])
+
+    def test_chunked_head_preserves_hidden_states_in_tuple(self) -> None:
+        """Feature: Qwen3 chunked LM head.
+        Description: Request optional hidden states with dictionary and tuple outputs.
+        Expectation: The loss path preserves the requested hidden states.
+        """
+        model = Qwen3ForCausalLM(_tiny_config()).eval()
+        inputs = torch.tensor([[1, 2, 3, 4]])
+        fields = {"input_ids": inputs, "chunk_loss_targets": inputs + 1, "output_hidden_states": True}
+        result = model(**fields)
+        self.assertIs(result["hidden_states"], result.hidden_states)
+        self.assertEqual(len(result.hidden_states), 2)
+        self.assertNotIn("logits", result)
+        expected = (result.loss_sum, result.valid_token_count, result.hidden_states)
+        torch.testing.assert_close(model(**fields, return_dict=False), expected)
+
+    def test_chunked_head_rejects_conflicting_options(self) -> None:
+        """Feature: Qwen3 chunked LM head.
+        Description: Combine pre-shifted targets with conflicting model arguments.
+        Expectation: The model rejects incompatible label, cache and logits options.
+        """
+        model = Qwen3ForCausalLM(_tiny_config())
+        tokens = torch.ones(1, 3, dtype=torch.long)
+        for name, value in (("labels", tokens), ("shift_labels", tokens), ("use_cache", True),
+                            ("logits_to_keep", 1), ("logits_to_keep", tokens[0])):
+            with self.subTest(option=name), self.assertRaisesRegex(ValueError, "Chunk Loss"):
+                model(input_ids=tokens, chunk_loss_targets=tokens, **{name: value})
 
     def test_recipe_loads_native_and_optimized_models(self) -> None:
         """Both implementations load the same tied weights and preserve layer options."""

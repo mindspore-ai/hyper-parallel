@@ -59,6 +59,7 @@ Configuration remains family-scoped. The public function determines the variant,
 
 | `ops` key (family) | Variant | Usage | Ascend NPU `auto` candidates | CUDA GPU `auto` candidates | CPU `auto` candidates |
 |------|------|------|------|------|------|
+| `chunked_cross_entropy` | `standard` | Vocabulary projection and summed cross-entropy | `native` | `native` | `native` |
 | `rms_norm` | `standard` | Standard RMSNorm | `torch_npu` | `native` | `native` |
 |  | `fp32_affine` | FP32 normalization and affine scaling | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard` | SwiGLU with packed gate/up inputs | `torch_npu` | `native` | `native` |
@@ -100,6 +101,62 @@ Configuration remains family-scoped. The public function determines the variant,
 On NPU, `pooled_indexer`, `block_sparse_attention`, `block_sparse_mla` and `pooled_indexer_kl` also support an explicit `cann` selection. Their `auto` setting always uses `native`.
 
 `moe_token_permute` and `moe_token_unpermute` are independent families, each with a `standard` variant and its own backend setting. Split the former `ops.moe_token_reorder` setting into these two keys, and replace the public `moe_token_reorder` / `moe_token_restore` calls with `moe_token_permute` / `moe_token_unpermute`. Their shared slot mapping permits mixing native and torch_npu backends.
+
+## Cut Cross Entropy (CCE) during training
+
+The `auto` policy for `chunked_cross_entropy` keeps native sequence chunking. Ascend 910B users can explicitly select `ascendc`. Each rank needs the optional [ascendc_cce extension](../../extensions/ascendc_cce/README.md). After sourcing the CANN environment, run `python -m pip install --no-build-isolation --no-deps ./extensions/ascendc_cce` from the repository root. Use BF16 hidden states and weights with aligned int64 labels. Direct calls to the extension require the full vocabulary weight. With [vocabulary parallelism](chunk_loss.md), the Trainer uses the local vocabulary shard after FSDP unsharding inside the LM head and merges statistics over TP. The native backend uses `chunk_size` to split the projection. With sequence parallelism, both backends also use it to bound communication windows. The fused backend schedules its own projection tiles.
+
+If the recipe already uses `ChunkedCausalLMLoss`, merge just the backend selection into the existing `ops` mapping.
+
+```yaml
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+ops:
+  chunked_cross_entropy: ascendc
+```
+
+Backward recomputes projections by default. The kernel selects tiles, traversal and transfers from the input geometry and device capacity. To reduce recomputation, optionally add a single setting alongside `ops`.
+
+```yaml
+cce:
+  cache: 256MiB
+```
+
+- `recompute` is the default. Omitting the entire `cce` section has the same effect.
+- A positive integer followed by `B`, `MiB` or `GiB` limits saved BF16 projections **per forward call**. Only complete padded slabs fit, up to half the vocabulary. A smaller allowance than one slab saves nothing. With two live calls, the example allows up to 512 MiB of projections per rank. Total training peaks include other allocations.
+- `full` saves the entire padded BF16 projection when gradients are needed. Check available memory before enabling it.
+
+Use `full` explicitly to save every logit. A byte budget retains at most half the vocabulary even when it could hold the entire projection.
+
+```yaml
+ops:
+  chunked_cross_entropy: ascendc
+cce:
+  cache: full
+```
+
+With default tiling and no ignored labels, full caching takes `2 * B * ceil(S / 256) * 256 * ceil(V / 128) * 128` bytes per call. A single local sequence of length 4096 with V = 163840 retains 1.25 GiB. Backward reads the same projection. For TP use the local vocabulary width and the sequence length after gathering. With sequence parallelism, the wrapper uses ReduceScatter for the hidden gradient. The FSDP reduction dtype affects communication and its peak allocation outside CCE. Local tiling, cache dtype and accumulation precision remain unchanged.
+
+Start with `recompute`. Use the local token count and the actual output weight `[V, H]` to estimate the benefit. Caching a fraction `f` of the vocabulary skips about that fraction of the backward reprojection. If all four matrix multiplications have equal cost, the combined matrix work of the head falls by about `f / 4`. Data movement also affects latency. For a single sequence with H=7168, V=163840, default tiling and no ignored labels, a 256 MiB budget stores 30720 columns (18.75%) at length 4096. At length 16384 it stores 5120 columns (3.125%). Full caching then costs 5 GiB per live graph. Allow extra space for gradients and temporary workspace.
+
+**Choosing a budget with FSDP**
+
+The projection remains live while `cce_grad` executes. After this node finishes an ordinary backward pass, autograd releases its saved reference. Using `retain_graph=True`, keeping external references or retaining other microbatches can extend memory occupancy. The allocator may reserve freed blocks, and stream dependencies can delay reuse.
+
+Warm up with `recompute`. Measure the full training step peak and the CCE backward peak separately on every rank. If the peak occurs after release during gradient reduction or the optimizer update, the difference gives an initial estimate of room for one graph. Keep a margin for other allocations and fragmentation. With multiple graphs, account for projections still live during reduction. Recheck peak memory and latency with the actual reduction dtype, resharding policy and maximum concurrent microbatch count.
+
+When migrating an experimental recipe, remove scheduling switches. Replace `store_logits: true` with `cache: full`. For bounded storage, divide `cache_bytes` by `max_live_graphs`, round down and include a unit. For example, 512 MiB shared across two calls becomes `cache: 256MiB`. Omit `cce` for a zero allowance. Old keys raise configuration errors.
+
+For direct calls, `projection_cache` temporarily overrides the projection policy. When two calls can have live graphs simultaneously on a rank, the following example allows up to 256 MiB per call. Count live calls from the training schedule and keep checkpoint replay in the same context. The budget excludes workspace, parameters, gradients, allocator rounding and communication buffers. Use `projection_cache(store_logits=True)` without a positive byte budget for full storage.
+
+```python
+from hyper_parallel.components.ops import chunked_cross_entropy, ops, projection_cache
+
+ops.set_backends({**ops.get_backends(), "chunked_cross_entropy": "ascendc"})
+with projection_cache(cache_bytes=512 * 2**20, max_live_graphs=2):
+    loss_sum = chunked_cross_entropy(hidden_states, aligned_targets, lm_head_weight)
+    loss_sum.backward()
+```
 
 ## Migrating operator configuration
 

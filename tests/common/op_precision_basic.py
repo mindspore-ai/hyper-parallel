@@ -228,3 +228,36 @@ def gated_residual_cases(dtype: torch.dtype, hardware: bool = False) -> list[Pre
         cases.append(PrecisionCase("gated_residual", "standard", f"inject_{inject}", operators.gated_residual,
                                    _gated_residual, args, {"gamma": gamma}, dtype))
     return cases
+
+
+def _linear_ce(x, labels, weight, chunk_size=1024, ignore_index=-100):
+    """Evaluate the full objective from the log partition and the selected logit."""
+    del chunk_size
+    logits = (x @ weight.t()).float()
+    mask = labels.ne(ignore_index)
+    target = labels.masked_fill(~mask, 0).unsqueeze(-1)
+    losses = torch.logsumexp(logits, -1) - logits.gather(-1, target).squeeze(-1)
+    return losses.masked_fill(~mask, 0).sum()
+
+
+def chunk_loss_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Exercise irregular tails, ignored rows and small gradients with independent labels.
+
+    Args:
+        dtype: Floating-point input type.
+        hardware: Use larger device cases with tile tails.
+    """
+    inputs = Inputs(dtype)
+    seq, hidden, vocab = (257, 128, 1031) if hardware else (13, 16, 31)
+    cases = []
+    for name, magnitude in (("tail", 0.2), ("small", 1e-3), ("all_ignored", 0.2)):
+        labels = torch.arange(seq * 2).view(2, seq) % vocab
+        labels[:, ::3] = -77
+        labels[-1, -1] = vocab - 1
+        if name == "all_ignored":
+            labels.fill_(-77)
+        args = (inputs.tensor(2, seq, hidden, scale=magnitude), labels,
+                inputs.tensor(vocab, hidden, scale=magnitude))
+        cases.append(PrecisionCase("chunked_cross_entropy", "standard", name, operators.chunked_cross_entropy,
+                                   _linear_ce, args, {"ignore_index": -77, "chunk_size": seq - 1}, dtype))
+    return cases

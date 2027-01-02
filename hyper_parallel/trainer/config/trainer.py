@@ -26,6 +26,7 @@ from hyper_parallel.models.pipeline import PipelineConfig
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.high_availability.config import HighAvailabilityConfig
 from hyper_parallel.components.ops.catalog import builtin_registry
+from hyper_parallel.components.ops.chunk_loss import CCEConfig
 
 from hyper_parallel.trainer.config.monitor import MonitorConfig
 from hyper_parallel.trainer.config.data import DataLoaderConfig, DatasetConfig
@@ -97,6 +98,7 @@ class TrainerConfig:
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    cce: CCEConfig = field(default_factory=CCEConfig)
 
     def _validate_auto_offload(self) -> None:
         """Validate offload combinations with compilation, PP, and activation swapping."""
@@ -214,6 +216,7 @@ class TrainerConfig:
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
         builtin_registry.validate_selections(self.ops)
+        self.cce.validate_backend(self.ops)
         self._validate_dry_run()
         if (
             self.compile.enabled

@@ -15,6 +15,7 @@
 """Assemble the shared catalog of built-in operator backends."""
 
 from .auto_policy import apply_auto_policy
+from .impl.chunked_cross_entropy import register_chunked_cross_entropy
 from .impl.block_attention_residuals import register_block_attention_residuals
 from .impl.block_sparse_attention import register_block_sparse_attention
 from .impl.block_sparse_mla import register_block_sparse_mla
@@ -41,6 +42,7 @@ from .impl.situ import register_situ
 from .impl.swiglu import register_swiglu
 from .registry import builtin_registry
 
+register_chunked_cross_entropy(builtin_registry)
 register_rms_norm(builtin_registry)
 register_rope(builtin_registry)
 register_situ(builtin_registry)

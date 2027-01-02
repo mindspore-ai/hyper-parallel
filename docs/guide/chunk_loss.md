@@ -155,21 +155,54 @@ The Chunk Loss path:
 The training path requires `use_cache=false`, `return_dict=true`, and `logits_to_keep=0`. The LM Head must currently be a
 bias-free `torch.nn.Linear`. Adapter binding is idempotent, and calls without Chunk Loss arguments fall back to the original forward.
 
-## 7. FSDP, CP, EP, and Current Limitations
+## 7. Vocabulary parallelism and FSDP
 
-The initial version supports ordinary DP/FSDP, CP, and EP combinations with TP=1, PP=1, and loss parallel disabled. These unsupported boundaries fail fast before the first
-forward:
+For a production LM head with a contiguous vocabulary shard (`Shard(0)` on
+the weight), set `loss_parallel` to true when `tp_size` exceeds one. Keep
+it false for a single TP rank. Sequence parallelism is optional.
 
-- TP>1: Vocabulary or hidden-dimension sharding requires distributed softmax/cross-entropy; a local shard cannot be treated as full weights.
-- PP>1: Final-stage loss inputs, token normalization, and stage output protocols are not yet integrated.
-- Loss parallel: This would duplicate the logits/softmax layout definition of the current full-vocabulary Chunk Loss.
+```yaml
+accelerator:
+  tp_size: 2
+  loss_parallel: true
+  sequence_parallel: true
+loss_fn:
+  _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+ops:
+  chunked_cross_entropy: native
+```
 
-The FSDP root forward covers the Qwen decoder and LM Head. Chunk Loss uses the unsharded
-`lm_head.weight` before that forward returns. Its `dWeight` is still passed as the Parameter's gradient to the existing FSDP
-reduce-scatter/reshard path, without copying parameters or bypassing FSDP gradient management.
+The eager implementation projects one chunk onto the local vocabulary.
+For Ascend C, install the [CCE extension](../../extensions/ascendc_cce/README.md)
+and set `ops.chunked_cross_entropy` to `ascendc`. The default recomputes logits.
+The optional top-level setting `cce: {cache: 64MiB}` budgets BF16 projections
+per TP rank per call. Use `full` to retain the entire local projection.
 
-LM Heads with bias, LoRA/DoRA/QLoRA, or custom projection semantics are not yet supported. Graph capture under
-`torch.compile(fullgraph=true)` is also not guaranteed.
+Each TP rank must receive identical global class IDs and masks after CP slicing.
+All ranks participate in the distributed softmax, even if every label belongs
+to a different shard. TP uses MAX for row maxima and one SUM for the shifted
+mass and target score. Eager performs these operations per chunk. Ascend C
+performs them once per head call. FSDP gathers the local vocabulary shard
+and reduces its parameter gradient over data ranks.
+
+With sequence parallelism, split S evenly across TP ranks. The loss gathers
+X and returns dX by windowed ReduceScatter. For sparse batches, it packs
+supervised positions before communication and restores gradients to their
+original positions. Each sequence rank pads its exchange to the largest
+supervised count in the group, with one exception for `ascendc`. When all
+supervised positions across the batch belong to one sequence rank, that rank
+broadcasts only those X rows and receives their summed FP32 dX. Each rank
+still computes its own vocabulary shard of dW. Without sequence parallelism,
+the Trainer passes partial dX into the decoder's existing TP reduction.
+
+The direct `chunked_cross_entropy` API accepts
+`vocab_parallel=VocabParallel.from_mesh(tp_mesh, global_vocab, sequence_parallel)`
+with local tensors and replicated labels. It returns a complete dX for replicated
+inputs by default. The Trainer sets the gradient policy from its input placement.
+
+Use a bias-free linear projection. Hidden-axis head sharding, custom projection
+semantics and full-graph compilation are outside this path. Pipeline parallelism
+requires a model-owned partition with the loss on the final stage.
 
 ## 8. Tuning
 

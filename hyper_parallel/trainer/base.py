@@ -526,7 +526,7 @@ class BaseTrainer(Stateful, ABC):
     def _build_model(self) -> None:
         """Build the model and derive Trainer-owned runtime state."""
         self.peft_config = self.config.peft
-        ops.set_backends(getattr(self.config, "ops", {}))
+        ops.set_backends(getattr(self.config, "ops", {}), cce=getattr(self.config, "cce", None))
         build = partial(
             self.config.model.build,
             peft_config=self.peft_config,

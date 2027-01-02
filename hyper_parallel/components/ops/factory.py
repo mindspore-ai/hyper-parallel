@@ -23,6 +23,7 @@ from typing import Any, cast
 
 import torch
 
+from .chunk_loss import CCEConfig
 from .registry import builtin_registry
 from .spec import Fn, OpSpec
 
@@ -30,7 +31,8 @@ from .spec import Fn, OpSpec
 class _BackendState:
     """Hold one configuration snapshot and its resolution cache and usage."""
 
-    def __init__(self, selections: Mapping[str, str]) -> None:
+    def __init__(self, selections: Mapping[str, str], cce: CCEConfig) -> None:
+        self.cce = cce
         self.selections = MappingProxyType(dict(selections))
         self.resolved: dict[
             tuple[str, str, str, torch.device], tuple[str, Any]
@@ -66,15 +68,16 @@ class _OpSelector:
     """Configure and inspect operator backend choices for the current process."""
 
     def __init__(self) -> None:
-        self._state = _BackendState({})
+        self._state = _BackendState({}, CCEConfig())
 
-    def set_backends(self, selections: Mapping[str, str]) -> None:
+    def set_backends(self, selections: Mapping[str, str], *, cce: CCEConfig | None = None) -> None:
         """Replace the process-wide backend configuration and clear its cache and usage.
 
         Args:
             selections: Complete mapping from operator family names to backend
                 names. Omitted families use auto.
                 An empty mapping restores auto for all families.
+            cce: Ascend C policy from the trainer. Omit to reset its options.
 
         Raises:
             ValueError: A family, backend name or mapping value is invalid.
@@ -84,7 +87,16 @@ class _OpSelector:
             raise ValueError("ops must be a mapping from family names to implementation names")
         snapshot = dict(selections)
         builtin_registry.validate_selections(snapshot)
-        self._state = _BackendState(snapshot)
+        if cce is None:
+            cce = CCEConfig()
+        if not isinstance(cce, CCEConfig):
+            raise TypeError("cce must be a CCEConfig")
+        cce.validate_backend(snapshot)
+        self._state = _BackendState(snapshot, cce)
+
+    def get_cce_config(self) -> CCEConfig:
+        """Return the immutable CCE policy of the current backend configuration."""
+        return self._state.cce
 
     def get_backends(self) -> dict[str, str]:
         """Return a copy of the explicitly configured family backend selections."""

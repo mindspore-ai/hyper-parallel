@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ascendc-cce"
+version = "0.1.0.dev0"
+description = "Optional Ascend 910B BF16 Cut Cross Entropy (CCE) kernels for HyperParallel"
+requires-python = ">=3.10,<3.13"
+dependencies = ["torch", "torch-npu"]
+
+[tool.setuptools]
+packages = ["ascendc_cce"]

@@ -44,7 +44,8 @@ from transformers.utils import TransformersKwargs, auto_docstring, can_return_tu
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from hyper_parallel.components.modules import GroupedQueryAttention, MLP, RMSNorm, RotaryEmbedding
+from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput
+from hyper_parallel.components.modules import CausalLMHead, GroupedQueryAttention, MLP, RMSNorm, RotaryEmbedding
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
@@ -301,6 +302,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
 class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
     """Project Qwen3 hidden states to vocabulary logits for causal language modeling."""
 
+    supports_chunked_loss = True
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -316,7 +318,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = Qwen3Model(config, context=context)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = CausalLMHead(config=config, context=context)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -334,7 +336,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ) -> CausalLMOutputWithPast | ChunkedCausalLMOutput:
         r"""
         Example:
 
@@ -352,6 +354,18 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
+        targets = kwargs.pop("chunk_loss_targets", None)
+        if targets is not None:
+            if labels is not None or kwargs.get("shift_labels") is not None:
+                raise ValueError("Chunk Loss requires only pre-shifted chunk_loss_targets")
+            if past_key_values is not None or use_cache:
+                raise ValueError("Chunk Loss does not support KV cache")
+            if isinstance(logits_to_keep, torch.Tensor) or logits_to_keep != 0:
+                raise ValueError("Chunk Loss requires logits_to_keep=0")
+            use_cache = False
+            loss_mask = kwargs.pop("chunk_loss_mask", None)
+            chunk_size = kwargs.pop("chunk_loss_chunk_size", 1024)
+            ignore_index = kwargs.pop("chunk_loss_ignore_index", -100)
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -363,6 +377,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         )
 
         hidden_states = outputs.last_hidden_state
+        if targets is not None:
+            result = self.lm_head(
+                hidden_states, targets=targets, loss_mask=loss_mask, chunk_size=chunk_size, ignore_index=ignore_index,
+            )
+            if outputs.hidden_states is not None:
+                result["hidden_states"] = outputs.hidden_states
+            if outputs.attentions is not None:
+                result["attentions"] = outputs.attentions
+            return result
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.lm_head(hidden_states[:, slice_indices, :])

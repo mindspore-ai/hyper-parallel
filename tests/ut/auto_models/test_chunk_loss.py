@@ -24,8 +24,10 @@ import torch  # pylint: disable=wrong-import-position
 from torch.nn import functional  # pylint: disable=wrong-import-position
 
 from hyper_parallel.components.losses.chunked_cross_entropy import (  # pylint: disable=wrong-import-position
-    _use_transposed_accumulator,
     chunked_cross_entropy,
+)
+from hyper_parallel.components.ops.impl.chunked_cross_entropy import (  # pylint: disable=wrong-import-position
+    _use_transposed_accumulator,
 )
 
 
