@@ -17,7 +17,7 @@ Activation with axis distributed operator implementation.
 """
 
 import copy
-from typing import Tuple
+from typing import Tuple, Union
 
 from .parallel_ops import DistributedOp
 
@@ -107,9 +107,12 @@ class ActivationWithAxisDistributedOp(DistributedOp):
 
         return (copy.deepcopy(first_layout),), None
 
-    def check_layout(self, layouts, axis):
-        """
-        check_layout
+    def check_layout(self, layouts: list, axis: Union[int, tuple]) -> None:
+        """Check that each activation axis is local.
+
+        Args:
+            layouts: Input layouts in argument order.
+            axis: One axis or a tuple of axes.
         """
         min_slice_num = 1
         x_dict = layouts[0].to_dict()
@@ -131,3 +134,49 @@ class ActivationWithAxisDistributedOp(DistributedOp):
                     f"For {self.op_name}, the axis dimension (in dim {axis_index}) is sharded "
                     f"(strategy is {axis_strategy}). This operation requires the reduction axis to be un-sharded."
                 )
+
+
+# pylint: disable-next=redefined-builtin
+def _normalize_npu_swiglu_args(input, dim=-1):
+    """Preserve the public torch_npu input keyword and the default packed axis."""
+    return (input, dim), {}
+
+
+class NpuSwigluDistributedOp(ActivationWithAxisDistributedOp):
+    """Keep complete gate/up pairs local and preserve the other placements."""
+
+    def preprocess(self, args: tuple, kwargs: dict) -> tuple:
+        """Unwrap the input and key layout inference by its layout and packed axis.
+
+        Args:
+            args: Positional operator arguments.
+            kwargs: Named input and dimension arguments.
+
+        Returns:
+            Local arguments, local keyword arguments and layout cache values.
+        """
+        (value, dim), options = _normalize_npu_swiglu_args(*args, **kwargs)
+        return (value.to_local(), dim), options, [value.layout, dim]
+
+    def check_layout(self, layouts: list, axis: Union[int, tuple]) -> None:
+        """Validate a single packed axis before invoking the local SwiGLU kernel.
+
+        The kernel checks evenness on every call, including layout cache hits.
+
+        Args:
+            layouts: Layout of the packed gate and up projections.
+            axis: Packed dimension. SwiGLU accepts only a single integer.
+
+        Raises:
+            ValueError: The axis is invalid or separates paired gate and up values.
+        """
+        mapping = layouts[0].alias_tensor_map
+        ndim = len(mapping)
+        if isinstance(axis, bool) or not isinstance(axis, int) or not -ndim <= axis < ndim:
+            raise ValueError(
+                f"For {self.op_name}, dim should be an integer in [{-ndim}, {ndim}), but got {axis!r}."
+            )
+        if mapping[axis] != "None":
+            raise ValueError(
+                f"For {self.op_name}, gate dimension {axis} should be unsharded, but got {mapping[axis]!r}."
+            )

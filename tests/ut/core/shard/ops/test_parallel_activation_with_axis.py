@@ -13,17 +13,17 @@
 # limitations under the License.
 # ============================================================================
 """parallel_activation_with_axis test"""
-import os
 import unittest
 from unittest.mock import MagicMock, patch
-import numpy as np
 
 import torch
 
 from tests.common.shard_signature import check_torch_signature
-from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
+from hyper_parallel.components.ops.impl import swiglu as swiglu_impl
+from hyper_parallel.core.dtensor.dtensor import DTensor, _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_activation_with_axis import ActivationWithAxisDistributedOp
+from hyper_parallel.core.shard.ops.parallel_ops_register import get_distributed_op
 from hyper_parallel.core.dtensor.device_mesh import (
     init_device_mesh,
     _DEVICE_MESH_MAP
@@ -33,7 +33,7 @@ from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 class TestParallelActivationWithAxis(unittest.TestCase):
     """Unit tests for ActivationWithAxisDistributedOp."""
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures before each test method.
 
         Clears global caches to ensure test isolation and initializes
@@ -49,7 +49,7 @@ class TestParallelActivationWithAxis(unittest.TestCase):
         self._mock_utils.get_created_group.return_value = MagicMock()
         self.addCleanup(self._utils_patcher.stop)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up after each test method."""
         EXISTING_COMM_GROUPS.clear()
         _DEVICE_MESH_MAP.clear()
@@ -357,6 +357,107 @@ class TestParallelActivationWithAxis(unittest.TestCase):
         assert not local_kwargs
         assert cache_values == [x_layout, 1]
 
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_npu_swiglu_layout(self, mock_platform) -> None:
+        """Feature: NPU SwiGLU layout inference.
+        Description: Bind positional and keyword arguments on a two-dimensional mesh.
+        Expectation: The native kernel receives the local input and non-gate placements are preserved.
+        """
+        op = get_distributed_op("npu_swiglu")
+        self.assertIsNotNone(op)
+        mesh = self._make_2x4_mesh(mock_platform)
+        for placements in ((Shard(0), Replicate()), (Replicate(), Shard(1)),
+                           (Shard(0), Shard(1)), (Replicate(), Replicate())):
+            with self.subTest(placements=placements):
+                layout = _build_layout(mesh, placements, 3)
+                value = MagicMock(layout=layout)
+                for args, kwargs, axis in (((value,), {}, -1), ((value, 2), {}, 2),
+                                           ((), {"input": value, "dim": -1}, -1)):
+                    local, options, cache = op.preprocess(args, kwargs)
+                    self.assertEqual(local, (value.to_local(), axis))
+                    self.assertEqual(options, {})
+                    self.assertEqual(cache, [layout, axis])
+                    output = self._infer_single_layout(op, cache)
+                    self.assertEqual(output, layout)
+                    self.assertIsNot(output, layout)
+        # The ordinary local kernel already halves the gate dimension.
+        self.assertIsNone(op.get_expand_impl(None, ((output,), None), cache))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_swiglu_rounded_dispatch(self, mock_platform) -> None:
+        """Feature: Low-precision NPU SwiGLU.
+        Description: Exercise the adapter and its backward pass through DTensor dispatch.
+        Expectation: Both match the rounded dense computation and a split gate is rejected.
+        """
+        mesh = self._make_2x4_mesh(mock_platform)
+        kernel = MagicMock(side_effect=self._mock_swiglu)
+        with patch.object(swiglu_impl, "require_package", return_value=MagicMock(npu_swiglu=kernel)):
+            operation = swiglu_impl._load_npu()  # pylint: disable=protected-access
+        for dtype in (torch.float16, torch.bfloat16):
+            local = torch.tensor([[-1.25, 0.75, 1.5, -2.5]], dtype=dtype, requires_grad=True)
+            value = DTensor.from_local(local, mesh, [Shard(0), Replicate()])
+            result = operation(value)
+            self.assertIsInstance(result, DTensor)
+            self.assertEqual(result.placements, value.placements)
+            self.assertEqual(tuple(result.shape), (2, 2))
+            reference = local.detach().clone().requires_grad_(True)
+            gate, up = reference.chunk(2, dim=-1)
+            expected = torch.nn.functional.silu(gate) * up
+            torch.testing.assert_close(result.to_local(), expected, rtol=0, atol=0)
+            packed = kernel.call_args.args[0]
+            self.assertNotIsInstance(packed, DTensor)
+            torch.testing.assert_close(packed, torch.cat((gate, torch.ones_like(gate)), dim=-1))
+            weights = local.new_tensor([[0.5, -1.5]])
+            result.to_local().backward(weights)
+            expected.backward(weights)
+            torch.testing.assert_close(local.grad, reference.grad, rtol=0, atol=0)
+            # A cache hit on the input layout must not bypass a different axis check.
+            with self.assertRaisesRegex(ValueError, "unsharded"):
+                operation(value, dim=0)
+            split = DTensor.from_local(local, mesh, [Shard(1), Replicate()])
+            with self.assertRaisesRegex(ValueError, "unsharded"):
+                operation(split)
+        self.assertEqual(kernel.call_count, 2)
+
+    @staticmethod
+    def _mock_swiglu(packed, dim):
+        """Stand in for the Ascend kernel in CPU-only layout tests."""
+        gate, up = packed.chunk(2, dim=dim)
+        return torch.nn.functional.silu(gate) * up
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_npu_swiglu_invalid_layout(self, mock_platform) -> None:
+        """Feature: NPU SwiGLU layout validation.
+        Description: Split the gate across one or two mesh axes or supply a Partial tensor.
+        Expectation: Reject inputs that require communication before the local kernel.
+        """
+        op = get_distributed_op("npu_swiglu")
+        self.assertIsNotNone(op)
+        mesh = self._make_2x4_mesh(mock_platform)
+        for placements in ((Shard(1), Replicate()), (Shard(1), Shard(1))):
+            layout = _build_layout(mesh, placements, 2)
+            for dim in (1, -1):
+                with self.assertRaisesRegex(ValueError, "unsharded"):
+                    op.infer_layout([layout, dim])
+        layout = _build_layout(mesh, (Replicate(), Shard(0)), 2)
+        layout.set_partial_by_dev_axis("dp", "sum")
+        with self.assertRaisesRegex(ValueError, "has Partial status"):
+            op.infer_layout([layout, -1])
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_npu_swiglu_invalid_dim(self, mock_platform) -> None:
+        """Feature: NPU SwiGLU axis validation.
+        Description: Pass out-of-range axes and non-integers, including softmax-style tuples.
+        Expectation: Reject each invalid dimension.
+        """
+        op = get_distributed_op("npu_swiglu")
+        self.assertIsNotNone(op)
+        mesh = self._make_2x4_mesh(mock_platform)
+        layout = _build_layout(mesh, (Replicate(), Replicate()), 2)
+        for dim in (2, -3, None, (1,), True, 1.5):
+            with self.subTest(dim=dim), self.assertRaisesRegex(ValueError, "dim should"):
+                op.infer_layout([layout, dim])
+
     def test_torch_keyword_signatures(self) -> None:
         """Functional and method keywords retain Torch values, shapes and dtypes."""
         inputs = (
@@ -378,7 +479,7 @@ softmax_torch_op = ActivationWithAxisDistributedOp("softmax")
 class TestParallelSoftmax(unittest.TestCase):
     """Unit tests for SoftmaxDistributedOp (via ActivationWithAxisDistributedOp)."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures before each test method."""
         EXISTING_COMM_GROUPS.clear()
         _DEVICE_MESH_MAP.clear()
@@ -390,7 +491,7 @@ class TestParallelSoftmax(unittest.TestCase):
         self._mock_utils.get_created_group.return_value = MagicMock()
         self.addCleanup(self._utils_patcher.stop)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up after each test method."""
         EXISTING_COMM_GROUPS.clear()
         _DEVICE_MESH_MAP.clear()
