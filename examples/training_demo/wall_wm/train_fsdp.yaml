@@ -1,0 +1,208 @@
+# Wall-WM (Wan2.2-TI2V-5B VGA) bring-up recipe: HyperParallel FSDP2 only.
+# Paths are resolved relative to WALL_WM_SRC (run_fsdp.sh cd's there).
+model_type: wan
+task:
+  dof_config:
+    follow_left_ee_cartesian_pos_relative: 3
+    follow_left_ee_rotation_6D_relative: 6
+    follow_left_gripper: 1
+    follow_right_ee_cartesian_pos_relative: 3
+    follow_right_ee_rotation_6D_relative: 6
+    follow_right_gripper: 1
+  agent_pos_config:
+    follow_left_ee_cartesian_pos: 3
+    follow_left_ee_rotation_6D: 6
+    follow_left_gripper: 1
+    follow_right_ee_cartesian_pos: 3
+    follow_right_ee_rotation_6D: 6
+    follow_right_gripper: 1
+  action_horizon: 0
+  action_horizon_flow: 0
+model:
+  model_paths: null
+  model_id_with_origin_paths:
+  - Wan-AI/Wan2.2-TI2V-5B:diffusion_pytorch_model*.safetensors
+  - Wan-AI/Wan2.2-TI2V-5B:models_t5_umt5-xxl-enc-bf16.pth
+  - Wan-AI/Wan2.2-TI2V-5B:Wan2.2_VAE.pth
+  trainable_models:
+  - dit
+  - action_transformer
+  output_path: outputs/hp_fsdp
+  remove_prefix_in_ckpt: pipe.dit.
+  save_steps: 2000
+  fixed_resolution: true
+  height: 192
+  width: 224
+  dataset_num_workers: 0
+  num_epochs: 1
+  gradient_accumulation_steps: 1
+  find_unused_parameters: false
+  use_gradient_checkpointing: false
+  lr_decay_steps: null
+  lr_gamma: 0.1
+  timestep_sample_mode: uniform
+  enable_action_training_weight: true
+  extra_inputs:
+  - input_image
+  enable_action: true
+  action_dim: 20
+  action_transformer_dim: 1536
+  action_loss_weight: 1.0
+  video_loss_weight: 1.0
+  video_loss_weight_start_step: 0
+  ignore_video_loss: false
+  action_video_block_mapping: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
+  constraint_loss_weight: 0.0
+  dct_loss_weight: 0.0
+  separate_flow_matching: true
+  action_batch_size: 1
+  action_pred_type: v_pred
+  init_action_from_dit: true
+  init_cross_attn_q_from_dit: true
+  zero_init_cross_attn_o: true
+  zero_init_action_output: true
+  second_head_loss_weight: 0.0
+  scheduler_shift: 5.0
+  video_train_anchors:
+  - 45
+  video_train_anchor_inference_steps: 50
+  video_train_window: 10
+  action_timestep_mapping:
+    0: 45
+    1: 45
+    2: 45
+    3: 45
+    4: 45
+    5: 45
+    6: 45
+    7: 45
+    8: 45
+    9: 45
+    10: 45
+    11: 45
+    12: 45
+    13: 45
+    14: 45
+    15: 45
+    16: 45
+    17: 45
+    18: 45
+    19: 45
+    20: 45
+    21: 45
+    22: 45
+    23: 45
+    24: 45
+    25: 45
+    26: 45
+    27: 45
+    28: 45
+    29: 45
+    30: 45
+    31: 45
+    32: 45
+    33: 45
+    34: 45
+    35: 45
+    36: 45
+    37: 45
+    38: 45
+    39: 45
+    40: 45
+    41: 45
+    42: 45
+    43: 45
+    44: 45
+    45: 45
+    46: 45
+    47: 45
+    48: 45
+    49: 45
+  video_early_stop_for_action: true
+  local_alignment_pe: true
+  state_attn: true
+  view_as_tokens: true
+  only_train_view_attention: false
+  multi_views: true
+  num_views: 3
+  prompt_template: '{instruction}'
+  use_qwen25: false
+  qwen25_path: null
+  qwen_proj_out_dim: 4096
+  print_qwen_output: false
+  qwen25_cascade_t5: false
+  validation:
+    val_every_n_steps: 10000000
+    num_val_samples: 2
+    num_frames: 17
+    height: 192
+    width: 224
+    num_inference_steps: 50
+    cfg_scale: 1.0
+    seed: 0
+    openloop:
+      episodes_path: scripts/infer_openloop/episodes/put_spoon_to_bowl
+      episode_index: 0
+  policy:
+    action_len: 32
+  vga_post_training: true
+  vga_post_action_updates_per_video: 1
+data:
+  dataset_type: x2robot_v2
+  dataset_config_path: workspace/example/post_train/data_action_minimal_npu_sft.yml
+  event_level: true
+  enable_action: true
+  image_history_length: 1
+  action_history_length: 1
+  normalizer_config:
+    customized_action_statistic_dof: workspace/example/post_train/action_stats_minimal.json
+    min_key: q001
+    delta_key: delta_001
+  train_test_split: 1.0
+  num_workers: 2
+  prefetch_factor: 2
+  pin_memory: true
+  build_val_dataset: false
+hyperparams:
+  num_epoch: 1
+  batch_size_per_gpu: 1
+  gradient_accumulation_steps: 1
+  optimizer:
+    optimizer_type: adamw
+    learning_rate: 7.0e-05
+    weight_decay: 0.01
+    betas:
+    - 0.95
+    - 0.999
+    max_grad_norm: 1.0
+    enable_grad_clip: false
+  scheduler:
+    scheduler_type: cosine
+    num_warmup_steps: 0
+    num_training_steps: 2
+    min_lr: 1.0e-05
+distributed:
+  backend: fsdp2
+  bf16: true
+  use_mixed_precision: true
+  use_amp: false
+  use_gradient_checkpointing: false
+  fsdp:
+    sharding_strategy: full_shard
+    save_policy: full
+    reduce_dtype: fp32
+logging:
+  use_wandb: false
+  wandb_offline: true
+  log_project: demo
+  log_name: npu_hp_fsdp
+  log_entity: x2robot
+  log_interval: 1
+  save_interval: 100
+  val_interval: 99999999999
+  epoch_save_interval: 100
+  enable_validation: false
+checkpoint:
+  save_path: outputs/hp_fsdp/ckpt
+debug:
+  show_time_details: false
