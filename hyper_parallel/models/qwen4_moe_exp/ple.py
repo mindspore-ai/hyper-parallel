@@ -98,10 +98,11 @@ class PerLayerEmbedding(nn.Module):
             hidden: Flattened hyper-connection streams.
             ids: Original input tokens.
         """
-        embedding = self.ple_embedding(ids)
+        embedding = self.ple_embedding(ids).to(self.key_proj.weight.dtype)
         keys = self.norm_key(self.key_proj(embedding))
         scores = (keys * self.norm_query(hidden)).unflatten(-1, (-1, self.width)).sum(-1, keepdim=True)
         scores = scores / math.sqrt(self.width)
         gates = (scores.sign() * scores.abs().clamp_min(1e-6).sqrt()).sigmoid()
-        values = (gates * self.value_proj(embedding).unsqueeze(-2)).flatten(-2)
+        projected = self.value_proj(embedding)
+        values = (gates.to(projected.dtype) * projected.unsqueeze(-2)).flatten(-2)
         return values + run_causal_short_conv(self.norm_conv(values), self.conv1d)

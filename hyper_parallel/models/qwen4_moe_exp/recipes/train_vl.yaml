@@ -1,0 +1,96 @@
+# Launch with scripts/train_vl.py for text-only or image-text conversations.
+model:
+  _target_: hyper_parallel.models.HyperAutoModelForImageTextToText.from_pretrained
+  # Resolve the callable here so AutoModel can pass the checkpoint config to it.
+  model_factory:
+    _target_: pkgutil.resolve_name
+    name: hyper_parallel.models.qwen4_moe_exp.modeling_qwen4_moe.build_model
+  pretrained_model_name_or_path: ./inputs/Qwen4-35B-A3B
+  torch_dtype: float32
+  attn_implementation: eager
+  local_files_only: true
+  config_overrides:
+    text_config:
+      use_cache: false
+  freeze_config: "model.language_model.layers.*.ple.ple_embedding.ngram_embedding"
+  trust_remote_code: false
+model_init_dtype: float32
+ops:
+  causal_conv1d: native
+  gdn: native
+  rope: native
+  gated_residual: native
+training:
+  backend: hccl
+  init_device: meta
+  epochs: 1
+  max_steps: 100
+  global_batch_size: 8
+  micro_batch_size: 1
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 8
+  wrapper_class: [Qwen4MoeTextDecoderLayer, _VisionBlock, Embedding]
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+  reshard_after_forward: true
+  reshard_after_backward: true
+  forward_prefetch_depth: 0
+  backward_prefetch_depth: 0
+activation_checkpoint:
+  mode: full
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  data_path: ./inputs/messages.jsonl
+  data_config:
+    max_seq_len: 4096
+  model_assets:
+    # Load tokenizer-compat with the native processor and keep remote code disabled.
+    _target_: transformers.Qwen3VLProcessor.from_pretrained
+    pretrained_model_name_or_path: ./inputs/processor
+    local_files_only: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.AutoProcessorTransform
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: false
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+  sampler_type: single
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  # Keep Adam moments on the host between updates to leave room for the PLE all-gather.
+  swap:
+    enabled: true
+  adamw_config:
+    adamw_lr: &lr 1.0e-5
+    adamw_weight_decay: 0.01
+    adamw_betas: [0.9, 0.999]
+    adamw_eps: 1.0e-8
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: *lr
+    lr_warmup_steps: 0
+checkpoint:
+  save_ckpt: false
+  save_hf_weights: false
+  checkpoint_dir: ./outputs/qwen4_moe_exp/checkpoints
+profiler:
+  enable: false

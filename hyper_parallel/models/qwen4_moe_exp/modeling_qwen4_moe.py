@@ -229,6 +229,17 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         return self.mlp_hyper_connection.combine(self.mlp(inputs), residual, weights)
 
 
+def _validate_attention_mask(attention_mask: Optional[torch.Tensor]) -> None:
+    """Keep the unpadded-input check in the graph when tracing the decoder."""
+    if attention_mask is None:
+        return
+    if not torch.is_tensor(attention_mask) or attention_mask.ndim != 2:
+        raise ValueError("Qwen4-MoE sparse training requires a two-dimensional attention mask")
+    torch._assert_async(  # pylint: disable=protected-access
+        (attention_mask == 1).all(), "Qwen4-MoE sparse training requires unpadded batches",
+    )
+
+
 class Qwen4MoeTextModel(HFTextModel):
     """Use local decoder layers with the native mask, RoPE and cache lifecycle."""
 
@@ -243,12 +254,14 @@ class Qwen4MoeTextModel(HFTextModel):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(Qwen4MoeTextDecoderLayer(config, i) for i in range(config.num_hidden_layers))
         rope = config.rope_parameters
-        self.rotary_emb = RotaryEmbeddingModule(config=SimpleNamespace(
-            dim=int(config.head_dim * rope.get("partial_rotary_factor", 1.0)), base=rope["rope_theta"],
-            factor=rope.get("factor", 1.0), rope_type=rope["rope_type"], rope_parameters=rope,
-            max_position_embeddings=config.max_position_embeddings, attention_factor=1.0,
-            mrope_section=rope.get("mrope_section", [11, 11, 10]), mrope_interleaved=True,
-        ))
+        # Codegen builds both parameters and buffers on meta.
+        with torch.device(self.embed_tokens.weight.device):
+            self.rotary_emb = RotaryEmbeddingModule(config=SimpleNamespace(
+                dim=int(config.head_dim * rope.get("partial_rotary_factor", 1.0)), base=rope["rope_theta"],
+                factor=rope.get("factor", 1.0), rope_type=rope["rope_type"], rope_parameters=rope,
+                max_position_embeddings=config.max_position_embeddings, attention_factor=1.0,
+                mrope_section=rope.get("mrope_section", [11, 11, 10]), mrope_interleaved=True,
+            ))
         self.hyper_connection_mixer = GatedResidualModule(config=config, use_combine=False)
         self.gradient_checkpointing = False
         self.post_init()
@@ -284,9 +297,7 @@ class Qwen4MoeTextModel(HFTextModel):
             attention_mask: Only unpadded batches are supported.
             **kwargs: Text and multimodal inputs.
         """
-        if attention_mask is not None and (not torch.is_tensor(attention_mask) or attention_mask.ndim != 2
-                                           or not torch.all(attention_mask == 1)):
-            raise ValueError("Qwen4-MoE sparse training requires unpadded batches")
+        _validate_attention_mask(attention_mask)
         if kwargs.get("use_cache") or kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None:
             raise ValueError("Qwen4-MoE training requires use_cache=False")
         if any(kwargs.get(key) is not None for key in ("cu_seq_lens_q", "cu_seq_lens_k", "seq_idx")):
