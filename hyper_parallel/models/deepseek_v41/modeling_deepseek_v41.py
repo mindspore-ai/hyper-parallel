@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -59,6 +59,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbeddingModule
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
+from hyper_parallel.components.modules.common.vp_lm_head import build_vp_lm_head
 from hyper_parallel.components.modules.config import resolve_optimized_modules
 from hyper_parallel.components.modules.engram import Engram, EngramModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
@@ -1473,7 +1474,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = DeepseekV41Model(config, context=context, options=options)
         self.vocab_size = config.vocab_size
-        self.lm_head = CausalLMHead(config.hidden_size, config.vocab_size, context=context)
+        if context is not None and context.get("vp_lm_head") is not None:
+            if getattr(config, "tie_word_embeddings", False) or getattr(config, "v41_dspark_depth", 0):
+                raise ValueError("vp_lm_head requires untied embeddings and DSpark disabled")
+            self.lm_head = build_vp_lm_head(config.hidden_size, config.vocab_size, context=context)
+        else:
+            self.lm_head = CausalLMHead(config.hidden_size, config.vocab_size, context=context)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok

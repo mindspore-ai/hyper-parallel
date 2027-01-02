@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Bytedance Ltd. and/or its affiliates
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -90,6 +90,7 @@ from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_par
 from hyper_parallel.models._transformers.model_builder import _validate_optimize_dtype
 from hyper_parallel.models.external_state import get_model_external_state
 from hyper_parallel.models.registry import resolve_model_adapter
+from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMLoss
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
 from hyper_parallel.core.optimizer import (
     ChainedOptimizer,
@@ -594,6 +595,12 @@ class BaseTrainer(Stateful, ABC):
         if not isinstance(loss_fn, torch.nn.Module):
             raise ValueError("config.loss_fn must build a torch.nn.Module")
 
+        vp_backend = getattr(getattr(self, "distributed_setup", None), "vp_lm_head", None)
+        if vp_backend is not None:
+            if not isinstance(loss_fn, ChunkedCausalLMLoss):
+                raise ValueError("vp_lm_head requires ChunkedCausalLMLoss")
+            if getattr(getattr(self.model, "lm_head", None), "vp_backend", None) != vp_backend:
+                raise ValueError("vp_lm_head requires a model with a vocabulary-parallel output head")
         self.loss_fn = loss_fn
         # Model-integrated objectives may need to intercept the model before its
         # ordinary forward materializes an otherwise avoidable output tensor.

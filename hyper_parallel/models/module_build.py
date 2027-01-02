@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -106,6 +106,7 @@ def build_module_context(
         policy = getattr(distributed_setup, "low_precision_config", None)
     result["low_precision"] = policy if getattr(policy, "enabled", False) else None
     result["ep_config"] = getattr(distributed_setup, "ep_config", None)
+    result["vp_lm_head"] = getattr(distributed_setup, "vp_lm_head", None)
     result["legacy_low_precision_targets"] = bool(getattr(distributed_setup,
                                                           "_hp_legacy_low_precision_targets", False))
     result["sequence_parallel"] = bool(getattr(mesh, "sequence_parallel", False))
