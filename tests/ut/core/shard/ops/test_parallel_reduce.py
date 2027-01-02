@@ -23,7 +23,9 @@ import torch
 from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
+from hyper_parallel.core.shard._op_dispatch import LayoutCacheKey
 from hyper_parallel.core.shard.ops.parallel_reduce import (
+    AmaxDistributedOp,
     ReduceMaxDistributedOp,
     MaxDistributedOp,
     SumExtDistributedOp,
@@ -75,6 +77,77 @@ class TestParallelReduceMax(unittest.TestCase):
         """Set up mock and return a standard 2x2x2 (dp, cp, mp) mesh via init_device_mesh."""
         self._setup_mock_platform(mock_platform, world_size=8)
         return init_device_mesh(device_type="npu", mesh_shape=(2, 2, 2), mesh_dim_names=("dp", "cp", "mp"))
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_amax_redistributes_only_reduced_axes(self, mock_platform: MagicMock) -> None:
+        """Keep unrelated shards and divide gradients over the complete reduction slice."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        tensor = MagicMock(shape=(4, 4, 2), device_mesh=mesh, placements=(Shard(0), Shard(1), Replicate()))
+        tensor.layout = _build_layout(mesh, tensor.placements, 3)
+        op = AmaxDistributedOp()
+        _, _, cache = op.preprocess((tensor,), {"dim": -1})
+        tensor.redistribute.assert_not_called()
+        self.assertEqual(op.infer_layout(cache)[0][0].tensor_map, (2, 1))
+
+        target = (Replicate(), Shard(1), Replicate())
+        gathered = tensor.redistribute.return_value
+        gathered.layout = _build_layout(mesh, target, 3)
+        gathered.to_local.return_value = torch.tensor([[9.], [9.], [9.], [1.]], requires_grad=True)
+        args, kwargs, cache = op.preprocess((tensor, 0, True), {})
+        tensor.redistribute.assert_called_once_with(mesh, target)
+        output = op.infer_layout(cache)[0][0]
+        self.assertEqual(output.tensor_map, (-1, 1, -1))
+        self.assertFalse(output.is_partial())
+        torch.amax(*args, **kwargs).sum().backward()
+        torch.testing.assert_close(args[0].grad, torch.tensor([[1/3], [1/3], [1/3], [0.]]))
+
+    def test_amax_checks_axes_before_communication(self) -> None:
+        """Reject invalid and repeated dimensions before gathering."""
+        tensor = MagicMock(shape=(4, 4))
+        tensor.layout.is_partial.return_value = False
+        op = AmaxDistributedOp()
+        with self.assertRaisesRegex(IndexError, "out of range"):
+            op.preprocess((tensor, -3), {})
+        with self.assertRaisesRegex(ValueError, "distinct reduction axes"):
+            op.preprocess((tensor, (0, -2)), {})
+        for dim in (True, False, (True,), [0, False]):
+            with self.subTest(dim=dim), self.assertRaisesRegex(TypeError, "boolean"):
+                op.preprocess((tensor, dim), {})
+        tensor.layout.is_partial.return_value = True
+        with self.assertRaisesRegex(ValueError, "Partial status"):
+            op.preprocess((tensor, 0), {})
+        tensor.redistribute.assert_not_called()
+
+    def test_amax_scalar_axes(self) -> None:
+        """Use the same empty axis tuple for scalar execution and layout inference."""
+        tensor = MagicMock(shape=(), placements=(Replicate(),))
+        tensor.layout.is_partial.return_value = False
+        tensor.to_local.return_value = torch.tensor(3.)
+        op = AmaxDistributedOp()
+        for dim in (0, -1, (), None):
+            args, kwargs, cache = op.preprocess((tensor, dim, True), {})
+            self.assertEqual(args[1], ())
+            self.assertEqual(cache[1:], [(), True])
+            torch.testing.assert_close(torch.amax(*args, **kwargs), tensor.to_local())
+        with self.assertRaisesRegex(ValueError, "distinct reduction axes"):
+            op.preprocess((tensor, (0, -1)), {})
+        with self.assertRaisesRegex(IndexError, "out of range"):
+            op.preprocess((tensor, 1), {})
+        tensor.redistribute.assert_not_called()
+
+    def test_amax_cache_key_axis_order(self) -> None:
+        """Share keys across equivalent axis permutations while preserving keepdim."""
+        tensor = MagicMock(shape=(2, 3, 4), placements=(Replicate(),))
+        tensor.layout.is_partial.return_value = False
+        op = AmaxDistributedOp()
+        keys = []
+        for dim, keep in [((2, 0), True), ((0, -1), True), ((0, 2), False)]:
+            args, _, cache = op.preprocess((tensor, dim, keep), {})
+            self.assertEqual(args[1], (0, 2))
+            keys.append(LayoutCacheKey.from_cache_values(cache))
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
+        tensor.redistribute.assert_not_called()
 
     # ------------------------------------------------------------------
     # ReduceMaxDistributedOp — reduction scenarios
@@ -535,6 +608,10 @@ class TestParallelReduceMax(unittest.TestCase):
             lambda x: x.prod(dtype=torch.float64),
             lambda x: torch.prod(input=x, dim=1, keepdim=True, dtype=torch.float64),
             lambda x: torch.all(input=x, dim=1, keepdim=True),
+            lambda x: torch.amax(input=x, dim=(0, -1), keepdim=True),
+            lambda x: x.amax(dim=-1),
+            lambda x: x.amax(dim=()),
+            lambda x: x.amax(),
             lambda x: torch.max(input=x, other=x + 1),
             lambda x: torch.min(input=x, other=x + 1),
             lambda x: x.max(other=x + 1),
