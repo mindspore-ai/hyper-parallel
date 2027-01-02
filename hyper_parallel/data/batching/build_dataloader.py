@@ -717,6 +717,7 @@ class _DynamicBatchLoader(ABC):
         max_seq_len: Required per-row packing limit and fixed padding length.
             Oversized samples are skipped.
         min_buffered_samples: Minimum candidate samples buffered before batching.
+        global_row_cursor: Pack a deterministic Mapping sequence before slicing rows across ranks.
         drop_last: Drop an incomplete group of packed rows at finite EOF.
             Repeating iteration retains candidates across source restarts.
         repeat: Restart the source at EOF while retaining buffered candidates.
@@ -740,6 +741,7 @@ class _DynamicBatchLoader(ABC):
             save_by_idx: bool | None = None,
             max_seq_len: int,
             min_buffered_samples: int = 200,
+            global_row_cursor: bool = False,
             drop_last: bool = True,
             repeat: bool | None = None,
             sampler_type: str = "single",
@@ -767,6 +769,26 @@ class _DynamicBatchLoader(ABC):
 
         if batch_sampler is not None and batch_sampler.dp_world_size != resolved_dp_world_size:
             raise ValueError("batch_sampler.dp_world_size must match dp_world_size")
+
+        if not isinstance(global_row_cursor, bool):
+            raise ValueError("global_row_cursor must be a bool")
+        self.global_row_cursor = global_row_cursor
+        if global_row_cursor:
+            if (batch_sampler is None or _is_iterable_dataset(dataset) or sampler_type != "single"
+                    or hasattr(batch_sampler, "data_sharding") or not isinstance(self, TokenBatchLoader)):
+                raise ValueError("global_row_cursor requires single sampling on indexed text Mapping data")
+            if not drop_last:
+                raise ValueError("global_row_cursor requires drop_last=true")
+            self._physical_rank = batch_sampler.dp_rank
+            self._global_batch = batch_sampler.global_batch_size
+            if self._global_batch % (batch_size * resolved_dp_world_size):
+                raise ValueError("Global batch must contain complete distributed rounds")
+            # One source record per refill makes the packing sequence independent of both DP and MBS.
+            batch_sampler = copy.copy(batch_sampler)
+            batch_sampler.dp_rank = 0
+            batch_sampler.dp_world_size = 1
+            batch_sampler.micro_batch_size = 1
+            batch_sampler.global_micro_batch_size = 1
 
         if batch_sampler is not None:
             # Drop only incomplete packed rows, retaining every raw source tail.
@@ -855,9 +877,25 @@ class _DynamicBatchLoader(ABC):
             self._source_batches_since_restart = 0
             self._draining = False
 
-        self._batch_iterator = map(self.encode_selected_batch, self.iter_selected_batches())
+        selections = self._global_batches() if self.global_row_cursor else self.iter_selected_batches()
+        self._batch_iterator = map(self.encode_selected_batch, selections)
         self.resume_pending = False
         return self._batch_iterator
+
+    def _global_batches(self) -> Iterator[list[list[Mapping[str, Any]]]]:
+        """Commit a full global round, encoding only this rank's contiguous slice."""
+        stride = self.dp_world_size * self.batch_size
+        start = self._physical_rank * self.batch_size
+        rows = []
+        for index, buffer in enumerate(self._ready_buffers(), start=self._batches_yielded):
+            offset = index % stride
+            selected = buffer.get_micro_batch()
+            if start <= offset < start + self.batch_size:
+                rows.append(selected)
+            if offset + 1 == stride:
+                self._batches_yielded += stride
+                yield rows
+                rows = []
 
     def iter_selected_batches(self) -> Iterator[list[list[Mapping[str, Any]]]]:
         """Advance the packing buffer independently of sample encoding and collation."""
@@ -886,8 +924,9 @@ class _DynamicBatchLoader(ABC):
 
     def _ready_buffers(self) -> Iterator[BaseCandidateBuffer]:
         """Refill at the original micro-batch boundaries, including the finite source tail."""
+        width = 1 if self.global_row_cursor else self.batch_size
         # Use ready checkpointed candidates before advancing the source.
-        while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
+        while self.candidate_buffer.is_ready_for_micro_batch(width):
             yield self.candidate_buffer
 
         while not self._draining:
@@ -900,7 +939,7 @@ class _DynamicBatchLoader(ABC):
                 if len(self.candidate_buffer.buffer) > buffered_samples:
                     self._source_batches_since_restart += 1
 
-                while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
+                while self.candidate_buffer.is_ready_for_micro_batch(width):
                     yield self.candidate_buffer
 
             if not self.repeat:
@@ -977,6 +1016,13 @@ class _DynamicBatchLoader(ABC):
             "batch_size": self.batch_size,
             "global_batch_size": getattr(sampler, "global_batch_size", None),
         }
+        if self.global_row_cursor:
+            topology.update(dp_rank=0, batch_size=1, dp_world_size=1,
+                            consumed_rows=self._batches_yielded, round_size=self.dp_world_size * self.batch_size,
+                            packing_limit=self.candidate_buffer.token_budget,
+                            candidate_limit=self.candidate_buffer.min_buffered_samples,
+                            source_size=sampler.total_samples, repeating=self.repeat,
+                            physical_dp=self.dp_world_size)
         if self._elastic_streams is not None:
             return {**topology, "elastic_online": self._elastic_streams.state_dict()}
         state = {
@@ -1016,6 +1062,8 @@ class _DynamicBatchLoader(ABC):
         if not state:
             return True
         source = online_state(state)
+        if self.global_row_cursor:
+            return False
         return source.get("dp_world_size") != 1 and self._needs_repartition(source)
 
     def _needs_repartition(self, source: Mapping[str, Any]) -> bool:
@@ -1059,6 +1107,28 @@ class _DynamicBatchLoader(ABC):
         Args:
             state_dict: Saved source progress and unconsumed candidate buffer.
         """
+        if self.global_row_cursor:
+            states = state_dict.get("rank_states", [state_dict])
+            if not states:
+                raise ValueError("Missing global row checkpoint")
+            state_dict = states[0]
+            source = online_state(state_dict)
+            consumed = source.get("consumed_rows")
+            if (consumed is None or consumed != source["batches_yielded"] or consumed < 0
+                    or source["global_batch_size"] != self._global_batch
+                    or source["repeating"] != self.repeat
+                    or source["source_size"] != self.source_dataloader.batch_sampler.total_samples
+                    or source["packing_limit"] != self.candidate_buffer.token_budget
+                    or source["candidate_limit"] != self.candidate_buffer.min_buffered_samples):
+                raise ValueError("Incompatible global row checkpoint or packing configuration")
+            resized = (source["physical_dp"] != self.dp_world_size
+                       or source["round_size"] != self.dp_world_size * self.batch_size)
+            if consumed % source["round_size"] or (resized and consumed % self._global_batch):
+                raise ValueError("Changing the global round requires a complete optimizer step")
+            self._restore_local_state(state_dict)
+            return
+        if any("consumed_rows" in online_state(item) for item in (state_dict.get("rank_states") or [state_dict])):
+            raise ValueError("Global row checkpoint requires global_row_cursor=true")
         source = online_state(state_dict)
         elastic_state = source.get("elastic_online")
         rank_states = state_dict.get("rank_states")
@@ -1081,6 +1151,10 @@ class _DynamicBatchLoader(ABC):
                 drop_last=self.drop_last, factory=self._restore_stream, encode=self.encode_selected_batch,
             )
             return
+        self._restore_local_state(state_dict)
+
+    def _restore_local_state(self, state_dict: Mapping[str, Any]) -> None:
+        """Restore a single source and its pending candidates."""
         self._elastic_streams = None
         checkpoint_state = copy.deepcopy(dict(state_dict))
         self.source_repeat_num = checkpoint_state.get("source_epoch", 0)
@@ -1090,7 +1164,7 @@ class _DynamicBatchLoader(ABC):
         self._draining = checkpoint_state.get("draining", False)
         saved_dp_world_size = checkpoint_state.get("dp_world_size", self.dp_world_size)
 
-        if saved_dp_world_size != self.dp_world_size:
+        if not self.global_row_cursor and saved_dp_world_size != self.dp_world_size:
             raise ValueError(
                 "Online dataloader resume does not support DP world-size changes: "
                 f"saved_dp_world_size={saved_dp_world_size}, current_dp_world_size={self.dp_world_size}"

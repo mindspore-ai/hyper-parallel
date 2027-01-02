@@ -900,3 +900,17 @@ enable_dataset_logging("debug", ranks=None)
 ```
 
 Logs cover sources, splits/blending, Datasets, Samplers, DataLoaders, and parallel batch shapes, without recording sample text.
+
+### Global packed-row cursor for Online Mapping
+
+Set `dataloader.global_row_cursor: true` from the start of training with `TokenBatchLoader`,
+`sampler_type: single` and `drop_last: true`. Use deterministic indexed
+text with unchanged data order, transforms, token budget, candidate threshold, repeat setting and GBS.
+At complete optimizer steps you may change DP and MBS if GBS is divisible by their product.
+The default is off. Existing per-rank checkpoints require the original mode.
+
+Each reader selects the same global sequence one row at a time, then packs and collates its local
+slice. Each round commits DP × MBS rows. Finite incomplete rounds are discarded. A single reader
+snapshot contains the committed row count, source cursor and pending candidates. The trainer still
+writes per-rank extra state. This mode duplicates source reads, transformations and candidate
+selection across ranks and can change the initial row grouping relative to local packing.
