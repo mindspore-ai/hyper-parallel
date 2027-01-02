@@ -40,7 +40,8 @@ from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, on
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
-    get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
+    DropLastUnit, get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress,
+    sampler_state_for_load, validate_sampler_tail_unit,
 )
 
 from hyper_parallel.data.distributed import (
@@ -146,6 +147,7 @@ def _build_distributed_packing_config(
         "local_batch_size",
         "dp_dim_names",
         "drop_last",
+        "drop_last_unit",
         "seed",
         "num_workers",
         "pin_memory",
@@ -248,6 +250,12 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
     return None
 
 
+def _is_loader_target(dataloader_target: Any, loader_type: type) -> bool:
+    """Identify class-based loader targets before constructing a split's sampler."""
+    target = getattr(dataloader_target, "_target_", None)
+    return isinstance(target, type) and issubclass(target, loader_type)
+
+
 def _build_native_sampler_loader(
         dataset: Any,
         batch_sampler: Any,
@@ -274,9 +282,7 @@ def _build_native_sampler_loader(
     if int(getattr(mesh_context, "pp_size", 1)) != 1:
         raise ValueError("Native BatchSampler balancing does not yet support pipeline parallelism")
 
-    target_callable = getattr(dataloader_target, "_target_", None)
-
-    if isinstance(target_callable, type) and issubclass(target_callable, _DynamicBatchLoader):
+    if _is_loader_target(dataloader_target, _DynamicBatchLoader):
         raise ValueError("Native BatchSampler balancing must not override native batches with dynamic batching")
 
     config = _build_distributed_packing_config(
@@ -323,10 +329,21 @@ def _build_native_sampler_loader(
 
 def _build_split_batch_sampler(
         dataset: Any, dataloader_target: Any, training_config: Any, mesh_context: Any, seed: int,
+        *, drop_last_unit: DropLastUnit,
 ) -> Any:
     """Build rank-local sampling for mapping datasets; iterable sources own their order."""
 
-    if _is_iterable_dataset(dataset):
+    iterable = _is_iterable_dataset(dataset)
+    if drop_last_unit != "micro_batch":
+        balanced = getattr(dataloader_target, "load_balance", None) is not None
+        if iterable or _is_loader_target(dataloader_target, _DynamicBatchLoader) or (
+                not balanced and not _is_loader_target(dataloader_target, FixedBatchDataLoader)
+        ):
+            raise ValueError(
+                f"dataloader.drop_last_unit={drop_last_unit!r} requires a mapping Dataset and "
+                "FixedBatchDataLoader or native BatchSampler balancing"
+            )
+    if iterable:
         return None
 
     return build_dataset_batch_sampler(
@@ -337,6 +354,7 @@ def _build_split_batch_sampler(
         dp_rank=mesh_context.dp_rank,
         data_rearrange_map=getattr(dataloader_target, "data_rearrange_map", None),
         sampler_type=getattr(dataloader_target, "sampler_type", "single"),
+        drop_last_unit=drop_last_unit,
         data_sharding=getattr(dataloader_target, "data_sharding", False),
         seed=seed,
     )
@@ -408,6 +426,7 @@ def build_dataloader(
     sampler_type = getattr(dataloader_target, "sampler_type", "single")
     data_config = data_config or {}
     load_balance = _resolve_load_balance(dataloader_target, data_config)
+    train_drop_last_unit = getattr(dataloader_target, "drop_last_unit", "micro_batch")
     dataloaders: list[Any | None] = [None] * len(datasets)
     batch_samplers: list[Any | None] = [None] * len(datasets)
 
@@ -418,6 +437,7 @@ def build_dataloader(
 
         batch_sampler = _build_split_batch_sampler(
             dataset, dataloader_target, training_config, mesh_context, seed,
+            drop_last_unit=train_drop_last_unit if split_name == "train" else "micro_batch",
         )
 
         if load_balance is not None:
@@ -446,6 +466,22 @@ def build_dataloader(
 
     logger.debug("Finished building train/valid/test DataLoaders")
     return tuple(dataloaders), tuple(batch_samplers)
+
+
+def _restored_batches_in_pass(loader: Any, checkpoint: Mapping[str, Any]) -> int:
+    """Convert a native global cursor to delivered rounds on the current DP layout."""
+    saved = checkpoint["batches_in_pass"]
+    state = checkpoint["dataloader"]
+    if not isinstance(loader, (FixedBatchDataLoader, DistributedDataLoader)) or not isinstance(state, Mapping):
+        return saved
+    cursor = get_sampler_checkpoint_state(state)
+    if cursor is None or cursor.get("drop_last_unit") != "global_batch":
+        return saved
+    if isinstance(loader, DistributedDataLoader):
+        width = loader.repeat_progress()["global_micro_batch_size"]
+    else:
+        width = loader.batch_sampler.global_micro_batch_size
+    return (cursor["consumed_samples"] + width - 1) // width + (checkpoint.get("replay_batches") or 0)
 
 
 class RepeatingDataLoader:
@@ -547,7 +583,7 @@ class RepeatingDataLoader:
                 raise ValueError("Replaying a partially delivered balance window requires a balanced loader.")
             self.source_dataloader.load_state_dict(checkpoint_state["dataloader"])
         self.source_repeat_num = checkpoint_state["source_epoch"]
-        self._micro_batches_since_restart = checkpoint_state["batches_in_pass"]
+        self._micro_batches_since_restart = _restored_batches_in_pass(self.source_dataloader, checkpoint_state)
         self._repeating_iterator = None
 
     def state_dict_for_load(self) -> dict[str, Any]:
@@ -645,25 +681,36 @@ class FixedBatchDataLoader(StatefulDataLoader):
         """Request native worker state and shared or legacy sampler cursors."""
         return sampler_state_for_load(self.state_dict())
 
+    def _requires_repartition(self, cursor: Mapping[str, Any] | None) -> bool:
+        """Validate the policy before torchdata can defer restoration to the next iterator."""
+        if not isinstance(cursor, Mapping):
+            return False
+        if hasattr(self.batch_sampler, "drop_last_unit"):
+            validate_sampler_tail_unit(
+                cursor, self.batch_sampler.drop_last_unit, drop_last=getattr(self.batch_sampler, "drop_last", True),
+            )
+        return any(
+            cursor.get(name) != getattr(self.batch_sampler, name, cursor.get(name))
+            for name in ("global_batch_size", "dp_world_size")
+        )
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore torchdata state, or a balanced loader's complete native cursor.
 
         Args:
             state_dict: State saved by the ordinary or balanced native loader.
         """
+        sampler = get_sampler_checkpoint_state(state_dict)
+        snapshot = state_dict.get("_snapshot", {}).get("_main_snapshot", {})
+        native_sampler = sampler if sampler is not None else snapshot.get("_index_sampler_state")
+        repartition = self._requires_repartition(native_sampler)
+
         # The training frame may still retain the old iterator during rollback.
         # Stop its producers before torchdata drops the loader's iterator reference.
         iterator = self._iterator
         if self.num_workers > 0 and iterator is not None:
             # torchdata exposes worker shutdown only through its iterator's private API.
             iterator._shutdown_workers()  # pylint: disable=protected-access
-        sampler = get_sampler_checkpoint_state(state_dict)
-        snapshot = state_dict.get("_snapshot", {}).get("_main_snapshot", {})
-        native_sampler = sampler if sampler is not None else snapshot.get("_index_sampler_state")
-        repartition = isinstance(native_sampler, Mapping) and any(
-            native_sampler.get(name) != getattr(self.batch_sampler, name, native_sampler.get(name))
-            for name in ("global_batch_size", "dp_world_size")
-        )
 
         if state_dict.get("global_rank") is None and has_torchdata_state(state_dict) and not repartition:
             if isinstance(native_sampler, Mapping) and native_sampler.get("epoch") is not None:
@@ -769,6 +816,8 @@ class _DynamicBatchLoader(ABC):
             raise ValueError("batch_sampler.dp_world_size must match dp_world_size")
 
         if batch_sampler is not None:
+            if getattr(batch_sampler, "drop_last_unit", "micro_batch") == "global_batch":
+                raise ValueError("Dynamic packing does not support drop_last_unit='global_batch'")
             # Drop only incomplete packed rows, retaining every raw source tail.
             batch_sampler.drop_last = False
 
