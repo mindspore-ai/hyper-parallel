@@ -108,6 +108,31 @@ def _dry_run_is_index_cache_owner(rank: int) -> bool:
     return True
 
 
+def _dry_run_build_norm_shard_plan(model, excluded_params, mesh_context):
+    """Check local shard geometry and count each local dense gradient once."""
+    del mesh_context
+    # Keep this module torch-free until the trainer runs.
+    import torch.distributed as dist  # pylint: disable=C0415
+    from hyper_parallel.core.utils.clip_grad import NormShardPlan, _norm_coverage  # pylint: disable=C0415
+
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    excluded_ids = {id(param) for param in excluded_params}
+    representatives = {}
+    replica_ranks = {}
+    for fqn, param in model.named_parameters():
+        if param.requires_grad and id(param) not in excluded_ids:
+            _norm_coverage(param)
+            representatives[fqn] = True
+            replica_ranks[fqn] = (rank,)
+    return NormShardPlan(representatives, replica_ranks)
+
+
+def _dry_run_check_dense_grad_presence(present, replica_ranks):
+    """Keep the local stale-plan check without exchanging masks with absent peers."""
+    if present.keys() != replica_ranks.keys():
+        raise ValueError("Dense parameter names changed after norm shard planning")
+
+
 def _dry_run_all_gather_object(local_object, world_size: int, use_collectives: bool):
     """Return this rank's own object as a one-element gather list.
 
@@ -483,7 +508,7 @@ def _install(patcher: _Patcher) -> None:
         cp_convolution,
     )
     from hyper_parallel.core.distributed_checkpoint import utils as dcp_utils  # pylint: disable=C0415
-    from hyper_parallel.core.utils import communication  # pylint: disable=C0415
+    from hyper_parallel.core.utils import clip_grad, communication  # pylint: disable=C0415
     from hyper_parallel.data.offline import build_dataset  # pylint: disable=C0415
     from hyper_parallel.data.parallel import dataloader_parallel  # pylint: disable=C0415
     from hyper_parallel.data.tools import io  # pylint: disable=C0415
@@ -524,6 +549,9 @@ def _install(patcher: _Patcher) -> None:
         aliases=True,
     )
     patcher.patch(io, "_is_index_cache_owner", _dry_run_is_index_cache_owner)
+    # Fake all-gather repeats one local shard for every peer, so it cannot establish global coverage.
+    patcher.patch(clip_grad, "build_norm_shard_plan", _dry_run_build_norm_shard_plan, aliases=True)
+    patcher.patch(clip_grad, "_check_dense_grad_presence", _dry_run_check_dense_grad_presence)
     patcher.patch(dcp_utils, "all_gather_object", _dry_run_all_gather_object, aliases=True)
     patcher.patch(collectives, "ep_exchange_counts", _dry_run_ep_exchange_counts, aliases=True)
     patcher.patch(collectives, "ep_all_to_all", _make_dry_run_all_to_all(), aliases=True)
