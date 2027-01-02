@@ -6,7 +6,7 @@
 
 `Predictor` 接收内存中的文本，直接返回生成结果列表。调用方提供已经加载的模型和 tokenizer。
 独立的 [CLI 示例](../../examples/predict/run_predict.py) 负责准备这两个对象，再打印返回结果。
-这两个入口均不经过 Trainer，也不需要训练配置。
+已有模型和 CLI 入口均可独立使用。也可以通过训练配置加载完整模型，见下文。
 
 当前已验证完整放在单设备上的原生 Qwen3 和 Qwen3-MoE 小模型结构，以及官方 Qwen3-0.6B 权重。
 应用可以启动多个独立进程，每个进程持有完整模型副本并处理各自输入。
@@ -76,6 +76,29 @@ Predictor(model, tokenizer, generation_config=None, *, device=None, rng=None, ba
 可通过 `device` 指定输入设备，通过 `rng` 传入采样使用的 `torch.Generator`；指定设备不会自动搬运模型。
 随机数生成器的状态会在多次采样调用间持续推进。`Predictor` 不负责创建或搬移模型、配置并行策略、
 恢复训练 checkpoint。
+
+## 从训练配置启动独立推理
+
+使用 `load_training_config` 读取训练 YAML，再用 `build_predictor` 构建模型、分词器和输入构造器。
+工厂在当前进程中调用配方指定的模型加载函数，无需启动 Trainer。
+如需恢复训练保存的完整 DCP 权重，指定检查点目录或 `LATEST`。后者在 `checkpoint.checkpoint_dir`
+下查找，未找到时会报错。无需训练数据集或优化器。
+
+```python
+from hyper_parallel.trainer.config.parser import load_training_config
+from hyper_parallel.trainer.predict import build_predictor
+
+config = load_training_config("train.yaml", ["--checkpoint.restore_from=/path/to/checkpoint"])
+predictor = build_predictor(config, batch_size=2)
+results = predictor.predict(["介绍一下北京", "介绍一下上海"], max_new_tokens=32)
+```
+
+默认构建单设备完整模型，算子和存储设置需与设备兼容。
+每步使用 `use_cache=False` 执行完整前缀的前向计算，只合并等长请求。
+配方中的 `dataloader.get_batch` 负责生成 Attention Mask、Position IDs 和模型扩展字段。
+在线文本每条请求作为一个文档，离线文本沿用训练的 EOD 规则。
+
+详见 [Predict 复用训练前向](../design/predict_training_forward.zh.md)。
 
 ## 返回结果与多进程职责
 
@@ -153,7 +176,7 @@ python examples/predict/run_predict.py \
 当前是静态批处理：整批生成结束后再处理下一批，提前结束的请求仍保留在当前 batch 中，不中途换入新请求。
 Continuous batching 尚未实现；是否需要 padding 也取决于底层是否支持变长序列执行。
 
-`use_cache=True` 会在一次生成过程中复用 Key/Value，也可以关闭。
+原有生成路径支持 `use_cache=True`，在一次生成过程中复用 Key/Value，也可以关闭。
 不同 predict 调用不共享 KV cache。实现多轮对话时，调用方维护 `messages` 列表，每轮追加用户消息，
 执行 `predictor.predict({"messages": messages})`，再把返回的 `generated_text` 作为 assistant 消息加入历史。
 可以复用已加载模型，但每轮都会对完整历史重新执行 prefill。交互循环和历史长度管理由调用方负责。

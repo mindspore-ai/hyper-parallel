@@ -690,6 +690,7 @@ class DistributedCheckpointer(CheckpointerBase):
             dcp_load(
                 state,
                 checkpoint_id=path,
+                no_dist=not dist.is_initialized(),
                 planner=_ModelStrictLoadPlanner(partial_load_mode=self.partial_load_mode),
                 enable_consistency_check=self.enable_consistency_check,
             )
