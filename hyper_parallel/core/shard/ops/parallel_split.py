@@ -18,7 +18,16 @@ Distributed implementation for Split operator.
 
 import copy
 import math
-from typing import Tuple
+from operator import index
+from typing import Callable, NamedTuple, Optional, Tuple
+
+import torch
+import torch.distributed as dist
+
+from hyper_parallel.core.dtensor import _utils
+from hyper_parallel.core.dtensor.dtensor import DTensor, _build_layout
+from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Replicate, Shard, StridedShard
 
 from .parallel_ops import DistributedOp
 
@@ -29,6 +38,11 @@ def _normalize_split_with_size_args(x, split_sections, dim):
 
 def _normalize_split_args(tensor, split_size_or_sections, dim=0):
     return (tensor, split_size_or_sections, dim), {}
+
+
+# Preserve the keyword names accepted by torch.chunk.
+def _normalize_chunk_args(input, chunks, dim=0):  # pylint: disable=redefined-builtin
+    return (input, index(chunks), index(dim)), {}
 
 
 def _normalize_split_tensor_args(x, split_size, dim):
@@ -253,6 +267,116 @@ class SplitDistributedOp(DistributedOp):
             )
 
         return (tuple(copy.deepcopy(layout) for _ in range(output_num)), None)
+
+
+class _ChunkOutput(NamedTuple):
+    """A shape-only DTensor stores its global shape separately from its layout."""
+
+    layout: Layout
+    shape: tuple
+
+
+def _gather_chunk_axis(local_tensor, mesh, axis, dim):
+    """Gather equal-width blocks within one mesh group, retaining uneven shards on other axes."""
+    ranks = mesh.get_devices_for_axis(axis, mesh.rank)
+    group = _utils.create_group(ranks)
+    # The variable gather supports subgroup backward on Gloo and HCCL along dimension zero.
+    widths = [local_tensor.size(dim)] * len(ranks)
+    gathered = _utils.differentiable_variable_all_gather(local_tensor.movedim(dim, 0), widths, group)
+    order = dist.get_process_group_ranks(group)
+    if tuple(order) != tuple(ranks):
+        blocks = gathered.chunk(len(ranks), 0)
+        gathered = torch.cat([blocks[order.index(rank)] for rank in ranks], 0)
+    return gathered.movedim(0, dim).contiguous()
+
+
+class ChunkDistributedOp(SplitDistributedOp):
+    """Split a global tensor into at most the requested number of chunks."""
+
+    def preprocess(self, args: tuple, kwargs: dict) -> tuple:
+        """Cache the full logical shape, including dimensions sharded unevenly."""
+        args, kwargs = _normalize_chunk_args(*args, **kwargs)
+        tensor, chunks, dim = args
+        return (tensor.to_local(), chunks, dim), kwargs, [tensor.layout, dim, chunks, tuple(tensor.shape)]
+
+    @staticmethod
+    def _validate_input_layouts(op_name, ndim, dim, chunks):
+        if not -ndim <= dim < ndim:
+            raise ValueError(f"For {op_name}, dimension should be in range [{-ndim}, {ndim}), but got {dim}.")
+        if chunks <= 0:
+            raise ValueError(f"For {op_name}, chunks should be positive, but got {chunks}.")
+
+    def infer_layout(self, cache_values: list) -> Tuple[tuple, None]:
+        """Infer one layout for each returned chunk.
+
+        Rules:
+            Reject partial inputs. Replicate only mesh axes that shard the chunk
+            dimension, preserving all independent sharding.
+        """
+        source, dim, chunks, shape = cache_values
+        ndim = len(shape)
+        self._check_partial_inputs([source])
+        self._validate_input_layouts(self.op_name, ndim, dim, chunks)
+        dim %= ndim
+        placements = tuple(
+            Replicate() if p.is_shard() and p.dim % ndim == dim else p for p in source.placements
+        )
+        layout = source if placements == tuple(source.placements) else _build_layout(source.mesh, placements, ndim)
+
+        # E.g. 4 elements in 3 chunks gives two chunks of width 2. An empty
+        # axis is special: torch.chunk returns the requested number of empties.
+        length = shape[dim]
+        width = (length + chunks - 1) // chunks
+        count = (length + width - 1) // width if width else chunks
+        layouts, _ = super().infer_layout([layout, dim, count])
+        outputs = []
+        for i, out in enumerate(layouts):
+            size = min(width, length - i * width)
+            chunk_shape = shape[:dim] + (size,) + shape[dim + 1:]
+            if source.tensor_stride is not None:
+                # A chunk is a view. Preserve the logical stride on each independent layout.
+                out.set_tensor_meta(chunk_shape, source.tensor_stride, source.tensor_dtype)
+            outputs.append(_ChunkOutput(out, chunk_shape))
+        return tuple(outputs), None
+
+    @staticmethod
+    def wrap_output(py_output: tuple, output_layouts: tuple) -> tuple:
+        """Use the logical shape even when local shard sizes differ across ranks."""
+        if len(py_output) != len(output_layouts):
+            raise RuntimeError(f"Expected {len(output_layouts)} chunks, got {len(py_output)}.")
+        return tuple(
+            DTensor.from_local_with_layout(item, out.layout, shape=out.shape)
+            for item, out in zip(py_output, output_layouts)
+        )
+
+    @staticmethod
+    def get_expand_impl(func: Callable, infer_result: tuple, cache_values: list) -> Optional[Callable]:
+        """Gather a partitioned chunk axis before applying the native local operation."""
+        source, _, _, shape = cache_values
+        target = infer_result[0][0].layout
+        if tuple(source.placements) == tuple(target.placements):
+            return None
+
+        # General uneven redistribution is export-only. Keep independent uneven shards local.
+        axes = [i for i, (src, dst) in enumerate(zip(source.placements, target.placements)) if src != dst]
+        if source.has_uneven_shard and len(axes) == 1:
+            axis = axes[0]
+            shard = source.placements[axis]
+            plain = isinstance(shard, Shard) and not isinstance(shard, (StridedShard, RaggedShard))
+            if plain and not shard.uneven_shard and shape[shard.dim] % source.mesh_shape[axis] == 0:
+                def _chunk_mixed(local_tensor, chunks, dim):
+                    gathered = _gather_chunk_axis(local_tensor, source.mesh, axis, dim)
+                    return gathered.chunk(chunks, dim)
+
+                return _chunk_mixed
+
+        def _chunk_sharded(local_tensor, chunks, dim):
+            tensor = DTensor.from_local_with_layout(local_tensor, source, shape=shape)
+            gathered = tensor.redistribute(target.mesh, target.placements)
+            # The cached closure must not retain a per-call dispatch proxy and its inputs.
+            return gathered.to_local().chunk(chunks, dim)
+
+        return _chunk_sharded
 
 
 class SplitTensorDistributedOp(DistributedOp):
