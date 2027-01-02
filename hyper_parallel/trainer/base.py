@@ -175,14 +175,10 @@ def _resolve_replica_dedup(
     return dedup
 
 
-def _needs_optimizer_layouts(
-    config: TrainerConfig, optimizer: ChainedOptimizer, sharded: bool, persistent_quantized_weights: bool,
-) -> bool:
+def _needs_optimizer_layouts(config: TrainerConfig, optimizer: ChainedOptimizer, sharded: bool) -> bool:
     """Identify optimizers that must wait for the graph compiler's parameter layouts."""
     if not config.compile.selects_graph_compiler():
         return False
-    if persistent_quantized_weights:
-        raise ValueError("Quantized weights require eager FSDP parameter management")
     return sharded or config.optimizer.fp32_main_params or any(
         getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers
     )
@@ -834,6 +830,13 @@ class BaseTrainer(Stateful, ABC):
         self._pending_optimizer_swap: Optional[OptimizerSwapConfig] = None
         monitor = getattr(self, "monitor", None)
         persistent_quantized_weights = _uses_quantized_weights(config)
+        # Direct CSA2 cache formats are activation-only. Only a weight provider
+        # needs persistent storage or the graph's optimizer binding.
+        if persistent_quantized_weights and config.training.low_precision.active_direct_formats():
+            persistent_quantized_weights = any(
+                callable(getattr(module, "quantized_parameter_specs", None)) for module in self.model.modules()
+            )
+        self._graph_quantized_weights = persistent_quantized_weights and config.compile.selects_graph_compiler()
         external = get_model_external_state(self.model)
         dedup = _resolve_replica_dedup(config, getattr(self, "mesh", None), persistent_quantized_weights)
         sharded = dedup is not None
@@ -865,11 +868,13 @@ class BaseTrainer(Stateful, ABC):
                 self.optimizer = external.build_optimizer(config.optimizer, wrap_dense=wrap_dense)
             return
 
+        if self._graph_quantized_weights and not config.optimizer.fp32_main_params:
+            raise ValueError("Graph weight quantization requires fp32_main_params=true")
         with defer_replica_planning() if sharded else nullcontext():
             optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
         if monitor is not None:
             monitor.bind_optimizer(optimizer)
-        if _needs_optimizer_layouts(config, optimizer, sharded, persistent_quantized_weights):
+        if _needs_optimizer_layouts(config, optimizer, sharded):
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
         if sharded:
@@ -879,7 +884,7 @@ class BaseTrainer(Stateful, ABC):
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer
         )
-        if persistent_quantized_weights:
+        if persistent_quantized_weights and not self._graph_quantized_weights:
             prepare_quantized_parameters(self.model)
         if config.optimizer.swap.enabled:
             if self._optimizer_needs_layouts:
@@ -953,6 +958,7 @@ class BaseTrainer(Stateful, ABC):
         self.graph_compiler = GraphCompiler(
             model=self.model,
             train_fn=self._graph_train_fn,
+            quantized_weights=getattr(self, "_graph_quantized_weights", False),
             trainer_config=self.config,
             device=self.device,
             mesh_context=self.mesh,

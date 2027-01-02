@@ -1589,6 +1589,12 @@ class FSDPPass(GraphPass):
             )
 
         self._rewire_backward_users(recreate)
+        # Rematerialized weight projections can be the only readers of a direction.
+        # Remove just their dead forward views so packing sees the live fields.
+        if any(n.meta.get("fsdp_weight_read") for n in recreate):
+            for original in reversed(recreate):
+                if original is not wait and not original.users:
+                    graph.erase_node(original)
         self._insert_reshard_free(graph, wait2, record, order, backward=True)
         return True
 
@@ -1736,6 +1742,11 @@ class FSDPPass(GraphPass):
         if node.op != "call_function":
             return ()
         target, aten = node.target, torch.ops.aten
+        if node.meta.get("fsdp_weight_read") and node.args[0] is source:
+            # Lowering replaces every data and scale output with a packed weight read.
+            # Track all tuple slots so backward can re-gather just the directions it uses.
+            returns = getattr(getattr(target, "_schema", None), "returns", ())
+            return tuple(range(len(returns))) or (0,)
         if target is _GETITEM:
             container, index = node.args
             if isinstance(container, (list, tuple, dict)) and isinstance(index, (int, str)):
@@ -1901,6 +1912,7 @@ class FSDPPass(GraphPass):
             "stack_trace",
             "tensor_meta",
             "val",
+            "fsdp_weight_read",
         ):
             value = original.meta.get(key)
             if value is not None:

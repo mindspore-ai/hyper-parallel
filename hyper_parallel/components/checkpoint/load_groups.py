@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -226,11 +226,17 @@ def join_fqn(module_name: str, tensor_name: str) -> str:
 
 
 def build_load_targets(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Collect state-dict targets, excluding module extra state by its reserved name."""
-    return {
+    """Collect writable checkpoint targets, excluding reserved module extra state."""
+    targets = {
         name: tensor for name, tensor in model.state_dict(keep_vars=True).items()
         if name.rsplit(".", 1)[-1] != "_extra_state"
     }
+    # Graph quantization exports BF16 copies even with keep_vars=True. Both HF loaders
+    # write in place, so target the live FP32 shards and preserve tied parameter identities.
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        if name in targets and hasattr(parameter, "_graph_quantized_shard"):
+            targets[name] = parameter
+    return targets
 
 
 def mark_loaded_tensors_initialized(model: nn.Module, loaded_keys: Iterable[str]) -> None:

@@ -28,8 +28,10 @@ import torch
 
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
-from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.components.modules.linear import Linear, LowPrecisionLinear
 from hyper_parallel.components.optim import AdamW, Muon, Sinkhorn
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
+from hyper_parallel.components.quantization.functional.mxfp8_linear_func import MXFP8LinearStrategy
 from hyper_parallel.core.optimizer.optimizer import DEFER_REPLICA_PLANNING
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
 from hyper_parallel.trainer.runtime import pipeline
@@ -154,6 +156,60 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
 
 class TestQuantizedOptimizerConfig(unittest.TestCase):
     """Resolve persistent weights from configuration without building a model."""
+
+    def test_cache_only_skips_persistent_weights(self) -> None:
+        """Activations alone do not require FP32 masters, eager parameter conversion or graph weight buffers."""
+        for graph in (False, True):
+            with self.subTest(graph=graph), patch.object(base_module, "prepare_quantized_parameters") as prepare:
+                trainer = MagicMock()
+                trainer.model = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
+                trainer.config.training.low_precision = LowPrecisionConfig(
+                    enabled=True, dtype_schemes={"swa_kv": {"act_format": "fp8_e4m3"}},
+                )
+                trainer.config.compile.selects_graph_compiler.return_value = graph
+                trainer.config.optimizer.fp32_main_params = False
+                trainer.config.optimizer.swap.enabled = False
+                raw = trainer.config.optimizer.target.build.return_value.get_optimizer.return_value
+                base_module.BaseTrainer._build_optimizer(trainer)
+                prepare.assert_not_called()
+                self.assertFalse(trainer._graph_quantized_weights)
+                self.assertIs(trainer.optimizer, raw)
+
+    def test_quantized_graph_defers_binding_without_replica_dedup(self) -> None:
+        """Keep graph-owned FP32 masters when replica sharding is enabled by default."""
+        trainer = MagicMock()
+        trainer.mesh.dp_replicate_size = 2
+        trainer.model = LowPrecisionLinear(64, 64, bias=False, strategy=MXFP8LinearStrategy()).bfloat16()
+        trainer.config.training.low_precision = LowPrecisionConfig(enabled=True)
+        trainer.config.compile.selects_graph_compiler.return_value = True
+        trainer.config.optimizer.replica_dedup = base_module.ReplicaDedupConfig(enabled=True)
+        trainer.config.optimizer.fp32_main_params = True
+        trainer.config.optimizer.swap.enabled = False
+        target = trainer.config.optimizer.target
+        target.callable = Muon
+        raw = target.build.return_value.get_optimizer.return_value
+        with patch.object(base_module, "ShardedOptimizer") as sharded, \
+                patch.object(base_module, "prepare_quantized_parameters") as prepare, \
+                patch.object(base_module, "Float16OptimizerWithFloat16Params") as wrap:
+            base_module.BaseTrainer._build_optimizer(trainer)
+        sharded.assert_not_called()
+        prepare.assert_not_called()
+        raw.defer_parameter_binding.assert_called_once_with()
+        wrap.assert_called_once_with(raw, trainer.model)
+        self.assertTrue(trainer._graph_quantized_weights)
+        self.assertTrue(trainer._optimizer_needs_layouts)
+        self.assertIs(trainer.optimizer, wrap.return_value)
+
+    def test_quantized_graph_rejects_missing_masters_before_optimizer_build(self) -> None:
+        """Fail before allocating optimizer state for an invalid graph weight recipe."""
+        trainer = MagicMock()
+        trainer.config.training.low_precision = LowPrecisionConfig(enabled=True)
+        trainer.config.compile.selects_graph_compiler.return_value = True
+        trainer.config.optimizer.fp32_main_params = False
+        trainer.model = LowPrecisionLinear(64, 64, bias=False, strategy=MXFP8LinearStrategy()).bfloat16()
+        with self.assertRaisesRegex(ValueError, "fp32_main_params=true"):
+            base_module.BaseTrainer._build_optimizer(trainer)
+        trainer.config.optimizer.target.build.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_quantization_selection(self) -> None:

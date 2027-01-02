@@ -75,7 +75,7 @@ in the table, and invoke the training entry point directly:
 ```bash
 PYTHONHASHSEED=0 OMP_NUM_THREADS=1 \
 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
-HCCL_OP_EXPANSION_MODE=HOST HCCL_DETERMINISTIC=true \
+HCCL_DETERMINISTIC=true \
 HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_EXEC_TIMEOUT=600 \
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 python -m torch.distributed.run --nproc_per_node=8 --master_port=29743 \
@@ -83,6 +83,75 @@ python -m torch.distributed.run --nproc_per_node=8 --master_port=29743 \
 ```
 
 Keep `model.torch_dtype` and `model_init_dtype` consistent when changing precision.
+
+### Low-precision CSA2 attention and routed experts
+
+Use [train_deepseek_v41_graph_mxfp8.yaml](train_deepseek_v41_graph_mxfp8.yaml)
+with the prepared model, tokenizer, WikiText and Engram paths above. The example
+uses two ranks, 2304 tokens, full activation recomputation and Muon. Match
+`compress_ratios` and `sample_alignment_size` to your model. Select idle devices
+and keep the CANN default for HCCL expansion on Ascend 950.
+
+```bash
+EXAMPLE=hyper_parallel/compile/examples/dsv41_graph
+CONFIG="$EXAMPLE/train_deepseek_v41_graph_mxfp8.yaml" \
+NPROC_PER_NODE=2 TP_SIZE=1 EP_SIZE=1 EDP_SIZE=1 ASCEND_RT_VISIBLE_DEVICES=0,1 \
+bash "$EXAMPLE/run_deepseek_v41_graph.sh"
+```
+
+The recipe uses `training.low_precision.enabled` and the `experts_mxfp8` dtype
+scheme. A `plan_overrides` rule selects the unfused `GroupedExperts` member at
+`model.layers.*.mlp.experts`. Omit the Hugging Face source class for native
+DSV4.1 experts. Use BF16 parameters, FP32 main weights, FP32 gradient reduction
+and `fsdp_config.comm_fusion: false` as in the example. For a BF16 baseline,
+append `--training.low_precision.enabled=false` to skip both replacement rules and cache quantization.
+Only weight AllGather carries packed FP8 data and E8M0 scales. Gradient
+ReduceScatter and replica AllReduce use the configured reduction dtype.
+For a four-rank run with two shard and two replica ranks, change
+`NPROC_PER_NODE` to 4, `EDP_SIZE` to 2 and the visible devices, then append
+`--fsdp_config.dp_shard_size=2`. To compare against eager, append
+`--compile.enabled=false --compile.use_joint_graph=false`.
+
+Graph lowering shares the FP32 optimizer master with the model parameter.
+Each update temporarily rounds one shard to BF16 before refreshing the packed
+MXFP8 cache. Model checkpoints export BF16, optimizer checkpoints retain FP32,
+and graph execution refreshes the cache after in-place model loads.
+Use the default `load_state_dict(assign=False)` to keep the optimizer references intact.
+Avoid writes through `parameter.data` that bypass version tracking.
+
+The default policy uses separate row and column data and scales. Set
+`training.low_precision.dtype_schemes.experts_mxfp8.enable_2d_quantization`
+to `true` for shared 32x32 weight data with two scale layouts. This requires
+`npu_dynamic_block_mx_quant`. Each AllGather sends only the fields used by
+that graph region. With resharding and no recomputation, forward gathers rows
+and backward gathers columns for input gradients. With full recomputation,
+the backward gather can supply both directions. Without resharding, both
+regions can use a single gather. Activations and output gradients keep per-expert column
+quantization so scale blocks cannot span expert boundaries.
+
+The second rule selects `q_b_proj`, `o_b_proj`, `indexer.q_b_proj` and `kv_proj`
+under `model.layers.*.self_attn`. Only layers with an owned Indexer use its
+projection. MXFP8 Linear requires 32-aligned matrix dimensions and, with FSDP
+sharding, 64-aligned output rows per shard. For example, a 320-row `q_a_proj`
+can be added with one shard, but splitting it into two 160-row shards cuts a
+scale tile. `o_a_proj` uses its weight directly in grouped BMM and cannot be
+selected as a Linear. Other projections retain their configured precision.
+
+Change the attention rule's `linear_format` to `hif8` to use HiF8 projections.
+The quantizer reduces a per-matrix maximum over the FSDP shard group in FP32.
+The two directions use the same quantized data and tensorwise scale. This
+setting is independent of the experts' MXFP8 format and 2D weight option.
+
+The cache policies are also independent. `indexer_qk` enables MXFP4 query/key
+quantization, `main_kv` packs E2M1 with an E4M3 scale per 16 values, and
+`swa_kv` uses E4M3 with an E8M0 scale per 32 values. The latter two also
+accept `scale_format: e8m7`. Omit a cache entry to leave that bank unchanged.
+For cache-only training, keep the direct cache entries and remove both
+replacement rules and the expert scheme. Cache quantization alone needs no
+persistent weight storage.
+
+Keep PP, Inductor and ACLGraph disabled for graph weight quantization.
+The combined recipe uses TP=CP=EP=1 and even expert shards.
 
 ### Training-demo recipe with a release configuration
 

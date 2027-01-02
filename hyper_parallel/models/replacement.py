@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd
+# Copyright 2026-2027 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -251,6 +251,7 @@ class ModuleReplacementSpec:
     static_arguments: Mapping[str, Any] | None = None
 
     request: ModuleReplacementRequest | None = None
+    precision_family: Callable | None = None
 
     def __post_init__(self) -> None:
         self._validate_match_and_type()
@@ -382,6 +383,47 @@ def _validate_non_nested_targets(targets: tuple[ModuleReplacementTarget, ...]) -
                 )
 
 
+def _specializes_attention(info, target, arguments) -> bool:
+    """Allow explicit Linear precision on a native, unbound CSA2 without replacing its topology."""
+    if (info is None or info.origin != "direct" or info.layout is not None
+            or info.request.target is not target or info.resolved.family.name != "compressed_sparse_attention2"
+            or info.resolved.selectors.get("linear_format") or not arguments
+            or arguments.get("linear_format") not in ("mxfp8", "hif8")):
+        return False
+    # YAML targets also serialize optional constructor defaults.
+    parameters = inspect.signature(target).parameters
+    return all(
+        name in ("linear_format", "quantized_linears") or (name in parameters and value == parameters[name].default)
+        for name, value in arguments.items()
+    )
+
+
+def _replacement_family_request(
+    module: nn.Module | None, target: Callable, arguments: Mapping[str, Any],
+) -> FamilyRequest:
+    """Keep native CSA2 communication options when a rule only selects projection precision."""
+    info = get_family_build_info(module) if module is not None else None
+    if _specializes_attention(info, target, arguments):
+        # Normalized YAML includes defaults for unrelated options. Only the precision fields are overrides.
+        arguments = {
+            **info.request.kwargs,
+            "linear_format": arguments["linear_format"],
+            "quantized_linears": arguments.get("quantized_linears"),
+        }
+    return FamilyRequest(target, arguments)
+
+
+def _specializes_direct_family(target: ModuleReplacementTarget) -> bool:
+    """Allow precision policies to specialize native experts or attention within the same family."""
+    source = target.source
+    info = get_family_build_info(source)
+    if info is None or info.layout is not None:
+        return False
+    if info.resolved.family.name == "routed_grouped_experts":
+        return target.spec.precision_family is info.request.target and not hasattr(source, "quantized_parameter_specs")
+    return _specializes_attention(info, target.spec.precision_family, target.spec.static_arguments)
+
+
 def compile_module_replacements(
     model: nn.Module,
     specs: Iterable[ModuleReplacementSpec] = (),
@@ -415,7 +457,7 @@ def compile_module_replacements(
     for index, spec in enumerate(specs):
         _select_replacement_spec(spec, aliases, opaque, cache, spec_index=index)
     for identity, target in opaque.items():
-        if identity in direct_ids or identity in explicit_ids:
+        if identity in explicit_ids or (identity in direct_ids and not _specializes_direct_family(target)):
             raise ValueError(f"explicit replacement conflict at {target.module_fqns}")
         selected.pop(identity, None)
     targets = _request_replacement_targets(selected)
@@ -840,7 +882,7 @@ def _factory_for_request(request: ModuleReplacementRequest) -> ModuleReplacement
         family = get_module_family(request.target)
         if family is not None and family.default_variant is not None:
             return build_family(
-                FamilyRequest(request.target, request.kwargs),
+                _replacement_family_request(module, request.target, request.kwargs),
                 module=module, module_fqn=module_fqn, context=context,
             )
         constructor, arguments = resolve_module_family_target(request.target, request.kwargs)
@@ -868,10 +910,11 @@ def _compose_request_layer(aliases, requests, selected, direct_ids, cache, *, ex
             raise TypeError("replacement providers must return ModuleReplacementRequest objects")
         for identity, (module, paths) in _request_matches(aliases, request, cache).items():
             if identity in direct_ids:
-                if explicit:
+                if not explicit:
+                    continue
+                if not _specializes_attention(get_family_build_info(module), request.target, request.kwargs):
                     raise ValueError(f"explicit replacement conflicts with directly constructed family at {paths}")
-                continue
-            if any(id(child) in direct_ids for child in module.modules()):
+            elif any(id(child) in direct_ids for child in module.modules()):
                 raise ValueError(f"parent replacement at {paths} overlaps a directly constructed family")
             if identity in current_ids:
                 raise ValueError(f"duplicate {'user' if explicit else 'default'} replacement for aliases {paths}")
