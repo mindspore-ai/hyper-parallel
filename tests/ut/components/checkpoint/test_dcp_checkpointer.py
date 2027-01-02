@@ -101,6 +101,133 @@ class TestStrictOptimizerRestore(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_save_before_first_gradient_preserves_adamw_step(self) -> None:
+        """Saving an idle AdamW must not advance its step or change the next update."""
+        for flat in (True, False):
+            with self.subTest(flat=flat), tempfile.TemporaryDirectory() as directory:
+                model = torch.nn.Linear(2, 1)
+                torch.nn.init.ones_(model.bias)
+                leaf = AdamW(model.parameters(), lr=0.01, weight_decay=0)
+                original = ChainedOptimizer(model, {"adam": leaf}, flatten=flat)
+                saved = original.state_dict()
+                self.assertFalse(leaf.state)
+                self.assertNotIn("step", leaf.param_groups[0])
+                self.assertIn("_hp_lazy_state.bias", saved)
+                dcp_save({"optimizer": saved}, checkpoint_id=directory, no_dist=True)
+
+                restored = torch.nn.Linear(2, 1)
+                restored.load_state_dict(model.state_dict())
+                resumed_leaf = AdamW(restored.parameters(), lr=0.1, weight_decay=0)
+                resumed = ChainedOptimizer(restored, {"adam": resumed_leaf}, flatten=flat)
+                self.assertTrue(initialize_optimizer_state(resumed))
+                payload = {"optimizer": resumed.state_dict()}
+                dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                resumed.load_state_dict(payload["optimizer"])
+                self.assertFalse(resumed_leaf.state)
+                self.assertEqual(resumed_leaf.param_groups[0]["step"], 0)
+                for layer, optimizer in ((model, original), (restored, resumed)):
+                    layer.bias.grad = torch.ones_like(layer.bias)
+                    optimizer.step()
+                    torch.testing.assert_close(layer.bias, torch.full_like(layer.bias, 0.99))
+
+    def test_save_idle_adamw_alongside_active_leaf(self) -> None:
+        """An idle leaf keeps its real step while another leaf retains zero-valued moments."""
+        model = torch.nn.Linear(2, 1)
+        active = AdamW([model.weight])
+        idle = AdamW([model.bias])
+        chain = ChainedOptimizer(model, {"active": active, "idle": idle}, flatten=True)
+        model.weight.grad = torch.zeros_like(model.weight)
+        chain.step()
+        model.weight.grad = None
+        saved = chain.state_dict()
+        self.assertEqual(idle.param_groups[0]["step"], 1)
+        self.assertEqual(saved["param_groups.bias.step"], 1)
+        self.assertFalse(idle.state)
+        self.assertIn("_hp_lazy_state.bias", saved)
+        self.assertNotIn("_hp_lazy_state.weight", saved)
+        torch.testing.assert_close(saved["state.weight.exp_avg"], torch.zeros_like(model.weight))
+
+    def test_lazy_adamw_state_round_trip(self) -> None:
+        """Restore only saved moments, including exact zeros, then initialize the idle parameter on first use."""
+        for flat in (True, False):
+            with self.subTest(flat=flat), tempfile.TemporaryDirectory() as directory:
+                model = torch.nn.Sequential(torch.nn.Linear(2, 1))
+                weight, bias = model.parameters()
+                original = ChainedOptimizer(model, {"adam": AdamW(model.parameters())}, flatten=flat)
+                weight.grad = torch.zeros_like(weight)
+                original.step()
+                weight.grad = None
+                saved = original.state_dict()
+                self.assertIn("_hp_lazy_state.0.bias", saved)
+                self.assertNotIn("_hp_lazy_state.0.weight", saved)
+                dcp_save({"optimizer": saved}, checkpoint_id=directory, no_dist=True)
+
+                leaf = AdamW(model.parameters())
+                resumed = ChainedOptimizer(model, {"adam": leaf}, flatten=flat)
+                self.assertTrue(initialize_optimizer_state(resumed))
+                payload = {"optimizer": resumed.state_dict()}
+                dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                resumed.load_state_dict(payload["optimizer"])
+
+                self.assertEqual(set(leaf.state), {weight})
+                self.assertEqual(set(resumed.state_dict()), set(original.state_dict()))
+                for key in ("exp_avg", "exp_avg_sq"):
+                    torch.testing.assert_close(leaf.state[weight][key], torch.zeros_like(weight))
+                bias.grad = torch.ones_like(bias)
+                resumed.step()
+                self.assertIn("exp_avg", leaf.state[bias])
+                self.assertIn("exp_avg_sq", leaf.state[bias])
+
+    def test_compiled_adamw_lazy_state_round_trip(self) -> None:
+        """Compiled models must use DCP names for both idle groups and individual lazy parameters."""
+        for flat, active in ((True, True), (False, True), (True, False), (False, False)):
+            with self.subTest(flat=flat, active=active), tempfile.TemporaryDirectory() as directory:
+                model = torch.compile(torch.nn.Linear(4, 2), backend="eager")
+                original = ChainedOptimizer(model, {"adam": AdamW(model.parameters())}, flatten=flat)
+                if active:
+                    model.weight.grad = torch.ones_like(model.weight)
+                    original.step()
+                saved = original.state_dict()
+                dcp_save({"optimizer": saved}, checkpoint_id=directory, no_dist=True)
+
+                restored = torch.compile(torch.nn.Linear(4, 2), backend="eager")
+                leaf = AdamW(restored.parameters())
+                resumed = ChainedOptimizer(restored, {"adam": leaf}, flatten=flat)
+                self.assertTrue(initialize_optimizer_state(resumed))
+                payload = {"optimizer": resumed.state_dict()}
+                dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
+                resumed.load_state_dict(payload["optimizer"])
+
+                self.assertIn("_hp_lazy_state.bias", saved)
+                self.assertEqual(set(leaf.state), {restored.weight} if active else set())
+                restored.bias.grad = torch.ones_like(restored.bias)
+                resumed.step()
+                self.assertIn("exp_avg", leaf.state[restored.bias])
+                self.assertIn("exp_avg_sq", leaf.state[restored.bias])
+
+    def test_lazy_marker_cannot_hide_a_partial_moment(self) -> None:
+        """Reject a marker that contradicts a persisted first moment."""
+        planner = _ModelStrictLoadPlanner()
+        available = Metadata({"optimizer._hp_lazy_state.x": None, "optimizer.state.x.exp_avg": None})
+        with self.assertRaisesRegex(RuntimeError, "Conflicting lazy"):
+            planner.configure_planner({"optimizer": {"state.x.exp_avg_sq": torch.zeros(1)}}, available)
+
+    def test_lazy_state_is_scoped_to_its_optimizer(self) -> None:
+        """A marker must not exempt the same parameter of a different optimizer."""
+        payload = {"optimizer": [{"state.layer.bias.exp_avg": torch.zeros(1)} for _ in range(2)]}
+        planner = _ModelStrictLoadPlanner()
+        planner.configure_planner(payload, Metadata({"optimizer.0._hp_lazy_state.layer.bias": None}))
+        with self.assertRaisesRegex(RuntimeError, "optimizer.1.state.layer.bias.exp_avg"):
+            planner.build_local_plan()
+
+    def test_unmarked_missing_moment_stays_strict(self) -> None:
+        """A lazy bias cannot hide an incomplete AdamW weight."""
+        state = {"state.bias.exp_avg": torch.zeros(1), "state.weight.exp_avg_sq": torch.zeros(1)}
+        planner = _ModelStrictLoadPlanner()
+        planner.configure_planner({"optimizer": state}, Metadata({"optimizer._hp_lazy_state.bias": None}))
+        with self.assertRaisesRegex(RuntimeError, "optimizer.state.weight.exp_avg_sq"):
+            planner.build_local_plan()
+
     def test_missing_optimizer_entries_fail_before_writes(self) -> None:
         """Reject absent or partial state; ignore checkpoint keys not requested for restore."""
         for variant in ("absent", "partial", "extra", "complete"):
