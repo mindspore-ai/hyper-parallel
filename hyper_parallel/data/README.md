@@ -794,6 +794,22 @@ This example reads `{"text":"..."}` JSONL records. For SFT, use `data_type: shar
 
 ### Online Iterable Text
 
+To opt into DP resizing, set `dataset.data_config.elastic_iterable: true`, `shuffle: false` and
+`split_by_data_parallel: true` before the first checkpoint. Use one immutable data path with
+deterministic text transforms, `TokenBatchLoader`, `num_workers: 0` and per-rank checkpoint extras.
+Save at complete optimizer steps. Keep MBS, GBS, source order and packing settings fixed. Each
+reader reopens its assigned original shards and resumes pending candidates before distributing
+packed rows across the new DP size. Expansion can duplicate source reads. The target DP must
+also support initial source construction. Multi-source blending and native buffered shuffle are
+unsupported. Standalone loader calls must supply `iterable_global_batch_size` explicitly.
+
+For synchronous CPU-only runs, `dataset.data_config.share_iterable_readers: true` optionally
+assigns each old stream to one rank after repartitioning. Require a trusted Gloo group containing
+exactly the DP ranks, identical settings on every rank, repeat and drop-last enabled, and no
+background prefetch. The object exchange copies every round to all ranks, so measure communication
+and memory against duplicate reads before enabling it. All owner states must be available on reload,
+even without another resize. Disable this flag to return to local reconstruction on restart.
+
 Keep the preceding tokenizer, transform, loader, and `source_type: online`; replace the builder and path:
 
 ```yaml

@@ -36,7 +36,9 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _TokenBatchPipeline,
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
-from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state, reshard_online_state
+from hyper_parallel.data.batching.elastic_online import (
+    ElasticOnlineStreams, SharedOnlineStreams, online_state, reshard_online_state,
+)
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
@@ -428,7 +430,15 @@ def build_dataloader(
             )
 
         else:
+            options = {}
+            if data_config.get("elastic_iterable", False):
+                options["iterable_global_batch_size"] = training_config.global_batch_size
+                if data_config.get("share_iterable_readers", False):
+                    if getattr(dataloader_target, "use_background_prefetcher", False):
+                        raise ValueError("Shared readers require synchronous iteration")
+                    options["share_iterable_readers"] = True
             dataloader = dataloader_target.build(
+                **options,
                 dataset=dataset, collate_fn=collate_fn, batch_sampler=batch_sampler,
                 batch_size=micro_batch_size, sampler_type=sampler_type,
                 dp_world_size=dp_world_size, max_seq_len=max_seq_len, seed=seed,
@@ -712,6 +722,8 @@ class _DynamicBatchLoader(ABC):
         collate_fn: Final batch collator receiving the selected ModelSamples.
         batch_size: Number of independently packed rows in each micro-batch.
         dp_world_size: Number of data-parallel source lanes.
+        share_iterable_readers: Assign each logical stream to one synchronous CPU reader.
+        iterable_global_batch_size: Rows per optimizer step for logical iterable recovery.
         save_by_idx: Whether to checkpoint buffer entries as output indices.
             Mapping Datasets default to true and iterable Datasets default to false.
         max_seq_len: Required per-row packing limit and fixed padding length.
@@ -738,6 +750,8 @@ class _DynamicBatchLoader(ABC):
             batch_size: int,
             dp_world_size: int | None = None,
             save_by_idx: bool | None = None,
+            iterable_global_batch_size: int | None = None,
+            share_iterable_readers: bool = False,
             max_seq_len: int,
             min_buffered_samples: int = 200,
             drop_last: bool = True,
@@ -791,6 +805,19 @@ class _DynamicBatchLoader(ABC):
         # Resuming training from a checkpoint
         self._buffer_checkpoint = self._build_buffer_checkpoint(dataset, save_by_idx)
 
+        self._logical_source = None
+        self._iterable_gbs = iterable_global_batch_size
+        self.share_iterable_readers = share_iterable_readers
+        if share_iterable_readers and (not self.repeat or not drop_last or iterable_global_batch_size is None):
+            raise ValueError("Shared readers require repeating elastic iterable batches with drop_last")
+        if iterable_global_batch_size is not None:
+            source = getattr(dataset, "source_dataset", None)
+            if (not isinstance(self, TokenBatchLoader) or batch_sampler is not None or num_workers != 0
+                    or not callable(getattr(source, "rebuild", None)) or source.dp_world_size != self.dp_world_size):
+                raise ValueError("Elastic iterable recovery requires a rebuildable text source and num_workers=0")
+            if iterable_global_batch_size <= 0 or iterable_global_batch_size % (self.dp_world_size * batch_size):
+                raise ValueError("Global batch must contain complete distributed rounds")
+            self._logical_source = source
         self._elastic_streams = None
         self._batches_yielded = 0
         self._draining = False
@@ -973,9 +1000,8 @@ class _DynamicBatchLoader(ABC):
         sampler = self.source_dataloader.batch_sampler
         topology = {
             "dp_world_size": self.dp_world_size,
-            "dp_rank": getattr(sampler, "dp_rank", 0),
+            **self._iterable_topology(sampler),
             "batch_size": self.batch_size,
-            "global_batch_size": getattr(sampler, "global_batch_size", None),
         }
         if self._elastic_streams is not None:
             return {**topology, "elastic_online": self._elastic_streams.state_dict()}
@@ -1024,6 +1050,11 @@ class _DynamicBatchLoader(ABC):
         dp_rank = getattr(sampler, "dp_rank", 0)
         elastic = source.get("elastic_online", {})
         current_global_batch = getattr(sampler, "global_batch_size", None)
+        if self._logical_source is not None:
+            dp_rank = self._logical_source.dp_rank
+            current_global_batch = self._iterable_gbs
+        if elastic.get("shared") or (elastic and self.share_iterable_readers):
+            return True
         if elastic and "next_row" not in elastic and "next_slot" not in elastic:
             return True
         return (source.get("dp_world_size") != self.dp_world_size
@@ -1031,9 +1062,23 @@ class _DynamicBatchLoader(ABC):
                 or source.get("batch_size", self.batch_size) != self.batch_size
                 or source.get("global_batch_size", current_global_batch) != current_global_batch)
 
+    def _iterable_topology(self, sampler: Any) -> dict[str, Any]:
+        """Iterable sources own sharding directly instead of using a batch sampler."""
+        if self._logical_source is None:
+            return {"dp_rank": getattr(sampler, "dp_rank", 0),
+                    "global_batch_size": getattr(sampler, "global_batch_size", None)}
+        return {"dp_rank": self._logical_source.dp_rank, "iterable_layout": self._iterable_layout(),
+                "global_batch_size": self._iterable_gbs}
+
+    def _iterable_layout(self) -> tuple:
+        """Keep packing and optimizer boundaries stable across physical resizes."""
+        return (self._iterable_gbs, self.batch_size, self.candidate_buffer.token_budget,
+                self.candidate_buffer.min_buffered_samples, self.repeat, self.drop_last)
+
     def _restore_stream(self, state: Mapping[str, Any]) -> Any:
         """Build an independent reader with the original logical sampler topology."""
         stream = copy.copy(self)
+        stream.share_iterable_readers = False
         original = online_state(state)
         stream.batch_size = original["batch_size"]
         stream.dp_world_size = original["dp_world_size"]
@@ -1042,6 +1087,15 @@ class _DynamicBatchLoader(ABC):
             min_buffered_samples=self.candidate_buffer.min_buffered_samples,
         )
         options = dict(self._source_options)
+        if self._logical_source is not None:
+            stream._logical_source = self._logical_source.rebuild(original["dp_rank"], stream.dp_world_size)
+            dataset = self._buffer_checkpoint.source_dataset
+            options["dataset"] = type(dataset)(stream._logical_source, dataset.transform)
+            stream._buffer_checkpoint = self._build_buffer_checkpoint(options["dataset"], False)
+            stream._source_options = options
+            stream.source_dataloader = FixedBatchDataLoader(**options)
+            stream.load_state_dict(state)
+            return stream
         sampler = copy.copy(options["batch_sampler"])
         sampler.dp_rank = original["dp_rank"]
         sampler.dp_world_size = stream.dp_world_size
@@ -1062,6 +1116,10 @@ class _DynamicBatchLoader(ABC):
         source = online_state(state_dict)
         elastic_state = source.get("elastic_online")
         rank_states = state_dict.get("rank_states")
+        for saved in rank_states if rank_states is not None else (state_dict,):
+            layout = online_state(saved).get("iterable_layout")
+            if layout != (self._iterable_layout() if self._logical_source is not None else None):
+                raise ValueError("Incompatible iterable packing layout")
         if rank_states is None and "batch_size" in source and self._needs_repartition(source):
             if source["dp_world_size"] != 1:
                 raise ValueError("Repartitioning an Online checkpoint requires saved rank states")
@@ -1069,11 +1127,21 @@ class _DynamicBatchLoader(ABC):
             rank_states = (state_dict,)
         if rank_states is not None:
             sampler = self.source_dataloader.batch_sampler
-            if not hasattr(sampler, "dp_rank") or _is_iterable_dataset(self._buffer_checkpoint.source_dataset):
+            if self._logical_source is not None:
+                rank, gbs = self._logical_source.dp_rank, self._iterable_gbs
+            elif not hasattr(sampler, "dp_rank") or _is_iterable_dataset(self._buffer_checkpoint.source_dataset):
                 raise ValueError("Elastic Online resume requires an indexed mapping dataset")
+            else:
+                rank, gbs = sampler.dp_rank, sampler.global_batch_size
+            if self.share_iterable_readers:
+                self._elastic_streams = SharedOnlineStreams(
+                    rank_states, dp_rank=rank, dp_size=self.dp_world_size, batch_size=self.batch_size,
+                    factory=self._restore_stream, encode=self.encode_selected_batch,
+                )
+                return
             elastic_state = reshard_online_state(
-                rank_states, dp_rank=sampler.dp_rank, dp_size=self.dp_world_size,
-                batch_size=self.batch_size, global_batch_size=sampler.global_batch_size,
+                rank_states, dp_rank=rank, dp_size=self.dp_world_size,
+                batch_size=self.batch_size, global_batch_size=gbs,
             )
         if elastic_state is not None:
             self._elastic_streams = ElasticOnlineStreams(
