@@ -13,10 +13,10 @@
 # limitations under the License.
 # ============================================================================
 
-"""test_s1_plan_arch.py: merged core suite file (feature-combined, 15 cases).
+"""Core tests for sharding plan derivation and parameter roles.
 
 Sources: test_s1_arch_override.py, test_s1_head_count.py, test_s1_role_mapping.py,
-test_s1_semantic_infer.py, test_s1_mla_deepseek.py, test_s1_special_handlers.py,
+test_s1_semantic_infer.py, test_s1_special_handlers.py,
 test_s1_compat.py, test_s1_sp_loss_matrix.py
 """
 
@@ -24,13 +24,13 @@ import logging
 import pytest
 import torch
 from torch import nn
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import (
     CP,
     EP,
     ModuleShardingSpec,
     TP,
-    resolve_placements,
 )
 from hyper_parallel.distributed.tensor_parallel.head_count import (
     _is_head_sharded,
@@ -49,6 +49,7 @@ from hyper_parallel.distributed._builder.planner import (
     ShardingPlanner,
     validate_model_compatibility,
 )
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.distributed._builder.default_templates import (
     _placement_for_role,
@@ -458,143 +459,33 @@ def test_infer_boundary_type():
 
 
 # ==========================================================================
-# Source: test_s1_mla_deepseek.py
-# S1.14: DeepSeek MLA family sharding rules (ModelAdapterSpec.sharding_rules + ParamRole.REPLICATED).
+# Explicit projection rules supplied by a model adapter.
 # ==========================================================================
 
-class _TinyMlaAttention(nn.Module):
-    """DeepSeek MLA structure (FQN matches HF DeepseekV2/V3 Attention)."""
-
-    def __init__(self, hidden=8, rank=4, q_out=8, kv_out=8):
-        super().__init__()
-        self.q_a_proj = nn.Linear(hidden, rank, bias=False)
-        self.q_a_layernorm = nn.RMSNorm(rank)
-        self.q_b_proj = nn.Linear(rank, q_out, bias=False)
-        self.kv_a_proj_with_mqa = nn.Linear(hidden, rank, bias=False)
-        self.kv_a_layernorm = nn.RMSNorm(rank)
-        self.kv_b_proj = nn.Linear(rank, kv_out, bias=False)
-        self.o_proj = nn.Linear(q_out, hidden, bias=False)
-
-
-class _TinyMlp(nn.Module):
-    def __init__(self, hidden=8, inter=16):
-        super().__init__()
-        self.gate_proj = nn.Linear(hidden, inter, bias=False)
-        self.up_proj = nn.Linear(hidden, inter, bias=False)
-        self.down_proj = nn.Linear(inter, hidden, bias=False)
-
-
-class _TinyDeepseek(nn.Module):
-    """2-layer MLA mini model: FQN mimics HF DeepseekV3 (model.layers.N.self_attn.*)."""
-
-    def __init__(self, architectures=("DeepseekV3ForCausalLM",)):
-        super().__init__()
-        self.config = _Cfg(architectures=list(architectures),
-                           model_type="deepseek_v3")
-        self.model = nn.Module()
-        self.model.embed_tokens = nn.Embedding(32, 8)
-        self.model.layers = nn.ModuleList()
-        for _ in range(2):
-            layer = nn.Module()
-            layer.self_attn = _TinyMlaAttention()
-            layer.mlp = _TinyMlp()
-            layer.input_layernorm = nn.RMSNorm(8)
-            layer.post_attention_layernorm = nn.RMSNorm(8)
-            self.model.layers.append(layer)
-        self.model.norm = nn.RMSNorm(8)
-        self.lm_head = nn.Linear(8, 32, bias=False)
-
-
-def test_mla_arch_override():
-    """Check deepseek_v3 family spellings, classification and default MLA rules."""
-
-    # case: family_rules_registered_all_spellings -- v2/v3 are isomorphic; every
-    # spelling (arch / model_type / canonical) resolves to the family's rules
-    for key in ("deepseekv2", "deepseekv3", "deepseek_v2", "deepseek_v3"):
-        spec = get_model_adapter(key)
-        assert spec is not None and spec.sharding_rules is not None, \
-            f"case: family_rules_registered_all_spellings[{key}]"
-        roles = [r for _, r in spec.sharding_rules()]
-        assert ParamRole.REPLICATED in roles, \
-            f"case: family_rules_registered_all_spellings[{key}]"
-        assert ParamRole.COLWISE in roles, \
-            f"case: family_rules_registered_all_spellings[{key}]"
-
-    # case: classifier_mla_roles -- q_a/kv_a->REPLICATED; q_b/kv_b->COLWISE; o->ROWWISE
-    model = _TinyDeepseek()
-    roles = ShardingPlanner()._classify_all_params(model, "deepseekv3")
-    p = "model.layers.0.self_attn."
-    assert roles[p + "q_a_proj.weight"] == ParamRole.REPLICATED, \
-        "case: classifier_mla_roles"
-    assert roles[p + "kv_a_proj_with_mqa.weight"] == ParamRole.REPLICATED, \
-        "case: classifier_mla_roles"
-    assert roles[p + "q_b_proj.weight"] == ParamRole.COLWISE, "case: classifier_mla_roles"
-    assert roles[p + "kv_b_proj.weight"] == ParamRole.COLWISE, "case: classifier_mla_roles"
-    assert roles[p + "o_proj.weight"] == ParamRole.ROWWISE, "case: classifier_mla_roles"
-    assert roles[p + "q_a_layernorm.weight"] == ParamRole.NORM, "case: classifier_mla_roles"
-    assert roles[p + "kv_a_layernorm.weight"] == ParamRole.NORM, "case: classifier_mla_roles"
-
-    # case: classifier_model_type_spelling -- deepseek_v3 hits as well
-    roles = ShardingPlanner()._classify_all_params(_TinyDeepseek(), "deepseek_v3")
-    assert roles["model.layers.0.self_attn.q_a_proj.weight"] == ParamRole.REPLICATED, \
-        "case: classifier_model_type_spelling"
-
-    # case: without_override_mla_params_skip -- regression guard for the pre-fix silent gap
-    clf = ParameterClassifier()   # no arch_overrides
-    roles = clf.classify(_TinyDeepseek(), "deepseekv3")
-    assert roles[p + "q_a_proj.weight"] == ParamRole.SKIP, \
-        "case: without_override_mla_params_skip"
-    assert roles[p + "kv_b_proj.weight"] == ParamRole.SKIP, \
-        "case: without_override_mla_params_skip"
-
-
-def test_mla_plan_attention_boundary_and_placements(make_mesh):
-    """End-to-end: architectures detection -> override applied -> attention boundary generated;
-    REPLICATED fully replicated / q_b,kv_b colwise / o_proj rowwise / cp_attn flag set."""
-    mesh = make_mesh((1,), ("tp",))
-    plan = ShardingPlanner().plan(
-        _TinyDeepseek(), mesh, tp_size=2, sequence_parallel=True)
-
-    spec = plan.modules["model.layers.0.self_attn"]
-    names = ("tp",)
-    assert tuple(resolve_placements(
-        spec.params["q_a_proj.weight"], names)) == (Replicate(),)
-    assert tuple(resolve_placements(
-        spec.params["kv_a_proj_with_mqa.weight"], names)) == (Replicate(),)
-    assert tuple(resolve_placements(
-        spec.params["q_b_proj.weight"], names)) == (Shard(0),)
-    assert tuple(resolve_placements(
-        spec.params["kv_b_proj.weight"], names)) == (Shard(0),)
-    assert tuple(resolve_placements(
-        spec.params["o_proj.weight"], names)) == (Shard(1),)
-    # attention template flag: inject inner attention wrapper when CP is active
-    assert spec._needs_cp_attn is True
-    # other boundaries unaffected by the override
-    assert "model.layers.0.mlp" in plan.modules
-    assert "model.embed_tokens" in plan.modules
-    assert plan.modules["lm_head"]._is_terminal is True
-
-
-def test_mla_plan_fallback_and_layer_coverage(make_mesh):
-    """plan variants: fallback to model_type when architectures missing; both MLA layers covered."""
-
-    # case: model_type_fallback_also_hits -- fallback to model_type='deepseek_v3' hits as well
-    mesh = make_mesh((1,), ("tp",))
-    model = _TinyDeepseek(architectures=())
-    model.config.architectures = None
+def test_attention_projection_override() -> None:
+    """Replicate the first projection and keep the default head split in each layer."""
+    model = TinyLlamaForCausalLM()
+    hidden = model.config.hidden_size
+    for layer in model.model.layers:
+        layer.self_attn.q_proj = nn.Sequential(
+            nn.Linear(hidden, 4, bias=False),
+            nn.Linear(4, hidden, bias=False),
+        )
+    model._hp_model_adapter_spec = ModelAdapterSpec(
+        architecture=model.config.architectures[0],
+        model_type=model.config.model_type,
+        sharding_rules=lambda: [("q_proj.0.", ParamRole.REPLICATED)],
+    )
+    mesh = LogicalDeviceMesh(("dp", "tp"), (1, 2))
     plan = ShardingPlanner().plan(model, mesh, tp_size=2)
-    spec = plan.modules["model.layers.0.self_attn"]
-    assert tuple(resolve_placements(
-        spec.params["q_b_proj.weight"], ("tp",))) == (Shard(0),), \
-        "case: model_type_fallback_also_hits"
 
-    # case: both_layers_sharded -- both MLA layers get an attention spec
-    plan = ShardingPlanner().plan(_TinyDeepseek(), mesh, tp_size=2)
-    for i in range(2):
-        assert f"model.layers.{i}.self_attn" in plan.modules, \
-            "case: both_layers_sharded"
-        spec = plan.modules[f"model.layers.{i}.self_attn"]
-        assert len(spec.params) == 5, "case: both_layers_sharded"   # q_a/q_b/kv_a/kv_b/o
+    for index in range(model.config.num_hidden_layers):
+        spec = plan.modules[f"model.layers.{index}.self_attn"]
+        assert spec.params["q_proj.0.weight"][TP] == Replicate()
+        assert spec.params["q_proj.1.weight"][TP] == Shard(0)
+        assert spec.params["o_proj.weight"][TP] == Shard(1)
+        assert spec._needs_cp_attn
+    assert plan.modules["lm_head"]._is_terminal
 
 
 # ==========================================================================
@@ -749,7 +640,8 @@ class _TinyBiasAttention(nn.Module):
         self.v_proj = nn.Linear(h, h, bias=True)
         self.o_proj = nn.Linear(h, h, bias=True)
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Combine the three projections before applying the output bias."""
         return self.o_proj(
             self.q_proj(hidden_states) + self.k_proj(hidden_states)
             + self.v_proj(hidden_states))
@@ -762,7 +654,8 @@ class _TinyBiasAttnModel(nn.Module):
                            model_type="tiny_bias")
         self.self_attn = _TinyBiasAttention(h)
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Run the attention layer with its projection biases."""
         return self.self_attn(hidden_states)
 
 
@@ -774,7 +667,8 @@ class _CustomLinear(nn.Module):
         self.weight = nn.Parameter(torch.randn(h, h))
         self.bias = nn.Parameter(torch.randn(h))
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the custom affine transformation."""
         return x @ self.weight.t() + self.bias
 
 
@@ -785,7 +679,8 @@ class _WoBlock(nn.Module):
         super().__init__()
         self.wo = nn.Linear(h, h, bias=True)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the explicitly declared rowwise projection."""
         return self.wo(x)
 
 
@@ -796,7 +691,8 @@ class _CustomLinearModel(nn.Module):
                            model_type="tiny_bias")
         self.block = block if block is not None else _CustomLinear(h)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run the selected block for bias detection."""
         return self.block(x)
 
 
@@ -872,7 +768,8 @@ def test_deferred_bias_detection(make_mesh):
                                model_type="tiny_bias")
             self.lm_head = nn.Linear(8, 8, bias=True)
 
-        def forward(self, x):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Project hidden states to logits with a biased head."""
             return self.lm_head(x)
 
     with pytest.raises(ValueError, match="template mismatch"):

@@ -44,6 +44,7 @@ from hyper_parallel.distributed.mesh import (
 )
 from hyper_parallel.models import HyperAutoModelForCausalLM
 from hyper_parallel.models._transformers import auto_model
+from hyper_parallel.models.deepseek_v3 import get_adapter_spec
 from hyper_parallel.models.deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM, HPDeepseekV3ForCausalLM as HPV3, load_model,
 )
@@ -80,7 +81,7 @@ def tiny_config(**overrides: object) -> DeepseekV3Config:
         "attention_dropout": 0.0,
     }
     values.update(overrides)
-    config = DeepseekV3Config(**values)
+    config = DeepseekV3Config.from_dict(values)
     config._attn_implementation = "eager"
     config.architectures = ["DeepseekV3ForCausalLM"]
     return config
@@ -286,25 +287,32 @@ class TestNativeDeepseekV3(unittest.TestCase):
             self.assertEqual({name: tuple(value.shape) for name, value in candidate.state_dict().items()},
                              {name: tuple(value.shape) for name, value in expected.items()})
 
-    def test_mla_sharding_for_native_and_hf_attention(self) -> None:
+    def test_fsdp_plan_covers_dense_and_sparse_layers(self) -> None:
+        """Verify that the HF baseline and HP model retain the same FSDP wrapping order."""
+        for model_class in (HPV3, HFV3):
+            with self.subTest(model=model_class.__name__):
+                units = get_adapter_spec().fsdp_plan(model_class(tiny_config()))
+                self.assertEqual([unit.fqn for unit in units], [
+                    "model.embed_tokens", "model.layers.0.self_attn", "model.layers.0.mlp",
+                    "model.layers.1.self_attn", "model.layers.1.mlp.gate", "model.layers.1.mlp.experts",
+                    "model.layers.1.mlp.shared_experts", "lm_head",
+                ])
+
+    def test_native_mla_sharding(self) -> None:
         """Feature: MLA tensor parallelism
-        Description: Plan a dense decoder layer on a logical TP2 mesh for both implementations.
+        Description: Plan an HP decoder layer on a logical TP2 mesh.
         Expectation: Latent inputs replicate, head projections split by output and o_proj by input.
         """
         mesh = LogicalDeviceMesh(("dp", "tp"), (1, 2))
         attention = "model.layers.0.self_attn"
-        for model_class, inputs in ((HPV3, ("linear_qkv",)), (HFV3, ("q_a_proj", "kv_a_proj_with_mqa"))):
-            with self.subTest(model=model_class.__name__):
-                model = model_class(tiny_config(num_hidden_layers=1))
-                plan = ShardingPlanner().plan(model, mesh, tp_size=2, sequence_parallel=False)
-                params = plan.modules[attention].params
-                for name in inputs:
-                    self.assertEqual(params[f"{name}.weight"]["tp"], Replicate())
-                self.assertEqual(params["q_b_proj.weight"]["tp"], Shard(0))
-                self.assertEqual(params["kv_b_proj.weight"]["tp"], Shard(0))
-                self.assertEqual(params["o_proj.weight"]["tp"], Shard(1))
-                if model_class is HPV3:
-                    self.assertIn(f"{attention}.linear_qkv.weight", plan.owned_parameter_names)
+        model = HPV3(tiny_config(num_hidden_layers=1))
+        plan = ShardingPlanner().plan(model, mesh, tp_size=2, sequence_parallel=False)
+        params = plan.modules[attention].params
+        self.assertIn(f"{attention}.linear_qkv.weight", plan.owned_parameter_names)
+        self.assertEqual(params["linear_qkv.weight"]["tp"], Replicate())
+        self.assertEqual(params["q_b_proj.weight"]["tp"], Shard(0))
+        self.assertEqual(params["kv_b_proj.weight"]["tp"], Shard(0))
+        self.assertEqual(params["o_proj.weight"]["tp"], Shard(1))
 
     def test_native_mapping_is_isolated_from_hf(self) -> None:
         """Feature: Class-specific checkpoint conversion
@@ -381,7 +389,7 @@ class TestNativeDeepseekV3(unittest.TestCase):
     def test_registry_discovers_v2_and_v3_lazily(self) -> None:
         """Feature: Lazy family registration
         Description: Look up V2 before V3 in a clean interpreter to exercise provider discovery.
-        Expectation: Both identities share MLA rules and an FSDP plan without importing the native model.
+        Expectation: Both register the same FSDP plan without parameter naming rules.
         """
         program = """
 import importlib
@@ -391,13 +399,15 @@ from hyper_parallel.models.registry import get_model_adapter
 v2 = get_model_adapter("deepseek_v2")
 assert v2 is not None and v2.model_type == "deepseek_v2", f"expected a distinct V2 spec, got {v2!r}"
 assert get_model_adapter("DeepseekV2ForCausalLM") is v2
+assert get_model_adapter("deepseekv2") is v2
 family = "deepseek_v3"
 spec = get_model_adapter(family)
 assert spec is importlib.import_module(f"hyper_parallel.models.{family}.{family}_spec").MODEL_SPEC
 assert importlib.import_module("hyper_parallel.models.deepseek_v3").get_adapter_spec() is spec
 assert "hyper_parallel.models.deepseek_v3.modeling_deepseek_v3" not in sys.modules
 assert spec.model_type == family and spec is not v2
-assert callable(spec.sharding_rules) and spec.sharding_rules is v2.sharding_rules
+assert spec.sharding_rules is None
+assert v2.sharding_rules is None
 assert callable(spec.fsdp_plan) and spec.fsdp_plan is v2.fsdp_plan
 """
         result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)

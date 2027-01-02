@@ -75,7 +75,7 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 | Qwen3.5 Dense | [模型入口](hyper_parallel/models/qwen3_5) |
 | Qwen3.5-MoE | [模型入口](hyper_parallel/models/qwen3_5_moe) |
 | DeepSeek-V3 | [模型入口](hyper_parallel/models/deepseek_v3) |
-| DeepSeek-V3.2 | [recipes](hyper_parallel/models/deepseek_v32/recipes) |
+| DeepSeek-V3.2 | [模型入口](hyper_parallel/models/deepseek_v32) |
 | DeepSeek-V4.1 | [文本配置](examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml) · [多模态配置](examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml) |
 | Kimi-K2.6 | [recipes](hyper_parallel/models/kimi_k26/recipes) |
 | openPangu-2.0 | [代码仓](https://gitcode.com/ascend-tribe/openPangu-2.0-Training) |

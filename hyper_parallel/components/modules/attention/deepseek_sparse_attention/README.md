@@ -1,13 +1,16 @@
 # DeepSeek Sparse Attention
 
 `DeepseekSparseAttention` 提供 DeepSeek-V3.2 的稀疏注意力，使用 Indexer 为每个 query
-选择参与计算的 key。训练配方通过替换完整的注意力模块接入，支持单卡、KV AllGather 和按文档因果前缀分发的 AllToAllV 上下文并行。
+选择参与计算的 key。模块支持单卡、KV AllGather 和按文档因果前缀分发的 AllToAllV 上下文并行。
 DSA 与 CSA2 共用任务分配、Index K 路由、普通 TND 选择打包和低秩 qr 分发；模型数学分别保留。
 
 ## YAML 配置
 
-下面是 TP1、CP2 的配置片段，合入已有模型训练配方；完整示例见
-[V3.2 并行配方](../../../../models/deepseek_v32/recipes/train_parallel_offline.yaml)。
+[V3.2 训练配方](../../../../models/deepseek_v32/README.md#4-快速开始) 默认使用 HP 模型。
+[解码层](../../../../models/deepseek_v32/modeling_deepseek_v32.py) 直接构造 DSA，
+从并行上下文读取 `accelerator.cp_size` 作为 `kv_cp_size`，无需配置 `plan_overrides`。
+
+以下 TP1、CP2 片段适用于通过模块替换接入 DSA 的模型。
 
 ```yaml
 accelerator:
@@ -64,7 +67,7 @@ TopK、梯度和优化器状态。普通确定性和 Torch-NPU Level 3 可能产
 普通 AG 路径保留 `[B, local_tokens, hidden]`；若逻辑 batch 大于 1，应先使用经过联合验证的
 CP 前展平数据入口，不能仅在本地 attention 内 reshape 来替代全局文档规划。
 
-TP 度和总 CP 度仍写在 `accelerator` 中，改 `accelerator.cp_size` 时须同步改 `kv_cp_size`。
+使用上述模块替换方式时，调整 `accelerator.cp_size` 须同步修改替换参数 `kv_cp_size`。
 `*.self_attn` 匹配完整的注意力模块，框架自动选择本地或上下文并行实现；
 通用规则见 [Attention YAML 配置通用规则](../README.MD#yaml-配置通用规则)。
 

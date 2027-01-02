@@ -74,7 +74,7 @@ See the [model roadmap](https://github.com/mindspore-ai/hyper-parallel/issues/13
 | Qwen3.5 Dense | [Model entry](hyper_parallel/models/qwen3_5) |
 | Qwen3.5-MoE | [Model entry](hyper_parallel/models/qwen3_5_moe) |
 | DeepSeek-V3 | [Model entry](hyper_parallel/models/deepseek_v3) |
-| DeepSeek-V3.2 | [Recipes](hyper_parallel/models/deepseek_v32/recipes) |
+| DeepSeek-V3.2 | [Model entry](hyper_parallel/models/deepseek_v32) |
 | DeepSeek-V4.1 | [Text configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml) · [Multimodal configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml) |
 | Kimi-K2.6 | [Recipes](hyper_parallel/models/kimi_k26/recipes) |
 | openPangu-2.0 | [Repository](https://gitcode.com/ascend-tribe/openPangu-2.0-Training) |
